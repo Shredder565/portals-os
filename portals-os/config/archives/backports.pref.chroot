@@ -1,0 +1,7 @@
+# Take the kernel, its helpers and firmware from trixie-backports.
+# The backports kernel is 6.14 or newer with CONFIG_NTSYNC enabled on amd64,
+# which Wine uses for fast Windows-style thread synchronisation.
+# Debian signs backports kernels, so Secure Boot works through Debian's shim.
+Package: linux-image-* linux-headers-* linux-kbuild-* linux-base linux-signed-* firmware-*
+Pin: release n=trixie-backports
+Pin-Priority: 990

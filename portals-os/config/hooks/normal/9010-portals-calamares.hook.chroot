@@ -1,0 +1,19 @@
+#!/bin/sh
+# Apply Portals' Calamares settings over Debian's defaults:
+# fixed Btrfs layout with subvolumes, a 1 GiB EFI partition, Portals branding.
+set -e
+
+src=/usr/share/portals/calamares
+dst=/etc/calamares
+
+test -d "$dst/modules" || { echo "calamares-settings-debian missing" >&2; exit 1; }
+
+install -m 644 "$src/partition.conf" "$dst/modules/partition.conf"
+install -m 644 "$src/mount.conf" "$dst/modules/mount.conf"
+
+mkdir -p "$dst/branding/portals"
+cp -a "$src/branding/portals/." "$dst/branding/portals/"
+
+# Point Calamares at the Portals branding.
+sed -i 's/^branding:.*/branding: portals/' "$dst/settings.conf"
+grep -q '^branding: portals' "$dst/settings.conf"

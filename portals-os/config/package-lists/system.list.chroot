@@ -1,0 +1,35 @@
+# Core system for Portals Phase 1.
+live-boot
+live-config
+live-config-systemd
+systemd-sysv
+network-manager
+sudo
+locales
+console-setup
+# Disk: Btrfs with snapshots, zram swap
+btrfs-progs
+snapper
+systemd-zram-generator
+# Graphics and audio needed later by DXVK, VKD3D-Proton and Wine
+mesa-vulkan-drivers
+mesa-va-drivers
+libgl1-mesa-dri
+vulkan-tools
+pipewire-audio
+wireplumber
+# CPU microcode and common firmware
+intel-microcode
+amd64-microcode
+firmware-linux-free
+firmware-misc-nonfree
+firmware-iwlwifi
+firmware-realtek
+firmware-amd-graphics
+firmware-intel-graphics
+# Boot
+grub-efi-amd64
+shim-signed
+# Installer
+calamares
+calamares-settings-debian

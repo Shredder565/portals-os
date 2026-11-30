@@ -1,0 +1,36 @@
+---
+componentName: portals
+
+welcomeStyleCalamares: false
+welcomeExpandingLogo: true
+windowExpanding: normal
+windowSize: 900px,600px
+windowPlacement: center
+sidebar: widget
+navigation: widget
+
+strings:
+    productName:         Portals
+    shortProductName:    Portals
+    version:             0.1
+    shortVersion:        0.1
+    versionedName:       Portals 0.1
+    shortVersionedName:  Portals 0.1
+    bootloaderEntryName: Portals
+    productUrl:          https://example.invalid/portals
+    supportUrl:          https://example.invalid/portals/support
+    releaseNotesUrl:     https://example.invalid/portals/notes
+
+images:
+    productLogo:         "logo.png"
+    productIcon:         "icon.png"
+    productWelcome:      "welcome.png"
+
+slideshow:               "show.qml"
+slideshowAPI:            2
+
+style:
+   SidebarBackground:        "#1e3a8a"
+   SidebarText:              "#ffffff"
+   SidebarTextCurrent:       "#ffffff"
+   SidebarBackgroundCurrent: "#2563eb"

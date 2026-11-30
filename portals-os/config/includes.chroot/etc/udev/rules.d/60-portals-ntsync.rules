@@ -1,0 +1,2 @@
+# Let Wine open /dev/ntsync for Windows-style thread synchronisation.
+KERNEL=="ntsync", MODE="0666"

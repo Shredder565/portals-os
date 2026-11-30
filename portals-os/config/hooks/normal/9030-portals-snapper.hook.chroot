@@ -1,0 +1,16 @@
+#!/bin/sh
+# Snapper config for the installed system's root (Btrfs, @snapshots mounted at /.snapshots).
+# The config file itself ships in includes.chroot; this enables it.
+set -e
+
+if grep -q '^SNAPPER_CONFIGS=' /etc/default/snapper 2>/dev/null; then
+	sed -i 's/^SNAPPER_CONFIGS=.*/SNAPPER_CONFIGS="root"/' /etc/default/snapper
+else
+	echo 'SNAPPER_CONFIGS="root"' >> /etc/default/snapper
+fi
+
+# Snapshot before and after every apt run, so a bad update can be rolled back.
+cat > /etc/apt/apt.conf.d/80-portals-snapper <<'EOF'
+DPkg::Pre-Invoke  { "if [ -d /.snapshots ] && findmnt -n -o FSTYPE / | grep -q btrfs; then snapper --no-dbus -c root create -t pre -c number -d apt || true; fi"; };
+DPkg::Post-Invoke { "if [ -d /.snapshots ] && findmnt -n -o FSTYPE / | grep -q btrfs; then snapper --no-dbus -c root create -t post -c number -d apt || true; fi"; };
+EOF

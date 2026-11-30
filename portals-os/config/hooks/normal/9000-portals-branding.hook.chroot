@@ -1,0 +1,19 @@
+#!/bin/sh
+# Name the system Portals while keeping Debian compatibility (ID_LIKE=debian).
+# os-release is diverted so a base-files upgrade does not undo it.
+set -e
+
+dpkg-divert --quiet --local --no-rename --add /usr/lib/os-release
+
+cat > /usr/lib/os-release <<'EOF'
+PRETTY_NAME="Portals (based on Debian 13)"
+NAME="Portals"
+VERSION_ID="0.1"
+VERSION="0.1 (Phase 1)"
+VERSION_CODENAME=trixie
+ID=portals
+ID_LIKE=debian
+HOME_URL="https://example.invalid/portals"
+EOF
+
+ln -sf ../usr/lib/os-release /etc/os-release

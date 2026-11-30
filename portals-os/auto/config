@@ -1,0 +1,28 @@
+#!/bin/sh
+# Portals live-build configuration (Phase 1).
+# Debian 13 "trixie" base, kernel from trixie-backports (NTSYNC on), Calamares installer.
+set -e
+
+lb config noauto \
+	--mode debian \
+	--distribution trixie \
+	--architecture amd64 \
+	--archive-areas "main contrib non-free non-free-firmware" \
+	--firmware-chroot true \
+	--firmware-binary true \
+	--linux-flavours amd64 \
+	--linux-packages "linux-image" \
+	--debian-installer none \
+	--binary-images iso-hybrid \
+	--bootloaders "grub-efi syslinux" \
+	--uefi-secure-boot enable \
+	--iso-application "Portals" \
+	--iso-publisher "Portals project" \
+	--iso-volume "PORTALS" \
+	--image-name "portals" \
+	--bootappend-live "boot=live components quiet splash username=portals hostname=portals console=ttyS0,115200 console=tty0" \
+	--apt-recommends false \
+	--security true \
+	--updates true \
+	--cache true \
+	"${@}"

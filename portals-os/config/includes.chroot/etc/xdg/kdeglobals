@@ -1,0 +1,6 @@
+[General]
+ColorScheme=BreezeLight
+
+[KDE]
+LookAndFeelPackage=org.kde.breeze.desktop
+SingleClick=false

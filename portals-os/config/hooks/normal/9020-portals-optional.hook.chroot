@@ -1,0 +1,14 @@
+#!/bin/sh
+# Packages that may not be in the Debian archive for this release.
+# A missing one is reported but does not fail the build.
+set -e
+
+optional="grub-btrfs"
+
+for pkg in $optional; do
+	if apt-get install -y --no-install-recommends "$pkg"; then
+		echo "portals: installed optional package $pkg"
+	else
+		echo "portals: optional package $pkg not available, skipped" >&2
+	fi
+done
