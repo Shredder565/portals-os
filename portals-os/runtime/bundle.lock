@@ -1,0 +1,7 @@
+wine c07a6857933c1fc60dff5448d79f39c92481c1e9db5aa628db9d0358446e0701 wine-11.0.tar.xz
+dxvk 40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608 dxvk-3.1.1.tar.gz
+dxvk-legacy d85ce7c79f57ecd765aaa1b9e7007cb875e6fde9f6d331df799bce73d513ce87 dxvk-2.7.1.tar.gz
+vkd3d-proton b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b vkd3d-proton-3.1.tar.zst
+wine-mono a16606ef0724202e6a6848ece6e0cbba64d11e2f11aefe744af1d93c6d9f99bb wine-mono-10.4.1-x86.tar.xz
+wine-gecko-x86 2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6 wine-gecko-2.47.4-x86.tar.xz
+wine-gecko-x86_64 fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814 wine-gecko-2.47.4-x86_64.tar.xz
