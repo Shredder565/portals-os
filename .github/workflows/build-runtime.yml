@@ -11,19 +11,6 @@ on:
 jobs:
   bundle:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180name: Build and test the runtime bundle
-
-on:
-  push:
-    branches: [main]
-    paths: ["portals-os/runtime/**", ".github/workflows/build-runtime.yml"]
-  pull_request:
-    paths: ["portals-os/runtime/**"]
-  workflow_dispatch:
-
-jobs:
-  bundle:
-    runs-on: ubuntu-24.04
     timeout-minutes: 180
     defaults:
       run:
@@ -70,60 +57,6 @@ jobs:
             su tester -c "xvfb-run -a sh /out/installer-flow-test.sh"
             su tester -c "xvfb-run -a sh /out/notepadpp-exit-test.sh"
             su tester -c "PORTALS_NOTIFY=0 xvfb-run -a sh /out/phase3-install-test.sh"
-          '
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: portals-runtime
-          path: |
-            portals-os/out/*.deb
-            portals-os/runtime/bundle.lock
-          retention-days: 14
-
-    defaults:
-      run:
-        working-directory: portals-os
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Restore executable permissions lost in the web upload
-        run: chmod +x auto/* scripts/*.sh config/hooks/normal/* runtime/*.sh runtime/scripts/*.sh runtime/tests/*.sh runtime/portals-run
-
-
-      - name: Lint
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y shellcheck
-          shellcheck -x -s sh runtime/*.sh runtime/scripts/*.sh runtime/tests/*.sh
-          python3 -m py_compile runtime/portals-run
-          runtime/scripts/check-patches.sh runtime/patches
-
-      - name: Build the bundle in Debian 13
-        run: sh runtime/build-docker.sh
-
-      - name: Package portals-run
-        run: sh runtime/scripts/package-portals-run.sh out
-
-      - name: Check source checksums against the committed lock
-        run: |
-          if [ -s "$(git show HEAD:./runtime/bundle.lock > /tmp/committed.lock; echo /tmp/committed.lock)" ]; then
-            # Lock already committed: the build verified every source against it.
-            git diff --exit-code runtime/bundle.lock
-          else
-            echo "::warning::First build: source checksums were recorded. Download runtime/bundle.lock from the portals-runtime artifact and commit it."
-          fi
-
-      - name: Exit test in Debian 13 - Notepad++ opens and saves a file
-        run: |
-          cp runtime/tests/notepadpp-exit-test.sh runtime/tests/installer-flow-test.sh runtime/tests/portalspad.nsi out/
-          docker run --rm -v "$PWD/out":/out debian:trixie sh -euc '
-            apt-get update
-            apt-get install -y /out/portals-run_*_all.deb /out/portals-runtime-*_amd64.deb \
-              xvfb xauth xdotool libglib2.0-bin nsis curl jq ca-certificates
-            useradd -m tester
-            su tester -c "xvfb-run -a sh /out/installer-flow-test.sh"
-            su tester -c "xvfb-run -a sh /out/notepadpp-exit-test.sh"
           '
 
       - uses: actions/upload-artifact@v4
