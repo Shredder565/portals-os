@@ -34,3 +34,16 @@ shim-signed
 # Installer
 calamares
 calamares-settings-debian
+# Tools the installer runs. The image is built without apt "Recommends", so
+# these must be listed: unpacking the live filesystem, formatting the EFI
+# partition, partitioning, copying, and registering the bootloader.
+squashfs-tools
+dosfstools
+mtools
+e2fsprogs
+parted
+rsync
+efibootmgr
+os-prober
+grub-efi-amd64-signed
+cryptsetup
