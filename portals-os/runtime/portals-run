@@ -23,6 +23,9 @@ import sys
 RUNTIMES = os.environ.get("PORTALS_RUNTIMES", "/usr/lib/portals/runtimes")
 SYSTEM_CAPSULES = "/var/lib/portals/capsules"
 D3D_OVERRIDES = "d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n,b"
+# Portals makes the menu entries itself; stop Wine creating its own duplicates
+# and file associations outside Portals' control.
+NO_WINE_MENUS = "winemenubuilder.exe=d"
 
 
 def die(msg):
@@ -106,7 +109,7 @@ class Capsule:
         env = dict(os.environ)
         env["WINEPREFIX"] = self.path
         env.setdefault("WINEDEBUG", "-all")
-        env["WINEDLLOVERRIDES"] = D3D_OVERRIDES + (";" + env["WINEDLLOVERRIDES"]
+        env["WINEDLLOVERRIDES"] = D3D_OVERRIDES + ";" + NO_WINE_MENUS + (";" + env["WINEDLLOVERRIDES"]
                                                    if "WINEDLLOVERRIDES" in os.environ else "")
         env["PATH"] = os.path.join(self.bundle_dir(bundle), "bin") + os.pathsep + env["PATH"]
         return env
@@ -116,9 +119,10 @@ class Capsule:
         return subprocess.run([wine, *args], env=self.env(bundle), check=check)
 
     def init(self, bundle):
-        if os.path.exists(self.path):
+        # An existing empty folder is fine (for example a Btrfs subvolume made for it).
+        if os.path.exists(self.path) and os.listdir(self.path):
             die(f"{self.path} exists but is not a finished capsule; remove it first")
-        os.makedirs(self.path)
+        os.makedirs(self.path, exist_ok=True)
         server = os.path.join(self.bundle_dir(bundle), "bin", "wineserver")
         try:
             # Graphics: DXVK 3.x needs Vulkan 1.4; older drivers get DXVK 2.x.
@@ -140,7 +144,13 @@ class Capsule:
             # registry files into the folder being removed.
             subprocess.run([server, "-k"], env=self.env(bundle), check=False,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            shutil.rmtree(self.path, ignore_errors=True)
+            for entry in os.listdir(self.path):
+                p = os.path.join(self.path, entry)
+                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+            try:
+                os.rmdir(self.path)   # fails harmlessly on a Btrfs subvolume; the caller removes it
+            except OSError:
+                pass
             raise
         # Written last: a capsule only "exists" once it is fully set up.
         self.save_meta({"name": self.name, "bundle": bundle, "graphics": graphics,
@@ -173,7 +183,7 @@ class Capsule:
         wine = os.path.join(self.bundle_dir(bundle), "bin", "wine")
         os.execve(wine, [wine, program, *[to_windows_path(a) for a in args]], self.env(bundle))
 
-    def desktop_entry(self, title, exe):
+    def desktop_entry(self, title, exe, icon=None):
         apps = os.path.join(os.environ.get("XDG_DATA_HOME",
                                            os.path.expanduser("~/.local/share")), "applications")
         os.makedirs(apps, exist_ok=True)
@@ -188,7 +198,7 @@ class Capsule:
                     f"Name={title}\n"
                     f"Comment=Windows app (Portals capsule {self.name})\n"
                     f"Exec=portals-run --capsule {self.name} -- \"{exe_escaped}\" %F\n"
-                    "Icon=portals-windows-app\n"
+                    f"Icon={icon or 'portals-windows-app'}\n"
                     "Categories=Portals;\n"
                     f"X-Portals-Capsule={self.name}\n"
                     "StartupNotify=true\n")
@@ -204,12 +214,17 @@ def main():
     p.add_argument("--init", action="store_true")
     p.add_argument("--desktop-entry", metavar="TITLE")
     p.add_argument("--exe", help="Windows path for --desktop-entry")
+    p.add_argument("--icon", help="icon file or name for --desktop-entry")
     p.add_argument("--list", action="store_true", help="list bundles and capsules")
     p.add_argument("--path", action="store_true", help="print the capsule's folder")
+    p.add_argument("--default-bundle", action="store_true", help="print the bundle new capsules use")
     p.add_argument("program", nargs="?")
     p.add_argument("args", nargs=argparse.REMAINDER)
     a = p.parse_args()
 
+    if a.default_bundle:
+        print(default_bundle())
+        return
     if a.list:
         print("bundles:", " ".join(installed_bundles()) or "(none)")
         root = capsules_root()
@@ -233,7 +248,7 @@ def main():
     if a.desktop_entry:
         if not a.exe:
             die("--desktop-entry needs --exe")
-        cap.desktop_entry(a.desktop_entry, a.exe)
+        cap.desktop_entry(a.desktop_entry, a.exe, a.icon)
         return
     if not a.program:
         die("nothing to run")
