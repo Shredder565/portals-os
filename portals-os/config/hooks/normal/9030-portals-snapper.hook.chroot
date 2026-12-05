@@ -9,6 +9,16 @@ else
 	echo 'SNAPPER_CONFIGS="root"' >> /etc/default/snapper
 fi
 
+# Debian's snapper package ships its own apt hook, which also runs in the live
+# session and prints errors there. Remove it; ours below only runs on an
+# installed Btrfs system.
+for f in /etc/apt/apt.conf.d/*; do
+	case "$f" in
+	*80-portals-snapper) ;;
+	*) if grep -q snapper "$f" 2>/dev/null; then rm -f "$f"; echo "portals: removed $f"; fi ;;
+	esac
+done
+
 # Snapshot before and after every apt run, so a bad update can be rolled back.
 cat > /etc/apt/apt.conf.d/80-portals-snapper <<'EOF'
 DPkg::Pre-Invoke  { "if [ -d /.snapshots ] && findmnt -n -o FSTYPE / | grep -q btrfs; then snapper --no-dbus -c root create -t pre -c number -d apt || true; fi"; };
