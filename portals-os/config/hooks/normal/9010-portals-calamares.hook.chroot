@@ -14,6 +14,30 @@ install -m 644 "$src/mount.conf" "$dst/modules/mount.conf"
 mkdir -p "$dst/branding/portals"
 cp -a "$src/branding/portals/." "$dst/branding/portals/"
 
+# Users page (test builds): no password rules, weak passwords only warned about,
+# and automatic login ticked by default. Remove existing keys first so the YAML
+# has no duplicates, then append ours.
+users="$dst/modules/users.conf"
+if [ -f "$users" ]; then
+	awk '
+		/^passwordRequirements:/ { skip = 1; next }
+		skip && /^[^[:space:]#]/ { skip = 0 }
+		skip { next }
+		/^(allowWeakPasswords|allowWeakPasswordsDefault|doAutologin):/ { next }
+		{ print }
+	' "$users" > "$users.new"
+	mv "$users.new" "$users"
+else
+	echo "---" > "$users"
+fi
+cat >> "$users" <<'EOF'
+
+# Portals test builds
+allowWeakPasswords: true
+allowWeakPasswordsDefault: true
+doAutologin: true
+EOF
+
 # Point Calamares at the Portals branding.
 sed -i 's/^branding:.*/branding: portals/' "$dst/settings.conf"
 grep -q '^branding: portals' "$dst/settings.conf"
