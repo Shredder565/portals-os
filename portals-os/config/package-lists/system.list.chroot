@@ -28,9 +28,12 @@ firmware-iwlwifi
 firmware-realtek
 firmware-amd-graphics
 firmware-intel-graphics
-# Boot
+# Boot: UEFI, plus GRUB's BIOS files so the installer also works on BIOS-only PCs
 grub-efi-amd64
+grub-pc-bin
 shim-signed
+# Keep the clock right; a wrong clock breaks apt's signature checks
+systemd-timesyncd
 # Installer
 calamares
 calamares-settings-debian
@@ -47,3 +50,7 @@ efibootmgr
 os-prober
 grub-efi-amd64-signed
 cryptsetup
+# Phase 3 install flow: icons from Windows programs, WIN badge
+icoutils
+python3-pil
+ca-certificates
