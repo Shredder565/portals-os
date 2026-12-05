@@ -1,0 +1,24 @@
+#!/bin/sh
+# VirtualBox guest tools for test builds: shared clipboard, drag and drop,
+# screen resizing and time sync when Portals runs inside VirtualBox.
+# They are not in Debian main; they come from Debian's official fasttrack
+# repository. If anything here fails, the build continues without them.
+# The services only start inside VirtualBox.
+set -e
+
+list=/etc/apt/sources.list.d/fasttrack.list
+
+if apt-get install -y --no-install-recommends ca-certificates fasttrack-archive-keyring; then
+	cat > "$list" <<'EOF'
+deb https://fasttrack.debian.net/debian-fasttrack/ trixie-fasttrack main contrib
+deb https://fasttrack.debian.net/debian-fasttrack/ trixie-backports-staging main contrib
+EOF
+	if apt-get update && apt-get install -y --no-install-recommends virtualbox-guest-utils virtualbox-guest-x11; then
+		echo "portals: VirtualBox guest tools installed"
+		exit 0
+	fi
+fi
+
+echo "portals: VirtualBox guest tools not available, skipped" >&2
+rm -f "$list"
+apt-get update || true
