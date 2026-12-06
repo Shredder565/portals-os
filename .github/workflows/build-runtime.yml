@@ -31,6 +31,11 @@ jobs:
           python3 -m py_compile runtime/portals-install
           runtime/scripts/check-patches.sh runtime/patches
 
+      - name: Free disk space for the build and tests
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          df -h /
+
       - name: Build the bundle in Debian 13
         run: sh runtime/build-docker.sh
 
@@ -45,6 +50,11 @@ jobs:
           else
             echo "::warning::First build: source checksums were recorded. Download runtime/bundle.lock from the portals-runtime artifact and commit it."
           fi
+
+      - name: Clear build leftovers before the tests
+        run: |
+          docker system prune -af
+          df -h /
 
       - name: Exit tests in Debian 13 - Notepad++ opens and saves; an installer becomes Start menu entries
         run: |
@@ -61,9 +71,11 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         if: always()
+        # Artifact storage is small; a full quota must not fail the build.
+        continue-on-error: true
         with:
           name: portals-runtime
           path: |
             portals-os/out/*.deb
             portals-os/runtime/bundle.lock
-          retention-days: 14
+          retention-days: 3
