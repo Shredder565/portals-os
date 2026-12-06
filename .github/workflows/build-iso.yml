@@ -65,6 +65,8 @@ jobs:
 
       - name: Upload test logs
         if: always()
+        # Artifact storage is small; a full quota must not fail a good build.
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: portals-iso-logs
@@ -73,4 +75,4 @@ jobs:
             portals-os/out/boot-serial.log
             portals-os/out/boot-screen.png
             portals-os/out/login-serial.log
-          retention-days: 7
+          retention-days: 3
