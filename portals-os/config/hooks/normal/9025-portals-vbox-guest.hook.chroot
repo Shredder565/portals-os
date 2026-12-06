@@ -9,10 +9,10 @@ set -e
 list=/etc/apt/sources.list.d/fasttrack.list
 
 if apt-get install -y --no-install-recommends ca-certificates fasttrack-archive-keyring; then
-	cat > "$list" <<'EOF'
-deb https://fasttrack.debian.net/debian-fasttrack/ trixie-fasttrack main contrib
-deb https://fasttrack.debian.net/debian-fasttrack/ trixie-backports-staging main contrib
-EOF
+	# apt only trusts this keyring when the source line names it.
+	for key in /usr/share/keyrings/fasttrack-archive-keyring.*; do break; done
+	echo "deb [signed-by=$key] https://fasttrack.debian.net/debian-fasttrack/ trixie-fasttrack main contrib" > "$list"
+	echo "deb [signed-by=$key] https://fasttrack.debian.net/debian-fasttrack/ trixie-backports-staging main contrib" >> "$list"
 	if apt-get update && apt-get install -y --no-install-recommends virtualbox-guest-utils virtualbox-guest-x11; then
 		echo "portals: VirtualBox guest tools installed"
 		exit 0
