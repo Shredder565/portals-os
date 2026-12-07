@@ -59,15 +59,17 @@ jobs:
           df -h /
 
       - name: Exit tests in Debian 13 - Notepad++ opens and saves; an installer becomes Start menu entries
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cp runtime/tests/notepadpp-exit-test.sh runtime/tests/installer-flow-test.sh runtime/tests/phase3-install-test.sh runtime/tests/portalspad.nsi out/
-          docker run --rm -v "$PWD/out":/out debian:trixie sh -euc '
+          docker run --rm -e GH_TOKEN -v "$PWD/out":/out debian:trixie sh -euc '
             apt-get update
             apt-get install -y /out/portals-run_*_all.deb /out/portals-runtime-*_amd64.deb \
               xvfb xauth xdotool libglib2.0-bin nsis curl jq ca-certificates
             useradd -m tester
             su tester -c "xvfb-run -a sh /out/installer-flow-test.sh"
-            su tester -c "xvfb-run -a sh /out/notepadpp-exit-test.sh"
+            su -w GH_TOKEN tester -c "xvfb-run -a sh /out/notepadpp-exit-test.sh"
             su tester -c "PORTALS_NOTIFY=0 xvfb-run -a sh /out/phase3-install-test.sh"
           '
 
