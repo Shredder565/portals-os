@@ -1,5 +1,9 @@
 # Portals OS — Phases 1 and 2
 
+> [!WARNING]
+> **In early development and not meant to be used.** Builds can break, wipe the disk they
+> are installed to, or change without notice. Only try them in a virtual machine you don't mind losing.
+
 Phase 1 builds the Portals ISO. Phase 2 builds the Windows runtime bundle and the
 `portals-run` capsule launcher (see "Phase 2" below).
 
