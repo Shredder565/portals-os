@@ -1,6 +1,6 @@
 [General]
-ColorScheme=BreezeLight
+ColorScheme=PortalsAutumnLight
 
 [KDE]
-LookAndFeelPackage=org.kde.breeze.desktop
+LookAndFeelPackage=org.portals.autumn.desktop
 SingleClick=false
