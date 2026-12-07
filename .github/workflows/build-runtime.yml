@@ -12,6 +12,8 @@ jobs:
   bundle:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    permissions:
+      contents: write
     defaults:
       run:
         working-directory: portals-os
@@ -48,7 +50,7 @@ jobs:
             # Lock already committed: the build verified every source against it.
             git diff --exit-code runtime/bundle.lock
           else
-            echo "::warning::First build: source checksums were recorded. Download runtime/bundle.lock from the portals-runtime artifact and commit it."
+            echo "::warning::First build: source checksums were recorded. Download runtime/bundle.lock from the portals-runtime-lock artifact and commit it."
           fi
 
       - name: Clear build leftovers before the tests
@@ -69,13 +71,25 @@ jobs:
             su tester -c "PORTALS_NOTIFY=0 xvfb-run -a sh /out/phase3-install-test.sh"
           '
 
+      - name: Publish the runtime as a GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Installed Portals systems download the newest runtime-N release
+          # (portals-runtime-update). Keep only the five newest.
+          gh release create "runtime-${{ github.run_number }}" out/*.deb \
+            --title "Portals runtime build ${{ github.run_number }}" \
+            --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only. Wine runtime bundle and portals-run, tested in Debian 13. Installed automatically by portals-runtime-update." \
+            --prerelease --latest=false
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^runtime-' | sort -t- -k2 -n -r | tail -n +6 |
+            while read -r old; do gh release delete "$old" --cleanup-tag --yes; done
+
       - uses: actions/upload-artifact@v4
         if: always()
         # Artifact storage is small; a full quota must not fail the build.
         continue-on-error: true
         with:
-          name: portals-runtime
-          path: |
-            portals-os/out/*.deb
-            portals-os/runtime/bundle.lock
+          name: portals-runtime-lock
+          path: portals-os/runtime/bundle.lock
           retention-days: 3
