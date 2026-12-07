@@ -61,7 +61,7 @@ jobs:
           gh release create "iso-${{ github.run_number }}" out/portals-amd64.hybrid.iso \
             --prerelease \
             --title "Portals ISO build ${{ github.run_number }}" \
-            --notes "Built from ${{ github.sha }}. Boot test and live login test passed."
+            --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only. Built from ${{ github.sha }}. Boot test and live login test passed."
 
       - name: Upload test logs
         if: always()
