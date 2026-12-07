@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Portals Start button: an open doorway (portal) on a pumpkin tile. Original artwork. -->
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F59A45"/>
+      <stop offset="1" stop-color="#D9640F"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#g)"/>
+  <path d="M20 50 V28 a12 12 0 0 1 24 0 V50 Z" fill="#FFF4E6"/>
+  <path d="M26 50 V30 a6 6 0 0 1 12 0 V50 Z" fill="#7A3E12"/>
+</svg>
