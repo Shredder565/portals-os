@@ -11,7 +11,10 @@ work=$(mktemp -d)
 trap 'wineserver -k 2>/dev/null || true; rm -rf "$work"' EXIT
 
 echo "1. Fetch the latest Notepad++ x64 installer"
-url=$(curl -fsSL https://api.github.com/repos/notepad-plus-plus/notepad-plus-plus/releases/latest |
+# In CI, GH_TOKEN avoids GitHub's low rate limit for anonymous API calls.
+auth=""
+[ -n "${GH_TOKEN:-}" ] && auth="Authorization: Bearer $GH_TOKEN"
+url=$(curl -fsSL ${auth:+-H "$auth"} https://api.github.com/repos/notepad-plus-plus/notepad-plus-plus/releases/latest |
 	jq -r '.assets[] | select(.name | test("Installer\\.x64\\.exe$")) | .browser_download_url' | head -n1)
 [ -n "$url" ] || { echo "no installer found in the latest release" >&2; exit 1; }
 curl -fL -o "$work/npp-installer.exe" "$url"
