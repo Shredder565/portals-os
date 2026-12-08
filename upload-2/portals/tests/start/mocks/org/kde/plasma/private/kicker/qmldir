@@ -1,9 +1,0 @@
-module org.kde.plasma.private.kicker
-RootModel 0.1 RootModel.qml
-AppsModel 0.1 AppsModel.qml
-FavoritesModel 0.1 FavoritesModel.qml
-KAStatsFavoritesModel 0.1 FavoritesModel.qml
-RunnerModel 0.1 RunnerModel.qml
-RunnerMatchesModel 0.1 RunnerMatchesModel.qml
-RecentUsageModel 0.1 RecentUsageModel.qml
-ProcessRunner 0.1 ProcessRunner.qml
