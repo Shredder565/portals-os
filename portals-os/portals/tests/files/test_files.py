@@ -159,15 +159,19 @@ def patch():
 
 # ----------------------------------------------------------------- helpers ---
 
+# CI machines are slower: stretch the short fixed waits there.
+SLOW = 5 if os.environ.get("CI") else 1
+
+
 def pump(ms=30):
-    end = time.monotonic() + ms / 1000
+    end = time.monotonic() + ms * SLOW / 1000
     while time.monotonic() < end:
         app.processEvents()
         time.sleep(0.005)
 
 
 def wait(cond, timeout=6.0, what="condition"):
-    end = time.monotonic() + timeout
+    end = time.monotonic() + timeout * SLOW
     while time.monotonic() < end:
         app.processEvents()
         if cond():
@@ -456,8 +460,9 @@ def test_delete_to_trash_and_restore():
     select(tab, "old draft.txt")
     ANSWERS["yes_no"] = False
     w.actions_["delete_perm"].trigger()
+    wait(lambda: CALLS and CALLS[-1][0] == "ask", what="asked before deleting for good")
     pump(50)
-    assert os.path.exists(victim) and CALLS[-1][0] == "ask"
+    assert os.path.exists(victim)
     ANSWERS["yes_no"] = True
     w.actions_["delete_perm"].trigger()
     wait_jobs(w)
