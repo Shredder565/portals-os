@@ -25,6 +25,9 @@ Commands:
                             see portals run --help)
   portals apps              open the Portals Apps window
   portals settings          open the Portals Settings window
+  portals files [PATH]      open the Files window (the Portals file manager)
+  portals os-install        install Portals onto this computer's disk (from the
+                            live session; --plan shows the steps without doing them)
   portals update            install updates for Portals and the Windows runtime
                             (needs sudo; --check only looks, --json for scripts,
                             --system also updates the rest of the system)
@@ -34,7 +37,7 @@ Commands:
 The old commands portals-run and portals-install still work.
 """
 
-COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "update", "theme", "version")
+COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "os-install", "update", "theme", "version")
 
 
 def _call(module, prog, args):
@@ -134,8 +137,11 @@ def main(argv=None):
         return cmd_uninstall(rest)
     if cmd == "list":
         return cmd_list(rest)
-    if cmd in ("apps", "settings"):
+    if cmd in ("apps", "settings", "files"):
         return _gui(cmd, rest)
+    if cmd == "os-install":
+        from .osinstall import cli as oscli
+        return oscli.main(rest)
     if cmd == "update":
         from . import update
         return update.main(rest)

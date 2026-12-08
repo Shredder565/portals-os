@@ -26,8 +26,22 @@ for f in "$here"/lib/portals/*.py; do
 	[ "$(basename "$f")" = _version.py ] && continue
 	install -m 644 "$f" "$lib/"
 done
+# Sub-packages (files = the Files window, osinstall = Install Portals)
+for sub in "$here"/lib/portals/*/; do
+	name=$(basename "$sub")
+	[ "$name" = __pycache__ ] && continue
+	install -d "$lib/$name"
+	for f in "$sub"*.py; do
+		install -m 644 "$f" "$lib/$name/"
+	done
+done
 printf 'VERSION = "%s"\n' "$version" > "$lib/_version.py"
 chmod 644 "$lib/_version.py"
+
+# Session autostart (the automatic VirtualBox install; it does nothing outside a live session)
+for f in "$share"/autostart/*.desktop; do
+	[ -e "$f" ] && install -D -m 644 "$f" "$root/etc/xdg/autostart/$(basename "$f")"
+done
 
 # Menu entries and the double-click handler for .exe and .msi files
 for f in "$share"/applications/*.desktop; do
@@ -74,7 +88,7 @@ Package: portals
 Version: $version
 Architecture: all
 Maintainer: Portals project <portals@example.invalid>
-Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore
+Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin
 Recommends: vulkan-tools, btrfs-progs
 Replaces: portals-run (<< 0.2)
 Breaks: portals-run (<< 0.2)

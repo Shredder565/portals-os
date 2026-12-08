@@ -1,0 +1,22 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Portals OS"
+            }
+        ],
+        "Category": "Windows and Tasks",
+        "Description": "Icon-only taskbar with pinned apps, grouped windows and running indicators",
+        "EnabledByDefault": true,
+        "Icon": "preferences-system-windows",
+        "Id": "org.portals.taskbar",
+        "License": "GPL-2.0+",
+        "Name": "Portals Taskbar",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-Provides": [
+        "org.kde.plasma.multitasking"
+    ]
+}

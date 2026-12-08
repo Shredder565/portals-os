@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+    <kcfgfile name=""/>
+    <group name="General">
+        <entry name="launchers" type="StringList">
+            <label>Pinned apps, in order (TasksModel launcher URLs such as applications:org.kde.dolphin.desktop). Pin/unpin and drag-reordering write back here.</label>
+            <default>applications:org.kde.dolphin.desktop,applications:firefox-esr.desktop,applications:org.kde.konsole.desktop,applications:portals-apps.desktop</default>
+        </entry>
+        <entry name="showOnlyCurrentDesktop" type="Bool">
+            <label>Only show windows from the current virtual desktop.</label>
+            <default>true</default>
+        </entry>
+        <entry name="showOnlyCurrentActivity" type="Bool">
+            <label>Only show windows from the current activity.</label>
+            <default>true</default>
+        </entry>
+        <entry name="showOnlyCurrentScreen" type="Bool">
+            <label>Only show windows on the screen this panel is on.</label>
+            <default>false</default>
+        </entry>
+    </group>
+</kcfg>

@@ -27,10 +27,11 @@ var start = panel.addWidget("org.portals.start");
 start.currentConfigGroup = ["General"];
 start.writeConfig("icon", "/usr/share/portals/theme/start.svg");
 
-var tasks = panel.addWidget("org.kde.plasma.icontasks");
+// Portals taskbar (org.portals.taskbar): pinned and running apps, centered.
+var tasks = panel.addWidget("org.portals.taskbar");
 tasks.currentConfigGroup = ["General"];
 tasks.writeConfig("launchers", [
-    "applications:org.kde.dolphin.desktop",
+    "applications:portals-files.desktop",
     "applications:firefox-esr.desktop",
     "applications:org.kde.konsole.desktop",
     "applications:systemsettings.desktop"

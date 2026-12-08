@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Portals automatic install
+Comment=Installs Portals automatically when the VirtualBox setup script asked for it (live session only)
+Exec=portals os-install --auto-vbox
+NoDisplay=true
+X-KDE-autostart-phase=2

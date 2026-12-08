@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Install Portals (new installer)
+GenericName=Operating system installer
+Comment=Install Portals on this computer (erases the chosen disk)
+# The window asks for administrator rights itself (pkexec), passing the
+# display variables along; a plain "pkexec portals os-install" would lose them.
+Exec=portals os-install
+Icon=/usr/share/portals/theme/start.svg
+Terminal=false
+Categories=System;
+Keywords=install;installer;setup;disk;
+StartupNotify=true
