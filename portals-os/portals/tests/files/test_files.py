@@ -623,7 +623,7 @@ def test_this_pc():
     assert "/" in roots and os.path.join(CAPS, "npp", "drive_c") in roots
     assert not w.search_box.isEnabled()
     labels = [w.nav.pc_item.child(i).text(0) for i in range(w.nav.pc_item.childCount())]
-    assert "Local Disk (/)" in labels
+    assert any(lbl.endswith("(/)") for lbl in labels)  # "Local Disk (/)" or the disk's own label
     caps = [w.nav.programs_item.child(i).text(0) for i in range(w.nav.programs_item.childCount())]
     assert caps == ["Notepad++"]
     pump(100)
