@@ -3,14 +3,26 @@ name: Build and boot-test the Portals ISO
 on:
   push:
     branches: [main]
+    # Program and runtime changes reach the ISO through their own builds (below).
+    paths-ignore: ["portals-os/portals/**", "portals-os/runtime/**", ".github/workflows/build-portals.yml", ".github/workflows/build-runtime.yml"]
   pull_request:
   workflow_dispatch:
+  # A new portals program build makes a new ISO that contains it.
+  workflow_run:
+    workflows: ["Build the portals program"]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: iso-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
   iso:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     defaults:
@@ -20,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Restore executable permissions lost in the web upload
-        run: chmod +x auto/* scripts/*.sh config/hooks/normal/* runtime/*.sh runtime/scripts/*.sh runtime/tests/*.sh runtime/portals-run
+        run: chmod +x auto/* scripts/*.sh config/hooks/normal/* runtime/*.sh runtime/scripts/*.sh runtime/tests/*.sh
 
 
       - name: Lint scripts and hooks
@@ -34,6 +46,17 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
           df -h /
+
+      - name: Add the newest portals program to the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # live-build installs every .deb in config/packages.chroot (with its dependencies).
+          mkdir -p config/packages.chroot
+          tag=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^portals-' | sort -t- -k2 -n -r | head -n 1)
+          [ -n "$tag" ] || { echo "::error::No portals-N release yet. Run 'Build the portals program' first."; exit 1; }
+          gh release download "$tag" --pattern 'portals_*_all.deb' --dir config/packages.chroot
+          ls -l config/packages.chroot
 
       - name: Build ISO in a Debian 13 container
         run: sh scripts/build-docker.sh
