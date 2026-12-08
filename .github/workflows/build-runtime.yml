@@ -3,10 +3,14 @@ name: Build and test the runtime bundle
 on:
   push:
     branches: [main]
-    paths: ["portals-os/runtime/**", ".github/workflows/build-runtime.yml"]
+    paths: ["portals-os/runtime/**", "portals-os/portals/lib/portals/run.py", "portals-os/portals/lib/portals/install.py", ".github/workflows/build-runtime.yml"]
   pull_request:
     paths: ["portals-os/runtime/**"]
   workflow_dispatch:
+
+concurrency:
+  group: runtime-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   bundle:
@@ -21,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Restore executable permissions lost in the web upload
-        run: chmod +x auto/* scripts/*.sh config/hooks/normal/* runtime/*.sh runtime/scripts/*.sh runtime/tests/*.sh runtime/portals-run runtime/portals-install
+        run: chmod +x auto/* scripts/*.sh config/hooks/normal/* runtime/*.sh runtime/scripts/*.sh runtime/tests/*.sh portals/bin/portals portals/build-deb.sh
 
 
       - name: Lint
@@ -29,8 +33,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck
           shellcheck -x -s sh runtime/*.sh runtime/scripts/*.sh runtime/tests/*.sh
-          python3 -m py_compile runtime/portals-run
-          python3 -m py_compile runtime/portals-install
+          python3 portals/tests/test_cli.py
           runtime/scripts/check-patches.sh runtime/patches
 
       - name: Free disk space for the build and tests
@@ -41,8 +44,8 @@ jobs:
       - name: Build the bundle in Debian 13
         run: sh runtime/build-docker.sh
 
-      - name: Package portals-run
-        run: sh runtime/scripts/package-portals-run.sh out
+      - name: Package the portals program
+        run: sh portals/build-deb.sh out
 
       - name: Check source checksums against the committed lock
         run: |
@@ -65,7 +68,7 @@ jobs:
           cp runtime/tests/notepadpp-exit-test.sh runtime/tests/installer-flow-test.sh runtime/tests/phase3-install-test.sh runtime/tests/portalspad.nsi out/
           docker run --rm -e GH_TOKEN -v "$PWD/out":/out debian:trixie sh -euc '
             apt-get update
-            apt-get install -y /out/portals-run_*_all.deb /out/portals-runtime-*_amd64.deb \
+            apt-get install -y /out/portals_*_all.deb /out/portals-runtime-*_amd64.deb \
               xvfb xauth xdotool libglib2.0-bin nsis curl jq ca-certificates
             useradd -m tester
             su tester -c "xvfb-run -a sh /out/installer-flow-test.sh"
@@ -80,9 +83,9 @@ jobs:
         run: |
           # Installed Portals systems download the newest runtime-N release
           # (portals-runtime-update). Keep only the five newest.
-          gh release create "runtime-${{ github.run_number }}" out/*.deb \
+          gh release create "runtime-${{ github.run_number }}" out/portals-runtime-*.deb \
             --title "Portals runtime build ${{ github.run_number }}" \
-            --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only. Wine runtime bundle and portals-run, tested in Debian 13. Installed automatically by portals-runtime-update." \
+            --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only. Wine runtime bundle, tested in Debian 13. Installed automatically by portals-runtime-update." \
             --prerelease --latest=false
           gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^runtime-' | sort -t- -k2 -n -r | tail -n +6 |
             while read -r old; do gh release delete "$old" --cleanup-tag --yes; done
