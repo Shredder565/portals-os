@@ -1,0 +1,67 @@
+name: Build the portals program
+
+on:
+  push:
+    branches: [main]
+    paths: ["portals-os/portals/**", ".github/workflows/build-portals.yml"]
+  pull_request:
+    paths: ["portals-os/portals/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: portals-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portals:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: portals-os
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore executable permissions lost in the web upload
+        run: chmod +x portals/bin/portals portals/build-deb.sh
+
+      - name: Test (commands, updater, theme switch, package contents)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          python3 portals/tests/test_cli.py
+
+      - name: Test the windows (Apps, Settings, Files, Install Portals)
+        run: |
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+          pip install --quiet PySide6 pytest
+          export QT_QPA_PLATFORM=offscreen
+          python3 portals/tests/test_gui.py
+          python3 -m pytest -q portals/tests/files portals/tests/osinstall
+
+      - name: Test the Start menu, taskbar and login screen (with stand-ins for KDE and SDDM)
+        continue-on-error: true
+        run: |
+          export QT_QPA_PLATFORM=offscreen
+          python3 portals/tests/start/render.py
+          python3 portals/tests/taskbar/render.py
+          python3 portals/tests/sddm/render.py
+
+      - name: Build the package
+        run: sh portals/build-deb.sh out "0.2.${{ github.run_number }}"
+
+      - name: Publish as a GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Installed Portals systems update from the newest portals-N release;
+          # the ISO build includes it. Keep only the five newest.
+          gh release create "portals-${{ github.run_number }}" out/portals_*_all.deb \
+            --title "Portals program build ${{ github.run_number }}" \
+            --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only. The portals program: Windows app tools, Portals Apps, Portals Settings, Files, Install Portals, updates, Start menu, taskbar, login screen and look." \
+            --prerelease --latest=false
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^portals-' | sort -t- -k2 -n -r | tail -n +6 |
+            while read -r old; do gh release delete "$old" --cleanup-tag --yes; done
