@@ -1,7 +1,0 @@
-[Default Applications]
-application/x-ms-dos-executable=portals-install.desktop
-application/x-msdownload=portals-install.desktop
-application/vnd.microsoft.portable-executable=portals-install.desktop
-application/x-dosexec=portals-install.desktop
-application/x-msi=portals-install.desktop
-application/x-ms-installer=portals-install.desktop
