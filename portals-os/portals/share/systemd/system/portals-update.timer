@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for Portals updates
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1d
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

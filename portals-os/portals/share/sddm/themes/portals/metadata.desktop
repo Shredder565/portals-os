@@ -1,0 +1,16 @@
+[SddmGreeterTheme]
+Name=Portals
+Description=Portals login screen – autumn lock screen with a pumpkin accent
+Author=Portals
+Copyright=(c) Portals
+License=GPL-3.0-or-later
+Type=sddm-theme
+Version=0.1
+Website=
+Screenshot=
+MainScript=Main.qml
+ConfigFile=theme.conf
+TranslationsDirectory=translations
+Theme-Id=portals
+Theme-API=2.0
+QtVersion=6

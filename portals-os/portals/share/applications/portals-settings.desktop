@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Portals Settings
+GenericName=System Settings
+Comment=Appearance, updates, default apps and Windows programs
+Exec=portals settings
+Icon=portals-settings
+Terminal=false
+Categories=Settings;
+Keywords=theme;dark;light;updates;default;about;portals;
+StartupNotify=true

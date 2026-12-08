@@ -1,0 +1,22 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Portals OS"
+            }
+        ],
+        "Category": "Application Launchers",
+        "Description": "Start menu with pinned apps, all apps and search",
+        "EnabledByDefault": true,
+        "Icon": "start-here-kde",
+        "Id": "org.portals.start",
+        "License": "GPL-2.0+",
+        "Name": "Portals Start",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-Provides": [
+        "org.kde.plasma.launchermenu"
+    ]
+}

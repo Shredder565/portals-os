@@ -1,0 +1,11 @@
+[Unit]
+Description=Install or update Portals and its Windows app runtime
+Wants=network-online.target
+After=network-online.target
+ConditionKernelCommandLine=!boot=live
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/portals update
+Nice=10
+IOSchedulingClass=idle

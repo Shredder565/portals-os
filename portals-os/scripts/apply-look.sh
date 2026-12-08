@@ -1,7 +1,8 @@
 #!/bin/sh
-# Bring an existing Portals install up to the current look (Portals Autumn)
-# without reinstalling. Downloads the theme files from GitHub, installs them,
-# and applies them to the account that ran sudo.
+# Bring an existing Portals install up to date without reinstalling: installs
+# the newest `portals` program (Windows app tools, Portals Apps, Portals
+# Settings, updates, Start menu, login screen and look) and applies the look to
+# the account that ran sudo.
 #
 #   sudo sh apply-look.sh
 #
@@ -15,50 +16,28 @@ if [ -z "$user" ] || [ "$user" = root ]; then
 	exit 1
 fi
 
-base=https://raw.githubusercontent.com/Shredder565/portals-os/main/portals-os/config/includes.chroot
-files="
-usr/share/color-schemes/PortalsAutumnLight.colors
-usr/share/color-schemes/PortalsAutumnDark.colors
-usr/share/portals/theme/make-wallpaper.py
-usr/share/portals/theme/start.svg
-usr/share/plasma/look-and-feel/org.portals.autumn.desktop/metadata.json
-usr/share/plasma/look-and-feel/org.portals.autumn.desktop/contents/defaults
-usr/share/plasma/look-and-feel/org.portals.autumn.desktop/contents/layouts/org.kde.plasma.desktop-layout.js
-usr/bin/portals-theme-auto
-usr/lib/systemd/user/portals-theme-auto.service
-usr/lib/systemd/user/portals-theme-auto.timer
-etc/xdg/kdeglobals
-"
+echo "1/3 Downloading the newest portals program"
+dir=$(mktemp -d)
+python3 - "$dir" <<'PY'
+import json, re, sys, urllib.request
+req = urllib.request.Request("https://api.github.com/repos/Shredder565/portals-os/releases?per_page=50",
+                             headers={"User-Agent": "portals-apply-look"})
+rels = [r for r in json.load(urllib.request.urlopen(req, timeout=60))
+        if re.fullmatch(r"portals-\d+", r["tag_name"])]
+if not rels:
+    sys.exit("no portals release found")
+rel = max(rels, key=lambda r: int(r["tag_name"].split("-")[1]))
+asset = next(a for a in rel["assets"] if a["name"].endswith("_all.deb"))
+print(f"   {rel['tag_name']}: {asset['name']}")
+urllib.request.urlretrieve(asset["browser_download_url"], f"{sys.argv[1]}/{asset['name']}")
+PY
 
-echo "1/5 Downloading the theme files"
-for f in $files; do
-	mkdir -p "/$(dirname "$f")"
-	python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$base/$f" "/$f.new"
-	mv "/$f.new" "/$f"
-done
-chmod 755 /usr/bin/portals-theme-auto
+echo "2/3 Installing it (this also adds Firefox and the Qt libraries it needs)"
+apt-get update
+apt-get install -y firefox-esr "$dir"/portals_*_all.deb
+rm -rf "$dir"
 
-echo "2/5 Installing Firefox and the wallpaper tools"
-apt-get install -y firefox-esr python3-pil
-
-echo "3/5 Drawing the wallpaper"
-python3 /usr/share/portals/theme/make-wallpaper.py /usr/share/wallpapers/PortalsAutumn
-
-echo "4/5 Turning off desktop icons, light/dark switching, login screen"
-shell=/usr/share/plasma/shells/org.kde.plasma.desktop/contents/defaults
-if [ -f "$shell" ] && ! dpkg-divert --list "$shell" | grep -q local; then
-	dpkg-divert --quiet --local --rename --add "$shell"
-fi
-if [ -f "$shell.distrib" ]; then
-	sed 's/^Containment=org\.kde\.plasma\.folder$/Containment=org.kde.desktopcontainment/' "$shell.distrib" > "$shell"
-fi
-systemctl --global enable portals-theme-auto.timer
-if [ -d /usr/share/sddm/themes/breeze ]; then
-	printf '[General]\nbackground=/usr/share/wallpapers/PortalsAutumn/contents/images_dark/3840x2160.png\n' \
-		> /usr/share/sddm/themes/breeze/theme.conf.user
-fi
-
-echo "5/5 Applying the look to $user"
+echo "3/3 Applying the look to $user"
 uid=$(id -u "$user")
 run_as_user() {
 	sudo -u "$user" env XDG_RUNTIME_DIR="/run/user/$uid" \
@@ -66,8 +45,10 @@ run_as_user() {
 }
 run_as_user kwriteconfig6 --file kdeglobals --group General --key ColorScheme PortalsAutumnLight || true
 run_as_user lookandfeeltool --apply org.portals.autumn.desktop --resetLayout ||
-	echo "Could not apply the layout now; it is applied for new accounts. Log out and back in."
-run_as_user /usr/bin/portals-theme-auto || true
+	echo "Could not apply the layout now; log out and back in."
+run_as_user systemctl --user daemon-reload || true
+run_as_user portals theme || true
 
 echo
-echo "Done. Log out and back in to see the whole new look."
+echo "Done. Log out and back in to see the new Start menu, login screen and look."
+echo "New: Portals Apps and Portals Settings are in the Start menu."

@@ -1,0 +1,8 @@
+[Unit]
+Description=Switch Portals between light and dark by time of day
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/portals theme
