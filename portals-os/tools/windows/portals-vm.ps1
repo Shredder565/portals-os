@@ -100,7 +100,7 @@ if ($newVm) {
 
     VBox createvm --name $VmName --ostype Debian_64 --register
     VBox modifyvm $VmName --memory $ramMB --cpus $cpus --firmware efi `
-        --graphicscontroller vmsvga --vram 128 --mouse usbtablet `
+        --graphicscontroller vmsvga --vram 256 --accelerate-3d on --mouse usbtablet `
         --nic1 nat --clipboard-mode bidirectional --drag-and-drop bidirectional `
         --boot1 disk --boot2 dvd --boot3 none --boot4 none
 
@@ -117,6 +117,8 @@ Say "Attaching $($iso.tag_name)"
 VBox storageattach $VmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $isoPath
 
 if (-not $newVm) {
+    # Graphics acceleration makes the desktop and Firefox much faster (older VMs lacked it).
+    & $VBox modifyvm $VmName --vram 256 --accelerate-3d on 2>$null | Out-Null
     Say "Starting $VmName"
     VBox startvm $VmName --type gui
     Write-Host @"
