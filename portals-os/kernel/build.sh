@@ -124,8 +124,23 @@ prepare() {
 	rm -rf "$tree/.pc"
 
 	log "Applying the Portals config to Debian's config"
-	dpkg-deb --fsys-tarfile "$imgdeb" | tar -xO --wildcards './boot/config-*' > "$WORK/debian.config"
-	[ -s "$WORK/debian.config" ] || die "no /boot/config-* in $imgdeb"
+	# Debian keeps the kernel config at /boot/config-<release>; newer packages may
+	# also (or instead) ship it under /usr/lib/linux*/. Find it wherever it is.
+	cfgpath=$(dpkg-deb -c "$imgdeb" | awk '{print $NF}' |
+		grep -E '(^|/)boot/config-[0-9]|^\./usr/lib/linux[^/]*/([^/]+/)?config(-[0-9][^/]*)?$' | head -n 1 || true)
+	if [ -z "$cfgpath" ]; then
+		echo "Contents of $(basename "$imgdeb"):" >&2
+		dpkg-deb -c "$imgdeb" | awk '{print $NF}' | grep -vE '/lib/modules/.*\.ko' | head -n 60 >&2
+		die "no kernel config found in $imgdeb"
+	fi
+	log "Debian config: $cfgpath"
+	unpack=$WORK/imgdeb
+	rm -rf "$unpack"
+	mkdir -p "$unpack"
+	dpkg-deb -x "$imgdeb" "$unpack"
+	cp "$unpack/$cfgpath" "$WORK/debian.config"
+	rm -rf "$unpack"
+	[ -s "$WORK/debian.config" ] || die "empty kernel config in $imgdeb"
 	cp "$WORK/debian.config" "$tree/.config"
 	(
 		cd "$tree"
