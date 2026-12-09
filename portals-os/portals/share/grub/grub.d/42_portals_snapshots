@@ -1,0 +1,175 @@
+#!/bin/sh
+# /etc/grub.d/42_portals_snapshots - the "Advanced startup" boot menu.
+#
+# Lists the newest Snapper snapshots of / (Btrfs, @snapshots mounted at
+# /.snapshots). Each one starts that snapshot's own kernel with
+#   rootflags=subvol=@snapshots/N/snapshot portals.snapshot=N
+# The snapshot itself stays read-only: the initramfs puts a temporary
+# writable layer over it (portals-snapshot initramfs script), and nothing
+# changes on disk. To keep a snapshot, start it and run
+#   sudo portals boot restore N
+#
+# Two ways to run it:
+#   by grub-mkconfig (update-grub): writes the submenu to
+#       /boot/grub/portals-snapshots.cfg and prints the lines that load it;
+#   42_portals_snapshots --refresh: only rewrites portals-snapshots.cfg
+#       (cheap; portals-grub-snapshots.path runs it when snapshots change).
+#
+# Test hooks (environment): PORTALS_SNAPSHOTS_DIR, PORTALS_GRUB_DIR,
+# PORTALS_SNAPSHOTS_CFG, PORTALS_GRUB_DEFAULTS.
+set -eu
+
+snapdir=${PORTALS_SNAPSHOTS_DIR:-/.snapshots}
+grubdir=${PORTALS_GRUB_DIR:-/boot/grub}
+cfg=${PORTALS_SNAPSHOTS_CFG:-$grubdir/portals-snapshots.cfg}
+defaults=${PORTALS_GRUB_DEFAULTS:-/etc/default/grub}
+
+refresh=0
+if [ "${1:-}" = --refresh ]; then
+	refresh=1
+fi
+
+# Settings: grub-mkconfig exports only its own variables, so read the files
+# again for ours (and for everything when run with --refresh).
+for f in "$defaults" "$defaults".d/*.cfg; do
+	if [ -f "$f" ]; then
+		# shellcheck disable=SC1090
+		. "$f"
+	fi
+done
+limit=${GRUB_PORTALS_SNAPSHOTS:-8}
+case $limit in
+'' | *[!0-9]*) limit=8 ;;
+esac
+cmdline="${GRUB_CMDLINE_LINUX:-} ${GRUB_CMDLINE_LINUX_DEFAULT:-}"
+
+# grub_quote: make a string safe inside '...' for GRUB.
+quote() {
+	printf '%s' "$1" | sed "s/'/'\\\\''/g"
+}
+
+# The text of an XML element, with the five standard entities decoded.
+xml_field() {
+	sed -n "s:.*<$2>\\(.*\\)</$2>.*:\\1:p" "$1" | head -n 1 |
+		sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&quot;/"/g' -e "s/&apos;/'/g" -e 's/&amp;/\&/g'
+}
+
+# Newest kernel version inside a snapshot's /boot that also has an initrd.
+snapshot_kernel() {
+	for k in "$1"/boot/vmlinuz-*; do
+		[ -f "$k" ] || continue
+		v=${k##*/vmlinuz-}
+		[ -f "$1/boot/initrd.img-$v" ] && echo "$v"
+	done | sort -V | tail -n 1
+}
+
+# Snapshot numbers, newest first.
+snapshot_numbers() {
+	for d in "$snapdir"/*/; do
+		d=${d%/}
+		d=${d##*/}
+		case $d in '' | *[!0-9]*) continue ;; esac
+		echo "$d"
+	done | sort -rn
+}
+
+entries() {
+	uuid=$1
+	rel=$2
+	n_found=0
+	for n in $(snapshot_numbers); do
+		[ "$n_found" -lt "$limit" ] || break
+		[ "$n" -gt 0 ] || continue
+		info=$snapdir/$n/info.xml
+		snap=$snapdir/$n/snapshot
+		if [ ! -f "$info" ] || [ ! -d "$snap" ]; then
+			continue
+		fi
+		kver=$(snapshot_kernel "$snap")
+		[ -n "$kver" ] || continue
+		date=$(xml_field "$info" date | cut -c 1-16)
+		desc=$(xml_field "$info" description)
+		type=$(xml_field "$info" type)
+		case $type in
+		pre) what="before ${desc:-a change}" ;;
+		post) what="after ${desc:-a change}" ;;
+		*) what=${desc:-snapshot} ;;
+		esac
+		title="Snapshot $n: $what ($date UTC)"
+		path="$rel/$n/snapshot"
+		cat <<EOF
+	menuentry '$(quote "$title")' --class portals --class os \$menuentry_id_option 'portals-snapshot-$n' {
+		if [ x\$feature_all_video_module = xy ]; then insmod all_video; fi
+		set gfxpayload=keep
+		insmod gzio
+		insmod part_gpt
+		insmod part_msdos
+		insmod btrfs
+		search --no-floppy --fs-uuid --set=root $uuid
+		echo	'$(quote "Starting snapshot $n (changes are not kept) ...")'
+		linux	$path/boot/vmlinuz-$kver root=UUID=$uuid ro $cmdline rootflags=subvol=${path#/} portals.snapshot=$n
+		initrd	$path/boot/initrd.img-$kver
+	}
+EOF
+		n_found=$((n_found + 1))
+	done
+	if [ "$n_found" -eq 0 ]; then
+		cat <<'EOF'
+	menuentry 'No snapshots yet' --class portals $menuentry_id_option 'portals-snapshot-none' {
+		echo 'Portals makes a snapshot before and after every update.'
+		echo 'None can be started yet.'
+		sleep --interruptible 10
+	}
+EOF
+	fi
+	cat <<'EOF'
+	menuentry 'How to keep a snapshot' --class portals $menuentry_id_option 'portals-snapshot-help' {
+		echo 'Starting a snapshot does not change your computer: when you restart,'
+		echo 'Portals is as it was before.'
+		echo ''
+		echo 'To go back to a snapshot for good, start it, check that everything'
+		echo 'works, open the Terminal and run:'
+		echo ''
+		echo '    sudo portals boot restore NUMBER'
+		echo ''
+		echo 'NUMBER is the number in the menu. The system as it is now is kept'
+		echo 'next to it, so the restore can be undone. Your files in /home are'
+		echo 'never changed by a restore.'
+		echo ''
+		echo 'Press Esc to go back.'
+		sleep --interruptible 600
+	}
+EOF
+}
+
+write_cfg() {
+	tmp=$cfg.new
+	{
+		echo "# Written by /etc/grub.d/42_portals_snapshots on $(date -u '+%Y-%m-%d %H:%M') UTC; do not edit."
+		echo "submenu 'Advanced startup' --class portals \$menuentry_id_option 'portals-advanced' {"
+		entries "$1" "$2"
+		echo "}"
+	} > "$tmp"
+	mv "$tmp" "$cfg"
+}
+
+# Only on Btrfs with a snapshot folder; otherwise remove an old list.
+if [ ! -d "$snapdir" ] ||
+	[ "$(grub-probe --target=fs "$snapdir" 2>/dev/null || true)" != btrfs ]; then
+	rm -f "$cfg"
+	exit 0
+fi
+uuid=$(grub-probe --target=fs_uuid "$snapdir")
+rel=$(grub-mkrelpath "$snapdir")
+write_cfg "$uuid" "$rel"
+
+if [ "$refresh" = 0 ]; then
+	cat <<'EOF'
+# Portals: "Advanced startup" (snapshots), kept up to date in portals-snapshots.cfg
+if [ -f "${config_directory}/portals-snapshots.cfg" ]; then
+  source "${config_directory}/portals-snapshots.cfg"
+elif [ -z "${config_directory}" -a -f "$prefix/portals-snapshots.cfg" ]; then
+  source "$prefix/portals-snapshots.cfg"
+fi
+EOF
+fi

@@ -1,0 +1,7 @@
+[Unit]
+Description=Roll back the last Portals update if the computer did not start properly
+ConditionPathExists=/var/lib/portals/boot-check.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/portals update --boot-check deadline

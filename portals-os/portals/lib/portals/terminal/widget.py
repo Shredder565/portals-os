@@ -12,8 +12,8 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QGuiAppli
 from PySide6.QtWidgets import QApplication, QScrollBar, QWidget
 
 from . import config
-from .emulator import (BLANK, BRACKETED_PASTE, COLOR_INDEX, DECCKM, MOUSE_ANY, MOUSE_BUTTON,
-                       MOUSE_SGR, MOUSE_X10, Terminal)
+from .backend import (BOLD, BRACKETED_PASTE, DECCKM, ITALIC, MOUSE_ANY, MOUSE_BUTTON, MOUSE_SGR,
+                      MOUSE_X10, REVERSE, STRIKE, UNDERLINE, XTERM_256, make_terminal)
 from .keys import key_to_bytes
 from .ptyproc import PtyProcess, child_env, shell_command
 
@@ -45,7 +45,7 @@ class TerminalWidget(QWidget):
         self.argv = list(argv) if argv else shell_command()
         self.is_shell = (not argv) if is_shell is None else is_shell
         self.cwd = cwd or os.getcwd()
-        self.term = Terminal(80, 24)
+        self.term = make_terminal(80, 24)
         self.screen = self.term.screen
         self.screen.respond = lambda s: self.send(s.encode("utf-8"))
         self.proc = None
@@ -236,9 +236,8 @@ class TerminalWidget(QWidget):
 
     def _after_output(self):
         s = self.screen
-        added = s.history_added
+        added = s.take_history_added()
         if added:
-            s.history_added = 0
             if self.scroll:
                 self.scroll = min(self.scroll + added, len(s.history))
                 self._full_repaint = True
@@ -467,14 +466,13 @@ class TerminalWidget(QWidget):
 
     def _flush_paint(self):
         s = self.screen
-        dirty = s.dirty
+        dirty = s.take_dirty()
         rows = set()
         if self._full_repaint or (self.scroll and dirty):
             self._full_repaint = False
             self.update()
         elif dirty:
             rows = {y for y in dirty if 0 <= y < s.lines}
-        dirty.clear()
         cur = s.cursor.y + self.scroll
         if self._last_cursor_row is not None:
             rows.add(self._last_cursor_row)
@@ -486,9 +484,9 @@ class TerminalWidget(QWidget):
                 if 0 <= r < s.lines:
                     self.update(self._row_rect(r))
         self._update_scrollbar()
-        if s.title_changed:
-            s.title_changed = False
-            self.titleChanged.emit(s.title)
+        title = s.take_title()
+        if title is not None:
+            self.titleChanged.emit(title)
 
     def _update_cursor(self):
         if not self._paint_timer.isActive():
@@ -513,22 +511,21 @@ class TerminalWidget(QWidget):
         self._blink_on = True
         self._update_cursor()
 
-    def _color(self, name, fg, bold=False):
-        key = (name, fg, bold)
+    def _color(self, value, fg, bold=False):
+        """QColor of an engine colour value: -1 default, 0-255 palette
+        (0-15 from the scheme), else 0x1000000 | 0xRRGGBB."""
+        key = (value, fg, bold)
         c = self._ccache.get(key)
         if c is None:
-            if name == "default":
+            if value < 0:
                 c = self.c_fg if fg else self.c_bg
+            elif value < 16:
+                i = value + 8 if (bold and fg and value < 8) else value
+                c = self.ansi[i]        # bold text uses the bright colour
+            elif value < 256:
+                c = QColor("#" + XTERM_256[value])
             else:
-                i = COLOR_INDEX.get(name)
-                if i is not None:
-                    if bold and fg and i < 8:
-                        i += 8              # bold text uses the bright colour
-                    c = self.ansi[i]
-                else:
-                    c = QColor("#" + name) if len(name) == 6 else QColor()
-                    if not c.isValid():
-                        c = self.c_fg if fg else self.c_bg
+                c = QColor("#%06x" % (value & 0xFFFFFF))
             self._ccache[key] = c
         return c
 
@@ -552,82 +549,82 @@ class TerminalWidget(QWidget):
         span = self._selection_span()
         cols = s.columns
         for r in range(first, last + 1):
-            row = s.row(top + r)
+            runs = s.row_runs(top + r)
             sel = None
             if span:
                 a = base_abs + r
                 (sr, sc), (er, ec) = span
                 if sr <= a <= er:
                     sel = (sc if a == sr else 0, ec if a == er else cols)
-            if row or sel:
-                self._paint_row(p, PAD + r * ch, row, cols, sel)
+            if runs or sel:
+                self._paint_row(p, PAD + r * ch, runs, sel)
         # cursor
-        cur_row = s.cursor.y + self.scroll
+        cur = s.cursor
+        cur_row = cur.y + self.scroll
         self._last_cursor_row = cur_row
-        if (not s.cursor.hidden and not self.exited and 0 <= cur_row < s.lines
+        if (not cur.hidden and not self.exited and 0 <= cur_row < s.lines
                 and first <= cur_row <= last):
-            x = min(s.cursor.x, cols - 1)
-            cell = s.buffer.get(s.cursor.y, {}).get(x, BLANK) if s.cursor.y in s.buffer else BLANK
-            wide = 2 if (x + 1 < cols and s.buffer.get(s.cursor.y, {}).get(x + 1, BLANK).data == "") else 1
-            cr = QRectF(PAD + x * cw, PAD + cur_row * ch, cw * wide, ch)
+            x = min(cur.x, cols - 1)
+            text, flags, wide = s.cursor_cell()
+            cr = QRectF(PAD + x * cw, PAD + cur_row * ch, cw * (2 if wide else 1), ch)
             if self.hasFocus():
                 if self._blink_on:
                     p.fillRect(cr, self.c_cursor)
-                    if cell.data.strip():
-                        p.setFont(self.fonts[(cell.bold, cell.italics)])
+                    if text.strip():
+                        p.setFont(self.fonts[(bool(flags & BOLD), bool(flags & ITALIC))])
                         p.setPen(self.c_cursor_text)
-                        p.drawText(QPointF(cr.x(), cr.y() + self.ascent), cell.data)
+                        p.drawText(QPointF(cr.x(), cr.y() + self.ascent), text)
             else:
                 p.setPen(QPen(self.c_cursor, 1))
                 p.drawRect(cr.adjusted(0.5, 0.5, -0.5, -0.5))
         p.end()
 
-    def _paint_row(self, p, y, row, cols, sel):
+    def _paint_row(self, p, y, runs, sel):
+        """runs: [(x0, x1, text, fg, bg, flags)] from the engine; sel: the
+        selected columns (start, end) of this row or None."""
         cw = self.cw
-        get = row.get
-        s0, s1 = sel if sel else (-1, -1)
-        ascent = self.ascent
         ch = self.ch
-
-        def key(x):
-            c = get(x, BLANK)
-            return c[1:8], s0 <= x < s1
-
-        for (attrs, selected), group in itertools.groupby(range(cols), key):
-            xs = list(group)
-            x0, x1 = xs[0], xs[-1] + 1
-            fgn, bgn, bold, italics, underscore, strike, reverse = attrs
-            fg = self._color(fgn, True, bold)
-            bg = self._color(bgn, False)
-            if reverse:
+        base = y + self.ascent
+        color = self._color
+        looks = []
+        # backgrounds first, then the selection, then the text on top
+        for x0, x1, text, fgv, bgv, flags in runs:
+            fg = color(fgv, True, flags & BOLD)
+            bg = color(bgv, False)
+            if flags & REVERSE:
                 fg, bg = bg, fg
-            bg_default = (bgn == "default" and not reverse)
-            if selected:
-                bg = self.c_sel
-                bg_default = False
-            px0 = round(PAD + x0 * cw)
-            px1 = round(PAD + x1 * cw)
-            if not bg_default:
-                p.fillRect(px0, y, px1 - px0, ch, bg)
-            chars = [get(i, BLANK).data for i in xs]
-            text = "".join(chars)
-            if not text.strip() and not underscore and not strike:
+                p.fillRect(round(PAD + x0 * cw), y, round(PAD + x1 * cw) - round(PAD + x0 * cw), ch, bg)
+            elif bgv >= 0:
+                p.fillRect(round(PAD + x0 * cw), y, round(PAD + x1 * cw) - round(PAD + x0 * cw), ch, bg)
+            looks.append(fg)
+        if sel:
+            s0, s1 = sel
+            p.fillRect(round(PAD + s0 * cw), y, round(PAD + s1 * cw) - round(PAD + s0 * cw), ch, self.c_sel)
+        for (x0, x1, text, _fgv, _bgv, flags), fg in zip(runs, looks):
+            under = flags & UNDERLINE
+            strike = flags & STRIKE
+            if not under and not strike and not text.strip():
                 continue
             p.setPen(fg)
-            p.setFont(self.fonts[(bold, italics)])
-            base = y + ascent
-            if text.isascii() and len(text) == len(xs):
+            p.setFont(self.fonts[(bool(flags & BOLD), bool(flags & ITALIC))])
+            n = x1 - x0
+            if len(text) != n:              # one wide or combined character
+                p.drawText(QPointF(PAD + x0 * cw, base), text)
+            elif text.isascii():
                 p.drawText(QPointF(PAD + x0 * cw, base), text)
             else:
-                for i, d in zip(xs, chars):
-                    if d and d != " ":
-                        p.drawText(QPointF(PAD + i * cw, base), d)
-            if underscore:
-                uy = int(base + 2)
-                p.drawLine(px0, uy, px1 - 1, uy)
-            if strike:
-                sy = int(y + ch / 2)
-                p.drawLine(px0, sy, px1 - 1, sy)
+                for i, d in enumerate(text):
+                    if d != " ":
+                        p.drawText(QPointF(PAD + (x0 + i) * cw, base), d)
+            if under or strike:
+                px0 = round(PAD + x0 * cw)
+                px1 = round(PAD + x1 * cw)
+                if under:
+                    uy = int(base + 2)
+                    p.drawLine(px0, uy, px1 - 1, uy)
+                if strike:
+                    sy = int(y + ch / 2)
+                    p.drawLine(px0, sy, px1 - 1, sy)
 
     # ---------------------------------------------------------- selection ---
     def has_selection(self):

@@ -1,0 +1,10 @@
+[Unit]
+Description=Portals: watch for new or removed snapshots (boot menu "Advanced startup")
+ConditionPathIsDirectory=/.snapshots
+
+[Path]
+PathChanged=/.snapshots
+Unit=portals-grub-snapshots.service
+
+[Install]
+WantedBy=paths.target

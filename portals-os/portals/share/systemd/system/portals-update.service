@@ -1,11 +1,12 @@
 [Unit]
-Description=Install or update Portals and its Windows app runtime
+Description=Download Portals and Debian updates (installed at the next restart)
+Documentation=man:systemd.offline-updates(7)
 Wants=network-online.target
 After=network-online.target
 ConditionKernelCommandLine=!boot=live
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/portals update
+ExecStart=/usr/bin/portals update --download --scheduled
 Nice=10
 IOSchedulingClass=idle

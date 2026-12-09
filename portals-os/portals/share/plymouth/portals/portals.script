@@ -1,0 +1,329 @@
+# Portals start-up, shut-down and update screen (Plymouth "script" module).
+#
+# Start-up: the Portals logo in the middle, a ring of spinning dots below it.
+# Restart / shut down: the dots with "Restarting" / "Shutting down".
+# Offline updates (plymouth change-mode --updates; plymouth system-update
+# --progress=N): "Working on updates  N% complete" and
+# "Don't turn off your computer".
+# Disk passwords: a field with dots under the logo.
+#
+# The pictures are drawn by `portals boot assets plymouth` (Pillow) when the
+# package is installed. The fixed sentences are pictures too, so no Plymouth
+# font plugin is needed; free text from `plymouth display-message` uses
+# Image.Text when a label plugin is in the initramfs.
+
+Window.SetBackgroundTopColor(0.102, 0.059, 0.031);
+Window.SetBackgroundBottomColor(0.102, 0.059, 0.031);
+
+screen.w = Window.GetWidth();
+screen.h = Window.GetHeight();
+screen.x = Window.GetX();
+screen.y = Window.GetY();
+
+suffix = "";
+if (screen.h > 1600)
+  suffix = "@2x";
+
+mode = Plymouth.GetMode();
+updating = 0;
+if (mode == "updates" || mode == "system-upgrade" || mode == "firmware-upgrade")
+  updating = 1;
+leaving = 0;
+if (mode == "shutdown" || mode == "reboot")
+  leaving = 1;
+
+fun load_text (name)
+{
+  return Image("text-" + name + global.suffix + ".png");
+}
+
+fun centre_x (image)
+{
+  return global.screen.x + global.screen.w / 2 - image.GetWidth() / 2;
+}
+
+#----------------------------------------- Logo --------------------------------
+
+# Largest logo that is at most 18% of the screen height.
+logo.image = Image("logo-96.png");
+if (screen.h * 0.18 >= 128)
+  logo.image = Image("logo-128.png");
+if (screen.h * 0.18 >= 192)
+  logo.image = Image("logo-192.png");
+if (screen.h * 0.18 >= 256)
+  logo.image = Image("logo-256.png");
+logo.sprite = Sprite(logo.image);
+logo.x = centre_x(logo.image);
+logo.y = screen.y + screen.h * 0.42 - logo.image.GetHeight() / 2;
+logo.sprite.SetPosition(logo.x, logo.y, 10);
+if (updating || leaving)
+  logo.sprite.SetOpacity(0);
+
+#----------------------------------------- Spinner -----------------------------
+# The same numbers are in portals.boot.assets (SPINNER_*); keep them in step.
+
+spinner.count = 6;
+spinner.period = 110;
+spinner.delay = 7;
+spinner.ease = 0.14;
+spinner.radius = Math.Int(screen.h * 0.022);
+if (spinner.radius < 14)
+  spinner.radius = 14;
+spinner.dot_size = Math.Int(spinner.radius * 0.26);
+if (spinner.dot_size < 4)
+  spinner.dot_size = 4;
+spinner.cx = screen.x + screen.w / 2;
+spinner.cy = screen.y + screen.h * 0.75;
+if (updating || leaving)
+  spinner.cy = screen.y + screen.h * 0.45;
+spinner.frame = 0;
+spinner.visible = 1;
+
+dot_image = Image("dot.png").Scale(spinner.dot_size, spinner.dot_size);
+for (i = 0; i < spinner.count; i++)
+  {
+    spinner.dot[i] = Sprite(dot_image);
+    spinner.dot[i].SetZ(20);
+  }
+
+fun spinner_update ()
+{
+  for (i = 0; i < global.spinner.count; i++)
+    {
+      t = (global.spinner.frame - i * global.spinner.delay) / global.spinner.period;
+      u = t - Math.Int(t);
+      if (u < 0)
+        u = u + 1;
+      a = 2 * Math.Pi * (u - global.spinner.ease * Math.Sin(2 * Math.Pi * u));
+      x = global.spinner.cx + global.spinner.radius * Math.Sin(a) - global.spinner.dot_size / 2;
+      y = global.spinner.cy - global.spinner.radius * Math.Cos(a) - global.spinner.dot_size / 2;
+      global.spinner.dot[i].SetX(x);
+      global.spinner.dot[i].SetY(y);
+      global.spinner.dot[i].SetOpacity(global.spinner.visible);
+    }
+}
+
+#----------------------------------------- Restarting / Shutting down ----------
+
+caption.y = spinner.cy + spinner.radius + spinner.dot_size + screen.h * 0.04;
+if (mode == "reboot")
+  caption.image = load_text("restarting");
+if (mode == "shutdown")
+  caption.image = load_text("shutting-down");
+if (leaving)
+  {
+    caption.sprite = Sprite(caption.image);
+    caption.sprite.SetPosition(centre_x(caption.image), caption.y, 30);
+  }
+
+#----------------------------------------- Updates -----------------------------
+# "Working on updates  42% complete" / "Don't turn off your computer"
+
+digit[0] = Image("char-0" + suffix + ".png");
+digit[1] = Image("char-1" + suffix + ".png");
+digit[2] = Image("char-2" + suffix + ".png");
+digit[3] = Image("char-3" + suffix + ".png");
+digit[4] = Image("char-4" + suffix + ".png");
+digit[5] = Image("char-5" + suffix + ".png");
+digit[6] = Image("char-6" + suffix + ".png");
+digit[7] = Image("char-7" + suffix + ".png");
+digit[8] = Image("char-8" + suffix + ".png");
+digit[9] = Image("char-9" + suffix + ".png");
+percent_image = Image("char-percent" + suffix + ".png");
+update.title = load_text("updates");
+update.complete = load_text("complete");
+update.warning = load_text("dont-turn-off");
+update.gap = update.title.GetHeight() / 2;
+update.progress = -1;
+
+fun update_show (progress)
+{
+  p = Math.Int(progress);
+  if (p < 0)
+    p = 0;
+  if (p > 100)
+    p = 100;
+  if (p != global.update.progress)
+    update_draw(p);
+}
+
+fun update_draw (p)
+{
+  global.update.progress = p;
+
+  # The digits of p, most significant first.
+  n = 0;
+  if (p >= 100)
+    {
+      parts[n] = global.digit[1]; n++;
+      parts[n] = global.digit[0]; n++;
+      parts[n] = global.digit[0]; n++;
+    }
+  else
+    {
+      if (p >= 10)
+        {
+          parts[n] = global.digit[Math.Int(p / 10)]; n++;
+        }
+      parts[n] = global.digit[p - Math.Int(p / 10) * 10]; n++;
+    }
+  parts[n] = global.percent_image; n++;
+
+  width = global.update.title.GetWidth() + global.update.gap + global.update.complete.GetWidth() + global.update.gap / 2;
+  for (i = 0; i < n; i++)
+    width += parts[i].GetWidth();
+
+  x = global.screen.x + global.screen.w / 2 - width / 2;
+  y = global.caption.y;
+  global.update.title_sprite.SetImage(global.update.title);
+  global.update.title_sprite.SetPosition(x, y, 30);
+  x += global.update.title.GetWidth() + global.update.gap;
+  for (i = 0; i < 4; i++)
+    {
+      if (i < n)
+        {
+          global.update.char_sprite[i].SetImage(parts[i]);
+          global.update.char_sprite[i].SetPosition(x, y, 30);
+          global.update.char_sprite[i].SetOpacity(1);
+          x += parts[i].GetWidth();
+        }
+      else
+        global.update.char_sprite[i].SetOpacity(0);
+    }
+  x += global.update.gap / 2;
+  global.update.complete_sprite.SetImage(global.update.complete);
+  global.update.complete_sprite.SetPosition(x, y, 30);
+  global.update.warning_sprite.SetImage(global.update.warning);
+  global.update.warning_sprite.SetPosition(centre_x(global.update.warning), y + global.update.title.GetHeight() * 1.5, 30);
+}
+
+update.title_sprite = Sprite();
+update.complete_sprite = Sprite();
+update.warning_sprite = Sprite();
+for (i = 0; i < 4; i++)
+  update.char_sprite[i] = Sprite();
+if (updating)
+  update_show(0);
+
+fun system_update_callback (progress)
+{
+  if (global.updating)
+    update_show(progress);
+}
+Plymouth.SetSystemUpdateFunction(system_update_callback);
+
+#----------------------------------------- Messages ----------------------------
+# `plymouth display-message --text=...` (needs a label plugin; otherwise nothing shows)
+
+message.sprite = Sprite();
+message.sprite.SetZ(40);
+
+fun display_message_callback (text)
+{
+  image = Image.Text(text, 1.0, 0.957, 0.902);
+  global.message.sprite.SetImage(image);
+  global.message.sprite.SetPosition(centre_x(image), global.screen.y + global.screen.h * 0.88, 40);
+  global.message.sprite.SetOpacity(1);
+}
+
+fun hide_message_callback (text)
+{
+  global.message.sprite.SetOpacity(0);
+}
+
+Plymouth.SetDisplayMessageFunction(display_message_callback);
+Plymouth.SetHideMessageFunction(hide_message_callback);
+
+#----------------------------------------- Password ----------------------------
+
+status = "normal";
+entry.image = Image("entry.png");
+bullet_image = Image("bullet.png");
+prompt_fixed = load_text("password");
+
+fun dialog_setup ()
+{
+  global.entry.sprite = Sprite(global.entry.image);
+  global.entry.x = centre_x(global.entry.image);
+  global.entry.y = global.logo.y + global.logo.image.GetHeight() + global.screen.h * 0.06;
+  global.entry.sprite.SetPosition(global.entry.x, global.entry.y, 50);
+  global.prompt.sprite = Sprite();
+  global.prompt.sprite.SetZ(50);
+  global.dialog_ready = 1;
+}
+
+fun dialog_opacity (opacity)
+{
+  global.entry.sprite.SetOpacity(opacity);
+  global.prompt.sprite.SetOpacity(opacity);
+  for (i = 0; global.bullet[i]; i++)
+    global.bullet[i].sprite.SetOpacity(0);
+}
+
+fun display_normal_callback ()
+{
+  global.status = "normal";
+  global.spinner.visible = 1;
+  if (global.dialog_ready)
+    dialog_opacity(0);
+}
+
+fun display_password_callback (prompt, bullets)
+{
+  global.status = "password";
+  global.spinner.visible = 0;
+  global.logo.sprite.SetOpacity(1);
+  if (!global.dialog_ready)
+    dialog_setup();
+  dialog_opacity(1);
+
+  image = global.prompt_fixed;
+  if (prompt)
+    {
+      text = Image.Text(prompt, 1.0, 0.957, 0.902);
+      if (text)
+        image = text;
+    }
+  global.prompt.sprite.SetImage(image);
+  global.prompt.sprite.SetPosition(centre_x(image), global.entry.y - image.GetHeight() - 10, 50);
+
+  # One dot per typed character, centred in the field (at most what fits).
+  size = global.bullet_image.GetWidth();
+  room = Math.Int((global.entry.image.GetWidth() - 24) / (size + 6));
+  shown = bullets;
+  if (shown > room)
+    shown = room;
+  x = global.screen.x + global.screen.w / 2 - (shown * (size + 6) - 6) / 2;
+  y = global.entry.y + global.entry.image.GetHeight() / 2 - size / 2;
+  for (i = 0; i < shown || global.bullet[i]; i++)
+    {
+      if (!global.bullet[i])
+        global.bullet[i].sprite = Sprite(global.bullet_image);
+      global.bullet[i].sprite.SetPosition(x + i * (size + 6), y, 51);
+      if (i < shown)
+        global.bullet[i].sprite.SetOpacity(1);
+      else
+        global.bullet[i].sprite.SetOpacity(0);
+    }
+}
+
+Plymouth.SetDisplayNormalFunction(display_normal_callback);
+Plymouth.SetDisplayPasswordFunction(display_password_callback);
+
+#----------------------------------------- Animation ---------------------------
+
+fun refresh_callback ()
+{
+  global.spinner.frame++;
+  spinner_update();
+}
+
+Plymouth.SetRefreshFunction(refresh_callback);
+
+fun quit_callback ()
+{
+  global.spinner.visible = 0;
+  spinner_update();
+}
+
+Plymouth.SetQuitFunction(quit_callback);

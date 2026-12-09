@@ -1,6 +1,7 @@
 """Portals Terminal: a Windows Terminal-style terminal emulator (tabs,
-256 colours / true colour, scrollback, mouse selection), built on PySide6
-and the pyte VT100/xterm emulator.
+256 colours / true colour, scrollback, mouse selection), built on PySide6.
+The screen engine is the Rust core (portals-term-core) when installed, else
+the pyte VT100/xterm emulator (see backend.py).
 
 Entry point: main(argv=None) -> int  (used by `portals terminal`).
 """
@@ -8,11 +9,16 @@ import sys
 
 
 def main(argv=None):
+    from . import backend
     try:
-        import pyte  # noqa: F401
-    except ImportError:
-        print("portals terminal: the Terminal needs pyte, which is not installed.\n"
-              "Install it with:  sudo apt install python3-pyte", file=sys.stderr)
+        backend.choose()
+    except ImportError as e:            # PORTALS_TERM_BACKEND=rust without the module
+        print(f"portals terminal: {e}", file=sys.stderr)
+        return 1
+    if not backend.available_backends():
+        print("portals terminal: the Terminal needs its screen engine: portals-term-core or pyte.\n"
+              "Install it with:  sudo apt install portals-term-core  (or python3-pyte)",
+              file=sys.stderr)
         return 1
     try:
         from .app import main as app_main

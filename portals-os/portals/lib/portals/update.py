@@ -1,17 +1,31 @@
-"""portals update: keep Portals and its Windows app runtime up to date.
+"""portals update: keep Portals up to date, the way Windows Update does.
 
-Both are published as GitHub releases of Shredder565/portals-os:
+Portals' own parts are GitHub releases of Shredder565/portals-os:
   portals-N   Portals itself      (asset portals_<version>_all.deb)
   runtime-N   the Windows runtime (assets portals-runtime-*.deb)
+  kernel-N    a Linux kernel      (assets linux-*.deb; optional)
+  base-N      a tested Debian snapshot.debian.org timestamp (asset base.json)
 
-This finds the newest of each, downloads the packages, checks them against the
-checksums GitHub records, and installs them with apt. It runs a minute after
-boot and then daily from portals-update.timer; also by hand:
+Debian itself comes from "the Portals base": snapshot.debian.org frozen at a
+timestamp Portals has tested (Settings can switch to the live mirrors).
 
-    portals update --check          say whether updates exist (no root needed)
-    portals update --check --json   the same, as JSON (used by Portals Settings)
-    sudo portals update             install the updates
-    sudo portals update --system    ... and then update the rest of the system
+In the background (portals-update.timer, 10 minutes after boot and daily)
+everything is downloaded but nothing installed; you are told "Updates are
+ready - restart to install". Installing happens while the computer restarts
+(systemd offline update), after a Snapper snapshot; if the update fails, or
+the computer does not start properly afterwards, that snapshot is put back.
+
+    portals update --check [--json]   say whether updates exist (no root needed)
+    portals update --status [--json]  what is downloaded / scheduled / happened
+    sudo portals update --download    download everything, install at restart
+    sudo portals update --restart-install [--poweroff] [--no-reboot]
+                                      restart now and install while restarting
+    sudo portals update --cancel      do not install at the next restart
+    sudo portals update --install-now [--system]
+                                      install Portals' packages right now (tests,
+                                      CI); --system also runs apt-get upgrade.
+                                      This is also what plain `portals update` does.
+    sudo portals update --pause DAYS | --resume | --base on|off
 
 In the live session nothing is installed unless --force is given. Without a
 network connection it says so and exits normally.
@@ -33,9 +47,13 @@ STATE = "/var/lib/portals/update-state.json"
 LEGACY_STAMP = "/var/lib/portals/runtime-release"
 
 KINDS = ("portals", "runtime")
-TAG_RE = {"portals": re.compile(r"portals-(\d+)"), "runtime": re.compile(r"runtime-(\d+)")}
+OPTIONAL_KINDS = ("kernel", "term-core")   # only listed once such a release exists
+TAG_RE = {"portals": re.compile(r"portals-(\d+)"), "runtime": re.compile(r"runtime-(\d+)"),
+          "kernel": re.compile(r"kernel-(\d+)"), "term-core": re.compile(r"term-core-(\d+)")}
 ASSET_RE = {"portals": re.compile(r"portals_[^_/]+_all\.deb"),
-            "runtime": re.compile(r"portals-runtime-[^/]*\.deb")}
+            "runtime": re.compile(r"portals-runtime-[^/]*\.deb"),
+            "kernel": re.compile(r"linux-[^_/]+_[^_/]+_[^_/]+\.deb"),
+            "term-core": re.compile(r"portals-term-core_[^_/]+_amd64\.deb")}
 
 quiet = False
 
@@ -89,13 +107,16 @@ def load_state():
             state = {}
     except (OSError, ValueError):
         pass
-    out = {"checked": state.get("checked", ""),
-           "portals": state.get("portals") or "",
-           "runtime": state.get("runtime") or "",
-           "available": {"portals": None, "runtime": None}}
+    out = dict(state)  # keep what the background updater records (pending, history, ...)
+    out.update({"checked": state.get("checked", ""),
+                "portals": state.get("portals") or "",
+                "runtime": state.get("runtime") or "",
+                "available": {"portals": None, "runtime": None}})
     avail = state.get("available")
+    kinds = KINDS + tuple(k for k in OPTIONAL_KINDS
+                          if state.get(k) or (isinstance(avail, dict) and k in avail))
     if isinstance(avail, dict):
-        out["available"].update({k: avail.get(k) for k in KINDS})
+        out["available"].update({k: avail.get(k) for k in kinds})
     if not out["runtime"]:
         # Older Portals recorded the runtime release in a separate file.
         try:
@@ -112,6 +133,7 @@ def save_state(state):
     with open(tmp, "w") as f:
         json.dump(state, f, indent=2)
         f.write("\n")
+    os.chmod(tmp, 0o644)  # readable by everyone: Settings, the Start menu, notifications
     os.replace(tmp, STATE)
     if state.get("runtime"):
         with open(LEGACY_STAMP, "w") as f:
@@ -162,8 +184,8 @@ def sha256(path):
     return h.hexdigest()
 
 
-def download(kind, asset):
-    cache = os.path.join(CACHE, kind)
+def download(kind, asset, cache=None):
+    cache = os.path.join(cache or CACHE, kind)
     os.makedirs(cache, exist_ok=True)
     path = os.path.join(cache, asset["name"])
     want = (asset.get("digest") or "").removeprefix("sha256:")
@@ -181,8 +203,8 @@ def download(kind, asset):
     return path
 
 
-def clean_cache(kind, keep):
-    cache = os.path.join(CACHE, kind)
+def clean_cache(kind, keep, cache=None):
+    cache = os.path.join(cache or CACHE, kind)
     try:
         names = os.listdir(cache)
     except OSError:
@@ -203,7 +225,10 @@ def apt(*args):
 def check(state, releases):
     """Fill state["available"] from the release list. Returns {kind: release} to install."""
     todo = {}
-    for kind in KINDS:
+    kinds = KINDS + tuple(k for k in OPTIONAL_KINDS
+                          if state.get(k) or newest_release(releases, k))
+    for kind in kinds:
+        state.setdefault(kind, "")
         rel = newest_release(releases, kind)
         state["available"][kind] = None
         if not rel:
@@ -222,16 +247,59 @@ def check(state, releases):
     return todo
 
 
-def main(argv=None):
-    global quiet
+LOCK = "/run/portals-update.lock"
+_lock_file = None
+
+
+def take_lock(path=None):
+    """One background update at a time (timer vs. Settings). Held until exit."""
+    global _lock_file
+    import fcntl
+    try:
+        _lock_file = open(path or LOCK, "w")
+        fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def build_parser():
     p = argparse.ArgumentParser(prog="portals update", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--check", action="store_true", help="only say whether updates exist")
     p.add_argument("--json", action="store_true", help="print the result as JSON")
+    p.add_argument("--status", action="store_true",
+                   help="show what is downloaded, scheduled and what happened (no network)")
+    p.add_argument("--download", action="store_true",
+                   help="download everything; install at the next restart")
+    p.add_argument("--scheduled", action="store_true",
+                   help="(with --download) run from the timer: obey a pause")
+    p.add_argument("--restart-install", action="store_true",
+                   help="restart now and install the downloaded updates while restarting")
+    p.add_argument("--poweroff", action="store_true",
+                   help="(with --restart-install) shut down instead of starting again")
+    p.add_argument("--no-reboot", action="store_true",
+                   help="(with --restart-install) only schedule; restart some other way")
+    p.add_argument("--cancel", action="store_true", help="do not install at the next restart")
+    p.add_argument("--install-now", action="store_true",
+                   help="install Portals' own updates right now (default without options)")
     p.add_argument("--system", action="store_true",
-                   help="afterwards also run apt-get update and apt-get upgrade")
-    p.add_argument("--force", action="store_true", help="install even in the live session")
-    a = p.parse_args(sys.argv[1:] if argv is None else argv)
+                   help="(with --install-now) also run apt-get update and apt-get upgrade")
+    p.add_argument("--pause", type=int, metavar="DAYS",
+                   help="pause background updates for DAYS days")
+    p.add_argument("--resume", action="store_true", help="resume background updates")
+    p.add_argument("--base", choices=("on", "off"),
+                   help="use the tested Portals base (on) or the live Debian mirrors (off)")
+    p.add_argument("--offline-install", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--boot-check", choices=("boot", "confirm", "deadline"), help=argparse.SUPPRESS)
+    p.add_argument("--notify", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--force", action="store_true", help="work even in the live session")
+    return p
+
+
+def main(argv=None):
+    global quiet
+    a = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
     quiet = a.json
 
     def finish(state, code=0, error=None):
@@ -242,9 +310,24 @@ def main(argv=None):
             print(json.dumps(out, indent=2))
         return code
 
+    if a.notify:                       # as the desktop user (portals-update-notify.service)
+        from .updates import notify
+        return notify.main()
+    if a.status:
+        from .updates import agent
+        state = agent.Agent(log=log).status()
+        if a.json:
+            print(json.dumps(state, indent=2))
+        else:
+            print(describe(state))
+        return 0
+
+    background = (a.download or a.restart_install or a.cancel or a.offline_install
+                  or a.boot_check or a.pause is not None or a.resume or a.base)
     state = load_state()
     if not a.check and not is_root():
-        msg = "installing updates needs administrator rights: run  sudo portals update"
+        what = "changing updates" if background else "installing updates"
+        msg = f"{what} needs administrator rights: run  sudo portals update"
         if a.json:
             return finish(state, 1, msg)
         print(f"portals update: {msg}", file=sys.stderr)
@@ -254,6 +337,29 @@ def main(argv=None):
         log("live session: skipped (install Portals first, or use --force)")
         return finish(state)
 
+    if background:
+        from .updates import agent
+        if not (a.offline_install or a.boot_check) and not take_lock():
+            log("another `portals update` is running; try again in a moment")
+            return 1
+        ag = agent.Agent(log=log)
+        if a.offline_install:
+            return ag.offline_install()
+        if a.boot_check:
+            return ag.boot_check(a.boot_check)
+        if a.pause is not None:
+            return ag.set_pause(a.pause)
+        if a.resume:
+            return ag.set_pause(0)
+        if a.base:
+            return ag.set_base(a.base == "on")
+        if a.cancel:
+            return ag.cancel()
+        if a.download:
+            code = ag.download(scheduled=a.scheduled)
+            return finish(ag.status(), code) if a.json else code
+        return ag.schedule(reboot=not a.no_reboot, poweroff=a.poweroff)
+
     try:
         releases = fetch_releases()
         if not isinstance(releases, list):
@@ -262,12 +368,19 @@ def main(argv=None):
         log(f"could not reach GitHub ({e}); will try again later")
         return finish(state, 0, f"could not reach GitHub: {e}")
 
-    todo = check(state, releases)
-    for kind in KINDS:
-        if state["available"][kind]:
-            log(f"{kind}: update available: {state['available'][kind]} "
-                f"(installed: {state[kind] or 'none'})")
-        elif state[kind]:
+    if a.check:
+        from .updates import agent
+        try:
+            todo, _target = agent.Agent(log=log).check(state, releases)
+        except Exception as e:  # noqa: BLE001 - base manifest trouble must not hide the rest
+            log(f"could not check the tested Debian base ({e})")
+            todo = check(state, releases)
+    else:
+        todo = check(state, releases)
+    for kind, tag in state["available"].items():
+        if tag:
+            log(f"{kind}: update available: {tag} (installed: {state.get(kind) or 'none'})")
+        elif state.get(kind):
             log(f"{kind}: up to date ({state[kind]})")
         else:
             log(f"{kind}: nothing published yet")
@@ -303,6 +416,32 @@ def main(argv=None):
         if apt("update") != 0 or apt("-y", "upgrade") != 0:
             code = 1
     return finish(state, code)
+
+
+def describe(state):
+    """Human-readable --status."""
+    phase = state.get("phase") or "idle"
+    lines = [{"idle": "You're up to date." if not (state.get("available") or {}) or
+              not any((state.get("available") or {}).values()) else "Updates are available.",
+              "downloading": "Downloading updates...",
+              "ready": "Updates are ready: restart to install.",
+              "scheduled": "Updates will be installed at the next restart.",
+              "installing": "Installing updates..."}.get(phase, phase)]
+    for item in (state.get("pending") or {}).get("items", []):
+        lines.append(f"  - {item.get('title')}")
+    b = state.get("base") or {}
+    if b.get("use_base"):
+        lines.append(f"Debian: tested Portals base {b.get('snapshot') or '(not set)'}")
+    else:
+        lines.append("Debian: live mirrors (tested Portals base turned off)")
+    if state.get("paused"):
+        lines.append(f"Paused until {state['settings']['paused_until']}")
+    if state.get("checked"):
+        lines.append(f"Last checked: {state['checked']}")
+    for h in (state.get("history") or [])[:5]:
+        lines.append(f"{h.get('at')}  {h.get('status')}: {', '.join(h.get('items') or [])}"
+                     + (f" - {h['message']}" if h.get("message") else ""))
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

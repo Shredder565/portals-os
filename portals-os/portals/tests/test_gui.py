@@ -16,7 +16,7 @@ SCREENS = os.path.join(HERE, "screens")
 os.makedirs(SCREENS, exist_ok=True)
 
 from PySide6.QtCore import QCoreApplication, QSize  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox  # noqa: E402
 
 from portals import apps, core, settings  # noqa: E402
 
@@ -231,19 +231,69 @@ def test_settings_pages():
     shot(w, "settings-apps.png")
 
     # Updates
+    from portals.updates import client
+    for name in ("restart_install", "download", "pause", "resume", "set_base"):
+        setattr(client, name, lambda *a, _n=name: CALLS.append((_n,) + a))
     p = w.show_page("updates")
-    assert not p.install_btn.isEnabled()
+    assert p.headline.text() == "You're up to date", p.headline.text()
+    assert not p.restart_btn.isVisibleTo(p) and not p.download_btn.isVisibleTo(p)
     assert p.vals["portals"].text() == "v0.2.0"
     p.check()
-    assert wait_until(lambda: p.install_btn.isEnabled())
-    assert "v0.2.1" in p.result.text() and "2027.2" in p.result.text()
+    assert wait_until(lambda: p.download_btn.isVisibleTo(p))
+    assert p.headline.text() == "Updates are available"
+    items = " ".join(lbl.text() for i in range(p.items.count())
+                     for lbl in p.items.itemAt(i).widget().findChildren(QLabel))
+    assert "v0.2.1" in items and "2027.2" in items, items
+    # Downloaded in the background: ready to install at restart.
+    ready = {"checked": "2026-12-08T10:00:00+00:00", "portals": "v0.2.0", "runtime": "2027.1",
+             "phase": "ready", "available": {"portals": "portals-10", "runtime": None},
+             "base": {"use_base": True, "snapshot": "20261201T000000Z",
+                      "available": "20261208T000000Z"},
+             "settings": {"use_base": True, "paused_until": ""},
+             "pending": {"id": "abc", "items": [
+                 {"kind": "portals", "tag": "portals-10", "title": "Portals portals-10"},
+                 {"kind": "base", "to": "20261208T000000Z",
+                  "title": "Tested Debian base of 2026-12-08"},
+                 {"kind": "apt", "title": "23 Debian package updates",
+                  "packages": [{"name": n} for n in ("libc6", "mesa", "openssl", "plasma",
+                                                     "kwin", "sddm")]}]},
+             "history": [
+                 {"at": "2026-12-01T09:00:00+00:00", "status": "rolled_back",
+                  "items": ["Linux kernel kernel-3"],
+                  "message": "The computer did not start properly after the update. "
+                             "Portals went back to how it was before."},
+                 {"at": "2026-11-20T09:00:00+00:00", "status": "installed",
+                  "items": ["Portals portals-9", "12 Debian package updates"]}]}
+    core.update_state = lambda: ready   # what the page re-reads after the download
+    p.download()
+    assert wait_until(lambda: p.headline.text() == "Updates are ready to install")
+    assert ("download",) in CALLS
+    assert p.restart_btn.isVisibleTo(p) and not p.download_btn.isVisibleTo(p)
+    assert p.base_box.isChecked()
+    assert "2026-12-01" in p.vals["base"].text()
+    assert p.history.count() == 2
     shot(w, "settings-updates.png")
-    p.install()
-    assert CALLS[-1] == ("install_updates",)
+    p.restart()
+    assert CALLS[-1] == ("restart_install",)
+    p.toggle_pause()
+    assert wait_until(lambda: CALLS[-1] == ("pause", 7))
+    p.toggle_base(False)
+    assert wait_until(lambda: CALLS[-1] == ("set_base", False))
+    paused = dict(ready, phase="idle", pending=None, available={},
+                  base={"use_base": False, "snapshot": "20261201T000000Z"},
+                  settings={"use_base": False, "paused_until": "2099-01-01T00:00:00+00:00"})
+    p.show_state(paused)
+    assert p.headline.text() == "Updates are paused" and p.pause_btn.text() == "Resume updates"
+    assert not p.base_box.isChecked() and p.vals["base"].text() == "Live Debian mirrors"
+    p.toggle_pause()
+    assert wait_until(lambda: CALLS[-1] == ("resume",))
     core.check_updates = lambda: {"error": "network unreachable"}
     p.check()
     assert wait_until(lambda: "network unreachable" in p.result.text())
-    assert not p.install_btn.isEnabled()
+    assert p.headline.text() == "Couldn't check for updates"
+    assert p.check_btn.isEnabled()
+    # Already downloaded updates can still be installed after a failed check.
+    assert p.restart_btn.isVisibleTo(p) == (p.state.get("phase") == "ready")
 
     # Default apps
     p = w.show_page("defaults")

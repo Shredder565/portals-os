@@ -1,0 +1,36 @@
+#!/bin/sh
+# /etc/grub.d/01_portals_menu - when the Portals boot menu shows (runs after 00_header).
+#
+#   * normally it stays hidden (GRUB_TIMEOUT_STYLE / GRUB_TIMEOUT, see
+#     /etc/default/grub.d/portals.cfg); pressing Esc while the computer
+#     starts opens it (GRUB itself handles Esc);
+#   * holding Shift opens it too (where the firmware reports Shift);
+#   * after a start-up that did not finish it opens by itself: Linux sets
+#     recordfail=1 in /boot/grub/grubenv at shut-down and clears it when the
+#     next start-up has reached the login screen (portals-boot-ok.service).
+#     GRUB cannot write to Btrfs, so the flag is kept from Linux, not GRUB.
+#
+# This replaces the timeout logic of 00_header (including Debian's recordfail
+# fallback that would otherwise always show the menu on Btrfs).
+set -e
+
+style=${GRUB_TIMEOUT_STYLE:-hidden}
+timeout=${GRUB_TIMEOUT:-0}
+failed_timeout=${GRUB_RECORDFAIL_TIMEOUT:-30}
+
+cat <<EOF
+# Portals: show the menu only when asked for, or after a failed start-up.
+if [ "\${recordfail}" = 1 ] ; then
+  set timeout_style=menu
+  set timeout=${failed_timeout}
+else
+  set timeout_style=${style}
+  set timeout=${timeout}
+  if keystatus ; then
+    if keystatus --shift ; then
+      set timeout_style=menu
+      set timeout=-1
+    fi
+  fi
+fi
+EOF

@@ -1,0 +1,167 @@
+name: Build the Portals kernel
+
+# Debian's trixie-backports kernel + kernel/portals.config, packaged as .debs
+# and published as a kernel-N release. The ISO build and portals update take
+# the newest kernel-N release. See kernel/README.md.
+
+on:
+  push:
+    branches: [main]
+    paths: ["portals-os/kernel/**", ".github/workflows/build-kernel.yml"]
+  workflow_dispatch:
+  schedule:
+    # Weekly: pick up new Debian backports uploads (new upstream point
+    # releases and security fixes). Skipped when nothing changed.
+    - cron: "23 4 * * 1"
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: portals-os
+    env:
+      PORTALS_REV: ${{ github.run_number }}
+      USE_CCACHE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore executable permissions lost in the web upload
+        run: chmod +x kernel/*.sh
+
+      - name: Lint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck -s sh kernel/*.sh
+
+      - name: Decide whether to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Build ID = Debian kernel version + hash of portals.config and the scripts.
+          id=$(sh kernel/build-docker.sh build-id)
+          version=${id%+*}
+          latest=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^kernel-' | sort -t- -k2 -n -r | head -n 1 || true)
+          previous=""
+          if [ -n "$latest" ]; then
+            previous=$(gh release view "$latest" --json body --jq .body | sed -n 's/^Build ID: //p' | head -n 1)
+          fi
+          echo "Debian kernel $version, build ID $id; newest release ${latest:-none} has build ID ${previous:-none}"
+          build=true
+          if [ "${{ github.event_name }}" != workflow_dispatch ] && [ "$id" = "$previous" ]; then
+            echo "::notice::Debian's kernel and the Portals config are unchanged since $latest; not rebuilding."
+            build=false
+          fi
+          { echo "build=$build"; echo "id=$id"; echo "version=$version"; } >> "$GITHUB_OUTPUT"
+
+      - name: Free disk space for the build
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          df -h /
+
+      - name: Restore the compiler cache
+        if: steps.plan.outputs.build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: portals-os/kernel/.ccache
+          key: kernel-ccache-${{ steps.plan.outputs.version }}-${{ github.run_id }}
+          restore-keys: |
+            kernel-ccache-${{ steps.plan.outputs.version }}-
+            kernel-ccache-
+
+      - name: Merge the Portals config into Debian's and check every setting
+        if: steps.plan.outputs.build == 'true'
+        run: sh kernel/build-docker.sh config
+
+      - name: Build the kernel packages in Debian 13
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          sh kernel/build-docker.sh build
+          cat kernel/out/portals-kernel.info
+          df -h /
+
+      - name: Install test - the packages install and make an initramfs
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          . kernel/out/portals-kernel.info
+          mkdir -p kernel/out/boot-test
+          docker run --rm -v "$PWD/kernel/out":/out -e krel="$kernel_release" debian:trixie sh -euc '
+            apt-get update
+            # initramfs-tools first, so the kernel postinst hook builds the initrd.
+            apt-get install -y --no-install-recommends initramfs-tools zstd
+            apt-get install -y --no-install-recommends /out/linux-image-*.deb /out/linux-headers-*.deb
+            test -s "/boot/vmlinuz-$krel"
+            test -s "/boot/initrd.img-$krel"
+            test -d "/lib/modules/$krel/kernel/drivers/gpu/drm/amd"
+            test -e "/usr/src/linux-headers-$krel/Makefile"
+            grep -qx "CONFIG_NTSYNC=y" "/boot/config-$krel"
+            cp "/boot/vmlinuz-$krel" /out/boot-test/vmlinuz
+            cp "/boot/initrd.img-$krel" /out/boot-test/initrd.img
+            chmod 644 /out/boot-test/*
+          '
+
+      - name: Enable KVM for the boot test
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Boot test - the kernel starts and runs its initramfs in QEMU
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          . kernel/out/portals-kernel.info
+          sudo apt-get install -y qemu-system-x86
+          # No root disk on purpose: the initramfs gives up and panic=1 + -no-reboot ends QEMU.
+          timeout 300 qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -smp 2 \
+            -kernel kernel/out/boot-test/vmlinuz -initrd kernel/out/boot-test/initrd.img \
+            -append "console=ttyS0 root=/dev/disk/by-label/none rootdelay=5 panic=1" \
+            -display none -serial file:kernel/out/boot-test/serial.log -no-reboot || true
+          log=kernel/out/boot-test/serial.log
+          grep -m1 "Linux version $kernel_release " "$log"
+          grep -m1 "Run /init as init process" "$log"
+          echo "Boot test passed: $kernel_release reached its initramfs."
+
+      - name: Publish the kernel as a GitHub Release
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . kernel/out/portals-kernel.info
+          # The ISO build (build-iso.yml) and portals update take the newest
+          # kernel-N release. Keep only the three newest.
+          gh release create "kernel-${{ github.run_number }}" \
+            kernel/out/*.deb kernel/out/SHA256SUMS kernel/out/portals-kernel.info "kernel/out/config-$kernel_release" \
+            --title "Portals kernel build ${{ github.run_number }} ($kernel_release)" \
+            --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
+
+          Linux $kernel_release, package version $package_version: Debian's trixie-backports kernel $debian_version with the Portals configuration (full preemption, 1000 Hz, NTSYNC built in, BBR, zram zstd). Built from ${{ github.sha }}; install and QEMU boot test passed.
+
+          Not signed for UEFI Secure Boot: disable Secure Boot to boot it. Debian's kernel stays the fallback.
+
+          Build ID: $build_id" \
+            --prerelease --latest=false
+          gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^kernel-' | sort -t- -k2 -n -r | tail -n +4 |
+            while read -r old; do gh release delete "$old" --cleanup-tag --yes; done
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.plan.outputs.build == 'true'
+        # Artifact storage is small; a full quota must not fail the build.
+        continue-on-error: true
+        with:
+          name: portals-kernel-logs
+          path: |
+            portals-os/kernel/out/config-*
+            portals-os/kernel/out/portals-kernel.info
+            portals-os/kernel/out/boot-test/serial.log
+          retention-days: 7

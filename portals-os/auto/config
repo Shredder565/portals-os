@@ -20,7 +20,7 @@ lb config noauto \
 	--iso-publisher "Portals project" \
 	--iso-volume "PORTALS" \
 	--image-name "portals" \
-	--bootappend-live "boot=live components quiet splash username=portals hostname=portals console=ttyS0,115200 console=tty0" \
+	--bootappend-live "boot=live components quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0 username=portals hostname=portals console=ttyS0,115200 console=tty0" \
 	--apt-recommends false \
 	--security true \
 	--updates true \

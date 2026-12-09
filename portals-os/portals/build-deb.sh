@@ -94,14 +94,33 @@ find "$root/usr/share" -type f -exec chmod 644 {} +
 chmod 755 "$root/usr/share/portals/theme/make-wallpaper.py"
 find "$root" -name __pycache__ -prune -exec rm -rf {} +
 
+# Start-up look: splash, boot menu, Advanced startup (sourced; needs $share and $root)
+# shellcheck disable=SC1091
+. "$share/grub/build-deb-boot.sh"
+
+# Updates: the tested Debian base pin and its apt settings
+install -D -m 644 "$share/apt/base-snapshot" "$root/usr/share/portals/base-snapshot"
+for f in "$share"/apt/apt.conf.d/*; do
+	install -D -m 644 "$f" "$root/etc/apt/apt.conf.d/$(basename "$f")"
+done
+# Let administrators run Portals updates without retyping the password each time
+install -D -m 644 /dev/stdin "$root/usr/share/polkit-1/rules.d/50-portals-update.rules" <<'RULES'
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/bin/portals" && subject.isInGroup("sudo")) {
+        return polkit.Result.AUTH_ADMIN_KEEP;
+    }
+});
+RULES
+
 mkdir -p "$root/DEBIAN"
 cat > "$root/DEBIAN/control" <<EOF
 Package: portals
 Version: $version
 Architecture: all
 Maintainer: Portals project <portals@example.invalid>
-Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte
-Recommends: vulkan-tools, btrfs-progs
+Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte, btrfs-progs, snapper, plymouth
+Recommends: vulkan-tools, plymouth-label, portals-term-core
 Replaces: portals-run (<< 0.2)
 Breaks: portals-run (<< 0.2)
 Provides: portals-run (= $version)
@@ -119,6 +138,7 @@ EOF
 # Re-apply the desktop change when Plasma updates its shell defaults.
 cat > "$root/DEBIAN/triggers" <<'EOF'
 interest-noawait /usr/share/plasma/shells/org.kde.plasma.desktop/contents/defaults
+activate-noawait update-initramfs
 EOF
 
 cat > "$root/DEBIAN/postinst" <<EOF
@@ -220,9 +240,50 @@ rm -f /etc/systemd/system/timers.target.wants/portals-runtime-update.timer \
 if command -v systemctl >/dev/null 2>&1; then
 	systemctl --global enable portals-theme.timer >/dev/null 2>&1 || true
 	systemctl enable portals-update.timer >/dev/null 2>&1 || true
+	# Windows-style updates: install at restart, check the next start, roll back if needed
+	systemctl enable portals-offline-update.service portals-update-bootcheck.service \
+		portals-update-confirm.service portals-update-health.timer >/dev/null 2>&1 || true
+	systemctl --global enable portals-update-notify.path portals-update-notify.timer >/dev/null 2>&1 || true
 	if [ -d /run/systemd/system ]; then
 		systemctl daemon-reload >/dev/null 2>&1 || true
 	fi
+fi
+
+# Part of the portals postinst ("configure"): start-up look.
+# Pictures and fonts for the splash and the boot menu, drawn from the
+# Portals logo (Pillow; grub-mkfont for the menu fonts when present).
+if ! portals boot assets plymouth /usr/share/plymouth/themes/portals; then
+	echo "portals: could not draw the start-up screen" >&2
+fi
+if ! portals boot assets grub /usr/share/portals/grub/theme; then
+	echo "portals: could not draw the boot menu" >&2
+fi
+
+# Plymouth: our theme as the default (the initramfs is rebuilt by the
+# update-initramfs trigger in DEBIAN/triggers).
+if [ -f /usr/share/plymouth/themes/portals/logo-128.png ]; then
+	if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+		plymouth-set-default-theme portals || true
+	else
+		mkdir -p /etc/plymouth
+		if [ -f /etc/plymouth/plymouthd.conf ] && grep -q '^Theme=' /etc/plymouth/plymouthd.conf; then
+			sed -i 's/^Theme=.*/Theme=portals/' /etc/plymouth/plymouthd.conf
+		else
+			printf '[Daemon]\nTheme=portals\n' >> /etc/plymouth/plymouthd.conf
+		fi
+	fi
+fi
+
+# Boot-menu helpers. Works in a chroot too (only creates links).
+if command -v systemctl >/dev/null 2>&1; then
+	systemctl enable portals-boot-ok.service portals-grub-snapshots.path \
+		portals-grub-snapshots.service >/dev/null 2>&1 || true
+fi
+
+# Installed systems only: the live image has no grub.cfg (the installer runs
+# update-grub itself).
+if [ -f /boot/grub/grub.cfg ] && command -v update-grub >/dev/null 2>&1; then
+	update-grub >/dev/null 2>&1 || echo "portals: update-grub failed" >&2
 fi
 exit 0
 EOF
@@ -249,6 +310,17 @@ set -e
 shell=/usr/share/plasma/shells/org.kde.plasma.desktop/contents/defaults
 case "$1" in
 remove | purge)
+	# Part of the portals postrm (remove|purge): undo the start-up look.
+	rm -f /usr/share/plymouth/themes/portals/*.png
+	rmdir /usr/share/plymouth/themes/portals 2>/dev/null || true
+	rm -f /usr/share/portals/grub/theme/*.png /usr/share/portals/grub/theme/*.pf2
+	rm -f /boot/grub/portals-snapshots.cfg
+	if [ -f /etc/plymouth/plymouthd.conf ] && grep -q '^Theme=portals$' /etc/plymouth/plymouthd.conf; then
+		sed -i '/^Theme=portals$/d' /etc/plymouth/plymouthd.conf
+	fi
+	if [ -f /boot/grub/grub.cfg ] && command -v update-grub >/dev/null 2>&1; then
+		update-grub >/dev/null 2>&1 || true
+	fi
 	if [ "$(dpkg-divert --listpackage "$shell" || true)" = portals ]; then
 		rm -f "$shell"
 		dpkg-divert --quiet --package portals --rename \

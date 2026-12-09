@@ -1,0 +1,17 @@
+[Unit]
+Description=Portals: remember that start-up worked (the boot menu shows after a failed one)
+Documentation=file:/etc/grub.d/01_portals_menu
+After=multi-user.target display-manager.service
+ConditionPathExists=/boot/grub/grubenv
+ConditionKernelCommandLine=!portals.snapshot
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Reached the login screen: this start-up worked.
+ExecStart=-/usr/bin/grub-editenv /boot/grub/grubenv unset recordfail
+# Shutting down: the next start-up counts as failed until it gets this far.
+ExecStop=-/usr/bin/grub-editenv /boot/grub/grubenv set recordfail=1
+
+[Install]
+WantedBy=multi-user.target

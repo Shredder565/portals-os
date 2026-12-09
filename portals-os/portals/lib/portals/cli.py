@@ -29,16 +29,18 @@ Commands:
   portals terminal          open the Terminal (--workdir DIR, -e CMD ...)
   portals os-install        install Portals onto this computer's disk (from the
                             live session; --plan shows the steps without doing them)
-  portals update            install updates for Portals and the Windows runtime
-                            (needs sudo; --check only looks, --json for scripts,
-                            --system also updates the rest of the system)
+  portals update            Windows-style updates for Portals, the Windows runtime,
+                            the Portals kernel and Debian: --check, --download,
+                            --restart-install (install at restart), --status,
+                            --pause DAYS, --resume; plain `portals update` installs now
   portals theme             switch between light and dark by time of day
+  portals boot ...          start-up helpers: snapshots, restore N (see portals boot --help)
   portals version           show the Portals version
 
 The old commands portals-run and portals-install still work.
 """
 
-COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "os-install", "update", "theme", "version")
+COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "os-install", "update", "theme", "boot", "version")
 
 
 def _call(module, prog, args):
@@ -146,6 +148,9 @@ def main(argv=None):
     if cmd == "update":
         from . import update
         return update.main(rest)
+    if cmd == "boot":
+        from .boot import cli as bootcli
+        return bootcli.main(rest)
     if cmd == "theme":
         from . import theme
         return theme.main(rest)

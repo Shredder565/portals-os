@@ -1,0 +1,31 @@
+[package]
+name = "portals_term"
+version = "0.1.0"
+edition = "2021"
+# Debian 13 (trixie) ships rustc 1.85; everything here builds with 1.75.
+rust-version = "1.75"
+description = "Terminal screen engine for Portals Terminal (Python extension _portals_term)"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "_portals_term"
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[features]
+default = []
+# The Python module. Off for `cargo test`, which needs no Python.
+python = ["dep:pyo3"]
+
+[dependencies]
+vte = "=0.15.0"
+unicode-width = "=0.2.2"
+pyo3 = { version = "=0.27.2", optional = true, default-features = false, features = ["macros", "extension-module", "abi3-py311"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = true

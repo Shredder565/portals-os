@@ -1,0 +1,12 @@
+# The desktop came up after an update: the update is good, forget the snapshot check.
+[Unit]
+Description=Confirm that the last Portals update works
+After=graphical.target multi-user.target
+ConditionPathExists=/var/lib/portals/boot-check.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/portals update --boot-check confirm
+
+[Install]
+WantedBy=graphical.target multi-user.target

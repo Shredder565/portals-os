@@ -1,0 +1,16 @@
+[Unit]
+Description=Portals: update the "Advanced startup" snapshot list in the boot menu
+ConditionPathIsDirectory=/.snapshots
+ConditionPathExists=/boot/grub/grub.cfg
+ConditionKernelCommandLine=!portals.snapshot
+
+[Service]
+Type=oneshot
+# Snapper writes info.xml just after it creates the snapshot folder.
+ExecStartPre=/bin/sleep 3
+ExecStart=/etc/grub.d/42_portals_snapshots --refresh
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

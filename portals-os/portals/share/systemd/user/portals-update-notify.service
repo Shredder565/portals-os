@@ -1,0 +1,8 @@
+[Unit]
+Description=Tell the user about Portals updates (ready to install, rolled back)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/portals update --notify

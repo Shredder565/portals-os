@@ -1,0 +1,5 @@
+// Portals: snapshot.debian.org is slow at times and limits busy clients;
+// retry instead of failing the background download.
+Acquire::Retries "5";
+Acquire::https::snapshot.debian.org::Timeout "120";
+Acquire::http::snapshot.debian.org::Timeout "120";

@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Portals
+Description=Portals start-up screen: the Portals logo with spinning dots, like Windows.
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/portals
+ScriptFile=/usr/share/plymouth/themes/portals/portals.script

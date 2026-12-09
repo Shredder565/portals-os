@@ -1,0 +1,49 @@
+#!/bin/sh
+# Starting a snapshot (boot option portals.snapshot=N, set by the "Advanced
+# startup" menu): the snapshot is read-only, so put a temporary writable layer
+# (RAM) over it. Nothing is written to the disk; a restart forgets all changes.
+PREREQ=""
+prereqs() {
+	echo "$PREREQ"
+}
+case "$1" in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+
+case " $(cat /proc/cmdline) " in
+*" portals.snapshot="*) ;;
+*) exit 0 ;;
+esac
+
+# shellcheck disable=SC1091
+. /scripts/functions
+
+base=/run/portals-snapshot
+lower=$base/lower
+rw=$base/rw
+
+modprobe overlay 2>/dev/null || true
+mkdir -p "$lower" "$rw"
+if ! mount -t tmpfs -o mode=0755 tmpfs "$rw"; then
+	log_failure_msg "portals: no memory for the snapshot's writable layer; starting it read-only"
+	exit 0
+fi
+mkdir -p "$rw/upper" "$rw/work"
+# rootmnt is set by the initramfs init script.
+# shellcheck disable=SC2154
+if ! mount -n -o move "$rootmnt" "$lower"; then
+	log_failure_msg "portals: could not move the snapshot; starting it read-only"
+	umount "$rw" 2>/dev/null || true
+	exit 0
+fi
+if ! mount -t overlay -o "lowerdir=$lower,upperdir=$rw/upper,workdir=$rw/work" overlay "$rootmnt"; then
+	log_failure_msg "portals: overlay failed; starting the snapshot read-only"
+	mount -n -o move "$lower" "$rootmnt"
+	umount "$rw" 2>/dev/null || true
+	exit 0
+fi
+log_success_msg "portals: started a snapshot; changes are kept in memory only"
+exit 0

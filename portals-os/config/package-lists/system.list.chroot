@@ -52,3 +52,5 @@ cryptsetup
 icoutils
 python3-pil
 ca-certificates
+plymouth
+plymouth-label

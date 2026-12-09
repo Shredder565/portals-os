@@ -325,6 +325,87 @@ class TermScreen(pyte.Screen):
                 out.append(c.data)
         return "".join(out)
 
+    # ------------------------------------- engine-neutral interface (backend.py) ---
+    def take_dirty(self):
+        d = set(self.dirty)
+        self.dirty.clear()
+        return d
+
+    def take_history_added(self):
+        n, self.history_added = self.history_added, 0
+        return n
+
+    def take_title(self):
+        if not self.title_changed:
+            return None
+        self.title_changed = False
+        return self.title
+
+    def cell(self, index, x):
+        row = self.row(index)
+        c = row.get(x, BLANK)
+        flags = _flags(c)
+        if c.data == "":
+            flags |= _STUB
+        elif x + 1 < self.columns and (row.get(x + 1, BLANK).data == ""):
+            flags |= _WIDE
+        return _Cell(c.data, color_value(c.fg), color_value(c.bg), flags)
+
+    def cursor_cell(self):
+        row = self.buffer.get(self.cursor.y) if self.cursor.y in self.buffer else {}
+        x = min(self.cursor.x, self.columns - 1)
+        c = row.get(x, BLANK)
+        wide = x + 1 < self.columns and row.get(x + 1, BLANK).data == ""
+        return c.data, _flags(c), wide
+
+    def row_runs(self, index):
+        """[(x0, x1, text, fg, bg, flags)] like the Rust engine: equal-looking
+        cells grouped, wide/combined characters alone, invisible runs left out."""
+        row = self.row(index)
+        if not row:
+            return []
+        cols = self.columns
+        runs = []
+        get = row.get
+        cur = None                      # [x0, key, chars]
+        x = 0
+        while x < cols:
+            c = get(x, BLANK)
+            d = c.data
+            if d == "":                 # stub after a wide character
+                x += 1
+                continue
+            key = c[1:8]
+            wide = x + 1 < cols and get(x + 1, BLANK).data == ""
+            if wide or len(d) != 1:
+                if cur:
+                    runs.append((cur[0], x, cur[1], cur[2]))
+                    cur = None
+                w = 2 if wide else 1
+                runs.append((x, x + w, key, [d]))
+                x += w
+                continue
+            if cur is None or cur[1] != key:
+                if cur:
+                    runs.append((cur[0], x, cur[1], cur[2]))
+                cur = [x, key, [d]]
+            else:
+                cur[2].append(d)
+            x += 1
+        if cur:
+            runs.append((cur[0], x, cur[1], cur[2]))
+        out = []
+        for x0, x1, key, chars in runs:
+            fg, bg, bold, italics, underscore, strike, reverse = key
+            text = "".join(chars)
+            if bg == "default" and not (reverse or underscore or strike) and not text.strip():
+                continue
+            flags = ((BOLD_F if bold else 0) | (ITALIC_F if italics else 0)
+                     | (UNDERLINE_F if underscore else 0) | (STRIKE_F if strike else 0)
+                     | (REVERSE_F if reverse else 0))
+            out.append((x0, x1, text, color_value(fg), color_value(bg), flags))
+        return out
+
 
 class TermStream(pyte.Stream):
     """pyte.Stream that never stops on a handler error and knows a few more
@@ -360,7 +441,8 @@ class TermStream(pyte.Stream):
 
 
 class Terminal:
-    """Bytes in, screen state out."""
+    """Bytes in, screen state out (the pyte engine; see backend.py)."""
+    backend = "python"
 
     def __init__(self, columns=80, lines=24, history=HISTORY):
         self.screen = TermScreen(columns, lines, history)
@@ -405,6 +487,36 @@ for _i in range(16):
     COLOR_INDEX.setdefault(g.FG_BG_256[_i], _i)
 del _i
 
-__all__ = ["Terminal", "TermScreen", "TermStream", "COLOR_INDEX", "HISTORY", "DECCKM",
+# Engine-neutral colour values and flags (see backend.py).
+BOLD_F, ITALIC_F, UNDERLINE_F, STRIKE_F, REVERSE_F = 1, 2, 4, 8, 16
+_WIDE, _STUB = 256, 512
+_Cell = collections.namedtuple("Cell", "data fg bg flags")
+_COLOR_VALUES = {"default": -1}
+
+
+def color_value(name):
+    """pyte colour name -> int: -1 default, 0-15 the scheme colours, else
+    0x1000000 | 0xRRGGBB."""
+    v = _COLOR_VALUES.get(name)
+    if v is None:
+        i = COLOR_INDEX.get(name)
+        if i is not None:
+            v = i
+        else:
+            try:
+                v = 0x1000000 | int(name, 16) if len(name) == 6 else -1
+            except ValueError:
+                v = -1
+        _COLOR_VALUES[name] = v
+    return v
+
+
+def _flags(c):
+    return ((BOLD_F if c.bold else 0) | (ITALIC_F if c.italics else 0)
+            | (UNDERLINE_F if c.underscore else 0) | (STRIKE_F if c.strikethrough else 0)
+            | (REVERSE_F if c.reverse else 0))
+
+
+__all__ =["Terminal", "TermScreen", "TermStream", "COLOR_INDEX", "HISTORY", "DECCKM",
            "MOUSE_X10", "MOUSE_NORMAL", "MOUSE_BUTTON", "MOUSE_ANY", "MOUSE_SGR",
            "BRACKETED_PASTE", "MOUSE_MODES", "BLANK", "mo"]

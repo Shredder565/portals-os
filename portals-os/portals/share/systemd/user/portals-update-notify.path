@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch the Portals update state for news
+PartOf=graphical-session.target
+
+[Path]
+PathChanged=/var/lib/portals/update-state.json
+Unit=portals-update-notify.service
+
+[Install]
+WantedBy=graphical-session.target

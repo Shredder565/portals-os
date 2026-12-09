@@ -93,7 +93,7 @@ class Package(unittest.TestCase):
         for line in ["Package: portals", "Version: 9.8.7", "Architecture: all",
                      "Replaces: portals-run (<< 0.2)", "Breaks: portals-run (<< 0.2)",
                      "Provides: portals-run", "python3-pyside6.qtwidgets",
-                     "policykit-1 | pkexec", "Recommends: vulkan-tools, btrfs-progs"]:
+                     "policykit-1 | pkexec", "Recommends: vulkan-tools, plymouth-label"]:
             self.assertIn(line, self.info)
         for script in ("postinst", "prerm", "postrm", "triggers"):
             self.assertIn(script, self.info)

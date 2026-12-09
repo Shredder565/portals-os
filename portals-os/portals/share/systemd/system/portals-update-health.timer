@@ -1,0 +1,12 @@
+# N minutes (here 10) after the first boots following an update: if the
+# graphical target was not reached by then, put the pre-update snapshot back.
+[Unit]
+Description=Deadline for the first start after a Portals update
+ConditionPathExists=/var/lib/portals/boot-check.json
+
+[Timer]
+OnBootSec=10min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,25 @@
+# Installs downloaded updates while the computer restarts, following
+# systemd.offline-updates(7): `portals update --restart-install` points
+# /system-update at /var/lib/portals/offline-update and reboots; the
+# system-update generator then boots into system-update.target, which pulls
+# this in. The command removes /system-update first (no update loops), takes a
+# Snapper "pre" snapshot, installs, and restarts (or powers off). If installing
+# fails it puts the snapshot back as @ before restarting.
+[Unit]
+Description=Install Portals updates
+Documentation=man:systemd.offline-updates(7)
+DefaultDependencies=no
+Requires=sysinit.target dbus.socket
+After=sysinit.target dbus.socket systemd-journald.socket system-update-pre.target
+Before=shutdown.target system-update.target
+ConditionPathExists=/system-update
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/portals update --offline-install
+TimeoutStartSec=infinity
+StandardOutput=journal+console
+FailureAction=reboot
+
+[Install]
+WantedBy=system-update.target

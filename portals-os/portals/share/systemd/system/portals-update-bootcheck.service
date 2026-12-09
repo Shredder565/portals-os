@@ -1,0 +1,21 @@
+# First boot(s) after an update: count the boot. After too many boots that
+# never got to the desktop (or when the offline install was interrupted) the
+# pre-update snapshot is put back and the computer restarts.
+[Unit]
+Description=Check that the last Portals update started properly
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target systemd-remount-fs.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/var/lib/portals/boot-check.json
+ConditionPathExists=!/system-update
+ConditionKernelCommandLine=!boot=live
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/portals update --boot-check boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

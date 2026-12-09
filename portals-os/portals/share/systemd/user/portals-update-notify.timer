@@ -1,0 +1,11 @@
+[Unit]
+Description=Remind about Portals updates after login and every few hours
+PartOf=graphical-session.target
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=4h
+Unit=portals-update-notify.service
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,8 @@
+Files for the tested Debian base ("the Portals base"); see lib/portals/updates/base.py.
+
+base-snapshot                  -> /usr/share/portals/base-snapshot
+    The snapshot.debian.org timestamp this Portals build was tested with. The pin
+    in use (/var/lib/portals/base-snapshot) starts here and only moves forward to
+    timestamps published as base-N GitHub releases (asset base.json).
+apt.conf.d/50-portals-snapshot -> /etc/apt/apt.conf.d/50-portals-snapshot
+    Retries and timeouts for snapshot.debian.org.
