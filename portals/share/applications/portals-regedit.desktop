@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Registry Editor
+GenericName=Windows Registry Editor
+Comment=View and change the Windows registry of installed Windows programs
+Exec=portals regedit
+Icon=preferences-system-windows
+Terminal=false
+Categories=System;
+Keywords=regedit;registry;windows;wine;hkey;hklm;hkcu;
+StartupNotify=true
