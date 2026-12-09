@@ -117,6 +117,11 @@ class FilesWindow(QMainWindow):
                                   ("Videos", SL.MoviesLocation, ("folder-videos",))):
             path = QStandardPaths.writableLocation(loc)
             if path and os.path.normpath(path) != os.path.normpath(self.home):
+                # A new account may not have these yet; create them like Windows does.
+                try:
+                    os.makedirs(path, exist_ok=True)
+                except OSError:
+                    pass
                 self.places.append((label, os.path.normpath(path), icon(*names, "folder")))
 
     def _load_capsules(self):
