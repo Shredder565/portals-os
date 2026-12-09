@@ -61,6 +61,18 @@ if [ -d "$share/plasma/plasmoids" ]; then
 	install -d "$root/usr/share/plasma/plasmoids"
 	cp -R "$share/plasma/plasmoids/." "$root/usr/share/plasma/plasmoids/"
 fi
+# Title bars (KWin Aurorae themes) and the default that selects them
+if [ -d "$share/aurorae/themes" ]; then
+	install -d "$root/usr/share/aurorae/themes"
+	cp -R "$share/aurorae/themes/." "$root/usr/share/aurorae/themes/"
+fi
+install -d "$root/etc/xdg"
+printf '[org.kde.kdecoration2]\nlibrary=org.kde.kwin.aurorae\ntheme=__aurorae__svg__Portals\nButtonsOnLeft=M\nButtonsOnRight=IAX\n' > "$root/etc/xdg/kwinrc"
+
+# Terminal: a plain command name for x-terminal-emulator and KDE
+printf '#!/bin/sh\nexec portals terminal "$@"\n' > "$root/usr/bin/portals-terminal"
+chmod 755 "$root/usr/bin/portals-terminal"
+
 if [ -d "$share/sddm/themes" ]; then
 	install -d "$root/usr/share/sddm/themes"
 	cp -R "$share/sddm/themes/." "$root/usr/share/sddm/themes/"
@@ -88,7 +100,7 @@ Package: portals
 Version: $version
 Architecture: all
 Maintainer: Portals project <portals@example.invalid>
-Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs
+Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte
 Recommends: vulkan-tools, btrfs-progs
 Replaces: portals-run (<< 0.2)
 Breaks: portals-run (<< 0.2)
@@ -173,6 +185,35 @@ elif [ -d /usr/share/sddm/themes/breeze ]; then
 		> /usr/share/sddm/themes/breeze/theme.conf.user
 fi
 
+# Lock screen: KDE's screen locker loads it from the Plasma desktop shell package,
+# not the look-and-feel package. Link ours in, diverting KDE's files of the same
+# name so upgrades of plasma-desktop leave them alone. postrm puts them back.
+lock_src=/usr/share/plasma/look-and-feel/org.portals.autumn.desktop/contents/lockscreen
+lock_dst=/usr/share/plasma/shells/org.kde.plasma.desktop/contents/lockscreen
+if [ -f "$lock_src/LockScreen.qml" ] && [ -d "$lock_dst" ]; then
+	mkdir -p /var/lib/portals
+	: > /var/lib/portals/lockscreen-files
+	for f in "$lock_src"/*; do
+		name=$(basename "$f")
+		target="$lock_dst/$name"
+		if [ -d "$target" ] && [ ! -L "$target" ]; then
+			continue   # never replace a real KDE folder
+		fi
+		if [ -e "$target" ] && [ ! -L "$target" ] && \
+			[ "$(dpkg-divert --listpackage "$target" || true)" != portals ]; then
+			dpkg-divert --quiet --package portals --rename --divert "$target.distrib" --add "$target"
+		fi
+		ln -sfn "$f" "$target"
+		echo "$name" >> /var/lib/portals/lockscreen-files
+	done
+fi
+
+# Terminal as the system's terminal
+if command -v update-alternatives >/dev/null 2>&1; then
+	update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator \
+		/usr/bin/portals-terminal 45 >/dev/null 2>&1 || true
+fi
+
 # Timers. Works in a chroot too (only creates links); never fails the install.
 rm -f /etc/systemd/system/timers.target.wants/portals-runtime-update.timer \
 	/etc/systemd/user/graphical-session.target.wants/portals-theme-auto.timer
@@ -189,6 +230,9 @@ EOF
 cat > "$root/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
+if [ "$1" = remove ] && command -v update-alternatives >/dev/null 2>&1; then
+	update-alternatives --remove x-terminal-emulator /usr/bin/portals-terminal >/dev/null 2>&1 || true
+fi
 if [ "$1" = remove ] && command -v systemctl >/dev/null 2>&1; then
 	if [ -d /run/systemd/system ]; then
 		systemctl stop portals-update.timer >/dev/null 2>&1 || true
@@ -209,6 +253,17 @@ remove | purge)
 		rm -f "$shell"
 		dpkg-divert --quiet --package portals --rename \
 			--divert "$shell.distrib" --remove "$shell"
+	fi
+	lock_dst=/usr/share/plasma/shells/org.kde.plasma.desktop/contents/lockscreen
+	if [ -f /var/lib/portals/lockscreen-files ]; then
+		while read -r name; do
+			target="$lock_dst/$name"
+			[ -L "$target" ] && rm -f "$target"
+			if [ "$(dpkg-divert --listpackage "$target" || true)" = portals ]; then
+				dpkg-divert --quiet --package portals --rename --divert "$target.distrib" --remove "$target"
+			fi
+		done < /var/lib/portals/lockscreen-files
+		rm -f /var/lib/portals/lockscreen-files
 	fi
 	rm -f /etc/sddm.conf.d/20-portals-theme.conf
 	if grep -qs PortalsAutumn /usr/share/sddm/themes/breeze/theme.conf.user; then

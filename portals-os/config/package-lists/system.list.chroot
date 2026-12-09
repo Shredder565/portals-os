@@ -35,8 +35,6 @@ shim-signed
 # Keep the clock right; a wrong clock breaks apt's signature checks
 systemd-timesyncd
 # Installer
-calamares
-calamares-settings-debian
 # Tools the installer runs. The image is built without apt "Recommends", so
 # these must be listed: unpacking the live filesystem, formatting the EFI
 # partition, partitioning, copying, and registering the bootloader.

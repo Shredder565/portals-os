@@ -1,5 +1,7 @@
 [General]
 ColorScheme=PortalsAutumnLight
+TerminalApplication=portals-terminal
+TerminalService=portals-terminal.desktop
 
 [KDE]
 LookAndFeelPackage=org.portals.autumn.desktop

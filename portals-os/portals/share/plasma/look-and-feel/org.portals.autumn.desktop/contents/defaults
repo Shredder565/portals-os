@@ -17,8 +17,10 @@ Image=PortalsAutumn
 cursorTheme=breeze_cursors
 
 [kwinrc][org.kde.kdecoration2]
-library=org.kde.breeze
-theme=Breeze
+library=org.kde.kwin.aurorae
+theme=__aurorae__svg__Portals
+ButtonsOnLeft=M
+ButtonsOnRight=IAX
 
 [kwinrc][WindowSwitcher]
 LayoutName=org.kde.breeze.desktop

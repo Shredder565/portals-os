@@ -92,6 +92,35 @@ def decide(current, want):
     return want
 
 
+def switch_title_bars(dark):
+    """Use the matching Portals title bars, unless the user chose other ones."""
+    try:
+        cur = subprocess.run(["kreadconfig6", "--file", "kwinrc", "--group", "org.kde.kdecoration2",
+                              "--key", "theme"], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return
+    if cur and not cur.startswith("__aurorae__svg__Portals"):
+        return
+    want = "__aurorae__svg__PortalsDark" if dark else "__aurorae__svg__Portals"
+    if cur == want:
+        return
+    try:
+        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "org.kde.kdecoration2",
+                        "--key", "library", "org.kde.kwin.aurorae"], check=False)
+        subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "org.kde.kdecoration2",
+                        "--key", "theme", want], check=False)
+    except OSError:
+        return
+    for cmd in (["qdbus6", "org.kde.KWin", "/KWin", "reconfigure"],
+                ["dbus-send", "--session", "--type=method_call", "--dest=org.kde.KWin",
+                 "/KWin", "org.kde.KWin.reconfigure"]):
+        try:
+            if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                break
+        except OSError:
+            continue
+
+
 def main(argv=None, now=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] in ("-h", "--help"):
@@ -102,8 +131,11 @@ def main(argv=None, now=None):
     if target is None:
         return 0
     try:
-        return subprocess.run(["plasma-apply-colorscheme", target],
-                              stdout=subprocess.DEVNULL).returncode
+        rc = subprocess.run(["plasma-apply-colorscheme", target],
+                            stdout=subprocess.DEVNULL).returncode
+        if rc == 0:
+            switch_title_bars(target == DARK)
+        return rc
     except OSError:
         print("portals theme: plasma-apply-colorscheme not found (is Plasma installed?)",
               file=sys.stderr)

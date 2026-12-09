@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Install Portals (new installer)
+Name=Install Portals
 GenericName=Operating system installer
 Comment=Install Portals on this computer (erases the chosen disk)
 # The window asks for administrator rights itself (pkexec), passing the

@@ -33,17 +33,31 @@ tasks.currentConfigGroup = ["General"];
 tasks.writeConfig("launchers", [
     "applications:portals-files.desktop",
     "applications:firefox-esr.desktop",
-    "applications:org.kde.konsole.desktop",
+    "applications:portals-terminal.desktop",
     "applications:systemsettings.desktop"
 ].join(","));
 
 panel.addWidget("org.kde.plasma.panelspacer");
 
-panel.addWidget("org.kde.plasma.systemtray");
+// App icons stay in KDE's tray; network, sound, battery and the clock are Portals'
+// own Quick Settings and clock (with the notification center).
+var tray = panel.addWidget("org.kde.plasma.systemtray");
+tray.currentConfigGroup = [];
+var trayC = desktopById(tray.readConfig("SystrayContainmentId"));
+if (trayC) {
+    var keep = ["org.kde.plasma.notifications", "org.kde.plasma.clipboard", "org.kde.plasma.devicenotifier",
+                "org.kde.plasma.mediacontroller", "org.kde.plasma.cameraindicator",
+                "org.kde.plasma.manage-inputmethod", "org.kde.plasma.keyboardindicator"];
+    var replaced = ["org.kde.plasma.networkmanagement", "org.kde.plasma.volume", "org.kde.plasma.battery",
+                    "org.kde.plasma.bluetooth", "org.kde.plasma.brightness"];
+    trayC.currentConfigGroup = ["General"];
+    trayC.writeConfig("extraItems", keep.join(","));
+    trayC.writeConfig("knownItems", keep.concat(replaced).join(","));
+    // Notifications must stay loaded (they show the popups) but hidden; so must the clipboard.
+    trayC.writeConfig("hiddenItems", "org.kde.plasma.notifications,org.kde.plasma.clipboard");
+}
 
-var clock = panel.addWidget("org.kde.plasma.digitalclock");
-clock.currentConfigGroup = ["Appearance"];
-clock.writeConfig("showDate", true);
-clock.writeConfig("dateDisplayFormat", "BelowTime");
+panel.addWidget("org.portals.quicksettings");
+panel.addWidget("org.portals.clock");
 
 panel.addWidget("org.kde.plasma.showdesktop");

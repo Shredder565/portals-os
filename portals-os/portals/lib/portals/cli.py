@@ -26,6 +26,7 @@ Commands:
   portals apps              open the Portals Apps window
   portals settings          open the Portals Settings window
   portals files [PATH]      open the Files window (the Portals file manager)
+  portals terminal          open the Terminal (--workdir DIR, -e CMD ...)
   portals os-install        install Portals onto this computer's disk (from the
                             live session; --plan shows the steps without doing them)
   portals update            install updates for Portals and the Windows runtime
@@ -37,7 +38,7 @@ Commands:
 The old commands portals-run and portals-install still work.
 """
 
-COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "os-install", "update", "theme", "version")
+COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "os-install", "update", "theme", "version")
 
 
 def _call(module, prog, args):
@@ -137,7 +138,7 @@ def main(argv=None):
         return cmd_uninstall(rest)
     if cmd == "list":
         return cmd_list(rest)
-    if cmd in ("apps", "settings", "files"):
+    if cmd in ("apps", "settings", "files", "terminal"):
         return _gui(cmd, rest)
     if cmd == "os-install":
         from .osinstall import cli as oscli
