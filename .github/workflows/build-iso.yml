@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
   # A new portals program build makes a new ISO that contains it.
   workflow_run:
-    workflows: ["Build the portals program"]
+    workflows: ["Build the portals program", "Build and test the terminal core (Rust)"]
     types: [completed]
     branches: [main]
 
@@ -56,6 +56,11 @@ jobs:
           tag=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^portals-' | sort -t- -k2 -n -r | head -n 1)
           [ -n "$tag" ] || { echo "::error::No portals-N release yet. Run 'Build the portals program' first."; exit 1; }
           gh release download "$tag" --pattern 'portals_*_all.deb' --dir config/packages.chroot
+          # Optional: the Rust screen engine for Terminal, when a build exists.
+          core=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^term-core-' | sort -t- -k3 -n -r | head -n 1)
+          if [ -n "$core" ]; then
+            gh release download "$core" --pattern 'portals-term-core_*_amd64.deb' --dir config/packages.chroot
+          fi
           ls -l config/packages.chroot
 
       - name: Build ISO in a Debian 13 container
