@@ -66,10 +66,17 @@ jobs:
             export QT_QPA_PLATFORM=offscreen
             # the tests import Portals from the source tree; the module comes from the package
             export PYTHONPATH=/usr/lib/portals/portals/terminal
-            echo "== Rust engine"
-            PORTALS_TERM_BACKEND=rust python3 -m pytest -q -s tests/terminal/test_terminal.py
-            echo "== Python engine"
-            PORTALS_TERM_BACKEND=python python3 -m pytest -q -s tests/terminal/test_terminal.py
+            # Each test in its own process, with crash tracebacks: a crash in one
+            # test then cannot hide the results of the others.
+            fail=""
+            for engine in rust python; do
+              echo "== $engine engine"
+              for t in $(python3 -m pytest --collect-only -q tests/terminal/test_terminal.py | grep "::"); do
+                PORTALS_TERM_BACKEND=$engine python3 -X faulthandler -m pytest -q -s -p no:cacheprovider "$t" ||
+                  { echo "FAILED ($engine): $t"; fail=1; }
+              done
+            done
+            [ -z "$fail" ]
           '
 
       - uses: actions/upload-artifact@v4
