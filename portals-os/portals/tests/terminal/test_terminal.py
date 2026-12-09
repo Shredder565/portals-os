@@ -480,9 +480,13 @@ def test_tabs_open_close_and_confirm():
     asked.clear()
     tapp.ask_yes_no = lambda *a, **k: asked.append(a) or False
     win.set_current_index(1)
-    QTest.keyClick(win.current(), Qt.Key.Key_W,
+    third = win.current()
+    # wait until its shell is up and idle (slow CI machines are still starting it)
+    assert wait_until(lambda: third.proc is not None and not third.has_running_job(), 10)
+    QTest.keyClick(third, Qt.Key.Key_W,
                    Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
-    assert win.tabbar.count() == 1 and not asked
+    assert wait_until(lambda: win.tabbar.count() == 1, 5), win.tabbar.count()
+    assert not asked
     # `exit` in the last tab closes the window
     first.send(b"exit\r")
     assert wait_until(lambda: not win.isVisible(), 5)
