@@ -33,21 +33,27 @@ jobs:
           sudo apt-get install -y shellcheck
           python3 portals/tests/test_cli.py
 
-      - name: Test the windows (Apps, Settings, Files, Install Portals)
+      - name: Test the windows and services (Apps, Settings, Files, Terminal, installer, updates, start-up)
         run: |
           sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
-          pip install --quiet PySide6 pytest
+          pip install --quiet PySide6 pytest pyte
           export QT_QPA_PLATFORM=offscreen
           python3 portals/tests/test_gui.py
           python3 -m pytest -q portals/tests/files portals/tests/osinstall
+          python3 -m pytest -q portals/tests/terminal
+          python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py
 
-      - name: Test the Start menu, taskbar and login screen (with stand-ins for KDE and SDDM)
+      - name: Test the Start menu, taskbar, Quick Settings, clock, login and lock screens, title bars (with stand-ins for KDE)
         continue-on-error: true
         run: |
           export QT_QPA_PLATFORM=offscreen
           python3 portals/tests/start/render.py
           python3 portals/tests/taskbar/render.py
           python3 portals/tests/sddm/render.py
+          python3 portals/tests/lockscreen/render.py
+          python3 portals/tests/quicksettings/render.py
+          python3 portals/tests/clock/render.py
+          python3 portals/tests/aurorae/preview.py --check
 
       - name: Build the package
         run: sh portals/build-deb.sh out "0.2.${{ github.run_number }}"
