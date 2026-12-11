@@ -165,6 +165,10 @@ class TermScreen(pyte.Screen):
     def set_margins(self, top=None, bottom=None, *args, **kwargs):
         if kwargs.get("private"):       # CSI ? r (restore DEC modes): ignore
             return
+        # "CSI r" with no numbers resets the region; older pyte (Debian's 0.8.0)
+        # passes 0 instead of nothing, which would leave the old region in place.
+        if not top and not bottom:
+            top = bottom = None
         super().set_margins(top, bottom)
 
     def set_mode(self, *modes, **kwargs):
@@ -417,6 +421,13 @@ class TermStream(pyte.Stream):
     events = pyte.Stream.events | frozenset(csi.values())
 
     def feed(self, data):
+        if not hasattr(self, "_send_to_parser"):
+            # Older pyte (e.g. Debian's) lacks the internals the fast loop below
+            # uses; its own feed() works, just without the per-handler guard.
+            try:
+                return pyte.Stream.feed(self, data)
+            except Exception:  # noqa: BLE001 - a bad sequence must not kill the terminal
+                return None
         send = self._send_to_parser
         draw = self.listener.draw
         match_text = self._text_pattern.match
