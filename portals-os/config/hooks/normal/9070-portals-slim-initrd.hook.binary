@@ -1,0 +1,42 @@
+#!/bin/sh
+# Slim down the live system's initramfs on the disc.
+#
+# Debian's initramfs carries every GPU driver plus all the firmware those
+# drivers and some server network cards can ask for (NVIDIA, AMD, Intel,
+# Netronome...): about 250 MB, which pushed the ISO over GitHub's 2 GB limit.
+# The live system doesn't need any of it to find and mount itself. Without the
+# GPU drivers in the initramfs, the screen runs on the firmware framebuffer
+# until the system loads the real driver (with its firmware) a moment later.
+# The firmware stays in the system itself; installed systems build their own
+# initramfs.
+set -e
+apt-get install -y --no-install-recommends initramfs-tools-core kmod zstd cpio >/dev/null
+
+for img in live/initrd.img* binary/live/initrd.img*; do
+	if [ ! -f "$img" ] || [ -L "$img" ]; then continue; fi
+	before=$(stat -c %s "$img")
+	w=$(mktemp -d)
+	unmkinitramfs "$img" "$w"
+	main=$w
+	[ -d "$w/main" ] && main=$w/main
+	for moddir in "$main"/usr/lib/modules/*; do
+		[ -d "$moddir/kernel" ] || continue
+		for drv in amd radeon nouveau i915 xe nova; do
+			rm -rf "$moddir/kernel/drivers/gpu/drm/$drv"
+		done
+		depmod -b "$main" "$(basename "$moddir")" || echo "warning: depmod failed for $moddir"
+	done
+	for fw in amdgpu radeon nvidia i915 xe amdnpu netronome liquidio; do
+		rm -rf "$main/usr/lib/firmware/$fw"
+	done
+	out=$(mktemp)
+	for early in "$w"/early "$w"/early2 "$w"/early3; do
+		[ -d "$early" ] || continue
+		(cd "$early" && find . -print0 | sort -z | cpio --null -o -H newc --quiet) >> "$out"
+	done
+	(cd "$main" && find . -print0 | sort -z | cpio --null -o -H newc --quiet | zstd -q -19 -T0) >> "$out"
+	mv "$out" "$img"
+	chmod 644 "$img"
+	rm -rf "$w"
+	echo "Slimmed $img: $((before / 1048576)) MB -> $(($(stat -c %s "$img") / 1048576)) MB"
+done
