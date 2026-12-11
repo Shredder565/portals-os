@@ -1,49 +1,28 @@
 #!/usr/bin/env python3
 """Static checks on the Portals build config that run without Debian.
 
-- Calamares YAML files parse and hold the Portals disk layout.
+- The Portals installer (portals os-install) holds the Portals disk layout.
+- Calamares is gone: Portals installs with its own installer.
 - Package lists have no duplicates.
 - Hooks are executable shell scripts.
 """
 import os
 import sys
 
-import yaml
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CAL = os.path.join(ROOT, "config/includes.chroot/usr/share/portals/calamares")
+sys.path.insert(0, os.path.join(ROOT, "portals", "lib"))
 errors = []
 
+from portals.osinstall import plan  # noqa: E402
 
-def load(name):
-    with open(os.path.join(CAL, name)) as f:
-        return yaml.safe_load(f)
-
-
-part = load("partition.conf")
-if part.get("defaultFileSystemType") != "btrfs":
-    errors.append("partition.conf: default filesystem must be btrfs")
-if part.get("efi", {}).get("recommendedSize") != "1024MiB":
-    errors.append("partition.conf: EFI partition must be 1024MiB")
-if part.get("requiredPartitionTableType") != "gpt":
-    errors.append("partition.conf: partition table must be GPT")
-
-mount = load("mount.conf")
-subvols = {s["subvolume"]: s["mountPoint"] for s in mount.get("btrfsSubvolumes", [])}
-expected = {"/@": "/", "/@home": "/home", "/@capsules": "/var/lib/portals/capsules",
-            "/@snapshots": "/.snapshots"}
+subvols = dict(plan.SUBVOLUMES)
+expected = {"@": "/", "@home": "/home", "@capsules": "/var/lib/portals/capsules",
+            "@snapshots": "/.snapshots"}
 for sv, mp in expected.items():
     if subvols.get(sv) != mp:
-        errors.append(f"mount.conf: subvolume {sv} must mount at {mp}")
-btrfs_opts = [m for m in mount.get("mountOptions", []) if m.get("filesystem") == "btrfs"]
-if not btrfs_opts or "compress=zstd" not in btrfs_opts[0].get("options", []):
-    errors.append("mount.conf: btrfs must mount with compress=zstd")
-
-brand = load("branding/portals/branding.desc")
-for key in ("productLogo", "productIcon", "productWelcome"):
-    img = brand["images"][key]
-    if not os.path.exists(os.path.join(CAL, "branding/portals", img)):
-        errors.append(f"branding: missing image {img}")
+        errors.append(f"installer: subvolume {sv} must mount at {mp}")
+if "compress=zstd" not in plan.BTRFS_OPTS:
+    errors.append("installer: btrfs must mount with compress=zstd")
 
 seen = {}
 lists = os.path.join(ROOT, "config/package-lists")
@@ -55,6 +34,8 @@ for name in sorted(os.listdir(lists)):
                 continue
             if pkg in seen:
                 errors.append(f"package {pkg} listed in both {seen[pkg]} and {name}")
+            if pkg.startswith("calamares"):
+                errors.append(f"{name}: {pkg} is no longer used (Portals has its own installer)")
             seen[pkg] = name
 
 hooks = os.path.join(ROOT, "config/hooks/normal")
