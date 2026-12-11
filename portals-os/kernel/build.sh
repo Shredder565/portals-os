@@ -92,6 +92,14 @@ download() {
 		)
 		touch "$dl/.complete"
 	fi
+	# The matching headers package carries the exact build .config too
+	# (/usr/src/linux-headers-<release>/.config); newer image packages may not.
+	# Fetched separately so older cached downloads pick it up as well.
+	if ! ls "$dl"/linux-headers-*.deb >/dev/null 2>&1; then
+		hdr=$(echo "$img" | sed 's/^linux-image-/linux-headers-/')
+		(cd "$dl" && apt-get -q -o APT::Sandbox::User=root download "$hdr=$ver") ||
+			log "note: no $hdr package at $ver; using the image package's config only"
+	fi
 	for dsc in "$dl"/linux_*.dsc; do :; done
 	for imgdeb in "$dl"/linux-image-*.deb; do :; done
 	if [ ! -f "$dsc" ] || [ ! -f "$imgdeb" ]; then die "incomplete download in $dl; delete it and retry"; fi
@@ -124,23 +132,36 @@ prepare() {
 	rm -rf "$tree/.pc"
 
 	log "Applying the Portals config to Debian's config"
-	# Debian keeps the kernel config at /boot/config-<release>; newer packages may
-	# also (or instead) ship it under /usr/lib/linux*/. Find it wherever it is.
-	cfgpath=$(dpkg-deb -c "$imgdeb" | awk '{print $NF}' |
-		grep -E '(^|/)boot/config-[0-9]|^\./usr/lib/linux[^/]*/([^/]+/)?config(-[0-9][^/]*)?$' | head -n 1 || true)
-	if [ -z "$cfgpath" ]; then
-		echo "Contents of $(basename "$imgdeb"):" >&2
-		dpkg-deb -c "$imgdeb" | awk '{print $NF}' | grep -vE '/lib/modules/.*\.ko' | head -n 60 >&2
-		die "no kernel config found in $imgdeb"
+	# Debian keeps the kernel config at /boot/config-<release> in the image
+	# package; the headers package has it as /usr/src/linux-headers-*/.config.
+	# Use whichever package has it.
+	cfgdeb=""
+	cfgpath=""
+	for deb in "$dl"/linux-image-*.deb "$dl"/linux-headers-*.deb; do
+		[ -f "$deb" ] || continue
+		cfgpath=$(dpkg-deb -c "$deb" | awk '{print $NF}' |
+			grep -E '(^|/)boot/config-[0-9]|/usr/src/linux-headers-[^/]+/\.config$|^\./usr/lib/linux[^/]*/([^/]+/)?config(-[0-9][^/]*)?$' |
+			head -n 1 || true)
+		if [ -n "$cfgpath" ]; then
+			cfgdeb=$deb
+			break
+		fi
+	done
+	if [ -z "$cfgdeb" ]; then
+		for deb in "$dl"/*.deb; do
+			echo "Contents of $(basename "$deb"):" >&2
+			dpkg-deb -c "$deb" | awk '{print $NF}' | grep -vE '/lib/modules/.*\.ko' | head -n 40 >&2
+		done
+		die "no kernel config found in Debian's kernel packages"
 	fi
-	log "Debian config: $cfgpath"
-	unpack=$WORK/imgdeb
+	log "Debian config: $cfgpath (from $(basename "$cfgdeb"))"
+	unpack=$WORK/cfgdeb
 	rm -rf "$unpack"
 	mkdir -p "$unpack"
-	dpkg-deb -x "$imgdeb" "$unpack"
+	dpkg-deb -x "$cfgdeb" "$unpack"
 	cp "$unpack/$cfgpath" "$WORK/debian.config"
 	rm -rf "$unpack"
-	[ -s "$WORK/debian.config" ] || die "empty kernel config in $imgdeb"
+	[ -s "$WORK/debian.config" ] || die "empty kernel config in $cfgdeb"
 	cp "$WORK/debian.config" "$tree/.config"
 	(
 		cd "$tree"
