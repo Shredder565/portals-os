@@ -1,17 +1,14 @@
 #!/bin/sh
-# Rebuild the initramfs without the big GPU drivers and firmware
-# (see /etc/initramfs-tools/hooks/portals-slim). The web upload drops the
-# executable bit, and initramfs-tools skips hooks that aren't executable.
+# Keep the live initramfs small.
+#
+# Plymouth's initramfs config turns on FRAMEBUFFER=y, which copies every GPU
+# driver into the initramfs together with all the firmware those drivers can
+# ask for (NVIDIA, AMD, Intel: about 170 MB). That pushed the ISO over
+# GitHub's 2 GB limit. Without it the boot splash starts a moment later, from
+# the system itself, where the drivers and firmware are anyway.
 set -e
-chmod 755 /etc/initramfs-tools/hooks/portals-slim
+dpkg-divert --local --rename \
+	--divert /usr/share/initramfs-tools/plymouth.conf-hook.portals-off \
+	--add /usr/share/initramfs-tools/conf-hooks.d/plymouth
 update-initramfs -u -k all
-ls -l /boot/initrd.img-* || true
-# Show what takes the space in the initramfs (build log only).
-for img in /boot/initrd.img-*; do
-	d=$(mktemp -d)
-	if unmkinitramfs "$img" "$d" 2>/dev/null; then
-		echo "Largest parts of $img:"
-		(cd "$d" && du -k -d 6 . | sort -n | tail -n 30) || true
-	fi
-	rm -rf "$d"
-done
+ls -l /boot/initrd.img-*
