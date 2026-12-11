@@ -168,7 +168,12 @@ prepare() {
 		scripts/kconfig/merge_config.sh -m .config "$here/portals.config"
 		make -s olddefconfig
 	)
-	sh "$here/check-config.sh" "$tree/.config" "$here/portals.config" "$WORK/debian.config"
+	# Rust is off (portals.config), so modules that exist only in Rust go too.
+	rustonly=$(cd "$tree" && find . -name 'Kconfig*' -exec awk '
+		/^(menu)?config / { s = $2 }
+		/^[ \t]*depends on.*[^A-Za-z0-9_]RUST/ && s != "" { print s }' {} + | sort -u | paste -sd'|' -)
+	KCHECK_ALLOW_LOST=${rustonly:+^CONFIG_($rustonly)\$} \
+		sh "$here/check-config.sh" "$tree/.config" "$here/portals.config" "$WORK/debian.config"
 
 	# kernelrelease reads include/config/auto.conf, which syncconfig writes.
 	make -s -C "$tree" syncconfig >/dev/null
