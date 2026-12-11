@@ -227,7 +227,7 @@ class CapsuleRow(ui.Card):
         m = QMenu(self)
         apps = [a for a in self.cap.get("apps") or [] if a.get("entry")]
         if len(apps) > 1:
-            sub = m.addMenu(ui.themed_icon("document-open", "system-run"), "Open")
+            sub = ui.submenu(m, ui.themed_icon("document-open", "system-run"), "Open")
             self.open_actions = []
             for a in apps:
                 act = sub.addAction(a.get("title") or a["entry"])
