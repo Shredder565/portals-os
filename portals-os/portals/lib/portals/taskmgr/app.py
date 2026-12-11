@@ -891,7 +891,7 @@ class DetailsPage(TablePage):
         m = QMenu(self)
         m.addAction("End task", self.end_task)
         m.addAction("End process tree", self.end_tree)
-        pm = m.addMenu("Set priority")
+        pm = ui.submenu(m, "Set priority")
         for name, nice in A.PRIORITIES:
             a = pm.addAction(name, lambda n=nice: self.set_priority(n))
             a.setCheckable(True)
