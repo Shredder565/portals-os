@@ -1,0 +1,29 @@
+#!/bin/sh
+# Keep the big GPU drivers and their firmware out of the initramfs.
+#
+# The Plymouth hook copies every DRM driver into the initramfs, with all the
+# firmware they can ask for (AMD, NVIDIA, Intel: well over 100 MB). That made
+# the boot image huge and pushed the ISO over GitHub's 2 GB limit. The boot
+# splash doesn't need them: it draws on the firmware framebuffer (simpledrm),
+# and the real GPU driver loads a moment later from the installed system,
+# where the firmware is. VM display drivers (virtio, VirtualBox, VMware,
+# QXL, Bochs) are small and stay.
+set -e
+PREREQ=""
+case $1 in
+prereqs) echo "$PREREQ"; exit 0 ;;
+esac
+[ -n "${DESTDIR:-}" ] && [ -d "$DESTDIR" ] || exit 0
+for dir in "$DESTDIR"/lib/modules/*/kernel/drivers/gpu/drm "$DESTDIR"/usr/lib/modules/*/kernel/drivers/gpu/drm; do
+	[ -d "$dir" ] || continue
+	for drv in amd radeon nouveau i915 xe nova; do
+		rm -rf "${dir:?}/$drv"
+	done
+done
+for fw in "$DESTDIR"/lib/firmware "$DESTDIR"/usr/lib/firmware; do
+	[ -d "$fw" ] || continue
+	for d in amdgpu radeon nvidia i915 xe amdnpu; do
+		rm -rf "${fw:?}/$d"
+	done
+done
+exit 0
