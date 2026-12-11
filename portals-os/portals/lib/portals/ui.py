@@ -9,7 +9,7 @@ import sys
 
 from PySide6.QtCore import QEvent, QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtGui import QFont, QIcon, QPalette
-from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QMenu, QPushButton
 
 
 def themed_icon(name, fallback):
@@ -225,3 +225,17 @@ def human_datetime(text):
     if dt.tzinfo is not None:
         dt = dt.astimezone()
     return f"{dt.day} {dt.strftime('%b %Y, %H:%M')}"
+
+
+def submenu(parent, *args):
+    """parent.addMenu(title) / addMenu(icon, title), but the new menu belongs
+    to ``parent``.  Debian's PySide6 (6.8.2) leaves a menu made by addMenu(text)
+    owned by Python, so it is deleted (and vanishes, or crashes) as soon as the
+    caller's variable goes away."""
+    if len(args) == 2:
+        m = QMenu(args[1], parent)
+        m.setIcon(args[0])
+    else:
+        m = QMenu(args[0], parent)
+    parent.addMenu(m)
+    return m
