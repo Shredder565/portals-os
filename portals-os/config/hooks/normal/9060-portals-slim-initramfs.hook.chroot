@@ -1,0 +1,8 @@
+#!/bin/sh
+# Rebuild the initramfs without the big GPU drivers and firmware
+# (see /etc/initramfs-tools/hooks/portals-slim). The web upload drops the
+# executable bit, and initramfs-tools skips hooks that aren't executable.
+set -e
+chmod 755 /etc/initramfs-tools/hooks/portals-slim
+update-initramfs -u -k all
+ls -l /boot/initrd.img-* || true
