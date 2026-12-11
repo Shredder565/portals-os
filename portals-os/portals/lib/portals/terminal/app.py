@@ -316,7 +316,10 @@ class TerminalWindow(QMainWindow):
         term.menuRequested.connect(lambda pos, w=term: self._context_menu(w, pos))
         self.stack.addWidget(term)
         i = self.tabbar.addTab(ui.themed_icon("utilities-terminal", "terminal"), "Terminal")
-        close = QToolButton()
+        # Parented now: some PySide6 versions (Debian's 6.8) don't hand the
+        # button to the tab bar in setTabButton, and would delete it with the
+        # Python variable, leaving the tab bar a dangling pointer (crash).
+        close = QToolButton(self.tabbar)
         close.setObjectName("tabClose")
         close.setText("✕")
         close.setToolTip("Close tab (Ctrl+Shift+W)")
