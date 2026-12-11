@@ -25,7 +25,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Restore executable permissions lost in the web upload
-        run: chmod +x portals/bin/portals portals/build-deb.sh
+        run: |
+          chmod +x portals/bin/portals portals/build-deb.sh portals/share/grub/*.sh \
+            portals/share/grub/grub.d/* portals/share/grub/initramfs-tools/hooks/* \
+            portals/share/grub/initramfs-tools/scripts/local-bottom/*
 
       - name: Test (commands, updater, theme switch, package contents)
         run: |
