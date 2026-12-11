@@ -1,6 +1,9 @@
 #!/bin/sh
 # Portals live-build configuration (Phase 1).
-# Debian 13 "trixie" base, kernel from trixie-backports (NTSYNC on), Calamares installer.
+# Debian 13 "trixie" base, kernel from trixie-backports (NTSYNC on), Portals installer.
+# Firmware goes into the live system only (--firmware-chroot): the copy of
+# the firmware packages on the disc itself is just for debian-installer,
+# which Portals doesn't use, and it pushed the ISO over GitHub's 2 GB limit.
 set -e
 
 lb config noauto \
@@ -9,7 +12,7 @@ lb config noauto \
 	--architecture amd64 \
 	--archive-areas "main contrib non-free non-free-firmware" \
 	--firmware-chroot true \
-	--firmware-binary true \
+	--firmware-binary false \
 	--linux-flavours amd64 \
 	--linux-packages "linux-image" \
 	--debian-installer none \
