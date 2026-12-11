@@ -421,7 +421,7 @@ class RegistryEditor(QMainWindow):
         self.actions_ = A
 
     def _new_menu(self, parent):
-        m = parent.addMenu("&New")
+        m = ui.submenu(parent, "&New")
         m.addAction(self.actions_["new_key"])
         m.addSeparator()
         for vtype, _label in NEW_VALUE_TYPES:
@@ -431,12 +431,12 @@ class RegistryEditor(QMainWindow):
     def _build_menus(self):
         A = self.actions_
         mb = self.menuBar()
-        f = mb.addMenu("&File")
+        f = ui.submenu(mb, "&File")
         f.addAction(A["import"])
         f.addAction(A["export"])
         f.addSeparator()
         f.addAction(A["quit"])
-        e = mb.addMenu("&Edit")
+        e = ui.submenu(mb, "&Edit")
         e.addAction(A["modify"])
         e.addAction(A["modify_binary"])
         e.addSeparator()
@@ -449,12 +449,12 @@ class RegistryEditor(QMainWindow):
         e.addSeparator()
         e.addAction(A["find"])
         e.addAction(A["find_next"])
-        v = mb.addMenu("&View")
+        v = ui.submenu(mb, "&View")
         v.addAction(A["address"])
         v.addAction(A["read_only"])
         v.addSeparator()
         v.addAction(A["refresh"])
-        self.fav_menu = mb.addMenu("F&avorites")
+        self.fav_menu = ui.submenu(mb, "F&avorites")
         self.fav_menu.aboutToShow.connect(self._fill_favorites)
         self._fill_favorites()
 
