@@ -36,12 +36,13 @@ jobs:
       - name: Test the windows and services (Apps, Settings, Files, Terminal, installer, updates, start-up)
         run: |
           sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
-          pip install --quiet PySide6 pytest pyte
+          pip install --quiet PySide6 pytest pyte pillow psutil
           export QT_QPA_PLATFORM=offscreen
           python3 portals/tests/test_gui.py
           python3 -m pytest -q portals/tests/files portals/tests/osinstall
           python3 -m pytest -q portals/tests/terminal
-          python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py
+          python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py portals/tests/test_registry.py
+          python3 portals/tests/taskmgr/test_taskmgr.py
 
       - name: Test the Start menu, taskbar, Quick Settings, clock, login and lock screens, title bars (with stand-ins for KDE)
         continue-on-error: true
