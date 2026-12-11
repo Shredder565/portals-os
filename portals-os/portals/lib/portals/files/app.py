@@ -574,7 +574,7 @@ class FilesWindow(QMainWindow):
         for key, _label, _ic in VIEW_MODES:
             m.addAction(self.actions_["view_" + key])
         m.addSeparator()
-        show = m.addMenu("Show")
+        show = ui.submenu(m, "Show")
         show.addAction(self.actions_["hidden"])
         show.addAction(self.actions_["windows_paths"])
         return m
@@ -1178,7 +1178,7 @@ class FilesWindow(QMainWindow):
             m.addAction(icon("tab-new"), "Open in new tab").triggered.connect(
                 lambda: [self.new_tab(p) for p in paths])
         if single and not os.path.isdir(single):
-            ow = m.addMenu("Open with")
+            ow = ui.submenu(m, "Open with")
             ow.aboutToShow.connect(lambda menu=ow: self._fill_open_with(menu, single))
             ow.addAction("…")
         if tab.mode == "search":
@@ -1209,17 +1209,17 @@ class FilesWindow(QMainWindow):
 
     def _background_menu(self, tab):
         m = QMenu(self)
-        view = m.addMenu(icon("view-list-details", "view-grid"), "View")
+        view = ui.submenu(m, icon("view-list-details", "view-grid"), "View")
         for key, _label, _ic in VIEW_MODES:
             view.addAction(self.actions_["view_" + key])
-        sort = m.addMenu(icon("view-sort", "view-sort-ascending"), "Sort by")
+        sort = ui.submenu(m, icon("view-sort", "view-sort-ascending"), "Sort by")
         sort.aboutToShow.connect(lambda s=sort: self._fill_sort_menu(s))
         self._fill_sort_menu(sort)
         m.addAction(self.actions_["refresh"])
         m.addSeparator()
         m.addAction(self.actions_["paste"])
         m.addSeparator()
-        new = m.addMenu(icon("list-add", "document-new"), "New")
+        new = ui.submenu(m, icon("list-add", "document-new"), "New")
         new.addAction(self.actions_["new_folder"])
         new.addAction(self.actions_["new_text"])
         m.addSeparator()
