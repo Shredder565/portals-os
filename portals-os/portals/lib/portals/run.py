@@ -180,7 +180,13 @@ class Capsule:
         if bundle_override and bundle_override != bundle:
             print(f"capsule {self.name} is pinned to bundle {bundle}; ignoring {bundle_override}",
                   file=sys.stderr)
-        wine = os.path.join(self.bundle_dir(bundle), "bin", "wine")
+        bindir = os.path.join(self.bundle_dir(bundle), "bin")
+        if program == "wineserver":
+            # Not a Windows program: run the bundle's own wineserver for this capsule
+            # (e.g. `portals run --capsule NAME wineserver -k` ends all its programs).
+            server = os.path.join(bindir, "wineserver")
+            os.execve(server, [server, *args], self.env(bundle))
+        wine = os.path.join(bindir, "wine")
         os.execve(wine, [wine, program, *[to_windows_path(a) for a in args]], self.env(bundle))
 
     def desktop_entry(self, title, exe, icon=None):

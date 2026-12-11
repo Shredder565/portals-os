@@ -15,19 +15,20 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineE
                                QToolBar, QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
 from .. import core, ui
-from . import config, ops
-from .dialogs import PropertiesDialog
+from . import config, drives, ops
+from .dialogs import DriveLetterDialog, PropertiesDialog
 from .jobs import JobController
 from .tab import FolderTab, icon_for_location
-from .widgets import (THISPC, TRASH, AddressBar, NavPane, drives, icon, is_special, local_paths,
-                      set_button_icon)
+from .widgets import (THISPC, TRASH, AddressBar, NavPane, drive_icon, icon, is_special,
+                      local_paths, set_button_icon)
 
 APP_NAME = "Files"
 DESKTOP_ID = "portals-files"
 USAGE = """usage: portals files [PATH ...]
 
-Open the Files window. Each PATH (folder, file or file:// URL) opens in its own
-tab; for a file, its folder is shown with the file selected.
+Open the Files window. Each PATH (folder, file, file:// URL or Windows path
+such as "C:\\Users" or "%APPDATA%") opens in its own tab; for a file, its
+folder is shown with the file selected.
 """
 
 SORT_COLUMNS = [(0, "Name"), (3, "Date modified"), (2, "Type"), (1, "Size")]
@@ -56,6 +57,12 @@ def ask_yes_no(parent, title, text, yes="Yes", no="No"):
     return box.clickedButton() is yes_btn
 
 
+def ask_drive_letter(parent, drive, letters):
+    """The new letter for drive, or None when cancelled."""
+    dlg = DriveLetterDialog(drive, letters, parent)
+    return dlg.letter() if dlg.exec() == DriveLetterDialog.DialogCode.Accepted else None
+
+
 def _bold(action):
     f = QFont(action.font())
     f.setBold(True)
@@ -73,7 +80,7 @@ class FilesWindow(QMainWindow):
         self.tabs = []
         self.home = QDir.homePath()
         self._capsules = []
-        self._drives = []
+        self._extended = False
         self.setWindowTitle(APP_NAME)
         self.resize(*self.conf["window"])
 
@@ -81,6 +88,8 @@ class FilesWindow(QMainWindow):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(600)
         self._save_timer.timeout.connect(self.save_conf)
+        self.drive_table = drives.DriveTable(self.conf["drives"])
+        self.refresh_drives()
 
         self._load_places()
         self._load_capsules()
@@ -148,18 +157,46 @@ class FilesWindow(QMainWindow):
     def capsule_entries(self):
         return list(self._capsules)
 
-    def drive_list(self):
-        self._drives = drives()
-        return list(self._drives)
+    def refresh_drives(self):
+        """Re-read the mount table; True when the drives changed."""
+        try:
+            changed = self.drive_table.refresh()
+        except Exception:  # noqa: BLE001 - an odd mount table must not stop the window
+            changed = False
+        if changed:
+            self.save_conf_later()
+        return changed
+
+    def drive_list(self, refresh=True):
+        if refresh:
+            self.refresh_drives()
+        out = []
+        for d in self.drive_table.drives:
+            d = dict(d)
+            d["tip"] = (self.display_path(d["root"]) + ("" if d["root"] == "/" else
+                        f"  ·  {d['root']}")) if self.windows_paths() else d["root"]
+            out.append(d)
+        return out
+
+    def is_drive_root(self, path):
+        return path != "/" and self.drive_table.by_root(path) is not None
 
     def _poll_drives(self):
-        new = drives()
-        if [d["root"] for d in new] != [d["root"] for d in self._drives]:
-            self._drives = new
-            self.rebuild_nav()
+        if self.refresh_drives():
+            self.drives_changed()
 
-    def rebuild_nav(self):
-        self.nav.rebuild(self.home, self.places, self._capsules, self.drive_list())
+    def drives_changed(self):
+        """Letters or drives changed: update the pane, This PC pages, addresses."""
+        self.rebuild_nav(refresh=False)
+        for t in self.tabs:
+            if t.location == THISPC:
+                t.pc.rebuild(self.drive_list(refresh=False), self.capsule_entries())
+            elif t.current_dir() and not os.path.isdir(t.current_dir()):
+                t.navigate(THISPC)
+            self._tab_changed(t)
+
+    def rebuild_nav(self, refresh=True):
+        self.nav.rebuild(self.home, self.places, self._capsules, self.drive_list(refresh))
         tab = self.current_tab()
         if tab:
             self.nav.select_location(tab.location)
@@ -173,8 +210,9 @@ class FilesWindow(QMainWindow):
         for _label, p, _tip in self._capsules:
             if p == path:
                 return icon("drive-harddisk", "folder")
-        if path == "/":
-            return icon("drive-harddisk")
+        d = self.drive_table.by_root(path)
+        if d is not None:
+            return drive_icon(d)
         return icon("folder")
 
     def display_name(self, path):
@@ -186,9 +224,42 @@ class FilesWindow(QMainWindow):
         for label, p, _tip in self._capsules:
             if p == path:
                 return f"{label} (C:)"
-        if path == "/":
-            return "Local Disk (/)"
+        d = self.drive_table.by_root(path)
+        if d is not None:
+            return d["label"]
         return os.path.basename(path.rstrip("/")) or path
+
+    # ------------------------------------------------------ path display ---
+    def windows_paths(self):
+        return bool(self.conf.get("windows_paths", True))
+
+    def windows_path(self, path):
+        """Linux path -> "C:\\home\\neil" (or the path itself when no drive holds it)."""
+        return drives.to_windows(path, self.drive_table) or path
+
+    def display_path(self, path):
+        """How a folder path is shown and copied: Windows form when the setting is on."""
+        if not path or is_special(path):
+            return path
+        return self.windows_path(path) if self.windows_paths() else path
+
+    def linux_path(self, text):
+        """Typed text (Windows or Linux form, ~, $VARS, file:// URL) -> absolute
+        normalised Linux path, or None for an unknown drive letter."""
+        text = text.strip()
+        if text.startswith("file:"):
+            return os.path.normpath(QUrl(text).toLocalFile())
+        if drives.looks_windows(text):
+            return drives.to_linux(text, self.drive_table, self.home)
+        text = os.path.expandvars(os.path.expanduser(text))
+        if not os.path.isabs(text):
+            tab = self.current_tab() if self.tabs else None
+            base = (tab.current_dir() if tab else None) or self.home
+            text = os.path.join(base, text)
+        text = os.path.normpath(text)
+        if text.startswith("//"):
+            text = "/" + text.lstrip("/")
+        return text
 
     def segments(self, tab):
         loc = tab.location
@@ -200,15 +271,21 @@ class FilesWindow(QMainWindow):
             base, rel = None, ""
             for label, p, _tip in self._capsules:
                 if loc == p or loc.startswith(p + "/"):
-                    root = core.capsules_root()
-                    base = [("Windows programs", root if os.path.isdir(root) else None),
-                            (f"{label} (C:)", p)]
+                    base = [("This PC", THISPC)]
+                    if os.path.basename(p) == "drive_c":
+                        base += [(label, os.path.dirname(p)), ("C:", p)]
+                    else:
+                        base += [(f"{label} (C:)", p)]
                     rel = os.path.relpath(loc, p)
                     break
             if base is None and (loc == self.home or loc.startswith(self.home + "/")):
                 base, rel = [("Home", self.home)], os.path.relpath(loc, self.home)
             if base is None:
-                base, rel = [("This PC", THISPC), ("Local Disk (/)", "/")], loc.lstrip("/")
+                drive, rel = self.drive_table.for_path(loc)
+                if drive is None:
+                    base, rel = [("This PC", THISPC), ("/", "/")], loc.lstrip("/")
+                else:
+                    base = [("This PC", THISPC), (drive["label"], drive["root"])]
             segs = base
             acc = base[-1][1]
             for part in ([] if rel in (".", "") else rel.split("/")):
@@ -269,6 +346,11 @@ class FilesWindow(QMainWindow):
         A("properties", "Properties", ("document-properties",), "Alt+Return", self.properties)
         A("terminal", "Open in Terminal", ("utilities-terminal",), "Ctrl+Alt+T", self.open_terminal)
         A("copy_path", "Copy as path", ("edit-copy-path", "edit-copy"), "Ctrl+Shift+C", self.copy_as_path)
+        A("copy_linux_path", "Copy as Linux path", ("edit-copy-path", "edit-copy"), None,
+          lambda: self.copy_as_path(linux=True))
+        A("windows_paths", "Windows-style paths", (), None, self.set_windows_paths,
+          checkable=True, tip="Show and copy paths as C:\\home\\you (Linux folders inside)")
+        self.actions_["windows_paths"].setChecked(self.windows_paths())
         A("hidden", "Hidden items", ("view-hidden",), "Ctrl+H", self.set_show_hidden, checkable=True)
         self.actions_["hidden"].setChecked(self.conf["show_hidden"])
         A("restore", "Restore", ("edit-undo", "view-refresh"), None, self.restore_selected)
@@ -395,6 +477,7 @@ class FilesWindow(QMainWindow):
             more.addAction(self.actions_[key])
         more.addSeparator()
         more.addAction(self.actions_["hidden"])
+        more.addAction(self.actions_["windows_paths"])
         more.addSeparator()
         for key in ("copy_path", "terminal", "new_window", "properties"):
             more.addAction(self.actions_[key])
@@ -427,6 +510,8 @@ class FilesWindow(QMainWindow):
         self.nav.location_clicked.connect(lambda loc: self.current_tab().navigate(loc))
         self.nav.dropped.connect(lambda paths, target, action: self.transfer(
             paths, target, move=action == Qt.DropAction.MoveAction))
+        self.nav.eject_requested.connect(self.eject_drive)
+        self.nav.context_requested.connect(self.show_location_menu)
         self.splitter.addWidget(self.nav)
         self.stack = QStackedWidget()
         self.splitter.addWidget(self.stack)
@@ -491,6 +576,7 @@ class FilesWindow(QMainWindow):
         m.addSeparator()
         show = m.addMenu("Show")
         show.addAction(self.actions_["hidden"])
+        show.addAction(self.actions_["windows_paths"])
         return m
 
     def _fill_sort_menu(self, menu=None):
@@ -577,12 +663,14 @@ class FilesWindow(QMainWindow):
         i = self.tabs.index(tab)
         self.tabbar.setTabText(i, tab.title())
         self.tabbar.setTabIcon(i, icon_for_location(self, tab.location))
-        self.tabbar.setTabToolTip(i, tab.location if not is_special(tab.location) else tab.title())
+        self.tabbar.setTabToolTip(i, self.display_path(tab.location)
+                                  if not is_special(tab.location) else tab.title())
         if tab is not self.current_tab():
             return
         self.setWindowTitle(f"{tab.title()} - {APP_NAME}")
         self.address.set_location(self.segments(tab),
-                                  tab.location if not is_special(tab.location) else tab.title(),
+                                  self.display_path(tab.location)
+                                  if not is_special(tab.location) else tab.title(),
                                   icon_for_location(self, tab.location))
         self.nav.select_location(tab.location)
         if self.search_box.text() != tab.search_text and not self.search_box.hasFocus():
@@ -603,17 +691,10 @@ class FilesWindow(QMainWindow):
         text = loc.strip()
         if text.lower() in SPECIAL_NAMES:
             return SPECIAL_NAMES[text.lower()]
-        if text.startswith("file:"):
-            text = QUrl(text).toLocalFile()
-        text = os.path.expandvars(os.path.expanduser(text))
-        if not os.path.isabs(text):
-            tab = self.current_tab() if self.tabs else None
-            base = (tab.current_dir() if tab else None) or self.home
-            text = os.path.join(base, text)
-        text = os.path.normpath(text)
-        if text.startswith("//"):
-            text = "/" + text.lstrip("/")
-        return text if os.path.isdir(text) else None
+        if text in (THISPC, TRASH):
+            return text
+        path = self.linux_path(text)
+        return path if path and os.path.isdir(path) else None
 
     def go_typed(self, text):
         tab = self.current_tab()
@@ -622,10 +703,8 @@ class FilesWindow(QMainWindow):
             tab.navigate(loc)
             tab.focus_view()
             return True
-        path = os.path.normpath(os.path.expandvars(os.path.expanduser(text.strip())))
-        if text.startswith("file:"):
-            path = QUrl(text).toLocalFile()
-        if os.path.isabs(path) and os.path.isfile(path):
+        path = self.linux_path(text)
+        if path and os.path.isfile(path):
             tab.navigate(os.path.dirname(path))
             tab.select_paths([path])
             tab.focus_view()
@@ -634,8 +713,7 @@ class FilesWindow(QMainWindow):
         return False
 
     def open_argument(self, arg):
-        path = QUrl(arg).toLocalFile() if arg.startswith("file:") else arg
-        path = os.path.abspath(os.path.expanduser(path))
+        path = self.linux_path(arg) or ""
         if os.path.isdir(path):
             self.new_tab(path)
             return True
@@ -714,6 +792,8 @@ class FilesWindow(QMainWindow):
             if size is not None:
                 s += f"  {ui.human_size(size)}"
             parts.append(s)
+            if tab.mode == "search" and len(sel) == 1:
+                parts.append("Location: " + self.display_path(os.path.dirname(sel[0])))
         self.status_label.setText("     |     ".join(parts))
         self.update_actions()
 
@@ -731,6 +811,7 @@ class FilesWindow(QMainWindow):
         A["cut"].setEnabled(bool(sel) and mode in ("folder", "search"))
         A["copy"].setEnabled(bool(sel) and mode in ("folder", "search"))
         A["copy_path"].setEnabled(bool(sel) or tab.current_dir() is not None)
+        A["copy_linux_path"].setEnabled(A["copy_path"].isEnabled())
         A["paste"].setEnabled(folder and bool(self.clipboard_paths()[0]))
         A["rename"].setEnabled(folder and len(sel) == 1)
         A["delete"].setEnabled(bool(sel) and mode in ("folder", "search", "trash"))
@@ -773,6 +854,15 @@ class FilesWindow(QMainWindow):
         self.conf["show_hidden"] = bool(on)
         for t in self.tabs:
             t.apply_hidden()
+        self.save_conf_later()
+
+    def set_windows_paths(self, on):
+        if self.conf.get("windows_paths", True) == bool(on):
+            return
+        self.conf["windows_paths"] = bool(on)
+        for t in self.tabs:
+            self._tab_changed(t)
+        self.rebuild_nav(refresh=False)
         self.save_conf_later()
 
     def closeEvent(self, ev):
@@ -820,11 +910,18 @@ class FilesWindow(QMainWindow):
             self.status_label.setText(f"{len(paths)} item{'s' if len(paths) != 1 else ''} "
                                       f"{'cut' if cut else 'copied'}")
 
-    def copy_as_path(self):
+    def path_text(self, paths, linux=False):
+        """Text for "Copy as path": "C:\\home\\neil\\a.txt" (quoted, one per line)
+        with Windows-style paths, else the plain Linux paths."""
+        if linux or not self.windows_paths():
+            return "\n".join(paths)
+        return "\n".join(drives.quote(self.windows_path(p)) for p in paths)
+
+    def copy_as_path(self, linux=False, paths=None):
         tab = self.current_tab()
-        paths = tab.selected_paths() or ([tab.current_dir()] if tab.current_dir() else [])
+        paths = paths or tab.selected_paths() or ([tab.current_dir()] if tab.current_dir() else [])
         if paths:
-            QApplication.clipboard().setText("\n".join(paths))
+            QApplication.clipboard().setText(self.path_text(paths, linux))
 
     def paste(self, target=None):
         tab = self.current_tab()
@@ -937,7 +1034,7 @@ class FilesWindow(QMainWindow):
         paths = paths or tab.selected_paths() or ([tab.current_dir()] if tab.current_dir() else [])
         if not paths:
             return None
-        dlg = PropertiesDialog(paths, self)
+        dlg = PropertiesDialog(paths, self, show_path=self.display_path)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dlg.show()
         return dlg
@@ -1020,7 +1117,11 @@ class FilesWindow(QMainWindow):
         if menu is not None:
             menu.exec(view.viewport().mapToGlobal(pos))
 
-    def build_context_menu(self, tab, view, pos):
+    def build_context_menu(self, tab, view, pos, extended=None):
+        """extended: Shift held (adds "Copy as Linux path"); None = ask Qt."""
+        if extended is None:
+            extended = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self._extended = extended
         idx = view.indexAt(pos)
         sm = view.selectionModel()
         if idx.isValid():
@@ -1090,6 +1191,8 @@ class FilesWindow(QMainWindow):
             m.addAction(icon("edit-paste"), "Paste into folder").triggered.connect(
                 lambda: self.paste(single))
         m.addAction(self.actions_["copy_path"])
+        if self._extended and self.windows_paths():
+            m.addAction(self.actions_["copy_linux_path"])
         m.addSeparator()
         for key in ("rename", "delete"):
             m.addAction(self.actions_[key])
@@ -1122,9 +1225,92 @@ class FilesWindow(QMainWindow):
         m.addSeparator()
         m.addAction(self.actions_["hidden"])
         m.addAction(self.actions_["terminal"])
+        if self._extended:
+            m.addAction(self.actions_["copy_path"])
+            if self.windows_paths():
+                m.addAction(self.actions_["copy_linux_path"])
         m.addSeparator()
         m.addAction(self.actions_["properties"])
         return m
+
+    # ------------------------------------------------------------ drives ---
+    def show_location_menu(self, loc, global_pos):
+        menu = self.build_location_menu(loc)
+        if menu is not None:
+            menu.exec(global_pos)
+
+    def build_location_menu(self, loc, extended=None):
+        """Right-click menu of a place, drive or capsule (navigation pane, This PC)."""
+        if extended is None:
+            extended = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        m = QMenu(self)
+        _bold(m.addAction(icon("document-open", "folder-open"), "Open")).triggered.connect(
+            lambda: self.current_tab().navigate(loc))
+        m.addAction(icon("tab-new"), "Open in new tab").triggered.connect(
+            lambda: self.new_tab(loc))
+        if is_special(loc):
+            return m
+        drive = self.drive_table.by_root(loc)
+        if drive is not None:
+            m.addSeparator()
+            a = m.addAction(icon("edit-rename", "document-edit"), "Change drive letter…")
+            a.triggered.connect(lambda: self.change_drive_letter(loc))
+            if loc == "/":
+                a.setEnabled(False)
+                a.setToolTip("The system disk is always C:")
+            if drive["removable"]:
+                m.addAction(icon("media-eject"), "Eject").triggered.connect(
+                    lambda: self.eject_drive(loc))
+        m.addSeparator()
+        a = m.addAction(icon("edit-copy-path", "edit-copy"), "Copy as path")
+        a.triggered.connect(lambda: self.copy_as_path(paths=[loc]))
+        if extended and self.windows_paths():
+            m.addAction(icon("edit-copy-path", "edit-copy"), "Copy as Linux path").triggered.connect(
+                lambda: self.copy_as_path(linux=True, paths=[loc]))
+        m.addAction(icon("utilities-terminal"), "Open in Terminal").triggered.connect(
+            lambda: ops.open_terminal(loc))
+        m.addSeparator()
+        m.addAction(icon("document-properties"), "Properties").triggered.connect(
+            lambda: self.properties([loc]))
+        return m
+
+    def change_drive_letter(self, root):
+        drive = self.drive_table.by_root(root)
+        if drive is None or root == "/":
+            return None
+        letters = self.drive_table.free_letters(drive)
+        letter = ask_drive_letter(self, drive, letters)
+        if not letter or letter == drive["letter"]:
+            return None
+        try:
+            self.drive_table.set_letter(drive, letter)
+        except ValueError as e:
+            show_error(self, "Change drive letter", str(e))
+            return None
+        self.save_conf()
+        self.drives_changed()
+        return letter
+
+    def eject_drive(self, root):
+        drive = self.drive_table.by_root(root)
+        if drive is None:
+            return
+        for t in self.tabs:             # don't keep the drive busy
+            d = t.current_dir()
+            if d and (d == root or d.startswith(root.rstrip("/") + "/")):
+                t.navigate(THISPC)
+        self.status_label.setText(f"Ejecting {drive['label']}…")
+        ui.run_async(drives.eject, drive, on_done=self._ejected,
+                     on_error=lambda msg: self._ejected((False, msg)))
+
+    def _ejected(self, result):
+        ok, msg = result
+        if ok:
+            self.status_label.setText(msg)
+        else:
+            show_error(self, APP_NAME, msg)
+        if self.refresh_drives():
+            self.drives_changed()
 
     def _trash_menu(self, has_selection):
         m = QMenu(self)

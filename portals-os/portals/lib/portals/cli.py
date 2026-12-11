@@ -27,6 +27,8 @@ Commands:
   portals settings          open the Portals Settings window
   portals files [PATH]      open the Files window (the Portals file manager)
   portals terminal          open the Terminal (--workdir DIR, -e CMD ...)
+  portals taskmgr           open Task Manager (--page performance|startup|details|services)
+  portals regedit [NAME]    open the Registry Editor for a program's capsule (--key KEY, --read-only)
   portals os-install        install Portals onto this computer's disk (from the
                             live session; --plan shows the steps without doing them)
   portals update            Windows-style updates for Portals, the Windows runtime,
@@ -40,7 +42,7 @@ Commands:
 The old commands portals-run and portals-install still work.
 """
 
-COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "os-install", "update", "theme", "boot", "version")
+COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "taskmgr", "regedit", "os-install", "update", "theme", "boot", "version")
 
 
 def _call(module, prog, args):
@@ -68,7 +70,7 @@ def _gui(module, args):
                   file=sys.stderr)
         return 1
     saved = sys.argv
-    sys.argv = [f"portals-{module}", *args]
+    sys.argv = [f"portals-{module.replace('.', '-')}", *args]
     try:
         return mod.main() or 0
     finally:
@@ -140,8 +142,10 @@ def main(argv=None):
         return cmd_uninstall(rest)
     if cmd == "list":
         return cmd_list(rest)
-    if cmd in ("apps", "settings", "files", "terminal"):
+    if cmd in ("apps", "settings", "files", "terminal", "taskmgr"):
         return _gui(cmd, rest)
+    if cmd == "regedit":
+        return _gui("registry.editor", rest)
     if cmd == "os-install":
         from .osinstall import cli as oscli
         return oscli.main(rest)

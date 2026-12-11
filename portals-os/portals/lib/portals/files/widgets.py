@@ -4,7 +4,7 @@ import math
 import os
 
 from PySide6.QtCore import (QDir, QEvent, QFileInfo, QMimeDatabase, QModelIndex, QRect, QSize,
-                            QSortFilterProxyModel, QStorageInfo, Qt, QTimer, Signal)
+                            QPoint, QSortFilterProxyModel, Qt, QTimer, Signal)
 from PySide6.QtGui import QColor, QDrag, QFont, QIcon, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCompleter, QFileIconProvider,
                                QFileSystemModel,
@@ -112,33 +112,18 @@ def is_special(loc):
     return loc in (THISPC, TRASH)
 
 
-# ----------------------------------------------------------------- drives ---
-
-_PSEUDO_FS = {"squashfs", "tmpfs", "devtmpfs", "proc", "sysfs", "overlay", "efivarfs",
-              "cgroup2", "devpts", "fuse.portal", "autofs", "ramfs", "nsfs", "tracefs"}
-
-
-def drives():
-    """Mounted drives worth showing: [{root, label, total, free, removable}]."""
-    out = []
-    for s in QStorageInfo.mountedVolumes():
-        if not s.isValid() or not s.isReady():
-            continue
-        root = s.rootPath()
-        fs = bytes(s.fileSystemType()).decode(errors="replace")
-        dev = bytes(s.device()).decode(errors="replace")
-        if root != "/":
-            if fs in _PSEUDO_FS or not dev.startswith("/dev/"):
-                continue
-            if root.startswith(("/boot", "/snap", "/sys", "/proc", "/run/credentials", "/efi")):
-                continue
-        name = s.name() or ("Local Disk" if root == "/" else os.path.basename(root))
-        label = f"{name} ({root})" if root == "/" else name
-        out.append({"root": root, "label": label, "total": s.bytesTotal(),
-                    "free": s.bytesAvailable(),
-                    "removable": root.startswith(("/media", "/run/media", "/mnt"))})
-    out.sort(key=lambda d: (d["root"] != "/", d["label"].lower()))
-    return out
+def eject_button(on_click, size=24):
+    """Small flat eject button used in the navigation pane and on drive tiles."""
+    b = QToolButton()
+    b.setAutoRaise(True)
+    b.setIconSize(QSize(16, 16))
+    set_button_icon(b, icon("media-eject"), "Eject")
+    if b.icon().isNull():
+        b.setText("\u23cf")
+    b.setFixedSize(size, size)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    b.clicked.connect(lambda _=False: on_click())
+    return b
 
 
 # ------------------------------------------------------------ address bar ---
@@ -321,6 +306,14 @@ class AddressBar(ui._PaletteStyled, QFrame):
 
 # ---------------------------------------------------------- navigation pane ---
 
+def drive_icon(d):
+    if d.get("optical"):
+        return icon("drive-optical", "media-optical", "drive-removable-media", "drive-harddisk")
+    if d.get("removable"):
+        return icon("drive-removable-media-usb", "drive-removable-media", "drive-harddisk")
+    return icon("drive-harddisk")
+
+
 class NavDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         s = super().sizeHint(option, index)
@@ -342,10 +335,21 @@ class NavDelegate(QStyledItemDelegate):
 class NavPane(QTreeWidget):
     location_clicked = Signal(str)
     dropped = Signal(list, str, object)     # paths, target folder, Qt.DropAction
+    eject_requested = Signal(str)           # drive root
+    context_requested = Signal(str, QPoint)  # location, global position
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setHeaderHidden(True)
+        self.setColumnCount(2)              # name | eject button of removable drives
+        hdr = self.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(0, hdr.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, hdr.ResizeMode.Fixed)
+        hdr.resizeSection(1, 28)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._context)
+        self.eject_buttons = {}
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setIndentation(14)
         self.setIconSize(QSize(18, 18))
@@ -368,7 +372,13 @@ class NavPane(QTreeWidget):
         if loc:
             self.location_clicked.emit(loc)
 
-    def _item(self, parent, label, ic, loc, tip=None):
+    def _context(self, pos):
+        it = self.itemAt(pos)
+        loc = it.data(0, LOC_ROLE) if it else None
+        if loc:
+            self.context_requested.emit(loc, self.viewport().mapToGlobal(pos))
+
+    def _item(self, parent, label, ic, loc, tip=None, span=True):
         it = QTreeWidgetItem([label])
         it.setIcon(0, ic)
         it.setData(0, LOC_ROLE, loc)
@@ -377,6 +387,7 @@ class NavPane(QTreeWidget):
             self.addTopLevelItem(it)
         else:
             parent.addChild(it)
+        it.setFirstColumnSpanned(span)
         return it
 
     def _sep(self):
@@ -384,9 +395,11 @@ class NavPane(QTreeWidget):
         it.setData(0, SEP_ROLE, True)
         it.setFlags(Qt.ItemFlag.NoItemFlags)
         self.addTopLevelItem(it)
+        it.setFirstColumnSpanned(True)
 
     def rebuild(self, home, places, capsules, drive_list):
-        """places: [(label, path, icon)]; capsules: [(label, path, tooltip)]."""
+        """places: [(label, path, icon)]; capsules: [(label, path, tooltip)];
+        drive_list: drive dicts of drives.DriveTable."""
         prog_open = self.programs_item.isExpanded() if self.programs_item else True
         pc_open = self.pc_item.isExpanded() if self.pc_item else True
         self.clear()
@@ -406,10 +419,15 @@ class NavPane(QTreeWidget):
             self._item(self.programs_item, label, icon("drive-harddisk", "folder"), path, tip)
         self.programs_item.setExpanded(prog_open)
         self.pc_item = self._item(None, "This PC", icon("computer", "drive-harddisk"), THISPC)
+        self.eject_buttons = {}
         for d in drive_list:
-            ic = icon("drive-removable-media", "drive-harddisk") if d["removable"] \
-                else icon("drive-harddisk")
-            self._item(self.pc_item, d["label"], ic, d["root"])
+            it = self._item(self.pc_item, d["label"], drive_icon(d), d["root"],
+                            span=not d["removable"])
+            if d["removable"]:
+                b = eject_button(lambda r=d["root"]: self.eject_requested.emit(r), 22)
+                b.setToolTip(f"Eject {d['label']}")
+                self.setItemWidget(it, 1, b)
+                self.eject_buttons[d["root"]] = b
         self.pc_item.setExpanded(pc_open)
         self._sep()
         self._item(None, "Trash", icon("user-trash"), TRASH)
@@ -468,6 +486,7 @@ class NavPane(QTreeWidget):
 
 class Tile(ui.Card):
     clicked = Signal()
+    menu_requested = Signal(QPoint)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -479,9 +498,15 @@ class Tile(ui.Card):
             self.clicked.emit()
         super().mouseReleaseEvent(ev)
 
+    def contextMenuEvent(self, ev):
+        self.menu_requested.emit(ev.globalPos())
+        ev.accept()
+
 
 class ThisPCPage(QScrollArea):
     location_clicked = Signal(str)
+    eject_requested = Signal(str)
+    context_requested = Signal(str, QPoint)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -547,12 +572,19 @@ class ThisPCPage(QScrollArea):
         col.addWidget(name)
         row.addLayout(col, 1)
         t.clicked.connect(lambda l=loc: self.location_clicked.emit(l))
+        t.menu_requested.connect(lambda gp, l=loc: self.context_requested.emit(l, gp))
+        t.row = row
         return t, col
 
     def _drive_tile(self, d):
-        ic = icon("drive-removable-media", "drive-harddisk") if d["removable"] \
-            else icon("drive-harddisk")
-        t, col = self._tile(ic, d["label"], d["root"])
+        t, col = self._tile(drive_icon(d), d["label"], d["root"])
+        if d.get("tip"):
+            t.setToolTip(d["tip"])
+        if d["removable"]:
+            b = eject_button(lambda r=d["root"]: self.eject_requested.emit(r), 28)
+            b.setToolTip(f"Eject {d['label']}")
+            t.eject_button = b
+            t.row.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
         bar = QProgressBar()
         bar.setTextVisible(False)
         bar.setFixedHeight(7)
@@ -573,7 +605,7 @@ class ThisPCPage(QScrollArea):
         return t
 
     def _capsule_tile(self, label, path, tip):
-        t, col = self._tile(icon("drive-harddisk", "folder"), label, path)
+        t, col = self._tile(icon("drive-harddisk", "folder"), f"{label} (C:)", path)
         col.addWidget(ui.muted_label(tip))
         return t
 

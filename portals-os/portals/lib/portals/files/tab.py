@@ -112,6 +112,8 @@ class FolderTab(QStackedWidget):
 
         self.pc = ThisPCPage()
         self.pc.location_clicked.connect(self.navigate)
+        self.pc.eject_requested.connect(self.window.eject_drive)
+        self.pc.context_requested.connect(self.window.show_location_menu)
 
         for w in (self.details, self.icons, self.results, self.trash, self.pc):
             self.addWidget(w)
@@ -266,7 +268,7 @@ class FolderTab(QStackedWidget):
         d = self.current_dir()
         if d is None:
             return None
-        if d == "/":
+        if d == "/" or self.window.is_drive_root(d):
             return THISPC
         return os.path.dirname(d.rstrip("/")) or "/"
 

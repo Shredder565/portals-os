@@ -176,6 +176,132 @@ def test_uninstall_flow():
     w.close()
 
 
+INFOS = {
+    "/fake/capsules/npp": {
+        "display_name": "Notepad++ (64-bit x64)", "publisher": "Notepad++ Team",
+        "version": "8.7", "size_bytes": 4_771_840, "install_date": "2026-12-07",
+        "uninstall_string": '"C:\\Program Files\\Notepad++\\uninstall.exe"', "modify_path": "",
+        "registry_path": "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\"
+                         "Uninstall\\Notepad++"},
+    "/fake/capsules/office": {
+        "display_name": "Legacy Office 2003", "publisher": "Legacy Office Corp",
+        "version": "11.0.5614", "size_bytes": 412_000_000, "install_date": "2026-11-02",
+        "uninstall_string": "MsiExec.exe /X{90110409-6000-11D3-8CFE-0150048383C9}",
+        "modify_path": "MsiExec.exe /I{90110409-6000-11D3-8CFE-0150048383C9}",
+        "registry_path": "HKEY_LOCAL_MACHINE\\Software\\Wow6432Node\\Microsoft\\Windows\\"
+                         "CurrentVersion\\Uninstall\\{90110409-6000-11D3-8CFE-0150048383C9}"},
+}
+
+
+def test_programs_and_features():
+    patch_core(FAKE_CAPS)
+    saved = {k: getattr(apps, k) for k in ("read_program_info", "run_in_capsule",
+                                           "wait_until_closed", "open_regedit",
+                                           "programs_remaining")}
+    remaining = {"npp": ["Notepad++"], "office": []}
+    apps.read_program_info = lambda cap: dict(INFOS.get(cap["path"], {}))
+    apps.run_in_capsule = lambda name, argv: CALLS.append(("run", name, argv)) or (True, "")
+    apps.wait_until_closed = lambda path, timeout=0: True
+    apps.open_regedit = lambda name, key=None: CALLS.append(("regedit", name, key))
+    apps.programs_remaining = lambda cap: remaining[cap["name"]]
+    orig_q, orig_i, orig_w = QMessageBox.question, QMessageBox.information, QMessageBox.warning
+    asked = []
+    QMessageBox.question = staticmethod(
+        lambda parent, title, text, *a, **k: asked.append(text) or QMessageBox.StandardButton.Yes)
+    QMessageBox.information = staticmethod(lambda *a, **k: None)
+    QMessageBox.warning = staticmethod(lambda *a, **k: asked.append(("warn",) + a[1:]))
+    try:
+        w = apps.AppsWindow()
+        assert wait_until(lambda: len(w.infos) == 3 and all(c["size_bytes"] for c in w.capsules))
+        # Cards: publisher and version from the registry, its size estimate and date.
+        npp = w.rows["npp"]
+        assert npp.meta.text() == "Notepad++ Team · Version 8.7" and npp.meta.isVisibleTo(npp)
+        assert "4.6 MB" in npp.detail.text() and "774 MB on disk" in npp.detail.text()
+        assert "Installed 7 Dec 2026" in npp.detail.text()
+        assert not w.rows["7zip"].meta.isVisibleTo(w.rows["7zip"])
+        assert "610 MB" in w.rows["7zip"].detail.text()
+        # Menu items follow what the registry offers.
+        assert not npp.modify_action.isEnabled() and npp.uninstaller_action.isEnabled()
+        office = w.rows["office"]
+        assert office.modify_action.isEnabled() and office.uninstaller_action.isEnabled()
+        assert not w.rows["7zip"].uninstaller_action.isEnabled()
+        assert [a.text() for a in office.menu.actions() if a.text()][-5:] == [
+            "Modify", "Run the program's own uninstaller", "Open in Registry Editor",
+            "Repair", "Uninstall"]
+        shot(w, "apps-programs.png")
+        # Search also finds the publisher.
+        w.search.setText("office corp")
+        assert w.visible_names() == ["office"]
+        w.search.setText("")
+
+        # Details view (Programs and Features)
+        w.set_view("details")
+        assert w.details.isVisibleTo(w) and not w.scroll.isVisibleTo(w)
+        assert [w.details.headerItem().text(i) for i in range(5)] == \
+            ["Name", "Publisher", "Installed On", "Size", "Version"]
+        assert w.details_names() == ["7zip", "npp", "office"]
+        row = w.details.topLevelItem(2)
+        assert [row.text(i) for i in range(5)] == \
+            ["Writer 2003", "Legacy Office Corp", "2 Nov 2026", "393 MB", "11.0.5614"]
+        w.sort_details(3, descending=True)                      # size
+        assert w.details_names() == ["7zip", "office", "npp"]
+        w.sort_details(2)                                       # installed on
+        assert w.details_names() == ["office", "7zip", "npp"]
+        w.sort_details(1)                                       # publisher
+        assert w.details_names()[1:] == ["office", "npp"]
+        w.search.setText("notepad")
+        assert w.details_names() == ["npp"]
+        w.search.setText("")
+        w.sort_details(0)
+        w.details.setCurrentItem(w.details.topLevelItem(1))
+        shot(w, "apps-details.png")
+
+        # Actions
+        office_cap = next(c for c in w.capsules if c["name"] == "office")
+        npp_cap = next(c for c in w.capsules if c["name"] == "npp")
+        w.open_in_regedit(npp_cap)
+        assert CALLS[-1] == ("regedit", "npp", INFOS["/fake/capsules/npp"]["registry_path"])
+        assert w.modify(office_cap)
+        assert wait_until(lambda: CALLS[-1] == (
+            "run", "office", ["MsiExec.exe", "/I{90110409-6000-11D3-8CFE-0150048383C9}"]))
+        assert not w.modify(npp_cap)                             # no ModifyPath
+        # The program's own uninstaller; something is left, so nothing else is asked.
+        assert w.run_uninstaller(npp_cap)
+        assert wait_until(lambda: CALLS[-1] == (
+            "run", "npp", ["C:\\Program Files\\Notepad++\\uninstall.exe"]))
+        assert wait_until(lambda: not w.rows["npp"].status.isVisibleTo(w.rows["npp"]))
+        assert not asked and "npp" in w.rows
+        # Nothing left after the uninstaller: offer to remove the capsule too.
+        assert w.run_uninstaller(office_cap)
+        assert wait_until(lambda: "office" not in w.rows, 8)
+        assert asked and asked[0].startswith("Writer 2003 has been uninstalled.")
+        assert ("uninstall", "office") in CALLS
+        w.set_view("tiles")
+        assert w.scroll.isVisibleTo(w) and not w.details.isVisibleTo(w)
+        w.close()
+    finally:
+        QMessageBox.question, QMessageBox.information, QMessageBox.warning = \
+            orig_q, orig_i, orig_w
+        for k, v in saved.items():
+            setattr(apps, k, v)
+
+
+def test_programs_remaining():
+    tmp = tempfile.mkdtemp()
+    exe = os.path.join(tmp, "drive_c", "Program Files", "App", "app.exe")
+    os.makedirs(os.path.dirname(exe))
+    open(exe, "wb").close()
+    entry = os.path.join(tmp, "portals-x-app.desktop")
+    open(entry, "w").close()
+    cap = {"path": tmp, "apps": [
+        {"title": "App", "target": "C:\\PROGRAM FILES\\App\\APP.EXE", "entry": entry},
+        {"title": "Gone", "target": "C:\\Program Files\\App\\gone.exe", "entry": entry},
+        {"title": "No entry", "target": "", "entry": os.path.join(tmp, "missing.desktop")}]}
+    assert apps.programs_remaining(cap) == ["App"]
+    os.remove(exe)
+    assert apps.programs_remaining(cap) == []
+
+
 def test_apps_empty():
     patch_core([])
     w = apps.AppsWindow()

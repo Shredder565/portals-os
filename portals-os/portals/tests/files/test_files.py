@@ -88,7 +88,7 @@ for theme in ("breeze", "Adwaita"):
         break
 
 from portals import core  # noqa: E402
-from portals.files import app as fapp, config, jobs, ops  # noqa: E402
+from portals.files import app as fapp, config, drives, jobs, ops  # noqa: E402
 from portals.files.widgets import THISPC, TRASH  # noqa: E402
 
 DOCS = os.path.join(HOME, "Documents")
@@ -97,6 +97,15 @@ CAPS = os.path.join(TMP, "capsules")
 CALLS = []
 ANSWERS = {"yes_no": True, "conflict": ("keep", False)}
 SIZE = (1100, 700)
+# the mount table seen by Files (drives.provider); test_drives.py adds disks here
+GiB = 1024 ** 3
+VOLUMES = [{"device": "/dev/nvme0n1p2", "root": "/", "fstype": "ext4", "uuid": "root-uuid",
+            "label": "", "total": 476 * GiB, "free": 301 * GiB, "removable": False}]
+
+
+def win(path):
+    """Expected Windows form of a path on the system disk (C: is /)."""
+    return "C:" + path.replace("/", "\\")
 
 
 def build_tree():
@@ -155,6 +164,7 @@ def patch():
     jobs.ask_conflict = lambda parent, src, dst: (CALLS.append(("conflict", src, dst)),
                                                   ANSWERS["conflict"])[1]
     ops.open_path = lambda path: CALLS.append(("open", path))
+    drives.provider = lambda: [dict(v) for v in VOLUMES]
 
 
 # ----------------------------------------------------------------- helpers ---
@@ -290,7 +300,7 @@ def test_breadcrumb_typing():
     labels = [s[0] for s in w.segments(tab)]
     assert labels == ["Home", "Documents"]
     w.actions_["address"].trigger()
-    assert w.address.editing() and w.address.edit.text() == DOCS
+    assert w.address.editing() and w.address.edit.text() == win(DOCS)
     w.address.edit.setText("~/Downloads")
     QTest.keyClick(w.address.edit, Qt.Key.Key_Return)
     assert tab.location == DOWN and not w.address.editing()
@@ -306,8 +316,7 @@ def test_breadcrumb_typing():
     wait(lambda: tab.selected_paths() == [os.path.join(DOCS, "notes.md")], what="file selected")
     # capsule folders show as a C: drive
     tab.navigate(os.path.join(CAPS, "npp", "drive_c", "Program Files"))
-    assert [s[0] for s in w.segments(tab)] == ["Windows programs", "Notepad++ (C:)",
-                                                "Program Files"]
+    assert [s[0] for s in w.segments(tab)] == ["This PC", "Notepad++", "C:", "Program Files"]
     w.go_typed("This PC")
     assert tab.location == THISPC
     close(w)
@@ -569,7 +578,7 @@ def test_tabs_open_close():
     assert w.tabbar.tabText(1) == "Downloads"
     w.tabbar.setCurrentIndex(0)
     assert w.windowTitle() == "Documents - Files"
-    assert w.address._text == DOCS
+    assert w.address._text == win(DOCS)
     w.tabbar.setCurrentIndex(1)
     w.actions_["close_tab"].trigger()
     assert len(w.tabs) == 1 and w.current_tab().location == DOCS
@@ -603,7 +612,7 @@ def test_context_menu_and_properties():
     # copy as path
     select(tab, "report.txt")
     w.actions_["copy_path"].trigger()
-    assert QApplication.clipboard().text() == os.path.join(DOCS, "report.txt")
+    assert QApplication.clipboard().text() == '"%s"' % win(os.path.join(DOCS, "report.txt"))
     # properties of a folder: size counted in a worker
     tab.navigate(HOME)
     wait(lambda: tab.loaded, what="home")
@@ -628,7 +637,7 @@ def test_this_pc():
     assert "/" in roots and os.path.join(CAPS, "npp", "drive_c") in roots
     assert not w.search_box.isEnabled()
     labels = [w.nav.pc_item.child(i).text(0) for i in range(w.nav.pc_item.childCount())]
-    assert any(lbl.endswith("(/)") for lbl in labels)  # "Local Disk (/)" or the disk's own label
+    assert labels[0] == "Local Disk (C:)"
     caps = [w.nav.programs_item.child(i).text(0) for i in range(w.nav.programs_item.childCount())]
     assert caps == ["Notepad++"]
     pump(100)

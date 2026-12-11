@@ -14,6 +14,10 @@ DEFAULTS = {
     "sort": [0, False],
     "window": [1100, 700],
     "nav_width": 230,
+    # show and copy paths as C:\home\neil (the folders are still Linux folders)
+    "windows_paths": True,
+    # remembered drive letters: {"uuid:<fs uuid>" or "dev:<device>|<label>": "E"}
+    "drives": {},
 }
 
 
@@ -35,7 +39,10 @@ def load():
         val = data.get(key)
         if val is None or type(val) is not type(default):
             continue
-        if isinstance(default, dict):
+        if key == "drives":
+            conf[key] = {k: v.upper() for k, v in val.items() if isinstance(k, str)
+                         and isinstance(v, str) and len(v) == 1 and v.isalpha() and v.isascii()}
+        elif isinstance(default, dict):
             conf[key].update({k: v for k, v in val.items() if isinstance(v, int) and v > 10})
         else:
             conf[key] = val

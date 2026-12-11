@@ -69,6 +69,10 @@ fi
 install -d "$root/etc/xdg"
 printf '[org.kde.kdecoration2]\nlibrary=org.kde.kwin.aurorae\ntheme=__aurorae__svg__Portals\nButtonsOnLeft=M\nButtonsOnRight=IAX\n' > "$root/etc/xdg/kwinrc"
 
+# Task Manager on Ctrl+Shift+Esc: Plasma reads X-KDE-Shortcuts from desktop files here
+install -d "$root/usr/share/kglobalaccel"
+ln -s ../applications/portals-taskmgr.desktop "$root/usr/share/kglobalaccel/portals-taskmgr.desktop"
+
 # Terminal: a plain command name for x-terminal-emulator and KDE
 printf '#!/bin/sh\nexec portals terminal "$@"\n' > "$root/usr/bin/portals-terminal"
 chmod 755 "$root/usr/bin/portals-terminal"
@@ -119,7 +123,7 @@ Package: portals
 Version: $version
 Architecture: all
 Maintainer: Portals project <portals@example.invalid>
-Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte, btrfs-progs, snapper, plymouth
+Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte, python3-psutil, btrfs-progs, snapper, plymouth
 Recommends: vulkan-tools, plymouth-label, portals-term-core
 Replaces: portals-run (<< 0.2)
 Breaks: portals-run (<< 0.2)

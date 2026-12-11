@@ -4,12 +4,13 @@ import os
 import threading
 
 from PySide6.QtCore import QFileInfo, QMimeDatabase, QSize, Qt
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QVBoxLayout)
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
+                               QHBoxLayout, QLabel, QLineEdit, QVBoxLayout)
 
 from .. import ui
 from . import ops
 from .tab import file_icon
+from .widgets import drive_icon
 
 _mimedb = None
 
@@ -46,9 +47,11 @@ def _line():
 
 
 class PropertiesDialog(QDialog):
-    def __init__(self, paths, parent=None):
+    def __init__(self, paths, parent=None, show_path=None):
+        """show_path: Linux path -> text to show (e.g. the Windows form)."""
         super().__init__(parent)
         self.paths = list(paths)
+        show_path = show_path or (lambda p: p)
         self.cancel = threading.Event()
         single = len(self.paths) == 1
         first = self.paths[0]
@@ -95,7 +98,7 @@ class PropertiesDialog(QDialog):
         else:
             kinds = {type_name(p) for p in self.paths}
             add("Type", kinds.pop() if len(kinds) == 1 else "Multiple types")
-        add("Location", os.path.dirname(first.rstrip("/")) or "/")
+        add("Location", show_path(os.path.dirname(first.rstrip("/")) or "/"))
         self.size_label = add("Size", "Calculating…" if any_dir else "")
         if any_dir:
             self.contains_label = add("Contains", "Calculating…")
@@ -151,3 +154,49 @@ class PropertiesDialog(QDialog):
                 self.contains_label.setText(f"{files:,} files, {folders:,} folders")
         except RuntimeError:        # dialog already gone
             pass
+
+
+class DriveLetterDialog(QDialog):
+    """Change drive letter: pick one of the free letters."""
+
+    def __init__(self, drive, letters, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Change drive letter")
+        self.setMinimumWidth(400)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 14)
+        lay.setSpacing(12)
+        top = QHBoxLayout()
+        top.setSpacing(14)
+        ic = QLabel()
+        ic.setPixmap(drive_icon(drive).pixmap(QSize(40, 40)))
+        ic.setFixedSize(44, 44)
+        top.addWidget(ic, 0, Qt.AlignmentFlag.AlignTop)
+        text = QLabel(f"Choose a new drive letter for <b>{drive['label']}</b>.")
+        text.setWordWrap(True)
+        top.addWidget(text, 1)
+        lay.addLayout(top)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Drive letter:"))
+        self.combo = QComboBox()
+        self.combo.setAccessibleName("Drive letter")
+        for L in letters:
+            self.combo.addItem(f"{L}:", L)
+        if drive.get("letter") in letters:
+            self.combo.setCurrentIndex(letters.index(drive["letter"]))
+        self.combo.setMinimumWidth(90)
+        row.addWidget(self.combo)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addWidget(ui.muted_label(
+            "Windows programs and shortcuts that use the old letter may stop finding "
+            "files on this drive. The drive keeps its new letter whenever it is "
+            "connected."))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+    def letter(self):
+        return self.combo.currentData()

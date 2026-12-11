@@ -1,24 +1,114 @@
 """Portals Apps: the list of installed Windows programs (one capsule each).
 
-Modelled on the Windows 11 "Installed apps" page: search, sort, one card per
-program with a "..." menu (Open, Open files location, Repair, Uninstall).
-All behaviour goes through portals.core.
+Modelled on the Windows 11 "Installed apps" page and the classic Control Panel
+"Programs and Features": search, sort, one card per program (or a details
+table with Name, Publisher, Installed On, Size, Version) and a "..." menu
+(Open, Open files location, Modify, Run the program's own uninstaller, Open in
+Registry Editor, Repair, Uninstall).
+
+Publisher, version, install date and size come from the Uninstall keys in the
+capsule's registry (portals.registry.model.program_info). Everything else goes
+through portals.core.
 """
 import os
+import subprocess
 import sys
+import time
 
 from PySide6.QtCore import QFileSystemWatcher, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QMainWindow, QMenu, QMessageBox, QScrollArea, QSizePolicy,
-                               QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QComboBox, QFileDialog,
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+                               QMenu, QMessageBox, QScrollArea, QSizePolicy, QToolButton,
+                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import core, ui
+from .registry import model as regmodel
 
 ICON_SIZE = 40
 SORTS = [("name", "Name"), ("date", "Date installed"), ("size", "Size")]
 EMPTY_TEXT = ("No Windows programs yet.\n"
               "Double-click a .exe or .msi installer, or use Install a Windows program…")
+
+
+DETAIL_COLUMNS = ["Name", "Publisher", "Installed On", "Size", "Version"]
+SORT_ROLE = Qt.ItemDataRole.UserRole + 7
+
+
+# ---------------------------------------------- registry and program helpers ---
+# Module-level so tests (and other front ends) can replace them.
+
+def read_program_info(cap):
+    """Publisher/version/date/size/uninstall commands from the capsule registry."""
+    return regmodel.program_info(cap["path"], capsule_titles(cap))
+
+
+def run_in_capsule(name, argv):
+    """Run a Windows command line in the capsule and wait for it. Returns (ok, message)."""
+    r = subprocess.run(["portals", "run", "--capsule", name, "--", *argv],
+                       capture_output=True, text=True)
+    msg = (r.stderr or r.stdout).strip().splitlines()
+    return r.returncode == 0, (msg[-1] if msg else "")
+
+
+def wait_until_closed(cap_path, timeout=3600):
+    """Wait until no program of the capsule runs (installers often hand over to
+    a copy of themselves, so the first process ending is not the end)."""
+    end = time.time() + timeout
+    time.sleep(1.0)
+    while time.time() < end:
+        try:
+            if not regmodel.wineserver_running(cap_path):
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def run_and_wait(name, cap_path, argv):
+    ok, msg = run_in_capsule(name, argv)
+    wait_until_closed(cap_path)
+    return ok, msg
+
+
+def open_regedit(name, key=None):
+    """Open the Registry Editor on a capsule (and key)."""
+    lib = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = lib + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    args = [sys.executable, "-m", "portals.registry.editor", name]
+    if key:
+        args += ["--key", key]
+    return subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def programs_remaining(cap):
+    """Start menu programs of the capsule that are still there after its own
+    uninstaller ran (entry file present and, if known, its .exe too)."""
+    left = []
+    for a in cap.get("apps") or []:
+        entry = a.get("entry") or ""
+        if entry and not os.path.exists(entry):
+            continue
+        target = a.get("target") or ""
+        if target:
+            unix = regmodel.windows_to_unix(cap.get("path", ""), target)
+            if unix and not regmodel._exists_ci(unix):
+                continue
+        left.append(a.get("title") or entry)
+    return left
+
+
+def info_date(cap, info):
+    """ISO date to show as 'Installed on' (registry InstallDate, else capsule date)."""
+    return (info or {}).get("install_date") or cap.get("created") or ""
+
+
+def info_size(cap, info):
+    """Size to show: the program's own estimate, else the capsule on disk."""
+    est = (info or {}).get("size_bytes")
+    return est if est else cap.get("size_bytes")
 
 
 def capsule_titles(cap):
@@ -92,6 +182,9 @@ class CapsuleRow(ui.Card):
         if len(titles) > 1:
             self.also = ui.muted_label("Also includes " + ", ".join(titles[1:]))
             text.addWidget(self.also)
+        self.meta = ui.muted_label()
+        self.meta.hide()
+        text.addWidget(self.meta)
         self.detail = ui.muted_label()
         text.addWidget(self.detail)
         lay.addLayout(text, 1)
@@ -149,20 +242,53 @@ class CapsuleRow(ui.Card):
         m.addAction(ui.themed_icon("folder-open", "folder"), "Open files location",
                     lambda: self.window_.open_location(self.cap))
         m.addSeparator()
+        self.modify_action = m.addAction(ui.themed_icon("configure", "preferences-system"),
+                                         "Modify", lambda: self.window_.modify(self.cap))
+        self.uninstaller_action = m.addAction(
+            ui.themed_icon("run-build-clean", "edit-clear"), "Run the program's own uninstaller",
+            lambda: self.window_.run_uninstaller(self.cap))
+        self.regedit_action = m.addAction(
+            ui.themed_icon("portals-regedit", "preferences-system"), "Open in Registry Editor",
+            lambda: self.window_.open_in_regedit(self.cap))
+        m.addSeparator()
         m.addAction(ui.themed_icon("tools-wizard", "configure"), "Repair",
                     lambda: self.window_.repair(self.cap))
         m.addAction(ui.themed_icon("edit-delete", "user-trash"), "Uninstall",
                     lambda: self.window_.uninstall(self.cap))
+        self.update_menu()
         return m
 
+    @property
+    def info(self):
+        return self.window_.infos.get(self.cap.get("path"), {})
+
+    def update_menu(self):
+        info = self.info
+        self.modify_action.setEnabled(bool(info.get("modify_path")))
+        self.uninstaller_action.setEnabled(bool(info.get("uninstall_string")))
+        self.modify_action.setToolTip(info.get("modify_path", ""))
+        self.uninstaller_action.setToolTip(info.get("uninstall_string", ""))
+
     def update_detail(self):
+        info = self.info
+        meta = [x for x in (info.get("publisher"),
+                            f"Version {info['version']}" if info.get("version") else "") if x]
+        self.meta.setText(" · ".join(meta))
+        self.meta.setVisible(bool(meta))
         parts = []
-        date = ui.human_date(self.cap.get("created"))
+        date = ui.human_date(info_date(self.cap, info))
         if date:
             parts.append(f"Installed {date}")
-        size = self.cap.get("size_bytes")
-        parts.append(ui.human_size(size) if size is not None else "Calculating size…")
+        est, disk = info.get("size_bytes"), self.cap.get("size_bytes")
+        if est:
+            parts.append(ui.human_size(est))
+            if disk is not None:
+                parts.append(f"{ui.human_size(disk)} on disk")
+        else:
+            parts.append(ui.human_size(disk) if disk is not None else "Calculating size…")
         self.detail.setText(" · ".join(parts))
+        if hasattr(self, "modify_action"):
+            self.update_menu()
 
     def set_busy(self, text):
         self.status.setText(text or "")
@@ -173,8 +299,21 @@ class CapsuleRow(ui.Card):
         if not query:
             return True
         q = query.casefold()
-        hay = capsule_titles(self.cap) + [self.cap.get("name", "")]
-        return any(q in h.casefold() for h in hay)
+        hay = capsule_titles(self.cap) + [self.cap.get("name", ""),
+                                          self.info.get("publisher", ""),
+                                          self.info.get("display_name", "")]
+        return any(q in h.casefold() for h in hay if h)
+
+
+class SortItem(QTreeWidgetItem):
+    """Details-table row that sorts by SORT_ROLE (dates, sizes) when present."""
+
+    def __lt__(self, other):
+        col = self.treeWidget().sortColumn() if self.treeWidget() else 0
+        a, b = self.data(col, SORT_ROLE), other.data(col, SORT_ROLE)
+        if a is not None and b is not None:
+            return a < b
+        return self.text(col).casefold() < other.text(col).casefold()
 
 
 class AppsWindow(QMainWindow):
@@ -187,6 +326,9 @@ class AppsWindow(QMainWindow):
         self.rows = {}
         self.sizes = {}      # path -> bytes, survives refreshes
         self._sizing = set()
+        self.infos = {}      # path -> program_info() dict, survives refreshes
+        self._reading = set()
+        self.view_mode = "tiles"
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -221,6 +363,26 @@ class AppsWindow(QMainWindow):
             self.sort.addItem(label, key)
         self.sort.currentIndexChanged.connect(self.apply_view)
         bar.addWidget(self.sort)
+        bar.addSpacing(6)
+        self.view_group = QButtonGroup(self)
+        self.view_buttons = {}
+        for mode, label, icons in (("tiles", "Tiles", ("view-list-details", "view-list-text")),
+                                   ("details", "Details", ("view-list-tree", "view-form-table"))):
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setAutoRaise(True)
+            b.setText(label)
+            b.setToolTip(f"Show programs as {label.lower()}")
+            b.setAccessibleName(f"{label} view")
+            icon = ui.themed_icon(*icons)
+            if not icon.isNull():
+                b.setIcon(icon)
+                b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            b.clicked.connect(lambda _=False, m=mode: self.set_view(m))
+            self.view_group.addButton(b)
+            self.view_buttons[mode] = b
+            bar.addWidget(b)
+        self.view_buttons["tiles"].setChecked(True)
         outer.addLayout(bar)
 
         self.count = ui.muted_label()
@@ -238,6 +400,32 @@ class AppsWindow(QMainWindow):
         self.scroll.setWidget(self.list_host)
         self.scroll.viewport().setAutoFillBackground(False)
         outer.addWidget(self.scroll, 1)
+
+        # Programs and Features style table.
+        self.details = QTreeWidget()
+        self.details.setColumnCount(len(DETAIL_COLUMNS))
+        self.details.setHeaderLabels(DETAIL_COLUMNS)
+        self.details.setRootIsDecorated(False)
+        self.details.setUniformRowHeights(True)
+        self.details.setAlternatingRowColors(True)
+        self.details.setSortingEnabled(True)
+        self.details.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.details.setIconSize(QSize(20, 20))
+        self.details.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.details.customContextMenuRequested.connect(self._details_menu)
+        self.details.itemDoubleClicked.connect(self._details_open)
+        self.details.setStyleSheet("QTreeView::item { padding: 3px 8px 3px 4px; }")
+        hh = self.details.header()
+        hh.setStretchLastSection(False)
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, width in ((1, 200), (2, 110), (3, 90), (4, 120)):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.details.setColumnWidth(col, width)
+        self.details.headerItem().setTextAlignment(
+            3, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.details.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.details.hide()
+        outer.addWidget(self.details, 1)
 
         self.empty = QLabel(EMPTY_TEXT)
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -290,7 +478,31 @@ class AppsWindow(QMainWindow):
             self.rows[cap["name"]] = row
             if cap.get("size_bytes") is None:
                 self._compute_size(cap)
+            if cap.get("path") not in self.infos:
+                self._read_info(cap)
         self.apply_view()
+
+    def _read_info(self, cap, force=False):
+        path = cap.get("path")
+        if not path or (path in self._reading and not force):
+            return
+        self._reading.add(path)
+
+        def done(info, path=path):
+            self._reading.discard(path)
+            self.infos[path] = info or {}
+            for c in self.capsules:
+                if c.get("path") == path:
+                    row = self.rows.get(c["name"])
+                    if row is not None:
+                        row.update_detail()
+            self.apply_view()
+
+        def failed(_msg, path=path):
+            self._reading.discard(path)
+            self.infos[path] = {}
+
+        ui.run_async(read_program_info, dict(cap), on_done=done, on_error=failed)
 
     def _compute_size(self, cap):
         path = cap.get("path")
@@ -307,7 +519,7 @@ class AppsWindow(QMainWindow):
                     row = self.rows.get(c["name"])
                     if row is not None:
                         row.update_detail()
-            if self.sort.currentData() == "size":
+            if self.sort.currentData() == "size" or self.view_mode == "details":
                 self.apply_view()
 
         def failed(_msg, path=path):
@@ -356,8 +568,10 @@ class AppsWindow(QMainWindow):
             self.no_match.show()
         lay.addStretch(1)
 
+        self._fill_details(query)
         has = bool(self.capsules)
-        self.scroll.setVisible(has)
+        self.scroll.setVisible(has and self.view_mode == "tiles")
+        self.details.setVisible(has and self.view_mode == "details")
         self.empty.setVisible(not has)
         self.search.setEnabled(has)
         self.sort.setEnabled(has)
@@ -369,6 +583,79 @@ class AppsWindow(QMainWindow):
         elif not self.count.text().startswith("Could not"):
             self.count.setText("")
         self.count.setVisible(bool(self.count.text()))
+
+    # ---------------------------------------------------------- details ---
+
+    def set_view(self, mode):
+        """'tiles' (cards) or 'details' (Programs and Features table)."""
+        self.view_mode = mode
+        self.view_buttons[mode].setChecked(True)
+        self.apply_view()
+
+    def _fill_details(self, query):
+        t = self.details
+        col, order = t.header().sortIndicatorSection(), t.header().sortIndicatorOrder()
+        t.setSortingEnabled(False)
+        t.clear()
+        pal = ui.app_palette()
+        for cap in self.capsules:
+            row = self.rows.get(cap["name"])
+            if row is None or not row.matches(query):
+                continue
+            info = self.infos.get(cap.get("path"), {})
+            size = info_size(cap, info)
+            date = info_date(cap, info)
+            it = SortItem([capsule_display_name(cap), info.get("publisher", ""),
+                           ui.human_date(date), ui.human_size(size) if size else "",
+                           info.get("version", "")])
+            it.setIcon(0, self._row_icon(cap, pal))
+            it.setData(0, Qt.ItemDataRole.UserRole, cap["name"])
+            it.setData(2, SORT_ROLE, (date or "")[:10])
+            it.setData(3, SORT_ROLE, size or 0)
+            it.setTextAlignment(3, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            tip = [x for x in (info.get("display_name"), info.get("registry_path"),
+                               f"Capsule: {cap['name']}") if x]
+            it.setToolTip(0, "\n".join(tip))
+            t.addTopLevelItem(it)
+        t.setSortingEnabled(True)
+        t.sortByColumn(col, order)
+
+    @staticmethod
+    def _row_icon(cap, pal):
+        """Icon that stays visible on the selection colour too."""
+        icon = QIcon(capsule_pixmap(cap, pal, 20))
+        sel = QPalette(pal)
+        sel.setColor(QPalette.ColorRole.Highlight, pal.color(QPalette.ColorRole.HighlightedText))
+        icon.addPixmap(capsule_pixmap(cap, sel, 20), QIcon.Mode.Selected)
+        return icon
+
+    def details_names(self):
+        """Capsule names in details-table order (for tests and accessibility)."""
+        return [self.details.topLevelItem(i).data(0, Qt.ItemDataRole.UserRole)
+                for i in range(self.details.topLevelItemCount())]
+
+    def sort_details(self, column, descending=False):
+        self.details.sortByColumn(column, Qt.SortOrder.DescendingOrder if descending
+                                  else Qt.SortOrder.AscendingOrder)
+
+    def _details_cap(self, item):
+        if item is None:
+            return None
+        name = item.data(0, Qt.ItemDataRole.UserRole)
+        return next((c for c in self.capsules if c["name"] == name), None)
+
+    def _details_menu(self, pos):
+        cap = self._details_cap(self.details.itemAt(pos))
+        row = self.rows.get(cap["name"]) if cap else None
+        if row is not None:
+            row.update_menu()
+            row.menu.exec(self.details.viewport().mapToGlobal(pos))
+
+    def _details_open(self, item, _col=0):
+        cap = self._details_cap(item)
+        apps = [a for a in (cap or {}).get("apps") or [] if a.get("entry")]
+        if apps:
+            self.launch(apps[0]["entry"])
 
     # ---------------------------------------------------------- actions ---
 
@@ -428,6 +715,86 @@ class AppsWindow(QMainWindow):
 
         ui.run_async(core.repair, cap["name"], on_done=done, on_error=failed)
 
+    def _info(self, cap):
+        return self.infos.get(cap.get("path"), {})
+
+    def modify(self, cap):
+        """Run the program's ModifyPath (its own change/repair setup)."""
+        cmd = self._info(cap).get("modify_path")
+        if not cmd:
+            return False
+        argv = regmodel.split_command(cmd, cap.get("path"))
+        name = capsule_display_name(cap)
+        row = self.rows.get(cap["name"])
+        if row:
+            row.set_busy("Running setup…")
+
+        def done(res):
+            if row:
+                row.set_busy("")
+            ok, msg = res
+            if not ok and msg:
+                self._error("Modify", f"{name}'s setup reported a problem.\n\n{msg}")
+            self._read_info(cap, force=True)
+
+        def failed(msg):
+            if row:
+                row.set_busy("")
+            self._error("Modify", msg)
+
+        ui.run_async(run_and_wait, cap["name"], cap.get("path"), argv,
+                     on_done=done, on_error=failed)
+        return True
+
+    def run_uninstaller(self, cap):
+        """Run the program's UninstallString; afterwards offer to remove the
+        capsule if none of its Start menu programs are left."""
+        cmd = self._info(cap).get("uninstall_string")
+        if not cmd:
+            return False
+        argv = regmodel.split_command(cmd, cap.get("path"))
+        row = self.rows.get(cap["name"])
+        if row:
+            row.set_busy("Running the uninstaller…")
+
+        def done(_res):
+            if row:
+                row.set_busy("")
+            self.after_uninstaller(cap)
+
+        def failed(msg):
+            if row:
+                row.set_busy("")
+            self._error("Uninstaller", msg)
+
+        ui.run_async(run_and_wait, cap["name"], cap.get("path"), argv,
+                     on_done=done, on_error=failed)
+        return True
+
+    def after_uninstaller(self, cap):
+        name = capsule_display_name(cap)
+        if programs_remaining(cap):
+            self._read_info(cap, force=True)
+            return False
+        size = cap.get("size_bytes")
+        extra = f" (it still uses {ui.human_size(size)})" if size else ""
+        answer = QMessageBox.question(
+            self, "Remove leftovers",
+            f"{name} has been uninstalled. Remove what is left of it too{extra}? "
+            "This deletes its settings and files.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if answer == QMessageBox.StandardButton.Yes:
+            return self._remove(cap)
+        self._read_info(cap, force=True)
+        return False
+
+    def open_in_regedit(self, cap):
+        try:
+            open_regedit(cap["name"], self._info(cap).get("registry_path"))
+        except Exception as e:  # noqa: BLE001
+            self._error("Could not open the Registry Editor", str(e))
+
     def uninstall(self, cap):
         name = capsule_display_name(cap)
         answer = QMessageBox.question(
@@ -437,6 +804,11 @@ class AppsWindow(QMainWindow):
             QMessageBox.StandardButton.Cancel)
         if answer != QMessageBox.StandardButton.Yes:
             return False
+        return self._remove(cap)
+
+    def _remove(self, cap):
+        """Remove the whole capsule (no questions)."""
+        name = capsule_display_name(cap)
         row = self.rows.get(cap["name"])
         if row:
             row.set_busy("Uninstalling…")
