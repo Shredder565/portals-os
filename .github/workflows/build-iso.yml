@@ -4,12 +4,12 @@ on:
   push:
     branches: [main]
     # Program and runtime changes reach the ISO through their own builds (below).
-    paths-ignore: ["portals-os/portals/**", "portals-os/runtime/**", ".github/workflows/build-portals.yml", ".github/workflows/build-runtime.yml"]
+    paths-ignore: ["portals-os/portals/**", "portals-os/runtime/**", "portals-os/kernel/**", "portals-os/rust/**", ".github/workflows/build-portals.yml", ".github/workflows/build-runtime.yml", ".github/workflows/build-kernel.yml", ".github/workflows/build-rust.yml"]
   pull_request:
   workflow_dispatch:
   # A new portals program build makes a new ISO that contains it.
   workflow_run:
-    workflows: ["Build the portals program", "Build and test the terminal core (Rust)"]
+    workflows: ["Build the portals program", "Build and test the terminal core (Rust)", "Build the Portals kernel"]
     types: [completed]
     branches: [main]
 
@@ -60,6 +60,12 @@ jobs:
           core=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^term-core-' | sort -t- -k3 -n -r | head -n 1)
           if [ -n "$core" ]; then
             gh release download "$core" --pattern 'portals-term-core_*_amd64.deb' --dir config/packages.chroot
+          fi
+          # The Portals kernel, when a build exists: auto/config then uses it
+          # instead of Debian's.
+          kern=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^kernel-' | sort -t- -k2 -n -r | head -n 1)
+          if [ -n "$kern" ]; then
+            gh release download "$kern" --pattern 'linux-image-*_amd64.deb' --dir config/packages.chroot
           fi
           ls -l config/packages.chroot
 
