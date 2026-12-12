@@ -47,6 +47,22 @@ jobs:
           python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py portals/tests/test_registry.py
           python3 portals/tests/taskmgr/test_taskmgr.py
 
+      - name: Test the windows again with Debian's own Qt (PySide6 6.8) and Python packages, as installed in Portals
+        run: |
+          docker run --rm -v "$PWD":/src -w /src debian:trixie sh -euc '
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends \
+              python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets \
+              python3-pyside6.qtsvg python3-pyside6.qttest python3-pyte python3-psutil \
+              python3-pil python3-pytest fonts-dejavu-core bash coreutils icoutils >/dev/null
+            export QT_QPA_PLATFORM=offscreen
+            python3 portals/tests/test_gui.py
+            python3 -m pytest -q -p no:cacheprovider portals/tests/files portals/tests/osinstall
+            python3 -m pytest -q -p no:cacheprovider portals/tests/terminal
+            python3 -m pytest -q -p no:cacheprovider portals/tests/test_registry.py
+            python3 portals/tests/taskmgr/test_taskmgr.py
+          '
+
       - name: Test the Start menu, taskbar, Quick Settings, clock, login and lock screens, title bars (with stand-ins for KDE)
         continue-on-error: true
         run: |
