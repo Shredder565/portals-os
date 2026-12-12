@@ -6,3 +6,5 @@ application/x-dosexec=portals-install.desktop
 application/x-msi=portals-install.desktop
 application/x-ms-installer=portals-install.desktop
 inode/directory=portals-files.desktop
+text/plain=portals-notepad.desktop
+text/x-log=portals-notepad.desktop
