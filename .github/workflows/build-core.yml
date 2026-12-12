@@ -1,6 +1,5 @@
-# Portals Core: our own operating system (not Linux), in portals-os/core/.
-# Builds it, boots it in QEMU with UEFI firmware, runs the test programs and
-# publishes core-N.
+# Workflow for Portals Core. This is a copy of .github/workflows/build-core.yml at the
+# top of the repository (the core lives in portals-os/core/); keep the two in sync.
 name: Build Portals Core
 
 on:
@@ -47,7 +46,7 @@ jobs:
       - name: Build
         run: core/build.sh
 
-      - name: Test in QEMU (UEFI)
+      - name: Test in QEMU (UEFI; serial and PS/2 input, screenshot, ACPI power off)
         run: core/test.sh
 
       - name: Upload build output
@@ -60,6 +59,7 @@ jobs:
             portals-os/core/out/portals-core.iso
             portals-os/core/out/BOOTX64.EFI
             portals-os/core/out/serial.log
+            portals-os/core/out/screen.png
           if-no-files-found: ignore
           retention-days: 14
 
@@ -75,8 +75,10 @@ jobs:
           cat > notes.md <<EOF
           WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
 
-          Portals Core milestone 1, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
-          Boots on x86-64 UEFI and runs small 64-bit Windows console programs (under 2 MB).
+          Portals Core milestone 2, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
+          Boots on x86-64 UEFI, leaves the firmware behind (own memory management, interrupts,
+          APIC timer, PS/2 keyboard, framebuffer console, ACPI power off) and runs small
+          64-bit Windows console programs (under 2 MB).
 
           - portals-core.img: GPT disk image (FAT EFI system partition). Attach it as a disk.
           - portals-core.iso: UEFI-bootable ISO.
