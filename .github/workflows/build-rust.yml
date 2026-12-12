@@ -41,7 +41,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck -s sh rust/build-deb.sh rust/build-launch-deb.sh rust/launch/compare.sh
+          shellcheck -s sh rust/build-deb.sh rust/build-launch-deb.sh rust/launch/compare.sh rust/build-splash-deb.sh
           python3 -m py_compile portals/lib/portals/terminal/*.py portals/tests/terminal/test_terminal.py
 
       - name: cargo test (runner toolchain)
@@ -49,6 +49,10 @@ jobs:
         run: |
           cargo --version
           cargo test --locked
+
+      - name: cargo test portals-splash (runner toolchain)
+        working-directory: portals-os/rust/splash
+        run: cargo test --locked --release
 
       - name: Build portals-term-core in Debian 13 (Debian's rustc)
         run: |
@@ -97,6 +101,45 @@ jobs:
             test ! -e /usr/bin/portals-run.python
           "
 
+      - name: Start-up screen tests in Debian 13 (package, stand-in framebuffer, units)
+        run: |
+          docker run --rm -v "$PWD":/src -w /src debian:trixie sh -euc '
+            apt-get update
+            apt-get install -y --no-install-recommends systemd /src/out/portals-splash_*_amd64.deb
+            # postinst enabled the units (only links: works without a running systemd)
+            test -L /etc/systemd/system/sysinit.target.wants/portals-splash.service
+            test -L /etc/systemd/system/reboot.target.wants/portals-splash-reboot.service
+            test -L /etc/systemd/system/poweroff.target.wants/portals-splash-shutdown.service
+            systemd-analyze verify /usr/lib/systemd/system/portals-splash.service \
+              /usr/lib/systemd/system/portals-splash-reboot.service \
+              /usr/lib/systemd/system/portals-splash-shutdown.service
+            # run it on a plain file standing in for /dev/fb0
+            export PORTALS_SPLASH_FB=/tmp/fb PORTALS_SPLASH_FBINFO=1024x768x32 PORTALS_SPLASH_RUN=/tmp/run
+            portals-splash & pid=$!
+            sleep 1
+            test -s /tmp/run/pid
+            portals-splash --progress 30
+            portals-splash --message "Working on updates 30%\nDon’t turn off your computer"
+            sleep 0.5
+            portals-splash --quit
+            wait "$pid"
+            test ! -e /tmp/run/pid
+            test "$(od -An -tx4 -N4 /tmp/fb | tr -d " ")" = 001a0f08
+            # no framebuffer: quietly does nothing
+            env -u PORTALS_SPLASH_FBINFO PORTALS_SPLASH_FB=/nonexistent PORTALS_SPLASH_RUN=/tmp/run2 \
+              PORTALS_SPLASH_FB_WAIT_MS=100 PORTALS_SPLASH_TTY=none timeout 10 portals-splash
+            # pictures for the artifact
+            mkdir -p rust/splash/screens
+            portals-splash --render-to rust/splash/screens/ci-boot-1920x1080.png 1920x1080
+            portals-splash --render-to rust/splash/screens/ci-boot-1024x768.png 1024x768
+            portals-splash --render-to rust/splash/screens/ci-updates-1920x1080.png 1920x1080 --progress 30
+            portals-splash --render-to rust/splash/screens/ci-restarting-1366x768.png 1366x768 --mode reboot
+            # removing it leaves nothing behind
+            dpkg -r portals-splash
+            test ! -e /etc/systemd/system/sysinit.target.wants/portals-splash.service
+            test ! -e /usr/bin/portals-splash
+          '
+
       - uses: actions/upload-artifact@v4
         if: always()
         continue-on-error: true
@@ -105,6 +148,7 @@ jobs:
           path: |
             portals-os/out/*.deb
             portals-os/portals/tests/terminal/screens/*.png
+            portals-os/rust/splash/screens/*.png
           retention-days: 3
 
       - name: Publish the release term-core-${{ github.run_number }}
@@ -112,7 +156,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "term-core-${{ github.run_number }}" out/portals-term-core_*_amd64.deb out/portals-launch_*_amd64.deb \
+          gh release create "term-core-${{ github.run_number }}" out/portals-term-core_*_amd64.deb out/portals-launch_*_amd64.deb out/portals-splash_*_amd64.deb \
             --prerelease --latest=false \
             --title "Portals terminal core build ${{ github.run_number }}" \
             --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
