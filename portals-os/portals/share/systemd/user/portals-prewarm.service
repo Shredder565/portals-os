@@ -1,0 +1,11 @@
+[Unit]
+Description=Get recently used Windows apps ready (Portals prewarm)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+ExecStart=/usr/bin/portals prewarm
