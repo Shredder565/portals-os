@@ -242,7 +242,7 @@ fi
 rm -f /etc/systemd/system/timers.target.wants/portals-runtime-update.timer \
 	/etc/systemd/user/graphical-session.target.wants/portals-theme-auto.timer
 if command -v systemctl >/dev/null 2>&1; then
-	systemctl --global enable portals-theme.timer >/dev/null 2>&1 || true
+	systemctl --global enable portals-theme.timer portals-prewarm.timer >/dev/null 2>&1 || true
 	systemctl enable portals-update.timer >/dev/null 2>&1 || true
 	# Windows-style updates: install at restart, check the next start, roll back if needed
 	systemctl enable portals-offline-update.service portals-update-bootcheck.service \
@@ -303,7 +303,7 @@ if [ "$1" = remove ] && command -v systemctl >/dev/null 2>&1; then
 		systemctl stop portals-update.timer >/dev/null 2>&1 || true
 	fi
 	systemctl disable portals-update.timer >/dev/null 2>&1 || true
-	systemctl --global disable portals-theme.timer >/dev/null 2>&1 || true
+	systemctl --global disable portals-theme.timer portals-prewarm.timer >/dev/null 2>&1 || true
 fi
 exit 0
 EOF
