@@ -1,0 +1,16 @@
+#!/bin/sh
+# Make sure every installed kernel has an initramfs.
+#
+# The Portals kernel package can be installed before initramfs-tools is set
+# up in the same run, and then its own install step skips the initramfs.
+# Debian's kernel package catches up through a trigger; ours doesn't.
+set -e
+for dir in /lib/modules/*; do
+	[ -d "$dir/kernel" ] || continue
+	version=$(basename "$dir")
+	[ -e "/boot/vmlinuz-$version" ] || continue
+	if [ ! -e "/boot/initrd.img-$version" ]; then
+		update-initramfs -c -k "$version"
+	fi
+done
+ls -l /boot
