@@ -25,7 +25,7 @@ def read_state(path=STATE):
 
 
 def settings_of(state):
-    s = {"use_base": False, "paused_until": ""}
+    s = {"use_base": True, "paused_until": ""}
     s.update((state or {}).get("settings") or {})
     return s
 
