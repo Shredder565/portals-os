@@ -1,0 +1,56 @@
+# Applies a source bundle uploaded to portals-os/incoming/ (a .tgz made from
+# the portals-os folder), commits the files and starts the builds. This lets
+# many files reach the repository in one upload instead of one edit each.
+# Bundles may only touch files inside portals-os/ (never .github/).
+name: Apply an uploaded source bundle
+
+on:
+  push:
+    branches: [main]
+    paths: ["portals-os/incoming/*.tgz"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: apply-bundle
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack, check and commit
+        run: |
+          set -eu
+          shopt -s nullglob
+          bundles=(portals-os/incoming/*.tgz)
+          [ ${#bundles[@]} -gt 0 ] || { echo "no bundle"; exit 0; }
+          for b in "${bundles[@]}"; do
+            echo "== $b"
+            # every entry must be a plain relative path inside portals-os/
+            tar -tzf "$b" > /tmp/list
+            if grep -E '(^/|(^|/)\.\.(/|$)|^\.github)' /tmp/list; then
+              echo "::error::$b has unsafe paths"; exit 1
+            fi
+            tar -xzf "$b" -C portals-os --no-same-owner --no-overwrite-dir
+            git rm -q "$b"
+          done
+          git add -A portals-os
+          git status --short | head -200
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Apply uploaded source bundle (${#bundles[@]} file(s))"
+          git push
+
+      - name: Start the builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for wf in build-portals.yml build-rust.yml build-core.yml; do
+            gh workflow run "$wf" --ref main || echo "could not start $wf"
+          done
