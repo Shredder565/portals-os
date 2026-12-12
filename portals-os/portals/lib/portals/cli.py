@@ -36,13 +36,14 @@ Commands:
                             --restart-install (install at restart), --status,
                             --pause DAYS, --resume; plain `portals update` installs now
   portals theme             switch between light and dark by time of day
+  portals prewarm           get recently used apps ready in the background (--off, --on)
   portals boot ...          start-up helpers: snapshots, restore N (see portals boot --help)
   portals version           show the Portals version
 
 The old commands portals-run and portals-install still work.
 """
 
-COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "taskmgr", "regedit", "os-install", "update", "theme", "boot", "version")
+COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "taskmgr", "regedit", "os-install", "update", "theme", "prewarm", "boot", "version")
 
 
 def _call(module, prog, args):
@@ -158,6 +159,9 @@ def main(argv=None):
     if cmd == "theme":
         from . import theme
         return theme.main(rest)
+    if cmd == "prewarm":
+        from . import prewarm
+        return prewarm.main(rest)
     if cmd == "version":
         return cmd_version(rest)
     print(f"portals: unknown command '{cmd}'\n", file=sys.stderr)
