@@ -6,6 +6,18 @@
 # which Portals doesn't use, and it pushed the ISO over GitHub's 2 GB limit.
 set -e
 
+# The Portals kernel (kernel/, published as kernel-N releases) replaces
+# Debian's when the build put its packages in config/packages.chroot. It is not
+# signed with a key PC firmware trusts, so that image boots with Secure Boot off.
+# Without those packages the image uses Debian's signed kernel as before.
+if ls config/packages.chroot/linux-image-portals_*.deb >/dev/null 2>&1; then
+	flavour=portals
+	secure_boot=disable
+else
+	flavour=amd64
+	secure_boot=enable
+fi
+
 lb config noauto \
 	--mode debian \
 	--distribution trixie \
@@ -13,12 +25,12 @@ lb config noauto \
 	--archive-areas "main contrib non-free non-free-firmware" \
 	--firmware-chroot true \
 	--firmware-binary false \
-	--linux-flavours amd64 \
+	--linux-flavours "$flavour" \
 	--linux-packages "linux-image" \
 	--debian-installer none \
 	--binary-images iso-hybrid \
 	--bootloaders "grub-efi syslinux" \
-	--uefi-secure-boot enable \
+	--uefi-secure-boot "$secure_boot" \
 	--iso-application "Portals" \
 	--iso-publisher "Portals project" \
 	--iso-volume "PORTALS" \
