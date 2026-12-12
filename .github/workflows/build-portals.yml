@@ -43,6 +43,7 @@ jobs:
           export QT_QPA_PLATFORM=offscreen
           python3 portals/tests/test_gui.py
           python3 -m pytest -q portals/tests/files portals/tests/osinstall
+          python3 -m pytest -q portals/tests/notepad
           python3 -m pytest -q portals/tests/terminal
           python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py portals/tests/test_registry.py portals/tests/test_prewarm.py
           python3 portals/tests/taskmgr/test_taskmgr.py
@@ -58,6 +59,7 @@ jobs:
             export QT_QPA_PLATFORM=offscreen
             python3 portals/tests/test_gui.py
             python3 -m pytest -q -p no:cacheprovider portals/tests/files portals/tests/osinstall
+            python3 -m pytest -q -p no:cacheprovider portals/tests/notepad
             python3 -m pytest -q -p no:cacheprovider portals/tests/terminal
             python3 -m pytest -q -p no:cacheprovider portals/tests/test_registry.py portals/tests/test_prewarm.py
             # a hang prints the stack of every thread (faulthandler on SIGABRT)
