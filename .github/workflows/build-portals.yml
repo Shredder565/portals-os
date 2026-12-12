@@ -45,6 +45,7 @@ jobs:
           python3 -m pytest -q portals/tests/files portals/tests/osinstall
           python3 -m pytest -q portals/tests/notepad portals/tests/settings
           python3 -m pytest -q portals/tests/terminal
+          python3 -m pytest -q portals/tests/login portals/tests/bootmgr
           python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py portals/tests/test_registry.py portals/tests/test_prewarm.py
           python3 portals/tests/taskmgr/test_taskmgr.py
 
@@ -55,12 +56,16 @@ jobs:
             apt-get install -y -qq --no-install-recommends \
               python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets \
               python3-pyside6.qtsvg python3-pyside6.qttest python3-pyte python3-psutil \
-              python3-pil python3-pytest fonts-dejavu-core bash coreutils icoutils >/dev/null
+              python3-pyside6.qtqml python3-pyside6.qtquick python3-pyside6.qtnetwork \
+              qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-templates \
+              qml6-module-qtqml-workerscript qml6-module-qtquick-effects qml6-module-qtquick-layouts \
+              python3-pil python3-pytest fonts-dejavu-core bash coreutils icoutils util-linux >/dev/null
             export QT_QPA_PLATFORM=offscreen
             python3 portals/tests/test_gui.py
             python3 -m pytest -q -p no:cacheprovider portals/tests/files portals/tests/osinstall
             python3 -m pytest -q -p no:cacheprovider portals/tests/notepad portals/tests/settings
             python3 -m pytest -q -p no:cacheprovider portals/tests/terminal
+            python3 -m pytest -q -p no:cacheprovider portals/tests/login portals/tests/bootmgr
             python3 -m pytest -q -p no:cacheprovider portals/tests/test_registry.py portals/tests/test_prewarm.py
             # a hang prints the stack of every thread (faulthandler on SIGABRT)
             timeout -s ABRT 300 python3 -X faulthandler -u portals/tests/taskmgr/test_taskmgr.py
