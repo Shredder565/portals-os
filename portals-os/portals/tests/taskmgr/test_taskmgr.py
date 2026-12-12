@@ -302,6 +302,11 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from portals.taskmgr import app as tapp  # noqa: E402
 
+# An error box would wait for a click forever. Machines without systemd (the
+# Debian container in CI) can't list services, so record errors instead.
+ERRORS = []
+tapp.show_error = lambda _parent, title, text: ERRORS.append((title, text))
+
 _app = QApplication.instance() or QApplication([])
 pal = _app.palette()
 pal.setColor(QPalette.ColorRole.Highlight, QColor(232, 115, 26))   # Portals Autumn pumpkin
