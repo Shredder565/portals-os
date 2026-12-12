@@ -60,7 +60,8 @@ jobs:
             python3 -m pytest -q -p no:cacheprovider portals/tests/files portals/tests/osinstall
             python3 -m pytest -q -p no:cacheprovider portals/tests/terminal
             python3 -m pytest -q -p no:cacheprovider portals/tests/test_registry.py
-            python3 portals/tests/taskmgr/test_taskmgr.py
+            # a hang prints every thread's stack (faulthandler on SIGABRT)
+            timeout -s ABRT 300 python3 -X faulthandler -u portals/tests/taskmgr/test_taskmgr.py
           '
 
       - name: Test the Start menu, taskbar, Quick Settings, clock, login and lock screens, title bars (with stand-ins for KDE)
