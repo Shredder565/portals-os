@@ -67,6 +67,14 @@ jobs:
           if [ -n "$kern" ]; then
             gh release download "$kern" --pattern 'linux-image-*_amd64.deb' --dir config/packages.chroot
           fi
+          # The Debian base this image is built from, as a snapshot.debian.org
+          # time. Installed systems stay on it until a newer tested base is published.
+          snap=$(date -u +%Y%m%dT%H%M%SZ)
+          echo "PORTALS_BASE_SNAPSHOT=$snap" >> "$GITHUB_ENV"
+          mkdir -p config/includes.chroot/var/lib/portals
+          echo "$snap" > config/includes.chroot/var/lib/portals/base-snapshot
+          ver=$(ls config/packages.chroot/portals_*_all.deb | sed 's/.*portals_\(.*\)_all\.deb/\1/')
+          echo "PORTALS_VERSION=$ver" >> "$GITHUB_ENV"
           ls -l config/packages.chroot
 
       - name: Build ISO in a Debian 13 container
@@ -96,6 +104,20 @@ jobs:
             --prerelease \
             --title "Portals ISO build ${{ github.run_number }}" \
             --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only. Built from ${{ github.sha }}. Boot test and live login test passed."
+
+      - name: Publish the tested Debian base
+        # Installed Portals systems move their Debian packages forward only to a
+        # base that a Portals ISO was built from and passed its tests with.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '{"snapshot": "%s", "min_portals": "%s", "notes": "Tested with ISO build %s"}\n' \
+            "$PORTALS_BASE_SNAPSHOT" "$PORTALS_VERSION" "${{ github.run_number }}" > base.json
+          cat base.json
+          gh release create "base-${{ github.run_number }}" base.json \
+            --latest=false \
+            --title "Tested Debian base ${{ github.run_number }}" \
+            --notes "Debian 13 as of $PORTALS_BASE_SNAPSHOT, tested with Portals ISO build ${{ github.run_number }}. WARNING: Portals is in early development and not meant to be used."
 
       - name: Upload test logs
         if: always()
