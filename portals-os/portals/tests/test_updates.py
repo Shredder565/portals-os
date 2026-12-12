@@ -155,8 +155,8 @@ RELEASES = [
 
 class Base(unittest.TestCase):
     def setUp(self):
-        # The tested Debian base is off by default until CI publishes base-N
-        # manifests; these tests exercise it, so they switch it on.
+        # The tested Debian base is on by default (CI publishes base-N with
+        # every ISO that passes); kept explicit here.
         self.saved_default = dict(agent.DEFAULT_SETTINGS)
         agent.DEFAULT_SETTINGS["use_base"] = True
         self.tmp = tempfile.mkdtemp()
@@ -668,7 +668,7 @@ class Misc(unittest.TestCase):
     def test_client(self):
         self.assertTrue(client.updates_pending(Notify.READY))
         self.assertFalse(client.updates_pending({"phase": "idle"}))
-        self.assertFalse(client.settings_of({})["use_base"])  # off until tested bases are published
+        self.assertTrue(client.settings_of({})["use_base"])  # on: CI publishes tested bases
         self.assertIsNone(client.paused_until({"settings": {"paused_until": "garbage"}}))
 
     def test_shipped_snapshot(self):
