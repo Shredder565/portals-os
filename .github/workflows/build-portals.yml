@@ -44,7 +44,7 @@ jobs:
           python3 portals/tests/test_gui.py
           python3 -m pytest -q portals/tests/files portals/tests/osinstall
           python3 -m pytest -q portals/tests/terminal
-          python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py portals/tests/test_registry.py
+          python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py portals/tests/test_registry.py portals/tests/test_prewarm.py
           python3 portals/tests/taskmgr/test_taskmgr.py
 
       - name: Test the windows again with Debian's own Qt (PySide6 6.8) and Python packages, as installed in Portals
@@ -59,7 +59,7 @@ jobs:
             python3 portals/tests/test_gui.py
             python3 -m pytest -q -p no:cacheprovider portals/tests/files portals/tests/osinstall
             python3 -m pytest -q -p no:cacheprovider portals/tests/terminal
-            python3 -m pytest -q -p no:cacheprovider portals/tests/test_registry.py
+            python3 -m pytest -q -p no:cacheprovider portals/tests/test_registry.py portals/tests/test_prewarm.py
             # a hang prints the stack of every thread (faulthandler on SIGABRT)
             timeout -s ABRT 300 python3 -X faulthandler -u portals/tests/taskmgr/test_taskmgr.py
           '
