@@ -59,7 +59,7 @@ jobs:
           # Optional: the Rust screen engine for Terminal and the fast app launcher, when a build exists.
           core=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^term-core-' | sort -t- -k3 -n -r | head -n 1)
           if [ -n "$core" ]; then
-            gh release download "$core" --pattern 'portals-term-core_*_amd64.deb' --pattern 'portals-launch_*_amd64.deb' --dir config/packages.chroot
+            gh release download "$core" --pattern 'portals-term-core_*_amd64.deb' --pattern 'portals-launch_*_amd64.deb' --pattern 'portals-splash_*_amd64.deb' --dir config/packages.chroot
           fi
           # The Portals kernel, when a build exists: auto/config then uses it
           # instead of Debian's.
