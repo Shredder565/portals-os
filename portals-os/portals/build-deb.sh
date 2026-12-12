@@ -124,7 +124,7 @@ Version: $version
 Architecture: all
 Maintainer: Portals project <portals@example.invalid>
 Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte, python3-psutil, btrfs-progs, snapper, plymouth
-Recommends: vulkan-tools, plymouth-label, portals-term-core
+Recommends: vulkan-tools, plymouth-label, portals-term-core, portals-launch
 Replaces: portals-run (<< 0.2)
 Breaks: portals-run (<< 0.2)
 Provides: portals-run (= $version)
