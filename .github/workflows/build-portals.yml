@@ -60,7 +60,7 @@ jobs:
             python3 -m pytest -q -p no:cacheprovider portals/tests/files portals/tests/osinstall
             python3 -m pytest -q -p no:cacheprovider portals/tests/terminal
             python3 -m pytest -q -p no:cacheprovider portals/tests/test_registry.py
-            # a hang prints every thread's stack (faulthandler on SIGABRT)
+            # a hang prints the stack of every thread (faulthandler on SIGABRT)
             timeout -s ABRT 300 python3 -X faulthandler -u portals/tests/taskmgr/test_taskmgr.py
           '
 
