@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineE
                                QToolBar, QToolButton, QVBoxLayout, QWidget, QWidgetAction)
 
 from .. import core, ui
-from . import config, drives, ops
+from . import archive, config, drives, ops
 from .dialogs import DriveLetterDialog, PropertiesDialog
 from .jobs import JobController
 from .tab import FolderTab, icon_for_location
@@ -948,6 +948,26 @@ class FilesWindow(QMainWindow):
         JobController(self, op, done).start()
         return op
 
+    def compress_paths(self, paths):
+        """Windows' "Compress to ZIP file": a .zip beside the items, selected when done."""
+        op = archive.ArchiveOperation("compress", paths)
+        JobController(self, op, self._archive_done).start()
+        return op
+
+    def extract_archive(self, path):
+        """Windows' "Extract all": into a new folder named after the archive."""
+        op = archive.ArchiveOperation("extract", [path])
+        JobController(self, op, self._archive_done).start()
+        return op
+
+    def _archive_done(self, op):
+        self._job_done(op)
+        if op.created and not op.cancelled:
+            folder = os.path.dirname(op.created[0])
+            for t in self.tabs:
+                if t.mode == "folder" and t.current_dir() == folder:
+                    t.select_paths(op.created)
+
     def _job_done(self, op):
         if op.errors:
             more = f"\n…and {len(op.errors) - 8} more" if len(op.errors) > 8 else ""
@@ -1082,6 +1102,11 @@ class FilesWindow(QMainWindow):
         for f in files:
             if ops.is_installer(f):
                 self.install(f)
+            elif archive.archive_kind(f):
+                if ask_yes_no(self, "Extract all",
+                              f"Extract the files in “{os.path.basename(f)}” to a new folder "
+                              f"“{archive.stem(f)}” next to it?", "Extract", "Cancel"):
+                    self.extract_archive(f)
             else:
                 try:
                     ops.open_path(f)
@@ -1199,6 +1224,13 @@ class FilesWindow(QMainWindow):
         if single and os.path.isdir(single):
             m.addAction(self.actions_["terminal"])
         m.addSeparator()
+        if tab.mode in ("folder", "search"):
+            if single and os.path.isfile(single) and archive.archive_kind(single):
+                m.addAction(icon("archive-extract", "extract-archive"), "Extract all").triggered.connect(
+                    lambda: self.extract_archive(single))
+            m.addAction(icon("archive-insert", "application-zip"), "Compress to ZIP file").triggered.connect(
+                lambda: self.compress_paths(paths))
+            m.addSeparator()
         m.addAction(self.actions_["properties"])
         return m
 
