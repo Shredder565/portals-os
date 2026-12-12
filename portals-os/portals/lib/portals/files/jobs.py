@@ -12,7 +12,8 @@ from .. import ui
 from . import ops
 
 VERBS = {"copy": ("Copying", "to"), "move": ("Moving", "to"),
-         "delete": ("Deleting", "from"), "trash": ("Moving to Trash", "from")}
+         "delete": ("Deleting", "from"), "trash": ("Moving to Trash", "from"),
+         "compress": ("Compressing", "to"), "extract": ("Extracting", "to")}
 
 
 class JobThread(QThread):
@@ -167,7 +168,8 @@ class JobController:
         verb, prep = VERBS[op.kind]
         n = len(op.sources)
         what = f"{n} items" if n != 1 else f"“{os.path.basename(op.sources[0])}”"
-        where = op.dest if op.kind in ("copy", "move") else os.path.dirname(op.sources[0])
+        where = (op.dest if op.kind in ("copy", "move", "compress", "extract")
+                 else os.path.dirname(op.sources[0]))
         self.title = f"{verb} {n} item" + ("s" if n != 1 else "")
         self.text = f"{verb} {what} {prep} {os.path.basename(where) or where}"
         self._last = (0, 0, "")
