@@ -24,7 +24,7 @@ from .. import update as U
 from . import aptstage, base, rollback
 
 HISTORY_MAX = 30
-DEFAULT_SETTINGS = {"use_base": False, "paused_until": "", "health_minutes": 10}
+DEFAULT_SETTINGS = {"use_base": True, "paused_until": "", "health_minutes": 10}
 OWN_KINDS = ("portals", "runtime", "kernel")
 TITLES = {"portals": "Portals", "runtime": "Windows app runtime", "kernel": "Linux kernel"}
 STATE_FILE = "/var/lib/portals/update-state.json"   # inside the root, wherever it is mounted
