@@ -56,10 +56,10 @@ jobs:
           tag=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^portals-' | sort -t- -k2 -n -r | head -n 1)
           [ -n "$tag" ] || { echo "::error::No portals-N release yet. Run 'Build the portals program' first."; exit 1; }
           gh release download "$tag" --pattern 'portals_*_all.deb' --dir config/packages.chroot
-          # Optional: the Rust screen engine for Terminal, when a build exists.
+          # Optional: the Rust screen engine for Terminal and the fast app launcher, when a build exists.
           core=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^term-core-' | sort -t- -k3 -n -r | head -n 1)
           if [ -n "$core" ]; then
-            gh release download "$core" --pattern 'portals-term-core_*_amd64.deb' --dir config/packages.chroot
+            gh release download "$core" --pattern 'portals-term-core_*_amd64.deb' --pattern 'portals-launch_*_amd64.deb' --dir config/packages.chroot
           fi
           # The Portals kernel, when a build exists: auto/config then uses it
           # instead of Debian's.
