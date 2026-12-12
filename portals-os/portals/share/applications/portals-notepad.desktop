@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Notepad
+GenericName=Text Editor
+Comment=Write and edit plain text files
+Exec=portals notepad %F
+Icon=accessories-text-editor
+Terminal=false
+Categories=Qt;Utility;TextEditor;
+MimeType=text/plain;text/x-log;application/x-shellscript;text/markdown;text/csv;application/json;text/x-ini-file;
+Keywords=notepad;text;editor;txt;
+StartupNotify=true
+StartupWMClass=portals-notepad
