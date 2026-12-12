@@ -28,6 +28,7 @@ Commands:
   portals files [PATH]      open the Files window (the Portals file manager)
   portals terminal          open the Terminal (--workdir DIR, -e CMD ...)
   portals taskmgr           open Task Manager (--page performance|startup|details|services)
+  portals notepad [FILE]    open Notepad
   portals regedit [NAME]    open the Registry Editor for a program's capsule (--key KEY, --read-only)
   portals os-install        install Portals onto this computer's disk (from the
                             live session; --plan shows the steps without doing them)
@@ -43,7 +44,7 @@ Commands:
 The old commands portals-run and portals-install still work.
 """
 
-COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "taskmgr", "regedit", "os-install", "update", "theme", "prewarm", "boot", "version")
+COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "taskmgr", "notepad", "regedit", "os-install", "update", "theme", "prewarm", "boot", "version")
 
 
 def _call(module, prog, args):
@@ -143,7 +144,7 @@ def main(argv=None):
         return cmd_uninstall(rest)
     if cmd == "list":
         return cmd_list(rest)
-    if cmd in ("apps", "settings", "files", "terminal", "taskmgr"):
+    if cmd in ("apps", "settings", "files", "terminal", "taskmgr", "notepad"):
         return _gui(cmd, rest)
     if cmd == "regedit":
         return _gui("registry.editor", rest)
