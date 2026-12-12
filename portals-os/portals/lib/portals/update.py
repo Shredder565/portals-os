@@ -53,7 +53,7 @@ TAG_RE = {"portals": re.compile(r"portals-(\d+)"), "runtime": re.compile(r"runti
 ASSET_RE = {"portals": re.compile(r"portals_[^_/]+_all\.deb"),
             "runtime": re.compile(r"portals-runtime-[^/]*\.deb"),
             "kernel": re.compile(r"linux-[^_/]+_[^_/]+_[^_/]+\.deb"),
-            "term-core": re.compile(r"portals-term-core_[^_/]+_amd64\.deb")}
+            "term-core": re.compile(r"portals-(term-core|launch)_[^_/]+_amd64\.deb")}
 
 quiet = False
 
