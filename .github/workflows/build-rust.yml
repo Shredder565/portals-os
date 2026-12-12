@@ -41,7 +41,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck
-          shellcheck -s sh rust/build-deb.sh
+          shellcheck -s sh rust/build-deb.sh rust/build-launch-deb.sh rust/launch/compare.sh
           python3 -m py_compile portals/lib/portals/terminal/*.py portals/tests/terminal/test_terminal.py
 
       - name: cargo test (runner toolchain)
@@ -79,6 +79,24 @@ jobs:
             [ -z "$fail" ]
           '
 
+      - name: Fast launcher in Debian 13 (installs, starts apps exactly like the Python one, removes cleanly)
+        run: |
+          docker run --rm -v "$PWD":/src -w /src debian:trixie sh -euc "
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends python3 >/dev/null
+            mkdir -p /usr/lib/portals
+            cp -r portals/lib/portals /usr/lib/portals/
+            install -m 755 portals/bin/portals /usr/bin/portals
+            ln -s portals /usr/bin/portals-run
+            dpkg --force-depends -i out/portals-launch_*_amd64.deb
+            dpkg-divert --list | grep portals-run
+            test -L /usr/bin/portals-run.python
+            sh rust/launch/compare.sh
+            dpkg -r portals-launch
+            test -L /usr/bin/portals-run
+            test ! -e /usr/bin/portals-run.python
+          "
+
       - uses: actions/upload-artifact@v4
         if: always()
         continue-on-error: true
@@ -94,7 +112,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "term-core-${{ github.run_number }}" out/portals-term-core_*_amd64.deb \
+          gh release create "term-core-${{ github.run_number }}" out/portals-term-core_*_amd64.deb out/portals-launch_*_amd64.deb \
             --prerelease --latest=false \
             --title "Portals terminal core build ${{ github.run_number }}" \
             --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
