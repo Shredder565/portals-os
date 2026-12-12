@@ -1,0 +1,22 @@
+[package]
+name = "portals_launch"
+version = "0.1.0"
+edition = "2021"
+# Debian 13 (trixie) ships rustc 1.85.
+rust-version = "1.75"
+description = "Fast start for Windows apps in Portals capsules (portals-run)"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "portals-run"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
