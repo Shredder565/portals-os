@@ -543,7 +543,7 @@ def open_path(path):
 
 
 def open_terminal(directory):
-    for cmd in (["konsole", "--workdir", directory], ["x-terminal-emulator"],
+    for cmd in (["portals-terminal", "--workdir", directory], ["x-terminal-emulator"],
                 ["xterm"]):
         if shutil.which(cmd[0]):
             return _spawn(cmd, cwd=directory)
