@@ -38,6 +38,14 @@ jobs:
               echo "::error::$b has unsafe paths"; exit 1
             fi
             tar -xzf "$b" -C portals-os --no-same-owner --no-overwrite-dir
+            # optional list of files the bundle removes (moved or deleted), one path per line
+            if [ -f portals-os/.bundle-delete ]; then
+              while IFS= read -r f; do
+                case "$f" in ""|/*|*..*|.github*) continue ;; esac
+                git rm -q --ignore-unmatch "portals-os/$f"
+              done < portals-os/.bundle-delete
+              rm -f portals-os/.bundle-delete
+            fi
             git rm -q "$b"
           done
           # anything else left in incoming/ (folders uploaded by hand) is covered by the bundle
