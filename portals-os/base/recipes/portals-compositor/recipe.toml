@@ -17,7 +17,8 @@ repo = ["compositor"]
 [build]
 needs = ["build-essential", "meson", "ninja-build", "pkg-config", "libwlroots-0.18-dev",
          "wayland-protocols", "libwayland-dev", "libxkbcommon-dev", "libpixman-1-dev",
-         "libcairo2-dev", "libpango1.0-dev", "libinput-dev", "libxcb1-dev"]
+         "libcairo2-dev", "libpango1.0-dev", "libinput-dev", "libxcb1-dev",
+         "libpam0g-dev", "libsystemd-dev", "libglib2.0-dev"]
 env = { CFLAGS = "-O2 -ffile-prefix-map=/tmp/ppkg-build-portals-compositor=/build" }
 steps = [
   "meson setup build compositor --prefix=/usr --sysconfdir=/etc --libexecdir=libexec --buildtype=release -Dxwayland=enabled -Dtests=false",
