@@ -239,6 +239,7 @@ class Daemon:
                 self._start_dhcp(link, "wired")
         elif not link.carrier and (old_carrier or link.dhcp):
             link.carrier_since = None
+            link.rdnss.clear()   # router-advertised DNS goes with the cable
             self._stop_dhcp(link)
 
     def _udev_ready(self, link):
@@ -518,6 +519,8 @@ class Daemon:
 
     # ------------------------------------------------------------------- dns ---
     def _link_dns(self, link):
+        if not link.carrier:
+            return [], []        # no cable / no Wi-Fi: no DNS from this link
         now = self.loop.clock()
         for a in [a for a, exp in link.rdnss.items() if exp <= now]:
             del link.rdnss[a]
