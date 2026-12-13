@@ -655,13 +655,12 @@ def test_power_desktop_pc_without_services():
 
 def accounts_runner():
     uid = os.getuid()
+    other = 1003 if uid == 1001 else 1001    # GitHub's runner user is uid 1001
     passwd = (f"alex:x:{uid}:{uid}:Alex Morgan,,,:/home/alex:/bin/bash\n"
-              "jane:x:1001:1001:Jane Doe,,,:/home/jane:/bin/bash\n"
+              f"jane:x:{other}:{other}:Jane Doe,,,:/home/jane:/bin/bash\n"
               "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
               "sddm:x:999:999::/var/lib/sddm:/bin/false\n"
               "svc:x:1002:1002:Service:/srv:/usr/sbin/nologin\n")
-    if uid == 1001:
-        passwd = passwd.replace(":1001:1001:", ":1003:1003:")
     return FakeRunner(have={"getent", "id", "passwd", "pkexec", "busctl"}, answers={
         "getent passwd": passwd, "id -nG alex": "alex sudo users\n"})
 
