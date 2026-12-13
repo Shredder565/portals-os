@@ -1,0 +1,32 @@
+# portals-compositor: the Portals Wayland compositor (wlroots 0.18) and the
+# "Portals (preview)" session. Same build as compositor/build-deb.sh.
+
+[package]
+name = "portals-compositor"
+version = "0.1.0"
+arch = "amd64"
+origin = "portals"
+summary = "Portals compositor (preview)"
+license = "MIT"
+auto_depends = true
+source_date_epoch = 1765497600
+
+[source]
+repo = ["compositor"]
+
+[build]
+needs = ["build-essential", "meson", "ninja-build", "pkg-config", "libwlroots-0.18-dev",
+         "wayland-protocols", "libwayland-dev", "libxkbcommon-dev", "libpixman-1-dev",
+         "libcairo2-dev", "libpango1.0-dev", "libinput-dev", "libxcb1-dev"]
+env = { CFLAGS = "-O2 -ffile-prefix-map=/tmp/ppkg-build-portals-compositor=/build" }
+steps = [
+  "meson setup build compositor --prefix=/usr --sysconfdir=/etc --libexecdir=libexec --buildtype=release -Dxwayland=enabled -Dtests=false",
+  "ninja -C build",
+  'DESTDIR="$DESTDIR" meson install -C build --no-rebuild >/dev/null',
+  'rm -f "$DESTDIR/usr/bin/pc-test-client"',
+  'strip --strip-unneeded "$DESTDIR/usr/bin/portals-compositor"',
+  'install -D -m 644 compositor/README.md "$DESTDIR/usr/share/doc/portals-compositor/README.md"',
+]
+
+[files]
+config = ["etc/portals/compositor.conf"]

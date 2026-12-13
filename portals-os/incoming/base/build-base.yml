@@ -1,0 +1,166 @@
+# Portals base: build the recipes into .ppkg packages, sign the index and
+# publish the repository as the GitHub release repo-N.
+#
+# Synced copy of portals-os/base/build-base.yml (keep the two the same).
+# Publishing needs the repository secret PORTALS_REPO_KEY (base/DESIGN.md,
+# "Signing key"). Without it the packages are built and tested, but nothing is
+# published.
+name: Build Portals base packages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'portals-os/base/**'
+      - 'portals-os/portals/**'
+      - 'portals-os/rust/**'
+      - 'portals-os/bootmgr/**'
+      - 'portals-os/compositor/**'
+      - 'portals-os/core/**'
+      - '.github/workflows/build-base.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-base
+  cancel-in-progress: false   # serials must not race
+
+defaults:
+  run:
+    working-directory: portals-os
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: debian:trixie        # the clean Debian 13 build root
+    strategy:
+      fail-fast: false
+      matrix:
+        recipe: [portals, portals-term-core, portals-launch, portals-splash,
+                 portals-bootmgr, portals-compositor, portals-core, less, nano, zstd]
+    steps:
+      - name: Tools for checkout
+        working-directory: .
+        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build dependencies of the recipe
+        run: |
+          needs=$(python3 -c 'import tomllib; r = tomllib.load(open("base/recipes/${{ matrix.recipe }}/recipe.toml", "rb")); print(" ".join(r.get("build", {}).get("needs", [])))')
+          apt-get install -y --no-install-recommends build-essential dpkg-dev binutils xz-utils openssl $needs
+
+      - name: Build
+        run: |
+          set -eu
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          r=base/recipes/${{ matrix.recipe }}
+          # Our own components: version = recipe version + the number of commits
+          # that touched their sources (stable across unrelated commits), and the
+          # time of the newest such commit as SOURCE_DATE_EPOCH (reproducible).
+          # Upstream programs keep the recipe's version and epoch.
+          inputs=$(python3 -c 'import sys, tomllib; s = tomllib.load(open(sys.argv[1], "rb"))["source"].get("repo", []); print(" ".join([s] if isinstance(s, str) else s))' "$r/recipe.toml")
+          args=""
+          if [ -n "$inputs" ]; then
+            base=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$r/recipe.toml")
+            # shellcheck disable=SC2086
+            count=$(git rev-list --count HEAD -- $inputs "$r")
+            # shellcheck disable=SC2086
+            args="--version $base+r$count --source-date-epoch $(git log -1 --format=%ct -- $inputs "$r")"
+          fi
+          # shellcheck disable=SC2086
+          python3 base/tools/build.py "$r" --out out/ppkg $args
+
+      - name: Test the package manager with it
+        if: matrix.recipe == 'portals'
+        run: |
+          python3 portals/tests/pkg/test_pkg.py
+          python3 base/tests/test_build.py
+          python3 base/tests/test_integration.py
+
+      - name: Third-party path end to end (build twice, install, remove)
+        if: matrix.recipe == 'zstd'
+        run: PPKG_THIRD_PARTY=host python3 base/tests/test_integration.py ThirdParty
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ppkg-${{ matrix.recipe }}
+          path: portals-os/out/ppkg/*.ppkg
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HAVE_KEY: ${{ secrets.PORTALS_REPO_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ppkg-*
+          path: portals-os/out/ppkg
+          merge-multiple: true
+
+      - name: Index (carries forward packages of the previous repo-N)
+        run: |
+          set -euo pipefail
+          prev=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 500 --json tagName --jq '.[].tagName' \
+            | grep -E '^repo-[0-9]+$' | sort -t- -k2 -n -r | head -n 1 || true)
+          n=$(( ${prev#repo-} + 1 ))
+          [ -n "$prev" ] || n=1
+          echo "SERIAL=$n" >> "$GITHUB_ENV"
+          args=""
+          if [ -n "$prev" ]; then
+            gh release download "$prev" --repo "$GITHUB_REPOSITORY" --pattern index.json --dir prev
+            args="--previous prev/index.json --previous-tag $prev"
+          fi
+          python3 base/tools/repo.py index --serial "$n" --out out/repo $args out/ppkg/*.ppkg
+          cat out/repo/upload.txt
+
+      - name: Sign the index
+        if: env.HAVE_KEY == 'true'
+        env:
+          PORTALS_REPO_KEY: ${{ secrets.PORTALS_REPO_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$PORTALS_REPO_KEY" > "$key"
+          python3 base/tools/repo.py sign --key "$key" out/repo
+          python3 base/tools/repo.py verify --pubkey base/keys/portals-repo.pem out/repo
+
+      - name: Publish release repo-N
+        if: env.HAVE_KEY == 'true'
+        run: |
+          set -euo pipefail
+          cd out/repo
+          if [ ! -s upload.txt ] && [ "$SERIAL" != 1 ]; then
+            echo "no new package versions: nothing to publish"
+            exit 0
+          fi
+          cat > notes.md <<EOF
+          WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
+
+          Portals base package repository, serial $SERIAL (commit ${GITHUB_SHA::7}).
+          New packages: $(tr '\n' ' ' < upload.txt)
+          Install with: sudo portals pkg refresh && sudo portals pkg install NAME
+          EOF
+          # shellcheck disable=SC2046
+          gh release create "repo-$SERIAL" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Portals base packages $SERIAL" --notes-file notes.md \
+            --prerelease --latest=false \
+            index.json index.json.sig $(cat upload.txt)
+
+      - name: No signing key yet
+        if: env.HAVE_KEY != 'true'
+        run: echo "::warning::PORTALS_REPO_KEY is not set; packages were built but not published (see base/DESIGN.md)"

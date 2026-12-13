@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Portals (preview)
+Comment=The new Portals compositor. Early preview: Plasma stays the default.
+Exec=/usr/libexec/portals-compositor/portals-session
+TryExec=/usr/bin/portals-compositor
+DesktopNames=Portals;KDE

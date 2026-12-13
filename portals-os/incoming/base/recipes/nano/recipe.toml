@@ -1,0 +1,42 @@
+# GNU nano 8.4 from upstream source; takes over Debian's "nano" (same version
+# as Debian 13).
+
+[package]
+name = "nano"
+version = "8.4-1"
+arch = "amd64"
+summary = "small, friendly text editor inspired by Pico"
+license = "GPL-3.0-or-later"
+homepage = "https://www.nano-editor.org/"
+replaces_deb = ["nano"]
+provides = ["editor"]
+auto_depends = true
+source_date_epoch = 1743465600
+
+[source]
+url = "https://www.nano-editor.org/dist/v8/nano-8.4.tar.xz"
+mirrors = ["https://ftp.gnu.org/gnu/nano/nano-8.4.tar.xz",
+           "https://deb.debian.org/debian/pool/main/n/nano/nano_8.4.orig.tar.xz",
+           "https://archive.ubuntu.com/ubuntu/pool/main/n/nano/nano_8.4.orig.tar.xz"]
+sha256 = "5ad29222bbd55624d87ea677928b3106a743114d6c6f9b41f36c97be2a8e628d"
+strip = 1
+
+[build]
+needs = ["build-essential", "libncurses-dev"]
+env = { CFLAGS = "-O2 -g0 -ffile-prefix-map=/tmp/ppkg-build-nano=/build" }
+steps = [
+  "./configure --prefix=/usr --sysconfdir=/etc --disable-libmagic --disable-nls --disable-speller",
+  "make -j$JOBS",
+  'make install-strip DESTDIR="$DESTDIR"',
+  'rm -rf "$DESTDIR/usr/share/info" "$DESTDIR/usr/share/doc/nano/"*.html',
+]
+
+[files]
+exclude = ["usr/share/info", "usr/share/info/*"]
+
+[[actions]]
+type = "alternative"
+name = "editor"
+link = "/usr/bin/editor"
+path = "/usr/bin/nano"
+priority = 40

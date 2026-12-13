@@ -1,0 +1,34 @@
+# portals-bootmgr: the Portals Boot Manager (UEFI application, mingw-w64).
+# Same as the package step of bootmgr/build-bootmgr.yml; the maintainer
+# scripts become two hooks of the portals command.
+
+[package]
+name = "portals-bootmgr"
+version = "0.1.0"
+arch = "amd64"
+origin = "portals"
+summary = "Portals Boot Manager (UEFI)"
+license = "Portals project"
+depends = ["portals (>= 0.2) | deb:portals (>= 0.2)", "deb:efibootmgr"]
+source_date_epoch = 1765497600
+
+[source]
+repo = ["bootmgr"]
+
+[build]
+needs = ["mingw-w64", "python3"]
+steps = [
+  "bash bootmgr/build.sh",
+  'install -D -m 644 bootmgr/out/portalsboot.efi "$DESTDIR/usr/lib/portals/bootmgr/portalsboot.efi"',
+]
+
+[[actions]]
+type = "hook"
+run = ["/usr/bin/portals", "boot", "sync-bootmgr", "--if-installed", "--quiet"]
+may_fail = true
+
+[[actions]]
+type = "hook"
+on = "remove"
+run = ["/usr/bin/portals", "boot", "uninstall-bootmgr", "--quiet"]
+may_fail = true

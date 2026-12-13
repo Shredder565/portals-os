@@ -1,0 +1,36 @@
+# portals-launch: the fast portals-run (Rust). The .deb diverts
+# /usr/bin/portals-run; as a ppkg it is a higher-priority alternative instead
+# (the portals ppkg makes /usr/bin/portals-run an alternative, priority 10).
+
+[package]
+name = "portals-launch"
+version = "0.1.0"
+arch = "amd64"
+origin = "portals"
+summary = "Portals: fast start for Windows apps (Rust)"
+license = "Portals project"
+depends = ["portals"]
+auto_depends = true
+source_date_epoch = 1765497600
+
+[source]
+repo = ["rust/launch"]
+
+[build]
+needs = ["cargo", "rustc"]
+env = { CARGO_HOME = "/tmp/ppkg-cargo-home", RUSTFLAGS = "--remap-path-prefix=/tmp/ppkg-build-portals-launch=/build -C strip=symbols" }
+steps = [
+  "cd rust/launch && cargo test --locked --release",
+  "cd rust/launch && cargo build --locked --release",
+  'install -D -m 755 rust/launch/target/release/portals-run "$DESTDIR/usr/lib/portals/launch/portals-run"',
+  '''install -D -m 644 /dev/stdin "$DESTDIR/usr/share/doc/portals-launch/copyright" <<'DOC'
+Portals fast launcher (Rust). Part of the Portals project. No third-party code.
+DOC''',
+]
+
+[[actions]]
+type = "alternative"
+name = "portals-run"
+link = "/usr/bin/portals-run"
+path = "/usr/lib/portals/launch/portals-run"
+priority = 50

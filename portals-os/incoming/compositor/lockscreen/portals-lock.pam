@@ -1,0 +1,4 @@
+# PAM configuration for portals-lock, the Portals lock screen.
+# Installed as /etc/pam.d/portals-lock. It only checks the password of the
+# user who is signed in (pam_unix uses its setuid helper for that).
+@include common-auth

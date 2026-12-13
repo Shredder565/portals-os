@@ -1,0 +1,112 @@
+# Builds the Portals compositor (portals-compositor_<version>_amd64.deb) in
+# Debian 13 against Debian's libwlroots-0.18, runs its end-to-end tests on a
+# virtual screen (windows, taskbar protocol, snap, Alt+Tab, Xwayland, lock
+# screen, idle, display settings, games input, screenshots), checks the package installs and removes cleanly, and
+# publishes it as the release compositor-N (the 5 newest are kept).
+#
+# Synced copy of portals-os/compositor/build-compositor.yml (keep the two the same).
+name: Build and test the compositor
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "portals-os/compositor/**"
+      - ".github/workflows/build-compositor.yml"
+  pull_request:
+    paths:
+      - "portals-os/compositor/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-compositor-${{ github.ref }}
+  # never cancel a main build half-way through publishing
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: portals-os
+
+jobs:
+  compositor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck -s sh compositor/build-deb.sh compositor/test.sh compositor/session/portals-session
+          python3 -m py_compile compositor/tests/test_compositor.py compositor/tests/test_milestone2.py
+
+      - name: Build, test and package in Debian 13
+        run: |
+          base=$(sed -n "s/^  version: '\(.*\)',$/\1/p" compositor/meson.build | head -n 1)
+          sh compositor/build-deb.sh out "${base}.${{ github.run_number }}"
+
+      - name: Install, check the session entry, remove (Debian 13)
+        run: |
+          docker run --rm -v "$PWD":/src -w /src debian:trixie sh -euc '
+            apt-get update
+            apt-get install -y --no-install-recommends python3 /src/out/portals-compositor_*_amd64.deb
+            portals-compositor --version
+            test -x /usr/libexec/portals-compositor/portals-session
+            test -x /usr/bin/portals-lock
+            grep -q "@include common-auth" /etc/pam.d/portals-lock
+            test ! -e /usr/bin/pc-lock-auth-test
+            test -f /etc/portals/compositor.conf
+            # the sign-in program (portals-login) lists it
+            cd portals/lib
+            python3 - <<"PY"
+          from portals.login.users import list_sessions
+          s = list_sessions(["/usr/share/wayland-sessions"])
+          assert [x.name for x in s] == ["Portals (preview)"], s
+          assert s[0].exec == ["/usr/libexec/portals-compositor/portals-session"], s[0]
+          print("session ok:", s[0])
+          PY
+            dpkg -r portals-compositor
+            test ! -e /usr/bin/portals-compositor
+            test ! -e /usr/share/wayland-sessions/portals-preview.desktop
+            test ! -e /usr/bin/portals-lock
+          '
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: portals-compositor
+          path: |
+            portals-os/out/portals-compositor_*_amd64.deb
+            portals-os/compositor/tests/screens/*.png
+          retention-days: 3
+
+      - name: Publish the release compositor-${{ github.run_number }}
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "compositor-${{ github.run_number }}" out/portals-compositor_*_amd64.deb \
+            --prerelease --latest=false \
+            --title "Portals compositor build ${{ github.run_number }}" \
+            --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
+
+          The Portals Wayland compositor (portals-compositor, amd64, Debian 13, wlroots 0.18) with the \"Portals (preview)\" sign-in session. KDE Plasma stays the default session. Built from ${{ github.sha }}; the end-to-end tests on a virtual screen passed."
+
+      - name: Keep the 5 newest compositor releases
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 200 --json tagName --jq '.[].tagName' \
+            | grep -E '^compositor-[0-9]+$' \
+            | sort -t- -k2,2nr \
+            | tail -n +6 \
+            | while read -r tag; do
+                echo "deleting $tag"
+                gh release delete "$tag" --yes --cleanup-tag
+              done

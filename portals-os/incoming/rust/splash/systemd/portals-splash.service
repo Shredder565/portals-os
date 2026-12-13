@@ -1,0 +1,32 @@
+# Portals start-up screen: the Portals logo and the spinning dots from early
+# boot until the login screen comes. Shows "Working on updates N%" when the
+# computer started to install updates (systemd.offline-updates(7)).
+#
+# It needs no initramfs: it starts right after the switch to the real root.
+# Until then the firmware logo stays on the screen (quiet boot, and the
+# kernel's deferred framebuffer console takeover).
+#
+# Stopped by:  sddm.service.d/portals-splash.conf (`portals-splash --quit`
+# before SDDM starts), rescue/emergency mode, shutting down, or its own
+# 120 s time-out. It is skipped without `splash` on the kernel command line,
+# with `nosplash`, in containers, and when Plymouth is installed or running
+# (then Plymouth shows its own screens).
+[Unit]
+Description=Portals start-up screen
+DefaultDependencies=no
+After=systemd-vconsole-setup.service
+Before=display-manager.service rescue.service emergency.service shutdown.target
+Conflicts=rescue.service emergency.service shutdown.target
+ConditionKernelCommandLine=splash
+ConditionKernelCommandLine=!nosplash
+ConditionVirtualization=!container
+ConditionPathExists=!/run/plymouth/pid
+ConditionPathExists=!/usr/sbin/plymouthd
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/portals-splash --mode boot
+TimeoutStopSec=5
+
+[Install]
+WantedBy=sysinit.target

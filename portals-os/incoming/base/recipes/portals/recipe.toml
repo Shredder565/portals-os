@@ -1,0 +1,146 @@
+# portals: the portals command, the Portals look, updates, sign-in, network.
+#
+# Built by the same script as the .deb (portals/build-deb.sh), unpacked, and
+# its maintainer scripts expressed as declarative actions. The .deb stays the
+# shipped form in milestone 1; this package is the proving ground and the way
+# a system moves to ppkg ("replaces_deb": the Debian package is handed over).
+#
+# Not yet expressible (stays in the .deb's postinst until `portals setup`
+# exists, see DESIGN.md "Gaps"): the dpkg-divert of Plasma's desktop defaults
+# and lock screen, the SDDM theme choice, the one-time switch to portals-login,
+# the Plymouth default theme.
+
+[package]
+name = "portals"
+version = "0.2.0"                 # CI passes --version (the portals-N release version)
+arch = "all"
+origin = "portals"
+summary = "Portals: run Windows programs in capsules"
+license = "Portals project"
+homepage = "https://github.com/Shredder565/portals-os"
+replaces_deb = ["portals"]
+depends = [
+  "deb:python3 (>= 3.11)", "deb:icoutils", "deb:python3-pil", "deb:libnotify-bin",
+  "deb:desktop-file-utils", "deb:xdg-utils", "deb:policykit-1 | deb:pkexec",
+  "deb:python3-pyside6.qtwidgets", "deb:python3-pyside6.qtgui", "deb:python3-pyside6.qtcore",
+  "deb:python3-pyside6.qtsvg", "deb:libglib2.0-bin", "deb:xdg-user-dirs", "deb:python3-pyte",
+  "deb:python3-psutil", "deb:btrfs-progs", "deb:snapper", "deb:python3-pyside6.qtqml",
+  "deb:python3-pyside6.qtquick", "deb:python3-pyside6.qtnetwork", "deb:qml6-module-qtquick",
+  "deb:qml6-module-qtquick-controls", "deb:qml6-module-qtquick-templates",
+  "deb:qml6-module-qtqml-workerscript", "deb:libpam0g", "deb:libpam-systemd", "deb:util-linux",
+  "deb:openssl",
+]
+provides = ["portals-run (= 0.2)"]
+source_date_epoch = 1765497600    # 2025-12-12; CI passes the commit time
+
+[source]
+# base/keys and base/integration: what build-deb.sh ships for portals pkg
+# (the trusted repository key, the apt guard) once it is integrated.
+repo = ["portals", "base/keys", "base/integration"]
+
+[build]
+needs = ["dpkg-dev", "python3"]
+steps = [
+  'sh portals/build-deb.sh "$WORK/deb" "$PPKG_VERSION" >/dev/null',
+  'dpkg-deb -x "$WORK"/deb/portals_*_all.deb "$DESTDIR"',
+  # portals-run becomes an alternative, so portals-launch can offer the fast one
+  'rm "$DESTDIR/usr/bin/portals-run"',
+]
+
+[files]
+config = ["etc/pam.d/portals-login", "etc/pam.d/portals-login-autologin",
+          "etc/pam.d/portals-login-greeter"]
+
+[[actions]]
+type = "dir"
+path = "/var/lib/portals/capsules"
+mode = "1777"
+
+[[actions]]
+type = "alternative"
+name = "portals-run"
+link = "/usr/bin/portals-run"
+path = "/usr/bin/portals"
+priority = 10
+
+[[actions]]
+type = "alternative"
+name = "x-terminal-emulator"
+link = "/usr/bin/x-terminal-emulator"
+path = "/usr/bin/portals-terminal"
+priority = 45
+
+[[actions]]
+type = "systemd-enable"
+units = ["portals-update.timer", "portals-offline-update.service",
+         "portals-update-bootcheck.service", "portals-update-confirm.service",
+         "portals-update-health.timer", "portals-boot-ok.service",
+         "portals-grub-snapshots.path", "portals-grub-snapshots.service",
+         "portals-pkg-deferred.service"]
+
+[[actions]]
+type = "systemd-enable"
+scope = "global"
+units = ["portals-theme.timer", "portals-prewarm.timer", "portals-update-notify.path",
+         "portals-update-notify.timer"]
+
+[[actions]]
+type = "sysuser"
+name = "portals-login"
+home = "/var/lib/portals-login"
+shell = "/usr/sbin/nologin"
+comment = "Portals sign-in screen"
+groups = ["video", "render", "input"]
+
+[[actions]]
+type = "dir"
+path = "/var/lib/portals-login"
+mode = "0750"
+owner = "portals-login"
+group = "portals-login"
+
+[[actions]]
+type = "default-config"
+path = "/etc/portals/login.conf"
+from = "/usr/share/portals/login/login.conf"
+
+[[actions]]
+type = "dir"
+path = "/etc/portals/net/connections"
+mode = "0700"
+
+[[actions]]
+type = "default-config"
+path = "/etc/portals/net/netd.conf"
+from = "/usr/share/portals/net/netd.conf"
+
+[[actions]]
+type = "hook"
+run = ["/usr/bin/python3", "/usr/share/portals/theme/make-wallpaper.py", "/usr/share/wallpapers/PortalsAutumn"]
+may_fail = true
+
+[[actions]]
+type = "hook"
+run = ["/usr/bin/portals", "boot", "assets", "plymouth", "/usr/share/plymouth/themes/portals"]
+may_fail = true
+
+[[actions]]
+type = "hook"
+run = ["/usr/bin/portals", "boot", "assets", "grub", "/usr/share/portals/grub/theme"]
+may_fail = true
+
+[[actions]]
+type = "trigger"
+name = "desktop-database"
+
+[[actions]]
+type = "trigger"
+name = "systemd-reload"
+
+[[actions]]
+type = "trigger"
+name = "initramfs"
+
+[[actions]]
+type = "trigger"
+name = "grub"

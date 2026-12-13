@@ -1,0 +1,20 @@
+# Portals restart screen: the spinning dots and "Restarting" while the
+# computer restarts. The login screen and the start-up screen stop first.
+[Unit]
+Description=Portals restart screen
+DefaultDependencies=no
+Conflicts=portals-splash.service portals-splash-shutdown.service
+After=portals-splash.service display-manager.service getty@tty1.service
+Before=systemd-reboot.service systemd-kexec.service
+ConditionKernelCommandLine=splash
+ConditionKernelCommandLine=!nosplash
+ConditionVirtualization=!container
+ConditionPathExists=!/run/plymouth/pid
+ConditionPathExists=!/usr/sbin/plymouthd
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/portals-splash --mode reboot
+
+[Install]
+WantedBy=reboot.target kexec.target

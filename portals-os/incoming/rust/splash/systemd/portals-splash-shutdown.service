@@ -1,0 +1,20 @@
+# Portals shut-down screen: the spinning dots and "Shutting down" while the
+# computer turns off. The login screen and the start-up screen stop first.
+[Unit]
+Description=Portals shut-down screen
+DefaultDependencies=no
+Conflicts=portals-splash.service portals-splash-reboot.service
+After=portals-splash.service display-manager.service getty@tty1.service
+Before=systemd-poweroff.service systemd-halt.service
+ConditionKernelCommandLine=splash
+ConditionKernelCommandLine=!nosplash
+ConditionVirtualization=!container
+ConditionPathExists=!/run/plymouth/pid
+ConditionPathExists=!/usr/sbin/plymouthd
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/portals-splash --mode poweroff
+
+[Install]
+WantedBy=poweroff.target halt.target

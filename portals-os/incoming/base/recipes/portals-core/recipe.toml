@@ -1,0 +1,23 @@
+# portals-core: Portals Core, our own kernel (a UEFI application) and its test
+# programs, for trying it from the Portals boot menu or in a VM.
+
+[package]
+name = "portals-core"
+version = "0.2.0"
+arch = "amd64"
+origin = "portals"
+summary = "Portals Core: Portals' own kernel (preview)"
+license = "Portals project"
+source_date_epoch = 1765497600
+
+[source]
+repo = ["core"]
+
+[build]
+needs = ["mingw-w64", "mtools", "python3"]
+steps = [
+  "bash core/build.sh >/dev/null",
+  'install -D -m 644 core/out/BOOTX64.EFI "$DESTDIR/usr/lib/portals/core/BOOTX64.EFI"',
+  'for f in core/out/apps/*.exe; do install -D -m 644 "$f" "$DESTDIR/usr/lib/portals/core/apps/$(basename "$f")"; done',
+  'install -D -m 644 core/README.md "$DESTDIR/usr/share/doc/portals-core/README.md"',
+]

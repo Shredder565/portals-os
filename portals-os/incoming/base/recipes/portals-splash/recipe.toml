@@ -1,0 +1,39 @@
+# portals-splash: start-up, shut-down and update screen (Rust, framebuffer).
+
+[package]
+name = "portals-splash"
+version = "0.1.0"
+arch = "amd64"
+origin = "portals"
+summary = "Portals start-up screen"
+license = "Portals project; glyphs from Noto Sans / Open Sans (OFL 1.1)"
+auto_depends = true
+source_date_epoch = 1765497600
+
+[source]
+repo = ["rust/splash"]
+
+[build]
+needs = ["cargo", "rustc"]
+env = { CARGO_HOME = "/tmp/ppkg-cargo-home", RUSTFLAGS = "--remap-path-prefix=/tmp/ppkg-build-portals-splash=/build -C strip=symbols" }
+steps = [
+  "cd rust/splash && cargo test --locked --release",
+  "cd rust/splash && cargo build --locked --release",
+  'rust/splash/target/release/portals-splash --render-to "$WORK/check.png" 1024x768 && test -s "$WORK/check.png"',
+  'install -D -m 755 rust/splash/target/release/portals-splash "$DESTDIR/usr/bin/portals-splash"',
+  'for u in portals-splash.service portals-splash-reboot.service portals-splash-shutdown.service; do install -D -m 644 "rust/splash/systemd/$u" "$DESTDIR/usr/lib/systemd/system/$u"; done',
+  'install -D -m 644 rust/splash/systemd/sddm.service.d/portals-splash.conf "$DESTDIR/usr/lib/systemd/system/sddm.service.d/portals-splash.conf"',
+  '''install -D -m 644 /dev/stdin "$DESTDIR/usr/share/doc/portals-splash/copyright" <<'DOC'
+Portals start-up screen (Rust). Part of the Portals project.
+The text is drawn with glyphs made from Noto Sans / Open Sans
+(SIL Open Font License 1.1, https://openfontlicense.org).
+DOC''',
+]
+
+[[actions]]
+type = "systemd-enable"
+units = ["portals-splash.service", "portals-splash-reboot.service", "portals-splash-shutdown.service"]
+
+[[actions]]
+type = "trigger"
+name = "systemd-reload"

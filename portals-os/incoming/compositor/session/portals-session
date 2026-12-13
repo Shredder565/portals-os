@@ -1,0 +1,34 @@
+#!/bin/sh
+# Start the "Portals (preview)" session: portals-compositor with the Portals
+# shell. Picked at sign-in (portals-login, SDDM) from
+# /usr/share/wayland-sessions/portals-preview.desktop.
+#
+# When the compositor ends, normally or by crashing, this script ends and
+# with it the session; the sign-in screen comes back. Its messages go to the
+# journal: journalctl -t portals-compositor (or --user -t portals-compositor).
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Portals:KDE
+export XDG_SESSION_DESKTOP=portals
+export DESKTOP_SESSION=portals
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM="wayland;xcb"
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+export SDL_VIDEODRIVER="wayland,x11"
+export _JAVA_AWT_WM_NONREPARENTING=1
+
+# A session D-Bus: the per-user bus from systemd if there is one, else our own.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+	bus="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus"
+	if [ -S "$bus" ]; then
+		export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+	elif [ -z "${PORTALS_SESSION_DBUS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+		export PORTALS_SESSION_DBUS=1
+		exec dbus-run-session -- "$0" "$@"
+	fi
+fi
+
+# Log to the journal unless our stderr already goes there.
+if [ -z "${JOURNAL_STREAM:-}" ] && command -v systemd-cat >/dev/null 2>&1; then
+	exec systemd-cat -t portals-compositor -- portals-compositor "$@"
+fi
+exec portals-compositor "$@"

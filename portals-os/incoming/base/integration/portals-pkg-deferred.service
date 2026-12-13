@@ -1,0 +1,14 @@
+# Installed by the portals package as /usr/lib/systemd/system/portals-pkg-deferred.service.
+# Fallback for images: runs package actions that were recorded while the image
+# was built (portals pkg --root DIR ...) and not yet run in a chroot of it.
+[Unit]
+Description=Finish setting up Portals packages
+ConditionPathExists=/var/lib/portals/pkg/deferred.json
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/portals pkg run-deferred
+
+[Install]
+WantedBy=multi-user.target

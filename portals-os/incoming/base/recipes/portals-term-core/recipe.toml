@@ -1,0 +1,31 @@
+# portals-term-core: the Rust screen engine of Portals Terminal (Python module).
+# Same build as rust/build-deb.sh, without the .deb wrapping.
+
+[package]
+name = "portals-term-core"
+version = "0.1.0"
+arch = "amd64"
+origin = "portals"
+summary = "Portals Terminal: fast screen engine (Rust)"
+license = "Portals project; vte, unicode-width, pyo3: MIT / Apache-2.0"
+depends = ["deb:python3 (>= 3.11)"]
+auto_depends = true
+source_date_epoch = 1765497600
+
+[source]
+repo = ["rust/term-core"]
+
+[build]
+needs = ["cargo", "rustc", "python3", "python3-dev", "binutils"]
+# Paths are remapped so the build folder does not end up in the binary.
+env = { CARGO_HOME = "/tmp/ppkg-cargo-home", RUSTFLAGS = "--remap-path-prefix=/tmp/ppkg-build-portals-term-core=/build -C strip=symbols" }
+steps = [
+  "cd rust/term-core && cargo test --locked --release",
+  "cd rust/term-core && cargo build --locked --release --features python",
+  'install -D -m 644 rust/term-core/target/release/lib_portals_term.so "$DESTDIR/usr/lib/portals/portals/terminal/_portals_term.abi3.so"',
+  'PYTHONPATH="$DESTDIR/usr/lib/portals/portals/terminal" python3 -c "import _portals_term as m; t = m.Terminal(10, 2); t.feed(b\"ok\"); assert t.row_text(0).startswith(\"ok\")"',
+  '''install -D -m 644 /dev/stdin "$DESTDIR/usr/share/doc/portals-term-core/copyright" <<'DOC'
+Portals terminal core (Rust). Part of the Portals project.
+It uses the vte, unicode-width and pyo3 crates (MIT / Apache-2.0).
+DOC''',
+]

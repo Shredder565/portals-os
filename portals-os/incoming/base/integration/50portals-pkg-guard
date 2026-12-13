@@ -1,0 +1,5 @@
+// Installed by the portals package as /etc/apt/apt.conf.d/50portals-pkg-guard.
+// Before dpkg runs, refuse .debs that would overwrite files of Portals
+// packages (.ppkg). Does nothing while no Portals package is installed, and
+// never blocks apt when the portals command itself is missing.
+DPkg::Pre-Install-Pkgs { "if [ -x /usr/bin/portals ]; then /usr/bin/portals pkg guard --apt; fi"; };

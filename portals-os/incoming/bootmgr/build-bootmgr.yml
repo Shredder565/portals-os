@@ -1,0 +1,163 @@
+# Portals Boot Manager (replaces GRUB on installed systems; GRUB stays as fallback).
+# Synced copy of portals-os/bootmgr/build-bootmgr.yml.
+#
+# Builds portalsboot.efi with mingw-w64, tests it in QEMU + OVMF (also with a
+# real Linux kernel EFI stub), and packs it as portals-bootmgr_<ver>_amd64.deb:
+#   /usr/lib/portals/bootmgr/portalsboot.efi
+# The Linux side (`portals boot install-bootmgr` etc.) is in the portals package.
+name: Build Portals Boot Manager
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'portals-os/bootmgr/**'
+      - 'portals-os/portals/lib/portals/boot/**'
+      - 'portals-os/portals/tests/bootmgr/**'
+      - '.github/workflows/build-bootmgr.yml'
+  pull_request:
+    paths:
+      - 'portals-os/bootmgr/**'
+      - 'portals-os/portals/lib/portals/boot/**'
+      - 'portals-os/portals/tests/bootmgr/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-bootmgr-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: portals-os
+
+jobs:
+  build-test-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mingw-w64 mtools qemu-system-x86 ovmf python3 gcc libc6-dev cpio shellcheck
+
+      - name: Allow QEMU to use KVM (faster; the tests fall back to emulation)
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+
+      - name: Build
+        run: bootmgr/build.sh
+
+      - name: A real kernel for the EFI stub test
+        run: |
+          mkdir -p /tmp/kernel && cd /tmp/kernel
+          pkg=$(apt-cache depends linux-image-virtual | awk '/Depends: linux-image-[0-9]/{print $2; exit}')
+          apt-get download "$pkg"
+          dpkg-deb -x ./*.deb x
+          echo "REAL_KERNEL=$(ls /tmp/kernel/x/boot/vmlinuz-*)" >> "$GITHUB_ENV"
+
+      - name: Test (Linux side + QEMU/OVMF)
+        run: bootmgr/test.sh
+
+      - name: Package portals-bootmgr (amd64)
+        run: |
+          set -euo pipefail
+          version="0.1.${{ github.run_number }}"
+          root=$(mktemp -d)
+          chmod 755 "$root"
+          install -D -m 644 bootmgr/out/portalsboot.efi "$root/usr/lib/portals/bootmgr/portalsboot.efi"
+          mkdir -p "$root/DEBIAN"
+          cat > "$root/DEBIAN/control" <<EOF
+          Package: portals-bootmgr
+          Version: $version
+          Architecture: amd64
+          Maintainer: Portals project <portals@example.invalid>
+          Depends: portals (>= 0.2), efibootmgr
+          Section: admin
+          Priority: optional
+          Description: Portals Boot Manager (UEFI)
+           A small UEFI boot manager that starts Portals like Windows Boot Manager
+           starts Windows: no menu unless asked for, "Choose an option" with
+           previous kernels, snapshots, firmware settings and turning off.
+           Install it with: sudo portals boot install-bootmgr
+          EOF
+          # Upgrades: put the new portalsboot.efi on the EFI partition (only
+          # where `portals boot install-bootmgr` was run). Removal: back to GRUB.
+          cat > "$root/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = configure ]; then
+          	PYTHONPATH=/usr/lib/portals python3 -m portals.boot.bootmgr sync-bootmgr --if-installed --quiet || \
+          		echo "portals-bootmgr: could not update the boot manager on the EFI partition" >&2
+          fi
+          exit 0
+          EOF
+          cat > "$root/DEBIAN/prerm" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = remove ] && [ -d /sys/firmware/efi ]; then
+          	PYTHONPATH=/usr/lib/portals python3 -m portals.boot.bootmgr uninstall-bootmgr --quiet || true
+          fi
+          exit 0
+          EOF
+          chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm"
+          mkdir -p out
+          dpkg-deb --root-owner-group --build "$root" "out/portals-bootmgr_${version}_amd64.deb"
+
+      - name: Upload build output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: portals-bootmgr-${{ github.run_number }}
+          path: |
+            portals-os/bootmgr/out/portalsboot.efi
+            portals-os/bootmgr/out/portalsboot.efi.sha256
+            portals-os/bootmgr/out/test/*.serial.log
+            portals-os/out/portals-bootmgr_*_amd64.deb
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Publish pre-release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="bootmgr-${{ github.run_number }}"
+          cp bootmgr/out/portalsboot.efi out/
+          cd out
+          sha256sum portals-bootmgr_*_amd64.deb portalsboot.efi > SHA256SUMS
+          cat > notes.md <<EOF
+          WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
+
+          Portals Boot Manager, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
+          Our own UEFI boot manager for installed Portals systems (GRUB stays as the fallback).
+          Install with: sudo portals boot install-bootmgr   Undo with: sudo portals boot uninstall-bootmgr
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Portals Boot Manager build ${{ github.run_number }}" --notes-file notes.md \
+            --prerelease --latest=false \
+            portals-bootmgr_*_amd64.deb portalsboot.efi SHA256SUMS
+
+      - name: Keep only the 5 newest boot manager releases
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 500 --json tagName --jq '.[].tagName' \
+            | grep -E '^bootmgr-[0-9]+$' | sort -t- -k2 -n -r | tail -n +6 \
+            | while read -r tag; do
+                echo "deleting old release $tag"
+                gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              done

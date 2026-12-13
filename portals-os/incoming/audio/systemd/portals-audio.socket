@@ -1,0 +1,15 @@
+# The Portals sound service listens where PulseAudio clients look
+# ($XDG_RUNTIME_DIR/pulse/native) and starts on the first connection.
+# Off by default; `sudo portals audio use portals` turns it on for everyone.
+[Unit]
+Description=Portals sound service (PulseAudio-compatible socket)
+Conflicts=pipewire-pulse.socket pulseaudio.socket
+
+[Socket]
+Priority=6
+ListenStream=%t/pulse/native
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target

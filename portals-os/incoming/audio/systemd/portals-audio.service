@@ -1,0 +1,26 @@
+[Unit]
+Description=Portals sound service
+Documentation=file:///usr/share/doc/portals-audio/README.md
+Requires=portals-audio.socket
+After=portals-audio.socket
+Conflicts=pipewire-pulse.service pulseaudio.service wireplumber.service
+ConditionUser=!root
+
+[Service]
+ExecStart=/usr/bin/portals-audiod
+Restart=on-failure
+RestartSec=1
+Slice=session.slice
+# Low latency without root: a little nice priority (RLIMIT_NICE permitting)
+Nice=-11
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+Also=portals-audio.socket
+WantedBy=default.target

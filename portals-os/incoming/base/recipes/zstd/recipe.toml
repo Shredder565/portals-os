@@ -1,0 +1,29 @@
+# zstd 1.5.7 command line programs (the library stays Debian's libzstd1 for
+# now). Source: Debian's orig tarball (upstream minus non-free test files),
+# identical in Debian 13 and Ubuntu 25.10.
+
+[package]
+name = "zstd"
+version = "1.5.7-1"
+arch = "amd64"
+summary = "fast lossless compression algorithm -- CLI tool"
+license = "BSD-3-Clause OR GPL-2.0-only"
+homepage = "https://facebook.github.io/zstd/"
+replaces_deb = ["zstd"]
+auto_depends = true
+source_date_epoch = 1739836800
+
+[source]
+url = "https://deb.debian.org/debian/pool/main/libz/libzstd/libzstd_1.5.7+dfsg.orig.tar.xz"
+mirrors = ["https://archive.ubuntu.com/ubuntu/pool/main/libz/libzstd/libzstd_1.5.7+dfsg.orig.tar.xz"]
+sha256 = "0c092ef267edce57ba7f3f2645c861f72eaf5e76273c6c3632869423464b90a5"
+strip = 1
+
+[build]
+needs = ["build-essential", "zlib1g-dev", "liblzma-dev", "liblz4-dev"]
+env = { CFLAGS = "-O2 -g0 -ffile-prefix-map=/tmp/ppkg-build-zstd=/build" }
+steps = [
+  "make -j$JOBS -C programs zstd-release",
+  'make -C programs install DESTDIR="$DESTDIR" PREFIX=/usr',
+  'strip --strip-unneeded "$DESTDIR/usr/bin/zstd"',
+]
