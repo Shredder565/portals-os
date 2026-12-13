@@ -66,6 +66,11 @@ jobs:
           if [ -n "$bm" ]; then
             gh release download "$bm" --pattern 'portals-bootmgr_*_amd64.deb' --dir config/packages.chroot
           fi
+          # Optional: the Portals compositor (adds the "Portals (preview)" session; Plasma stays default).
+          comp=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^compositor-' | sort -t- -k2 -n -r | head -n 1)
+          if [ -n "$comp" ]; then
+            gh release download "$comp" --pattern 'portals-compositor_*_amd64.deb' --dir config/packages.chroot
+          fi
           # The Portals kernel, when a build exists: auto/config then uses it
           # instead of Debian's.
           kern=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^kernel-' | sort -t- -k2 -n -r | head -n 1)
