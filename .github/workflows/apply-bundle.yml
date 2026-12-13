@@ -51,6 +51,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for wf in build-portals.yml build-rust.yml build-core.yml build-bootmgr.yml build-compositor.yml; do
+          for wf in build-portals.yml build-rust.yml build-core.yml build-bootmgr.yml build-compositor.yml build-audio.yml build-base.yml; do
             gh workflow run "$wf" --ref main || echo "could not start $wf"
           done
