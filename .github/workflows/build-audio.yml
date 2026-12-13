@@ -1,0 +1,110 @@
+# Builds the Portals sound service (portals-audio_<version>_amd64.deb) in
+# Debian 13, runs its unit tests and its integration tests with real
+# PulseAudio clients (pactl, paplay, parecord, aplay via the ALSA pulse
+# plugin, mpv; output to a WAV file, no sound card), checks the package
+# installs, answers pactl and removes cleanly, and publishes it as the
+# release audio-N (the 5 newest are kept).
+#
+# Synced copy of portals-os/audio/build-audio.yml (keep the two the same).
+name: Build and test the sound service
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "portals-os/audio/**"
+      - "portals-os/portals/lib/portals/audio/**"
+      - "portals-os/portals/tests/audio/**"
+      - ".github/workflows/build-audio.yml"
+  pull_request:
+    paths:
+      - "portals-os/audio/**"
+      - "portals-os/portals/lib/portals/audio/**"
+      - "portals-os/portals/tests/audio/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-audio-${{ github.ref }}
+  # never cancel a main build half-way through publishing
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: portals-os
+
+jobs:
+  audio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck -s sh audio/build-deb.sh audio/test.sh
+          python3 -m py_compile portals/lib/portals/audio/*.py portals/tests/audio/*.py
+
+      - name: Build, test and package in Debian 13
+        run: |
+          base=$(sed -n "s/^  version: '\(.*\)',$/\1/p" audio/meson.build | head -n 1)
+          sh audio/build-deb.sh out "${base}.${{ github.run_number }}"
+
+      - name: Install, play through pactl, remove (Debian 13)
+        run: |
+          docker run --rm -v "$PWD":/src -w /src debian:trixie sh -euc '
+            apt-get update
+            apt-get install -y --no-install-recommends pulseaudio-utils /src/out/portals-audio_*_amd64.deb
+            portals-audiod --version
+            test -f /usr/lib/systemd/user/portals-audio.socket
+            test -f /usr/lib/systemd/user/portals-audio.service
+            test -f /usr/share/portals/audio/99-portals-audio.conf
+            # installed switched off
+            test ! -e /etc/systemd/user/sockets.target.wants/portals-audio.socket
+            mkdir -m 700 /tmp/rt
+            XDG_RUNTIME_DIR=/tmp/rt portals-audiod --backend null & pid=$!
+            sleep 1
+            XDG_RUNTIME_DIR=/tmp/rt pactl info | grep "Portals audio"
+            XDG_RUNTIME_DIR=/tmp/rt pactl list sinks short | grep auto_null
+            kill $pid
+            dpkg -r portals-audio
+            test ! -e /usr/bin/portals-audiod
+          '
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: portals-audio
+          path: portals-os/out/portals-audio_*_amd64.deb
+          retention-days: 3
+
+      - name: Publish the release audio-${{ github.run_number }}
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "audio-${{ github.run_number }}" out/portals-audio_*_amd64.deb \
+            --prerelease --latest=false \
+            --title "Portals sound service build ${{ github.run_number }}" \
+            --notes "WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
+
+          The Portals sound service (portals-audio, amd64, Debian 13): a small PulseAudio-compatible sound server on ALSA. It installs switched off; PipeWire stays the sound service until \"sudo portals audio use portals\" (back: \"sudo portals audio use pipewire\"). Built from ${{ github.sha }}; the unit tests and the integration tests with pactl, paplay, parecord, aplay and mpv passed."
+
+      - name: Keep the 5 newest audio releases
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 200 --json tagName --jq '.[].tagName' \
+            | grep -E '^audio-[0-9]+$' \
+            | sort -t- -k2,2nr \
+            | tail -n +6 \
+            | while read -r tag; do
+                echo "deleting $tag"
+                gh release delete "$tag" --yes --cleanup-tag
+              done
