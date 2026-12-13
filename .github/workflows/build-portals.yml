@@ -46,8 +46,14 @@ jobs:
           python3 -m pytest -q portals/tests/notepad portals/tests/settings
           python3 -m pytest -q portals/tests/terminal
           python3 -m pytest -q portals/tests/login portals/tests/bootmgr
+          python3 -m pytest -q portals/tests/net/test_net.py portals/tests/net/test_settings_netd.py portals/tests/net/test_quicksettings_netd.py
+          python3 portals/tests/shell/test_shell.py
+          python3 portals/tests/shell/render.py
           python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py portals/tests/test_registry.py portals/tests/test_prewarm.py
           python3 portals/tests/taskmgr/test_taskmgr.py
+
+      - name: Network service in network namespaces (veth + DHCP server, needs root)
+        run: sudo python3 portals/tests/net/test_integration.py
 
       - name: Test the windows again with Debian's own Qt (PySide6 6.8) and Python packages, as installed in Portals
         run: |
@@ -59,6 +65,7 @@ jobs:
               python3-pyside6.qtqml python3-pyside6.qtquick python3-pyside6.qtnetwork \
               qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-templates \
               qml6-module-qtqml-workerscript qml6-module-qtquick-effects qml6-module-qtquick-layouts \
+              qml6-module-qtquick-window qml6-module-qtqml-models python3-pyside6.qtdbus \
               python3-pil python3-pytest fonts-dejavu-core bash coreutils icoutils util-linux >/dev/null
             export QT_QPA_PLATFORM=offscreen
             python3 portals/tests/test_gui.py
@@ -66,6 +73,9 @@ jobs:
             python3 -m pytest -q -p no:cacheprovider portals/tests/notepad portals/tests/settings
             python3 -m pytest -q -p no:cacheprovider portals/tests/terminal
             python3 -m pytest -q -p no:cacheprovider portals/tests/login portals/tests/bootmgr
+            python3 -m pytest -q -p no:cacheprovider portals/tests/net/test_net.py portals/tests/net/test_settings_netd.py portals/tests/net/test_quicksettings_netd.py
+            python3 portals/tests/shell/test_shell.py
+            python3 portals/tests/shell/render.py
             python3 -m pytest -q -p no:cacheprovider portals/tests/test_registry.py portals/tests/test_prewarm.py
             # a hang prints the stack of every thread (faulthandler on SIGABRT)
             timeout -s ABRT 300 python3 -X faulthandler -u portals/tests/taskmgr/test_taskmgr.py
