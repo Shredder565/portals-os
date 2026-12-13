@@ -49,6 +49,10 @@ jobs:
           python3 -m pytest -q portals/tests/net/test_net.py portals/tests/net/test_settings_netd.py portals/tests/net/test_quicksettings_netd.py
           python3 portals/tests/shell/test_shell.py
           python3 portals/tests/shell/render.py
+          python3 portals/tests/bt/test_bt.py
+          python3 portals/tests/bt/test_ui_bt.py
+          python3 portals/tests/audio/test_audio.py
+          python3 portals/tests/pkg/test_pkg.py
           python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py portals/tests/test_registry.py portals/tests/test_prewarm.py
           python3 portals/tests/taskmgr/test_taskmgr.py
 
@@ -76,6 +80,10 @@ jobs:
             python3 -m pytest -q -p no:cacheprovider portals/tests/net/test_net.py portals/tests/net/test_settings_netd.py portals/tests/net/test_quicksettings_netd.py
             python3 portals/tests/shell/test_shell.py
             python3 portals/tests/shell/render.py
+            python3 portals/tests/bt/test_bt.py
+            python3 portals/tests/bt/test_ui_bt.py
+            python3 portals/tests/audio/test_audio.py
+            python3 portals/tests/pkg/test_pkg.py
             python3 -m pytest -q -p no:cacheprovider portals/tests/test_registry.py portals/tests/test_prewarm.py
             # a hang prints the stack of every thread (faulthandler on SIGABRT)
             timeout -s ABRT 300 python3 -X faulthandler -u portals/tests/taskmgr/test_taskmgr.py
