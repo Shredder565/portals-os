@@ -1,7 +1,7 @@
 # Builds the Portals compositor (portals-compositor_<version>_amd64.deb) in
 # Debian 13 against Debian's libwlroots-0.18, runs its end-to-end tests on a
-# virtual screen (windows, taskbar protocol, snap, Alt+Tab, Xwayland,
-# screenshots), checks the package installs and removes cleanly, and
+# virtual screen (windows, taskbar protocol, snap, Alt+Tab, Xwayland, lock
+# screen, idle, display settings, games input, screenshots), checks the package installs and removes cleanly, and
 # publishes it as the release compositor-N (the 5 newest are kept).
 #
 # Synced copy of portals-os/compositor/build-compositor.yml (keep the two the same).
@@ -42,7 +42,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck
           shellcheck -s sh compositor/build-deb.sh compositor/test.sh compositor/session/portals-session
-          python3 -m py_compile compositor/tests/test_compositor.py
+          python3 -m py_compile compositor/tests/test_compositor.py compositor/tests/test_milestone2.py
 
       - name: Build, test and package in Debian 13
         run: |
@@ -57,6 +57,9 @@ jobs:
             portals-compositor --version
             test -x /usr/libexec/portals-compositor/portals-session
             test -f /etc/portals/compositor.conf
+            test -x /usr/bin/portals-lock
+            grep -q "@include common-auth" /etc/pam.d/portals-lock
+            test ! -e /usr/bin/pc-lock-auth-test
             # the sign-in program (portals-login) lists it
             cd portals/lib
             python3 - <<"PY"
@@ -68,6 +71,7 @@ jobs:
           PY
             dpkg -r portals-compositor
             test ! -e /usr/bin/portals-compositor
+            test ! -e /usr/bin/portals-lock
             test ! -e /usr/share/wayland-sessions/portals-preview.desktop
           '
 
