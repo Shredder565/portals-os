@@ -18,4 +18,13 @@ nullptr
 stackovf
 rocode
 missing
+threads
+tls
+process
+isolate
+cppexc
+seh
+smp
+stress
 big
+mem

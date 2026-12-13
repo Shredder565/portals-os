@@ -5,13 +5,17 @@
  * functions to Windows programs (the core is compiled with the Microsoft x64
  * ABI, so no wrappers are needed).
  */
+#ifdef PORTALS_USER_BUILD
+#include "user/user.h"
+#else
 #include "core.h"
+#endif
 
 void *memcpy(void *d, const void *s, size_t n)
 {
-    u8 *dp = d; const u8 *sp = s;
-    while (n--) *dp++ = *sp++;
-    return d;
+    void *r = d;
+    __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+    return r;
 }
 
 void *memmove(void *d, const void *s, size_t n)
@@ -25,9 +29,9 @@ void *memmove(void *d, const void *s, size_t n)
 
 void *memset(void *d, int c, size_t n)
 {
-    u8 *dp = d;
-    while (n--) *dp++ = (u8)c;
-    return d;
+    void *r = d;
+    __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
+    return r;
 }
 
 int memcmp(const void *a, const void *b, size_t n)

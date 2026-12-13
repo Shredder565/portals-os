@@ -1,0 +1,4 @@
+# GUI test run (tests/gui/run.sh): open the desktop; tests/gui/gui-test.py then
+# starts the programs from the Start menu with the PS/2 mouse.
+ver
+desktop

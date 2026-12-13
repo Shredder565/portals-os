@@ -122,6 +122,22 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     if (!EFI_ERROR(bs->HandleProtocol(image, &li_guid, (void **)&li))) {
         boot.image_base = (u64)li->ImageBase;
         boot.image_size = li->ImageSize;
+        /* The GPT partition we were started from: storage makes it C:. Its
+         * hard-drive device path node (type 4, subtype 1, GPT signature type 2)
+         * carries the partition GUID at offset 24. */
+        EFI_GUID dp_guid = DEVICE_PATH_GUID;
+        u8 *dp;
+        if (!EFI_ERROR(bs->HandleProtocol(li->DeviceHandle, &dp_guid, (void **)&dp))) {
+            for (int guard = 0; guard < 64 && dp[0] != 0x7F; guard++) {
+                if (dp[0] == 4 && dp[1] == 1 && dp[41] == 2) {
+                    memcpy(storage_boot_guid, dp + 24, 16);
+                    storage_boot_guid_valid = 1;
+                }
+                u16 len = (u16)(dp[2] | dp[3] << 8);
+                if (len < 4) break;
+                dp += len;
+            }
+        }
     }
     find_acpi(st);
     read_clock(st);

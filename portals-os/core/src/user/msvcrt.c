@@ -8,7 +8,7 @@
  * Functions are named crt_<name> here and listed under their real name in
  * the export table at the bottom.
  */
-#include "core.h"
+#include "user.h"
 
 #define EOF (-1)
 #define EBADF 9
@@ -16,6 +16,7 @@
 #define EINVAL 22
 #define ENOENT 2
 #define ERANGE 34
+#define EAGAIN_ 11
 
 /* ---- data the runtime exports ------------------------------------------ */
 typedef struct { char *ptr; int cnt; char *base; int flag; int file; int charbuf; int bufsiz; char *tmpfname; } FILE_;
@@ -23,10 +24,12 @@ static FILE_ iob[3];                            /* stdin, stdout, stderr (48 byt
 static int crt_commode, crt_fmode, crt_argc, crt_mb_cur_max = 1;
 static char **crt_argv;
 static wchar **crt_wargv;
-static char *crt_env[] = { "OS=Portals", "PATH=C:\\PORTALS\\APPS", NULL };
-static wchar *crt_wenv[] = { NULL };
-static char **crt_initenv = crt_env, **crt_environ = crt_env;
-static wchar **crt_winitenv = crt_wenv, **crt_wenviron = crt_wenv;
+static char *crt_env0[] = { NULL };
+static wchar *crt_wenv0[] = { NULL };
+static char **crt_env = crt_env0;
+static wchar **crt_wenv = crt_wenv0;
+static char **crt_initenv = crt_env0, **crt_environ = crt_env0;
+static wchar **crt_winitenv = crt_wenv0, **crt_wenviron = crt_wenv0;
 static char *crt_acmdln;
 static wchar *crt_wcmdln;
 static unsigned short ctype_table[257];
@@ -50,7 +53,34 @@ static void ctype_init(void)
     }
 }
 
-void crt_reset(void)
+const char *env_strings(void);
+const char *env_get(const char *name);
+
+/* environ / _wenviron: arrays built from the process environment */
+static void env_arrays(void)
+{
+    const char *e = env_strings();
+    int n = 0;
+    for (const char *q = e; *q; q += strlen(q) + 1) n++;
+    char **a = proc_alloc((size_t)(n + 1) * sizeof(char *));
+    wchar **w = proc_alloc((size_t)(n + 1) * sizeof(wchar *));
+    if (!a || !w) return;
+    int i = 0;
+    for (const char *q = e; *q && i < n; q += strlen(q) + 1, i++) {
+        size_t l = strlen(q);
+        a[i] = proc_alloc(l + 1);
+        w[i] = proc_alloc((l + 1) * 2);
+        if (!a[i] || !w[i]) break;
+        memcpy(a[i], q, l + 1);
+        size_t k = utf8_to_utf16(q, l, w[i], l + 1);
+        w[i][k] = 0;
+    }
+    a[i] = NULL; w[i] = NULL;
+    crt_env = crt_initenv = crt_environ = a;
+    crt_wenv = crt_winitenv = crt_wenviron = w;
+}
+
+void crt_init(void)
 {
     memset(iob, 0, sizeof iob);
     for (int i = 0; i < 3; i++) { iob[i].file = i; iob[i].flag = i ? 2 : 1; }   /* _IOWRT / _IOREAD */
@@ -60,12 +90,52 @@ void crt_reset(void)
     crt_wargv = cur->wargv;
     crt_acmdln = cur->cmdline;
     crt_wcmdln = cur->cmdlineW;
-    crt_initenv = crt_environ = crt_env;
+    env_arrays();
     ctype_init();
 }
 
-static int *WINAPI crt__errno(void) { return &cur->errno_; }
-static void set_errno(int e) { cur->errno_ = e; }
+static int *WINAPI crt__errno(void) { return &TEB_ERRNO(teb()); }
+static void set_errno(int e) { TEB_ERRNO(teb()) = e; }
+static char *WINAPI crt_getenv(const char *n) { return (char *)env_get(n); }
+
+/* msvcrt's internal locks (_lock/_unlock): recursive, one per number */
+static struct { ulock_t l; u32 owner; int depth; } crt_locks[40];
+static void WINAPI crt__lock(int n)
+{
+    if (n < 0 || n >= 40) return;
+    u32 me = current_tid_u();
+    if (crt_locks[n].owner == me) { crt_locks[n].depth++; return; }
+    ulock(&crt_locks[n].l);
+    crt_locks[n].owner = me;
+    crt_locks[n].depth = 1;
+}
+static void WINAPI crt__unlock(int n)
+{
+    if (n < 0 || n >= 40 || crt_locks[n].owner != current_tid_u()) return;
+    if (--crt_locks[n].depth == 0) { crt_locks[n].owner = 0; uunlock(&crt_locks[n].l); }
+}
+
+/* threads the C runtime way */
+typedef u32 (WINAPI *thread_fn)(void *);
+void WINAPI thread_exit_current(u32 code);
+static u64 WINAPI crt__beginthreadex(void *sec, unsigned stack, thread_fn fn, void *arg, unsigned flags, unsigned *tid)
+{
+    (void)sec;
+    u32 t = 0;
+    u64 h = sys_create_thread((u64)fn, (u64)arg, stack, flags, &t);
+    if (!h) { set_errno(EAGAIN_); return 0; }
+    if (tid) *tid = t;
+    return h;
+}
+static void WINAPI crt__endthreadex(unsigned code) { thread_exit_current(code); }
+typedef void (WINAPI *thread_fn0)(void *);
+static u64 WINAPI crt__beginthread(thread_fn0 fn, unsigned stack, void *arg)
+{
+    u64 h = sys_create_thread((u64)fn, (u64)arg, stack, 0, NULL);
+    if (!h) { set_errno(EAGAIN_); return ~0ull; }
+    return h;
+}
+static void WINAPI crt__endthread(void) { thread_exit_current(0); }
 
 /* ---- startup and exit --------------------------------------------------- */
 static int WINAPI crt___getmainargs(int *argc, char ***argv, char ***env, int wild, void *si)
@@ -96,6 +166,7 @@ static int WINAPI crt_zero1(int a) { (void)a; return 0; }
 static char **WINAPI crt__get_initial_narrow_environment(void) { return crt_env; }
 static wchar **WINAPI crt__get_initial_wide_environment(void) { return crt_wenv; }
 static void *WINAPI crt_null1(void *a) { (void)a; return NULL; }
+static void WINAPI crt_noop1(void *a) { (void)a; }
 
 typedef void (WINAPI *vfn)(void);
 typedef int (WINAPI *ifn)(void);
@@ -108,9 +179,11 @@ static int WINAPI crt__initterm_e(ifn *a, ifn *b)
 
 static onexit_fn WINAPI crt__onexit(onexit_fn f)
 {
-    if (cur->n_onexit >= MAX_ONEXIT) return NULL;
-    cur->onexit[cur->n_onexit++] = f;
-    return f;
+    crt__lock(8);
+    onexit_fn r = NULL;
+    if (cur->n_onexit < MAX_ONEXIT) { cur->onexit[cur->n_onexit++] = f; r = f; }
+    crt__unlock(8);
+    return r;
 }
 static int WINAPI crt_atexit(onexit_fn f) { return crt__onexit(f) ? 0 : -1; }
 static onexit_fn WINAPI crt___dllonexit(onexit_fn f, void *b, void *e) { (void)b; (void)e; return crt__onexit(f); }
@@ -141,8 +214,7 @@ static void WINAPI crt__amsg_exit(int n)
 static void WINAPI crt__invalid_parameter_noinfo(void) { crt_abort(); }
 static void *WINAPI crt_signal(int sig, void *h) { (void)sig; (void)h; return NULL; }   /* SIG_DFL */
 static int WINAPI crt_raise(int sig) { if (sig == 22) crt_abort(); return 0; }
-static void WINAPI crt__lock(int n) { (void)n; }
-static long WINAPI crt___C_specific_handler(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; return 1; }
+int WINAPI __C_specific_handler(void *rec, u64 frame, void *ctx, void *disp);
 static unsigned WINAPI crt__controlfp(unsigned n, unsigned m) { (void)n; (void)m; return 0x9001F; }
 static void WINAPI crt__fpreset(void) { }
 
@@ -289,6 +361,8 @@ static int WINAPI crt_fflush(FILE_ *f) { (void)f; proc_flush_stdout(); return 0;
 static int WINAPI crt__flushall(void) { proc_flush_stdout(); return 0; }
 static int WINAPI crt__fileno(FILE_ *f) { return fd_of(f); }
 static int WINAPI crt__isatty(int fd) { return fd >= 0 && fd < 3; }
+static int WINAPI crt__ismbblead(unsigned c) { (void)c; return 0; }      /* single-byte code page: never a lead byte */
+static int WINAPI crt__ismbbtrail(unsigned c) { (void)c; return 0; }
 static int WINAPI crt__setmode(int fd, int m) { (void)fd; (void)m; return 0x4000; }   /* was _O_TEXT */
 static int WINAPI crt_setvbuf(FILE_ *f, char *b, int m, size_t n) { (void)f; (void)b; (void)m; (void)n; return 0; }
 static void WINAPI crt_setbuf(FILE_ *f, char *b) { (void)f; (void)b; }
@@ -383,15 +457,15 @@ static char *WINAPI crt__strdup(const char *s)
 static size_t WINAPI crt_strspn(const char *s, const char *a) { size_t n = 0; while (s[n] && strchr(a, s[n])) n++; return n; }
 static size_t WINAPI crt_strcspn(const char *s, const char *a) { size_t n = 0; while (s[n] && !strchr(a, s[n])) n++; return n; }
 static char *WINAPI crt_strpbrk(const char *s, const char *a) { s += crt_strcspn(s, a); return *s ? (char *)s : NULL; }
-static char *strtok_save;
 static char *WINAPI crt_strtok(char *s, const char *d)
 {
-    if (!s) s = strtok_save;
+    char **save = &TEB_STRTOK(teb());
+    if (!s) s = *save;
     if (!s) return NULL;
     s += crt_strspn(s, d);
-    if (!*s) { strtok_save = NULL; return NULL; }
+    if (!*s) { *save = NULL; return NULL; }
     char *e = s + crt_strcspn(s, d);
-    if (*e) { *e = 0; strtok_save = e + 1; } else strtok_save = NULL;
+    if (*e) { *e = 0; *save = e + 1; } else *save = NULL;
     return s;
 }
 static const char *err_names[] = {
@@ -511,15 +585,15 @@ static double WINAPI crt_fmod(double x, double y)
 #define L(n) { #n, (void *)n }                /* straight from libc.c */
 #define D(n, v) { n, (void *)&(v) }           /* data export */
 const export_t msvcrt_exports[] = {
-    X(__C_specific_handler), X(___lc_codepage_func), X(___lc_handle_func), X(___mb_cur_max_func),
+    { "__C_specific_handler", (void *)__C_specific_handler }, X(___lc_codepage_func), X(___lc_handle_func), X(___mb_cur_max_func),
     X(__acrt_iob_func), X(__dllonexit), X(__getmainargs), X(__iob_func), X(__p___argc), X(__p___argv),
     X(__p___wargv), X(__p__acmdln), X(__p__commode), X(__p__environ), X(__p__fmode), X(__p__wcmdln),
     X(__p__wenviron), X(__pctype_func), X(__set_app_type), X(__setusermatherr), X(__stdio_common_vfprintf),
     X(__stdio_common_vsprintf), X(__wgetmainargs), X(_aligned_free), X(_aligned_malloc), X(_amsg_exit),
     X(_c_exit), X(_cexit), X(_controlfp), X(_errno), X(_exit), X(_fileno), X(_flushall), X(_fpreset),
     X(_get_initial_narrow_environment), X(_get_initial_wide_environment), X(_get_osfhandle),
-    X(_initterm), X(_initterm_e), X(_invalid_parameter_noinfo), X(_isatty), X(_isctype), X(_lock), X(_msize),
-    X(_onexit), X(_read), X(_register_onexit_function), X(_scprintf), X(_setmode), X(_snprintf), X(_strdup),
+    X(_initterm), X(_initterm_e), X(_invalid_parameter_noinfo), X(_isatty), X(_ismbblead), X(_ismbbtrail), X(_isctype), X(_lock), X(_msize),
+    X(_onexit), X(_read), X(getenv), X(_beginthreadex), X(_endthreadex), X(_beginthread), X(_endthread), X(_unlock), X(_register_onexit_function), X(_scprintf), X(_setmode), X(_snprintf), X(_strdup),
     X(_strnicmp), X(_vscprintf), X(_vsnprintf), X(_write), X(abort), X(abs), X(atexit), X(atof), X(atoi),
     X(atoll), X(bsearch), X(calloc), X(ceil), X(clock), X(exit), X(fabs), X(fclose), X(feof), X(ferror),
     X(fflush), X(fgetc), X(fgets), X(floor), X(fmod), X(fopen), X(fprintf), X(fputc), X(fputs), X(free),
@@ -533,7 +607,7 @@ const export_t msvcrt_exports[] = {
     L(memcmp), L(memcpy), L(memmove), L(memset), L(strcat), L(strchr), L(strcmp), L(strcpy), L(strlen),
     L(strncmp), L(strncpy), L(strrchr), L(strstr), L(wcslen),
     /* other names for the same functions */
-    { "_unlock", (void *)crt__lock }, { "_lock_file", (void *)crt__lock }, { "_unlock_file", (void *)crt__lock },
+    { "_lock_file", (void *)crt_noop1 }, { "_unlock_file", (void *)crt_noop1 },
     { "_stricmp", (void *)stricmp_ }, { "stricmp", (void *)stricmp_ }, { "_strcmpi", (void *)stricmp_ },
     { "strdup", (void *)crt__strdup }, { "strnicmp", (void *)crt__strnicmp },
     { "putc", (void *)crt_fputc }, { "getc", (void *)crt_fgetc }, { "fileno", (void *)crt__fileno },
@@ -563,10 +637,22 @@ static const dll_t dlls[] = {
     { "msvcrt.dll",   msvcrt_exports },
     { "ntdll.dll",    ntdll_exports },
 };
+/* other user-mode DLLs (USER_DLL in user.h) are collected by the linker here */
+__attribute__((used, section(".udll$a"))) static const dll_t *const udll_start = NULL;
+__attribute__((used, section(".udll$z"))) static const dll_t *const udll_end = NULL;
+
+static int is_ours(const dll_t *d)
+{
+    if (d >= dlls && d < dlls + sizeof dlls / sizeof dlls[0]) return 1;
+    const dll_t *const *a = &udll_start + 1, *const *b = &udll_end;
+    __asm__("" : "+r"(a), "+r"(b));
+    for (; a < b; a++) if (*a == d) return 1;
+    return 0;
+}
 
 /* Map a DLL name from an import table to one of our tables. Newer programs
- * import the C runtime as ucrtbase.dll or api-ms-win-crt-*.dll and some
- * kernel functions as kernelbase.dll or api-ms-win-core-*.dll. */
+ * import the C runtime as ucrtbase.dll or api-ms-win-crt-*.dll and kernel
+ * functions as kernelbase.dll or api-ms-win-core-*.dll. */
 const dll_t *find_dll(const char *name)
 {
     char n[64];
@@ -576,17 +662,26 @@ const dll_t *find_dll(const char *name)
     if (i < 4 || strcmp(n + i - 4, ".dll") != 0) { if (i < 59) strcat(n, ".dll"); }
     for (size_t k = 0; k < sizeof dlls / sizeof dlls[0]; k++)
         if (strcmp(n, dlls[k].name) == 0) return &dlls[k];
+    const dll_t *const *a = &udll_start + 1, *const *b = &udll_end;
+    __asm__("" : "+r"(a), "+r"(b));
+    for (; a < b; a++) if (*a && stricmp_((*a)->name, n) == 0) return *a;
     if (strcmp(n, "kernelbase.dll") == 0 || strncmp(n, "api-ms-win-core-", 16) == 0) return &dlls[0];
     if (strcmp(n, "ucrtbase.dll") == 0 || strncmp(n, "api-ms-win-crt-", 15) == 0 ||
         strncmp(n, "msvcr", 5) == 0) return &dlls[1];
     return NULL;
 }
 
+static void *lookup(const export_t *e, const char *name)
+{
+    for (; e->name; e++) if (strcmp(e->name, name) == 0) return e->addr;
+    return NULL;
+}
+
 void *find_export(const dll_t *dll, const char *name)
 {
-    /* a handle given to GetProcAddress must be one of ours */
-    if (dll < dlls || dll >= dlls + sizeof dlls / sizeof dlls[0]) return NULL;
-    for (const export_t *e = dll->exports; e->name; e++)
-        if (strcmp(e->name, name) == 0) return e->addr;
-    return NULL;
+    if (!is_ours(dll)) return NULL;                     /* a handle given to GetProcAddress must be one of ours */
+    void *r = lookup(dll->exports, name);
+    /* kernel32 forwards many functions to ntdll (and the other way round) */
+    if (!r && (dll == &dlls[0] || dll == &dlls[2])) r = lookup(dll == &dlls[0] ? dlls[2].exports : dlls[0].exports, name);
+    return r;
 }

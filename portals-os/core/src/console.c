@@ -56,7 +56,8 @@ void serial_poll(void)
 #define MAX_ROWS 135
 static u16 text[MAX_ROWS * MAX_COLS];        /* character | attribute << 8 */
 static u16 drawn[MAX_ROWS * MAX_COLS];       /* what the screen shows now */
-static int cols, rows, cx, cy, fb_ok, dirty;
+static int cols, rows, cx, cy, fb_ok, dirty, fb_released;
+static spinlock_t con_lock = SPINLOCK_INIT;
 static u8  attr = 0x07;                      /* Windows default: light grey on black */
 static u32 palette[16];
 static volatile u32 *fb;
@@ -121,7 +122,7 @@ static void put_cell(u8 ch)
 {
     int i = cy * cols + cx;
     text[i] = (u16)(ch | attr << 8);
-    if (!dirty && text[i] != drawn[i]) { draw_cell(cx, cy, text[i], 0); drawn[i] = text[i]; }
+    if (!dirty && !fb_released && text[i] != drawn[i]) { draw_cell(cx, cy, text[i], 0); drawn[i] = text[i]; }
 }
 
 static void newline(void)
@@ -156,8 +157,12 @@ static void fb_putc(u32 c)
 /* Write UTF-8 text; '\n' becomes CR LF on the serial port. */
 void con_write(const char *s, size_t n)
 {
-    /* Interrupts stay on: no interrupt handler prints, so nothing can mix
-     * into a write, and a long redraw does not make the timer lose ticks. */
+    /* Interrupts stay on: no interrupt handler prints, and a long redraw
+     * does not make the timer lose ticks. The lock keeps the writes of
+     * different CPUs from mixing. */
+    extern int panicking;
+    int locked = !panicking;
+    if (locked) spin_lock(&con_lock);
     for (size_t i = 0; i < n; i++) {
         if (s[i] == '\n') serial_putc('\r');
         serial_putc(s[i]);
@@ -171,8 +176,25 @@ void con_write(const char *s, size_t n)
             i += len;
             fb_putc(cp);
         }
-        if (dirty) flush_screen();
+        if (dirty && !fb_released) flush_screen();
     }
+    if (locked) spin_unlock(&con_lock);
+}
+
+/* The GUI takes the screen over (kapi.h): the console keeps its text but
+ * stops drawing until the screen is given back. */
+int con_screen_released(void) { return fb_released; }
+
+void con_release_screen(int release)
+{
+    spin_lock(&con_lock);
+    fb_released = release;
+    if (!release && fb_ok) {
+        fill_screen(palette[attr >> 4]);
+        for (int i = 0; i < rows * cols; i++) drawn[i] = (u16)(' ' | (attr >> 4) << 12);
+        flush_screen();
+    }
+    spin_unlock(&con_lock);
 }
 
 void con_puts(const char *s) { con_write(s, strlen(s)); }
@@ -180,7 +202,7 @@ void con_puts(const char *s) { con_write(s, strlen(s)); }
 void con_clear(void)
 {
     if (serial_ok) { const char *esc = "\x1b[2J\x1b[H"; while (*esc) serial_putc(*esc++); }
-    if (!fb_ok) return;
+    if (!fb_ok || fb_released) return;
     fill_screen(palette[attr >> 4]);
     for (int i = 0; i < rows * cols; i++) text[i] = drawn[i] = (u16)(' ' | attr << 8);
     cx = cy = 0;
@@ -195,34 +217,57 @@ void con_get_size(int *c, int *r, int *x, int *y)
 
 static void show_cursor(int on)
 {
-    if (fb_ok) draw_cell(cx, cy, text[cy * cols + cx], on);
+    spin_lock(&con_lock);
+    if (fb_ok && !fb_released) draw_cell(cx, cy, text[cy * cols + cx], on);
+    spin_unlock(&con_lock);
 }
 
 /* ---- keyboard input queue ---------------------------------------------- */
 static volatile u8 inq[256];
 static volatile u32 inq_head, inq_tail;
+static kevent_t input_ready;                 /* auto-reset: a key arrived */
+static spinlock_t inq_lock = SPINLOCK_INIT;
+kevent_t con_ctrl_c;                         /* Ctrl+C typed (the shell ends the foreground program) */
+static int input_init;
+
+static void init_input(void)
+{
+    if (input_init) return;
+    kevent_init(&input_ready, 0, 0);
+    kevent_init(&con_ctrl_c, 0, 0);
+    input_init = 1;
+}
 
 void con_input_push(u8 c)
 {
+    init_input();
+    if (c == 3) { kevent_set(&con_ctrl_c); return; }     /* Ctrl+C is a signal, not a character */
+    u64 f = spin_lock_irqsave(&inq_lock);
     if (inq_head - inq_tail < sizeof inq) inq[inq_head++ % sizeof inq] = c;
+    spin_unlock_irqrestore(&inq_lock, f);
+    kevent_set(&input_ready);
 }
 
-extern int timer_running;
+extern int timer_running, sched_running;
 
 /* Wait for one character from the PS/2 keyboard or the serial port. */
 int con_readkey(void)
 {
+    init_input();
     show_cursor(1);
     for (;;) {
-        cli();
+        u64 f = spin_lock_irqsave(&inq_lock);
         if (inq_tail != inq_head) {
             int c = inq[inq_tail++ % sizeof inq];
-            sti();
+            spin_unlock_irqrestore(&inq_lock, f);
             show_cursor(0);
             return c;
         }
-        if (timer_running) __asm__ volatile("sti; hlt" ::: "memory");   /* sleep until an interrupt */
-        else { sti(); serial_poll(); kbd_poll(); }                     /* no timer: poll */
+        spin_unlock_irqrestore(&inq_lock, f);
+        if (sched_running && current_thread() != this_cpu()->idle) {
+            if (kevent_wait(&input_ready, KWAIT_INFINITE) < 0) { show_cursor(0); return -1; }
+        } else if (timer_running) __asm__ volatile("sti; hlt" ::: "memory");
+        else { serial_poll(); kbd_poll(); }
     }
 }
 
@@ -233,6 +278,7 @@ int con_readline(char *buf, int size)
     int n = 0;
     for (;;) {
         int c = con_readkey();
+        if (c < 0) { buf[n] = 0; return -1; }
         if (c == '\n' && last_cr) { last_cr = 0; continue; }   /* CR LF from a terminal = one Enter */
         last_cr = (c == '\r');
         if (c == '\r' || c == '\n') { con_puts("\n"); buf[n] = 0; return n; }

@@ -1,91 +1,34 @@
 /*
  * arch.S - the few things C cannot do on its own (x86-64, Microsoft ABI).
  *
- *   core_setjmp / core_longjmp  save and restore callee-saved registers, so
- *                               ExitProcess can return to the loader from
- *                               anywhere inside a program.
- *   call_on_stack               call fn(arg) on a different stack.
- *   gdt_load                    load our GDT and reload the segment registers.
- *   isr_stub_table              64 interrupt entry stubs (CPU exceptions 0-31,
- *                               the legacy PIC range 32-47, our APIC vectors
- *                               48-63). All of them save the registers and the
- *                               SSE state and call isr_dispatch() in cpu.c.
- *   exc_recover                 where a program that caused a CPU exception
- *                               "resumes": it calls exc_recover_c(), which
- *                               ends the program and returns to the shell.
+ *   call_on_stack        call fn(arg) on a different stack.
+ *   gdt_load             load a GDT and reload the segment registers.
+ *   isr_stub_table       256 interrupt entry stubs (16 bytes apart). They
+ *                        save the registers (an intr_frame, see core.h) and
+ *                        the SSE state and call isr_dispatch(frame, fxarea).
+ *                        Coming from ring 3 they also swap GS (swapgs): in
+ *                        the kernel GS points to this CPU's percpu_t, in
+ *                        user mode to the thread's TEB, like on Windows.
+ *   syscall_entry        the SYSCALL instruction lands here (LSTAR). It
+ *                        switches to the thread's kernel stack, builds the
+ *                        same intr_frame and calls syscall_dispatch(frame).
+ *                        Every return to ring 3 goes through IRETQ, so the
+ *                        kernel may change any register (exceptions, APCs).
+ *   switch_context       save callee-saved registers + FPU/SSE state of
+ *                        one thread, load another's.
+ *   thread_entry_stub    where a new thread starts after its first switch.
+ *   ap_trampoline        16-bit start code for the other CPUs (SMP).
  */
     .intel_syntax noprefix
     .text
 
-/* int core_setjmp(jmp_buf_t *jb)   rcx = jb */
-    .globl core_setjmp
-core_setjmp:
-    mov [rcx + 0], rbx
-    mov [rcx + 8], rbp
-    mov [rcx + 16], rdi
-    mov [rcx + 24], rsi
-    mov [rcx + 32], r12
-    mov [rcx + 40], r13
-    mov [rcx + 48], r14
-    mov [rcx + 56], r15
-    lea rdx, [rsp + 8]              /* stack pointer after we return */
-    mov [rcx + 64], rdx
-    mov rdx, [rsp]                  /* return address */
-    mov [rcx + 72], rdx
-    movdqu [rcx + 80], xmm6
-    movdqu [rcx + 96], xmm7
-    movdqu [rcx + 112], xmm8
-    movdqu [rcx + 128], xmm9
-    movdqu [rcx + 144], xmm10
-    movdqu [rcx + 160], xmm11
-    movdqu [rcx + 176], xmm12
-    movdqu [rcx + 192], xmm13
-    movdqu [rcx + 208], xmm14
-    movdqu [rcx + 224], xmm15
-    stmxcsr [rcx + 240]
-    fnstcw [rcx + 244]
-    xor eax, eax
-    ret
-
-/* void core_longjmp(jmp_buf_t *jb, int val)   rcx = jb, edx = val */
-    .globl core_longjmp
-core_longjmp:
-    mov rbx, [rcx + 0]
-    mov rbp, [rcx + 8]
-    mov rdi, [rcx + 16]
-    mov rsi, [rcx + 24]
-    mov r12, [rcx + 32]
-    mov r13, [rcx + 40]
-    mov r14, [rcx + 48]
-    mov r15, [rcx + 56]
-    movdqu xmm6, [rcx + 80]
-    movdqu xmm7, [rcx + 96]
-    movdqu xmm8, [rcx + 112]
-    movdqu xmm9, [rcx + 128]
-    movdqu xmm10, [rcx + 144]
-    movdqu xmm11, [rcx + 160]
-    movdqu xmm12, [rcx + 176]
-    movdqu xmm13, [rcx + 192]
-    movdqu xmm14, [rcx + 208]
-    movdqu xmm15, [rcx + 224]
-    ldmxcsr [rcx + 240]
-    fninit
-    fldcw [rcx + 244]
-    mov eax, edx
-    test eax, eax
-    jnz 1f
-    inc eax                         /* longjmp(jb, 0) returns 1 */
-1:  mov rsp, [rcx + 64]
-    jmp qword ptr [rcx + 72]
-
-/* u64 call_on_stack(void *fn, void *arg, void *stack_top)
- * rcx = fn, rdx = arg, r8 = top of the new stack (16-byte aligned) */
+/* u64 call_on_stack(void *fn, void *arg, void *stack_top) */
     .globl call_on_stack
 call_on_stack:
     push rbp
     mov rbp, rsp
     mov rsp, r8
-    sub rsp, 32                     /* shadow space the callee may use */
+    sub rsp, 32
     mov rax, rcx
     mov rcx, rdx
     call rax
@@ -103,15 +46,13 @@ gdt_load:
     mov ss, ax
     xor eax, eax
     mov fs, ax
-    mov gs, ax
-    pop rax                         /* our return address */
-    push rdx                        /* new CS */
+    mov gs, ax                      /* note: clears GS base on some CPUs; cpu.c sets it after */
+    pop rax
+    push rdx
     push rax
-    retfq                           /* far return reloads CS */
+    retfq
 
-/* ---- interrupt entry stubs ----------------------------------------------
- * The CPU pushes an error code only for some exceptions; for the others we
- * push a 0 so every stub leaves the same layout for isr_common. */
+/* ---- interrupt entry stubs ---------------------------------------------- */
     .macro STUB n
     .balign 16
     .if (\n == 8) || (\n >= 10 && \n <= 14) || (\n == 17) || (\n == 21) || (\n == 29) || (\n == 30)
@@ -125,19 +66,21 @@ gdt_load:
     .balign 16
     .globl isr_stub_table
 isr_stub_table:
-    .irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-    STUB \n
+    .altmacro
+    .set i, 0
+    .rept 256
+    STUB %i
+    .set i, i + 1
     .endr
-    .irp n, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
-    STUB \n
-    .endr
+    .noaltmacro
 
-/* Stack: [rsp] vector, [rsp+8] error code, then the CPU frame (RIP, CS,
- * RFLAGS, RSP, SS). We push the general registers to complete an
- * intr_frame (see core.h), save SSE/x87 state, and call the C dispatcher. */
+/* [rsp] vector, [rsp+8] error code, then the CPU frame (RIP, CS, RFLAGS, RSP, SS). */
 isr_common:
     cld
-    push rax
+    test byte ptr [rsp + 24], 3
+    jz 1f
+    swapgs
+1:  push rax
     push rbx
     push rcx
     push rdx
@@ -152,13 +95,19 @@ isr_common:
     push r13
     push r14
     push r15
-    mov rbx, rsp                    /* rbx = the frame; callee-saved, so it survives the call */
+    mov rbx, rsp                    /* rbx = the frame (callee-saved) */
     sub rsp, 512 + 32
     and rsp, -16
     fxsave [rsp + 32]
     mov rcx, rbx
+    lea rdx, [rsp + 32]
     call isr_dispatch
     fxrstor [rsp + 32]
+    jmp frame_return
+
+/* Pop an intr_frame at rbx and return to where it says (IRETQ). */
+    .globl frame_return
+frame_return:
     mov rsp, rbx
     pop r15
     pop r14
@@ -176,14 +125,179 @@ isr_common:
     pop rbx
     pop rax
     add rsp, 16                     /* vector and error code */
-    iretq
+    test byte ptr [rsp + 8], 3
+    jz 2f
+    swapgs
+2:  iretq
 
-/* A program caused a CPU exception; isr_dispatch pointed the return frame
- * here, on a private stack. */
-    .globl exc_recover
-exc_recover:
+/* SYSCALL: RCX = user RIP, R11 = user RFLAGS, interrupts off (SFMASK).
+ * Arguments: RAX = number, R10, RDX, R8, R9, then the user stack. */
+    .globl syscall_entry
+syscall_entry:
+    swapgs
+    mov gs:[8], rsp                 /* percpu.user_rsp */
+    mov rsp, gs:[16]                /* percpu.kstack_top */
+    push 0x23                       /* SS */
+    push qword ptr gs:[8]           /* RSP */
+    push r11                        /* RFLAGS */
+    push 0x2B                       /* CS */
+    push rcx                        /* RIP */
+    push 0                          /* error code */
+    push 0x100                      /* "vector": a system call */
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rsp
+    sti
     and rsp, -16
     sub rsp, 32
-    call exc_recover_c              /* C code: ends the program, never returns */
-1:  hlt
-    jmp 1b
+    mov rcx, rbx
+    call syscall_dispatch
+    cli
+    /* Fast way back: SYSRET (RIP from RCX, RFLAGS from R11; both are
+     * volatile registers in the Windows ABI, as after a real syscall). Only
+     * for a canonical user RIP - SYSRET to a non-canonical address faults in
+     * ring 0 - otherwise the general IRETQ path. */
+    mov rcx, [rbx + 136]            /* frame->rip */
+    mov rax, rcx
+    shr rax, 47
+    jnz frame_return
+    mov r11, [rbx + 152]            /* frame->rflags */
+    and r11, 0xFFFFFFFFFFFFCEFF     /* no IOPL, no TF */
+    or r11, 0x202                   /* IF on */
+    mov r15, [rbx + 0]
+    mov r14, [rbx + 8]
+    mov r13, [rbx + 16]
+    mov r12, [rbx + 24]
+    mov r10, [rbx + 40]
+    mov r9,  [rbx + 48]
+    mov r8,  [rbx + 56]
+    mov rbp, [rbx + 64]
+    mov rdi, [rbx + 72]
+    mov rsi, [rbx + 80]
+    mov rdx, [rbx + 88]
+    mov rax, [rbx + 160]            /* user RSP, through the per-CPU scratch slot */
+    mov gs:[8], rax
+    mov rax, [rbx + 112]
+    mov rbx, [rbx + 104]
+    mov rsp, gs:[8]
+    swapgs
+    sysretq
+
+/* Start ring-3 code (or any frame): rcx = intr_frame on the kernel stack. */
+    .globl enter_frame
+enter_frame:
+    cli
+    mov rbx, rcx
+    jmp frame_return
+
+/* void switch_context(u64 *save_rsp, u64 new_rsp, u8 *save_fpu, u8 *load_fpu) */
+    .globl switch_context
+switch_context:
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+    fxsave [r8]
+    mov [rcx], rsp
+    mov rsp, rdx
+    fxrstor [r9]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rsi
+    pop rdi
+    pop rbp
+    pop rbx
+    ret
+
+/* A new thread's stack is built so that switch_context "returns" here. */
+    .globl thread_entry_stub
+thread_entry_stub:
+    and rsp, -16
+    sub rsp, 32
+    call thread_first_run           /* never returns */
+3:  hlt
+    jmp 3b
+
+/* ---- SMP: the other CPUs start here in 16-bit real mode -----------------
+ * The block is copied to 0x8000 (below 1 MB). smp.c fills in the data area
+ * at its end: the CR3 to use, the 64-bit entry point, its stack, the GDT. */
+    .globl ap_trampoline_start, ap_trampoline_end
+    .att_syntax prefix
+    .code16
+ap_trampoline_start:
+    cli
+    cld
+    xorw %ax, %ax
+    movw %ax, %ds
+    lgdtl 0x8000 + (ap_gdtr - ap_trampoline_start)
+    movl %cr0, %eax
+    orl $1, %eax
+    movl %eax, %cr0
+    ljmpl $0x18, $(0x8000 + (ap_pm32 - ap_trampoline_start))
+    .code32
+ap_pm32:
+    movw $0x20, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movl %cr4, %eax
+    orl $0x6A0, %eax                /* PAE, PGE, OSFXSR, OSXMMEXCPT */
+    movl %eax, %cr4
+    movl 0x8000 + (ap_cr3 - ap_trampoline_start), %eax
+    movl %eax, %cr3
+    movl $0xC0000080, %ecx          /* EFER: long mode, NX, SYSCALL */
+    rdmsr
+    orl $0x901, %eax
+    wrmsr
+    movl %cr0, %eax
+    orl $0x80010001, %eax           /* paging, write protect */
+    movl %eax, %cr0
+    ljmpl $0x08, $(0x8000 + (ap_lm64 - ap_trampoline_start))
+    .code64
+ap_lm64:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movq 0x8000 + (ap_stack - ap_trampoline_start), %rsp
+    movq 0x8000 + (ap_arg - ap_trampoline_start), %rcx
+    movq 0x8000 + (ap_entry - ap_trampoline_start), %rax
+    subq $40, %rsp
+    call *%rax
+4:  hlt
+    jmp 4b
+    .balign 16
+ap_gdt:
+    .quad 0
+    .quad 0x00AF9A000000FFFF        /* 0x08 64-bit code */
+    .quad 0x00CF92000000FFFF        /* 0x10 data */
+    .quad 0x00CF9A000000FFFF        /* 0x18 32-bit code */
+    .quad 0x00CF92000000FFFF        /* 0x20 32-bit data */
+ap_gdtr:
+    .word 5 * 8 - 1
+    .long 0x8000 + (ap_gdt - ap_trampoline_start)
+    .balign 8
+ap_cr3:   .quad 0
+ap_stack: .quad 0
+ap_entry: .quad 0
+ap_arg:   .quad 0
+ap_trampoline_end:

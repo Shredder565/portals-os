@@ -8,7 +8,11 @@
  * Floating point is simple (about 15 correct significant digits), which is
  * enough for console programs.
  */
+#ifdef PORTALS_USER_BUILD
+#include "user/user.h"
+#else
 #include "core.h"
+#endif
 
 /* msvcrt.dll prints at least 3 exponent digits (1e+020); C99 and ucrt use 2. */
 int fmt_exp_digits = 2;

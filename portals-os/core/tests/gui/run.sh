@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# run.sh [SCRATCH_DIR] - GUI tests of Portals Core in QEMU.
+#   1. copies core/ to SCRATCH_DIR (default /tmp/gui-build) and applies the
+#      core-side integration there (hookup.py) - the real tree is not touched;
+#   2. builds it (build.sh) and the GUI test programs (tests/gui/*.c, -mwindows);
+#   3. makes a disk image whose STARTUP.TXT runs "desktop";
+#   4. drives it with gui-test.py (mouse, keyboard, screenshots, serial log).
+# Screenshots: SCRATCH_DIR/core/out/gui/*.png; serial log: .../out/gui/serial.log
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+core=$(cd "$here/../.." && pwd)
+S=${1:-/tmp/gui-build}
+CC=${CC:-x86_64-w64-mingw32-gcc}
+OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
+OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
+
+rm -rf "$S"; mkdir -p "$S"
+cp -r "$core" "$S/core"
+rm -rf "$S/core/out"
+python3 "$here/hookup.py" "$S/core"
+(cd "$S/core" && STRICT_EXTERNAL=1 ./build.sh | grep -v "^   [a-z]*\.exe:")
+
+O="$S/core/out"
+mkdir -p "$O/gui/apps"
+echo "== building GUI test programs"
+for src in "$here"/*.c; do
+    name=$(basename "$src" .c)
+    "$CC" -O2 -s -mwindows -o "$O/gui/apps/$name.exe" "$src"
+    echo "   $name.exe: $(stat -c %s "$O/gui/apps/$name.exe") bytes"
+done
+
+echo "== building the GUI test image"
+img="$O/gui/esp.img"
+rm -f "$img"; truncate -s 32M "$img"
+mformat -i "$img" -T 65536 -h 64 -s 32 -v PORTALS ::
+mmd -i "$img" ::/EFI ::/EFI/BOOT ::/PORTALS ::/PORTALS/APPS
+mcopy -i "$img" "$O/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+mcopy -i "$img" "$O"/apps/hello.exe "$O"/gui/apps/*.exe ::/PORTALS/APPS/
+mcopy -i "$img" "$here/STARTUP-GUI.TXT" ::/PORTALS/STARTUP.TXT
+python3 "$S/core/tools/mkgpt.py" "$O/gui/portals-gui-test.img" "$img"
+rm -f "$img"
+
+VARS=$(mktemp /tmp/portals-gui-vars.XXXXXX)
+cp "$OVMF_VARS" "$VARS"
+trap 'rm -f "$VARS"' EXIT
+echo "== running the desktop in QEMU"
+start=$(date +%s)
+rc=0
+timeout --kill-after=10 900 python3 "$here/gui-test.py" --img "$O/gui/portals-gui-test.img" --code "$OVMF_CODE" \
+    --vars "$VARS" --log "$O/gui/serial.log" --out "$O/gui" --timeout 840 --extra "${QEMU_EXTRA:-}" || rc=$?
+echo "   finished in $(( $(date +%s) - start ))s; screenshots in $O/gui"
+exit $rc

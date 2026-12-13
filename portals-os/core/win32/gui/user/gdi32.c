@@ -1,0 +1,401 @@
+/*
+ * gdi32.c - the user-mode half of gdi32.dll (inside portals.dll), plus the
+ * drawing functions user32.dll exports (FillRect, DrawText, DrawEdge...).
+ *
+ * Drawing happens in the kernel (../kernel/gdi.c), on the window's or
+ * bitmap's pixels; these functions pack their arguments into system calls.
+ * ANSI variants convert to UTF-16 here. DIB sections get their pixels from
+ * this process's memory (VirtualAlloc), so the program reads and writes them
+ * directly, as on Windows.
+ */
+#include "u.h"
+
+GUI_SYSCALL(NtGetDC, 0x1080);
+GUI_SYSCALL(NtReleaseDC, 0x1081);
+GUI_SYSCALL(NtCreateCompatibleDC, 0x1082);
+GUI_SYSCALL(NtDeleteDC, 0x1083);
+GUI_SYSCALL(NtSaveRestoreDC, 0x1084);
+GUI_SYSCALL(NtStock, 0x1085);
+GUI_SYSCALL(NtCreateObj, 0x1086);
+GUI_SYSCALL(NtDeleteObject, 0x1087);
+GUI_SYSCALL(NtSelectObject, 0x1088);
+GUI_SYSCALL(NtGetObject, 0x1089);
+GUI_SYSCALL(NtObjInfo, 0x108A);
+GUI_SYSCALL(NtDCAttr, 0x108B);
+GUI_SYSCALL(NtClip, 0x108C);
+GUI_SYSCALL(NtDraw, 0x108D);
+GUI_SYSCALL(NtBlt, 0x108E);
+GUI_SYSCALL(NtDIB, 0x108F);
+GUI_SYSCALL(NtTextOut, 0x1090);
+GUI_SYSCALL(NtDrawText, 0x1091);
+GUI_SYSCALL(NtTextExtent, 0x1092);
+GUI_SYSCALL(NtTextMetrics, 0x1093);
+GUI_SYSCALL(NtDeviceCaps, 0x1094);
+GUI_SYSCALL(NtScrollWindow, 0x1095);
+GUI_SYSCALL(NtPortalsDraw, 0x1096);
+_Static_assert(NR_PortalsDraw == 0x1096, "gdi32 system call numbers");
+
+/* ==== DCs ================================================================ */
+HDC WINAPI GetDC(HWND h) { return (HDC)SYS(NtGetDC, h, h ? 0 : 2); }
+HDC WINAPI GetWindowDC(HWND h) { return (HDC)SYS(NtGetDC, h, h ? 1 : 2); }
+HDC WINAPI GetDCEx(HWND h, HRGN rgn, DWORD flags) { (void)rgn; return (flags & 1) ? GetWindowDC(h) : GetDC(h); }
+int WINAPI ReleaseDC(HWND h, HDC dc) { (void)h; return (int)SYS(NtReleaseDC, dc); }
+static HDC WINAPI CreateCompatibleDC(HDC dc) { return (HDC)SYS(NtCreateCompatibleDC, dc); }
+static HDC WINAPI CreateDCW(const wchar *a, const wchar *b, const wchar *c, const void *d) { (void)a; (void)b; (void)c; (void)d; return (HDC)SYS(NtGetDC, 0, 2); }
+static HDC WINAPI CreateDCA(const char *a, const char *b, const char *c, const void *d) { (void)a; (void)b; (void)c; (void)d; return (HDC)SYS(NtGetDC, 0, 2); }
+static BOOL WINAPI DeleteDC(HDC dc) { return (BOOL)SYS(NtDeleteDC, dc); }
+static int WINAPI SaveDC(HDC dc) { return (int)SYS(NtSaveRestoreDC, dc, 0); }
+static BOOL WINAPI RestoreDC(HDC dc, int n) { return (BOOL)SYS(NtSaveRestoreDC, dc, 1, (u64)(s64)n); }
+
+/* ==== objects ============================================================ */
+HGDIOBJ WINAPI GetStockObject(int i) { return (HGDIOBJ)SYS(NtStock, 0, i); }
+HBRUSH WINAPI GetSysColorBrush(int i) { return (HBRUSH)SYS(NtStock, 1, i); }
+static HBRUSH WINAPI CreateSolidBrush(COLORREF c) { return (HBRUSH)SYS(NtCreateObj, CO_BRUSH, 0, c); }
+static HBRUSH WINAPI CreateHatchBrush(int hatch, COLORREF c) { (void)hatch; return CreateSolidBrush(c); }
+static HBRUSH WINAPI CreateBrushIndirect(const LOGBRUSH *lb) { return lb ? (HBRUSH)SYS(NtCreateObj, CO_BRUSH, lb->lbStyle == 1, lb->lbColor) : NULL; }
+static HBRUSH WINAPI CreatePatternBrush(HBITMAP b) { (void)b; return CreateSolidBrush(0x808080); }
+static HPEN WINAPI CreatePen(int style, int width, COLORREF c) { return (HPEN)SYS(NtCreateObj, CO_PEN, style, width, c); }
+static HPEN WINAPI CreatePenIndirect(const LOGPEN *lp) { return lp ? CreatePen((int)lp->lopnStyle, lp->lopnWidth.x, lp->lopnColor) : NULL; }
+static HPEN WINAPI ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH *lb, DWORD n, const DWORD *st)
+{
+    (void)n; (void)st;
+    return CreatePen((int)(style & 0xF), (int)width, lb ? lb->lbColor : 0);
+}
+static HFONT WINAPI CreateFontIndirectW(const LOGFONTW *lf) { return lf ? (HFONT)SYS(NtCreateObj, CO_FONT, lf) : NULL; }
+static HFONT WINAPI CreateFontIndirectA(const LOGFONTA *lf)
+{
+    if (!lf) return NULL;
+    LOGFONTW w;
+    memcpy(&w, lf, 28);
+    a2w(lf->lfFaceName, w.lfFaceName, 32);
+    return CreateFontIndirectW(&w);
+}
+static HFONT WINAPI CreateFontW(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike,
+                                DWORD charset, DWORD outp, DWORD clipp, DWORD quality, DWORD pitch, const wchar *face)
+{
+    LOGFONTW lf;
+    memset(&lf, 0, sizeof lf);
+    lf.lfHeight = h; lf.lfWidth = w; lf.lfEscapement = esc; lf.lfOrientation = orient; lf.lfWeight = weight;
+    lf.lfItalic = (BYTE)italic; lf.lfUnderline = (BYTE)underline; lf.lfStrikeOut = (BYTE)strike; lf.lfCharSet = (BYTE)charset;
+    lf.lfOutPrecision = (BYTE)outp; lf.lfClipPrecision = (BYTE)clipp; lf.lfQuality = (BYTE)quality; lf.lfPitchAndFamily = (BYTE)pitch;
+    if (face) wcpy(lf.lfFaceName, face, 32);
+    return CreateFontIndirectW(&lf);
+}
+static HFONT WINAPI CreateFontA(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike,
+                                DWORD charset, DWORD outp, DWORD clipp, DWORD quality, DWORD pitch, const char *face)
+{
+    wchar f[32];
+    a2w(face ? face : "", f, 32);
+    return CreateFontW(h, w, esc, orient, weight, italic, underline, strike, charset, outp, clipp, quality, pitch, f);
+}
+static HBITMAP WINAPI CreateBitmap(int w, int h, UINT planes, UINT bpp, const void *bits) { (void)planes; return (HBITMAP)SYS(NtCreateObj, CO_BITMAP, w, h, bpp, bits); }
+static HBITMAP WINAPI CreateCompatibleBitmap(HDC dc, int w, int h) { (void)dc; return (HBITMAP)SYS(NtCreateObj, CO_COMPAT_BITMAP, w, h); }
+static HBITMAP WINAPI CreateDIBSection(HDC dc, const BITMAPINFO *bi, UINT usage, void **bits, HANDLE sec, DWORD off)
+{
+    (void)dc; (void)usage; (void)sec; (void)off;
+    if (bits) *bits = NULL;
+    if (!bi) return NULL;
+    const BITMAPINFOHEADER *bh = &bi->bmiHeader;
+    if (bh->biBitCount != 32 || (bh->biCompression != 0 && bh->biCompression != 3)) {
+        gui_log("[gui] CreateDIBSection: %d bits per pixel is not supported yet (32 only)\n", bh->biBitCount);
+        return NULL;
+    }
+    int w = bh->biWidth, h = bh->biHeight < 0 ? -bh->biHeight : bh->biHeight;
+    if (w <= 0 || h <= 0 || (u64)w * h > 64ull * 1024 * 1024) return NULL;
+    u64 size = ((u64)w * h * 4 + 4095) & ~4095ull;
+    void *mem = (void *)sys_vm_alloc(0, size, 0x3000, 0x04);           /* MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE */
+    if (!mem) return NULL;
+    HBITMAP b = (HBITMAP)SYS(NtCreateObj, CO_DIB, w, (u64)(s64)bh->biHeight, mem);
+    if (!b) { sys_vm_free((u64)mem, 0, 0x8000); return NULL; }
+    if (bits) *bits = mem;
+    return b;
+}
+static HRGN WINAPI CreateRectRgn(int l, int t, int r, int b) { RECT rc = { l, t, r, b }; return (HRGN)SYS(NtCreateObj, CO_RGN, &rc); }
+static HRGN WINAPI CreateRectRgnIndirect(const RECT *r) { return r ? CreateRectRgn(r->left, r->top, r->right, r->bottom) : NULL; }
+
+int WINAPI GetObjectW(HGDIOBJ h, int size, void *out) { return (int)SYS(NtGetObject, h, size, out, 0); }
+static BOOL WINAPI DeleteObject(HGDIOBJ h)
+{
+    BITMAP bm;
+    void *dib = NULL;
+    if (SYS(NtObjInfo, 0, h) == 7 && GetObjectW(h, sizeof bm, &bm) == sizeof bm) dib = bm.bmBits;   /* OBJ_BITMAP */
+    BOOL r = (BOOL)SYS(NtDeleteObject, h);
+    if (r && dib) sys_vm_free((u64)dib, 0, 0x8000);                     /* the DIB section's pixels */
+    return r;
+}
+HGDIOBJ WINAPI SelectObject(HDC dc, HGDIOBJ h) { return (HGDIOBJ)SYS(NtSelectObject, dc, h); }
+static int WINAPI GetObjectA(HGDIOBJ h, int size, void *out)
+{
+    if (SYS(NtObjInfo, 0, h) == 6) {                                    /* OBJ_FONT */
+        LOGFONTW w;
+        if (!out) return sizeof(LOGFONTA);
+        if (!GetObjectW(h, sizeof w, &w)) return 0;
+        LOGFONTA a;
+        memcpy(&a, &w, 28);
+        w2a(w.lfFaceName, a.lfFaceName, 32);
+        memcpy(out, &a, (size_t)(size < (int)sizeof a ? size : (int)sizeof a));
+        return sizeof a;
+    }
+    return GetObjectW(h, size, out);
+}
+static DWORD WINAPI GetObjectType(HGDIOBJ h) { return (DWORD)SYS(NtObjInfo, 0, h); }
+static HGDIOBJ WINAPI GetCurrentObject(HDC dc, UINT kind) { return (HGDIOBJ)SYS(NtObjInfo, 1, dc, kind); }
+
+/* ==== DC attributes ======================================================= */
+COLORREF WINAPI SetTextColor(HDC dc, COLORREF c) { return (COLORREF)SYS(NtDCAttr, dc, DA_TEXTCOLOR, c); }
+COLORREF WINAPI SetBkColor(HDC dc, COLORREF c) { return (COLORREF)SYS(NtDCAttr, dc, DA_BKCOLOR, c); }
+COLORREF WINAPI GetTextColor(HDC dc) { return (COLORREF)SYS(NtDCAttr, dc, DA_GET_TEXTCOLOR); }
+COLORREF WINAPI GetBkColor(HDC dc) { return (COLORREF)SYS(NtDCAttr, dc, DA_GET_BKCOLOR); }
+int WINAPI SetBkMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_BKMODE, m); }
+static int WINAPI GetBkMode(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_BKMODE); }
+static UINT WINAPI SetTextAlign(HDC dc, UINT a) { return (UINT)SYS(NtDCAttr, dc, DA_TEXTALIGN, a); }
+static UINT WINAPI GetTextAlign(HDC dc) { return (UINT)SYS(NtDCAttr, dc, DA_GET_TEXTALIGN); }
+static COLORREF WINAPI SetDCBrushColor(HDC dc, COLORREF c) { return (COLORREF)SYS(NtDCAttr, dc, DA_DCBRUSH, c); }
+static COLORREF WINAPI SetDCPenColor(HDC dc, COLORREF c) { return (COLORREF)SYS(NtDCAttr, dc, DA_DCPEN, c); }
+static int WINAPI SetROP2(HDC dc, int r) { return (int)SYS(NtDCAttr, dc, DA_ROP2, r); }
+static int WINAPI GetROP2(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_ROP2); }
+static BOOL WINAPI SetViewportOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_VIEWPORT, (u64)(s64)x, (u64)(s64)y, old); }
+static BOOL WINAPI SetWindowOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_WINDOWORG, (u64)(s64)x, (u64)(s64)y, old); }
+static BOOL WINAPI OffsetViewportOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_OFFSETVIEWPORT, (u64)(s64)x, (u64)(s64)y, old); }
+static BOOL WINAPI GetCurrentPositionEx(HDC dc, POINT *p) { return (BOOL)SYS(NtDCAttr, dc, DA_GETPOS, 0, 0, p); }
+static BOOL WINAPI MoveToEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_MOVETO, (u64)(s64)x, (u64)(s64)y, old); }
+static int WINAPI SetStretchBltMode(HDC dc, int m) { (void)dc; (void)m; return 3; }
+static int WINAPI GetStretchBltMode(HDC dc) { (void)dc; return 3; }
+static int WINAPI SetMapMode(HDC dc, int m) { (void)dc; (void)m; return 1; }
+static int WINAPI GetMapMode(HDC dc) { (void)dc; return 1; }
+static int WINAPI SetGraphicsMode(HDC dc, int m) { (void)dc; (void)m; return 1; }
+static BOOL WINAPI SetBrushOrgEx(HDC dc, int x, int y, POINT *p) { (void)dc; (void)x; (void)y; if (p) p->x = p->y = 0; return TRUE; }
+static int WINAPI SetPolyFillMode(HDC dc, int m) { (void)dc; (void)m; return 1; }
+static int WINAPI GetDeviceCaps(HDC dc, int i) { return (int)SYS(NtDeviceCaps, dc, i); }
+static BOOL WINAPI GdiFlush(void) { return TRUE; }
+
+/* ==== clipping ============================================================ */
+static int WINAPI SelectClipRgn(HDC dc, HRGN r) { return (int)SYS(NtClip, dc, 0, r); }
+static int WINAPI IntersectClipRect(HDC dc, int l, int t, int r, int b) { RECT rc = { l, t, r, b }; return (int)SYS(NtClip, dc, 1, 0, 0, &rc); }
+static int WINAPI ExcludeClipRect(HDC dc, int l, int t, int r, int b) { RECT rc = { l, t, r, b }; return (int)SYS(NtClip, dc, 2, 0, 0, &rc); }
+static int WINAPI GetClipBox(HDC dc, RECT *r) { return (int)SYS(NtClip, dc, 3, 0, 0, r); }
+
+/* ==== drawing ============================================================= */
+int WINAPI FillRect(HDC dc, const RECT *r, HBRUSH b) { return r ? (int)SYS(NtDraw, dc, DR_FILLRECT, r, 4, b) : 0; }
+int WINAPI FrameRect(HDC dc, const RECT *r, HBRUSH b) { return r ? (int)SYS(NtDraw, dc, DR_FRAMERECT, r, 4, b) : 0; }
+BOOL WINAPI InvertRect(HDC dc, const RECT *r) { return r ? (BOOL)SYS(NtDraw, dc, DR_INVERTRECT, r, 4) : FALSE; }
+BOOL WINAPI DrawFocusRect(HDC dc, const RECT *r) { return r ? (BOOL)SYS(NtDraw, dc, DR_FOCUSRECT, r, 4) : FALSE; }
+BOOL WINAPI DrawEdge(HDC dc, RECT *r, UINT edge, UINT flags)
+{
+    if (!r) return FALSE;
+    int a[6] = { r->left, r->top, r->right, r->bottom, (int)edge, (int)flags };
+    BOOL ok = (BOOL)SYS(NtDraw, dc, DR_EDGE, a, 6);
+    if (flags & 0x2000) { r->left = a[0]; r->top = a[1]; r->right = a[2]; r->bottom = a[3]; }
+    return ok;
+}
+static BOOL WINAPI LineTo(HDC dc, int x, int y) { int a[2] = { x, y }; return (BOOL)SYS(NtDraw, dc, DR_LINETO, a, 2); }
+static BOOL WINAPI Polyline(HDC dc, const POINT *p, int n) { return (BOOL)SYS(NtDraw, dc, DR_POLYLINE, p, (u64)(s64)n * 2); }
+static BOOL WINAPI PolylineTo(HDC dc, const POINT *p, DWORD n) { return (BOOL)SYS(NtDraw, dc, DR_POLYLINETO, p, (u64)n * 2); }
+static BOOL WINAPI Polygon(HDC dc, const POINT *p, int n) { return (BOOL)SYS(NtDraw, dc, DR_POLYGON, p, (u64)(s64)n * 2); }
+static BOOL WINAPI Rectangle(HDC dc, int l, int t, int r, int b) { int a[4] = { l, t, r, b }; return (BOOL)SYS(NtDraw, dc, DR_RECTANGLE, a, 4); }
+static BOOL WINAPI RoundRect(HDC dc, int l, int t, int r, int b, int w, int h) { int a[6] = { l, t, r, b, w, h }; return (BOOL)SYS(NtDraw, dc, DR_ROUNDRECT, a, 6); }
+static BOOL WINAPI Ellipse(HDC dc, int l, int t, int r, int b) { int a[4] = { l, t, r, b }; return (BOOL)SYS(NtDraw, dc, DR_ELLIPSE, a, 4); }
+static COLORREF WINAPI SetPixel(HDC dc, int x, int y, COLORREF c) { int a[2] = { x, y }; return (COLORREF)SYS(NtDraw, dc, DR_SETPIXEL, a, 2, c); }
+static BOOL WINAPI SetPixelV(HDC dc, int x, int y, COLORREF c) { return SetPixel(dc, x, y, c) != (COLORREF)-1; }
+static COLORREF WINAPI GetPixel(HDC dc, int x, int y) { int a[2] = { x, y }; return (COLORREF)SYS(NtDraw, dc, DR_GETPIXEL, a, 2); }
+static BOOL WINAPI PatBlt(HDC dc, int x, int y, int w, int h, DWORD rop) { int a[4] = { x, y, w, h }; return (BOOL)SYS(NtDraw, dc, DR_PATBLT, a, 4, rop); }
+BOOL WINAPI DrawIconEx(HDC dc, int x, int y, HICON icon, int cx, int cy, UINT step, HBRUSH bg, UINT flags)
+{
+    (void)cy; (void)step; (void)bg; (void)flags;
+    int a[3] = { x, y, cx > 0 ? cx : 32 };
+    return (BOOL)SYS(NtDraw, dc, DR_ICON, a, 3, icon);
+}
+BOOL WINAPI DrawIcon(HDC dc, int x, int y, HICON icon) { return DrawIconEx(dc, x, y, icon, 32, 32, 0, NULL, 3); }
+
+static BOOL WINAPI BitBlt(HDC d, int x, int y, int w, int h, HDC s, int sx, int sy, DWORD rop)
+{
+    blt_args a = { d, x, y, w, h, s, sx, sy, w, h, rop, 0 };
+    return (BOOL)SYS(NtBlt, &a);
+}
+static BOOL WINAPI StretchBlt(HDC d, int x, int y, int w, int h, HDC s, int sx, int sy, int sw, int sh, DWORD rop)
+{
+    blt_args a = { d, x, y, w, h, s, sx, sy, sw, sh, rop, 1 };
+    return (BOOL)SYS(NtBlt, &a);
+}
+static BOOL WINAPI TransparentBlt(HDC d, int x, int y, int w, int h, HDC s, int sx, int sy, int sw, int sh, UINT key)
+{
+    (void)key;                                   /* colour key ignored for now */
+    return StretchBlt(d, x, y, w, h, s, sx, sy, sw, sh, 0x00CC0020);
+}
+static int WINAPI StretchDIBits(HDC dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh,
+                                const void *bits, const BITMAPINFO *bi, UINT usage, DWORD rop)
+{
+    dib_args a;
+    memset(&a, 0, sizeof a);
+    a.hdc = dc; a.x = x; a.y = y; a.w = w; a.h = h; a.sx = sx; a.sy = sy; a.sw = sw; a.sh = sh;
+    a.bits = bits; a.bi = bi; a.usage = usage; a.rop = rop;
+    return (int)SYS(NtDIB, DIB_STRETCH, &a);
+}
+static int WINAPI SetDIBitsToDevice(HDC dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines,
+                                    const void *bits, const BITMAPINFO *bi, UINT usage)
+{
+    dib_args a;
+    memset(&a, 0, sizeof a);
+    a.hdc = dc; a.x = x; a.y = y; a.w = (int)w; a.h = (int)h; a.sx = sx; a.sy = sy; a.start = start; a.lines = lines;
+    a.bits = bits; a.bi = bi; a.usage = usage;
+    return (int)SYS(NtDIB, DIB_TODEVICE, &a);
+}
+static int WINAPI GetDIBits(HDC dc, HBITMAP b, UINT start, UINT lines, void *bits, BITMAPINFO *bi, UINT usage)
+{
+    dib_args a;
+    memset(&a, 0, sizeof a);
+    a.hdc = dc; a.bmp = b; a.start = start; a.lines = lines; a.bits = bits; a.bi = bi; a.usage = usage;
+    return (int)SYS(NtDIB, DIB_GETBITS, &a);
+}
+static int WINAPI SetDIBits(HDC dc, HBITMAP b, UINT start, UINT lines, const void *bits, const BITMAPINFO *bi, UINT usage)
+{
+    dib_args a;
+    memset(&a, 0, sizeof a);
+    a.hdc = dc; a.bmp = b; a.start = start; a.lines = lines; a.bits = bits; a.bi = bi; a.usage = usage;
+    return (int)SYS(NtDIB, DIB_SETBITS, &a);
+}
+
+/* ==== text ================================================================ */
+static BOOL WINAPI ExtTextOutW(HDC dc, int x, int y, UINT opts, const RECT *rc, const wchar *s, UINT n, const int *dx)
+{
+    (void)dx;
+    text_args a = { dc, x, y, opts, rc, s, s ? (int)n : 0 };
+    return (BOOL)SYS(NtTextOut, &a);
+}
+static BOOL WINAPI TextOutW(HDC dc, int x, int y, const wchar *s, int n) { return s ? ExtTextOutW(dc, x, y, 0, NULL, s, (UINT)n, NULL) : FALSE; }
+static wchar *a2w_n(const char *s, int n, int *outn)
+{
+    if (!s || n < 0) { *outn = 0; return NULL; }
+    wchar *w = proc_alloc((size_t)n * 2 + 2);
+    if (!w) { *outn = 0; return NULL; }
+    *outn = (int)utf8_to_utf16(s, (size_t)n, w, (size_t)n);
+    w[*outn] = 0;
+    return w;
+}
+static BOOL WINAPI ExtTextOutA(HDC dc, int x, int y, UINT opts, const RECT *rc, const char *s, UINT n, const int *dx)
+{
+    int wn;
+    wchar *w = a2w_n(s, (int)n, &wn);
+    BOOL r = ExtTextOutW(dc, x, y, opts, rc, w, (UINT)wn, dx);
+    proc_free(w);
+    return r;
+}
+static BOOL WINAPI TextOutA(HDC dc, int x, int y, const char *s, int n) { return ExtTextOutA(dc, x, y, 0, NULL, s, (UINT)n, NULL); }
+
+int WINAPI DrawTextW(HDC dc, const wchar *s, int n, RECT *r, UINT fmt) { return (s && r) ? (int)SYS(NtDrawText, dc, s, (u64)(s64)n, r, fmt) : 0; }
+int WINAPI DrawTextA(HDC dc, const char *s, int n, RECT *r, UINT fmt)
+{
+    if (!s) return 0;
+    if (n < 0) n = (int)strlen(s);
+    int wn;
+    wchar *w = a2w_n(s, n, &wn);
+    int res = DrawTextW(dc, w, wn, r, fmt);
+    proc_free(w);
+    return res;
+}
+int WINAPI DrawTextExW(HDC dc, wchar *s, int n, RECT *r, UINT fmt, void *p) { (void)p; return DrawTextW(dc, s, n, r, fmt); }
+
+static BOOL WINAPI GetTextExtentPoint32W(HDC dc, const wchar *s, int n, SIZE *sz) { return sz && (BOOL)SYS(NtTextExtent, dc, s, (u64)(s64)n, sz); }
+static BOOL WINAPI GetTextExtentPoint32A(HDC dc, const char *s, int n, SIZE *sz)
+{
+    int wn;
+    wchar *w = a2w_n(s, n, &wn);
+    BOOL r = GetTextExtentPoint32W(dc, w, wn, sz);
+    proc_free(w);
+    return r;
+}
+static BOOL WINAPI GetTextExtentExPointW(HDC dc, const wchar *s, int n, int maxw, int *fit, int *dx, SIZE *sz)
+{
+    const int *wd = pd_widths(dc);
+    int x = 0, k = 0;
+    for (int i = 0; i < n; i++) {
+        wchar c = s[i];
+        x += wd[(c >= 32 && c < 127) ? c - 32 : '?' - 32];
+        if (dx) dx[i] = x;
+        if (x <= maxw) k = i + 1;
+    }
+    if (fit) *fit = k;
+    if (sz) { sz->cx = x; sz->cy = wd[95]; }
+    return TRUE;
+}
+static BOOL WINAPI GetTextMetricsW(HDC dc, TEXTMETRICW *tm) { return tm && (BOOL)SYS(NtTextMetrics, dc, tm, 0); }
+static BOOL WINAPI GetTextMetricsA(HDC dc, void *tm)
+{
+    TEXTMETRICW w;
+    if (!tm || !GetTextMetricsW(dc, &w)) return FALSE;
+    u8 *o = tm;
+    memcpy(o, &w, 44);
+    o[44] = 32; o[45] = 126; o[46] = '?'; o[47] = ' ';
+    o[48] = w.tmItalic; o[49] = w.tmUnderlined; o[50] = w.tmStruckOut; o[51] = w.tmPitchAndFamily; o[52] = 0;
+    return TRUE;
+}
+static int WINAPI GetTextFaceW(HDC dc, int n, wchar *out)
+{
+    wchar f[32];
+    int r = (int)SYS(NtTextMetrics, dc, f, 1);
+    if (out && n > 0) wcpy(out, f, n);
+    return r;
+}
+static BOOL WINAPI GetCharWidth32W(HDC dc, UINT first, UINT last, int *out) { return out && (BOOL)SYS(NtTextMetrics, dc, out, 2, first, last); }
+
+BOOL WINAPI ScrollWindow(HWND h, int dx, int dy, const RECT *r, const RECT *clip) { (void)r; (void)clip; return (BOOL)SYS(NtScrollWindow, h, (u64)(s64)dx, (u64)(s64)dy); }
+int WINAPI ScrollWindowEx(HWND h, int dx, int dy, const RECT *r, const RECT *clip, HRGN upd, RECT *ur, UINT fl)
+{
+    (void)upd; (void)ur; (void)fl;
+    return ScrollWindow(h, dx, dy, r, clip) ? 2 : 0;
+}
+
+/* ==== Portals drawing for the built-in controls =========================== */
+void pd_fill(HDC dc, int l, int t, int r, int b, u32 c) { int a[16] = { l, t, r, b, (int)c }; SYS(NtPortalsDraw, dc, PD_FILL, a); }
+void pd_round(HDC dc, int op, int l, int t, int r, int b, int rad, u32 c) { int a[16] = { l, t, r, b, rad, (int)c }; SYS(NtPortalsDraw, dc, op, a); }
+void pd_frame(HDC dc, int l, int t, int r, int b, u32 c) { int a[16] = { l, t, r, b, (int)c }; SYS(NtPortalsDraw, dc, PD_FRAME, a); }
+void pd_circle(HDC dc, float cx, float cy, float rad, u32 c)
+{
+    int a[16] = { (int)(cx * 16), (int)(cy * 16), (int)(rad * 16), (int)c };
+    SYS(NtPortalsDraw, dc, PD_CIRCLE16, a);
+}
+void pd_line(HDC dc, float x0, float y0, float x1, float y1, u32 c)
+{
+    int a[16] = { (int)(x0 * 16), (int)(y0 * 16), (int)(x1 * 16), (int)(y1 * 16), (int)c };
+    SYS(NtPortalsDraw, dc, PD_LINE16, a);
+}
+void pd_icon(HDC dc, int x, int y, int size, int kind, const char *name)
+{
+    int a[16] = { x, y, size, kind };
+    wchar w[40];
+    a2w(name ? name : "A", w, 40);
+    SYS(NtPortalsDraw, dc, PD_ICON, a, w, wlen(w));
+}
+void pd_text(HDC dc, int x, int y, u32 c, const wchar *t, int n) { int a[16] = { x, y, (int)c }; SYS(NtPortalsDraw, dc, PD_TEXT, a, t, (u64)(s64)n); }
+const int *pd_widths(HDC dc)
+{
+    static int w[100];          /* per process; the controls use one font at a time */
+    if (!SYS(NtPortalsDraw, dc, PD_WIDTHS, w)) { for (int i = 0; i < 95; i++) w[i] = 7; w[95] = 16; w[96] = 12; }
+    return w;
+}
+
+#define E(n) { #n, (void *)n }
+static const export_t gdi32_exports[] = {
+    E(BitBlt), E(CreateBitmap), E(CreateBrushIndirect), E(CreateCompatibleBitmap), E(CreateCompatibleDC), E(CreateDCA),
+    E(CreateDCW), E(CreateDIBSection), E(CreateFontA), E(CreateFontIndirectA), E(CreateFontIndirectW), E(CreateFontW),
+    E(CreateHatchBrush), E(CreatePatternBrush), E(CreatePen), E(CreatePenIndirect), E(CreateRectRgn),
+    E(CreateRectRgnIndirect), E(CreateSolidBrush), E(DeleteDC), E(DeleteObject), E(Ellipse), E(ExcludeClipRect),
+    E(ExtCreatePen), E(ExtTextOutA), E(ExtTextOutW), E(GdiFlush), E(GetBkColor), E(GetBkMode), E(GetCharWidth32W),
+    { "GetCharWidthW", (void *)GetCharWidth32W }, E(GetClipBox), E(GetCurrentObject), E(GetCurrentPositionEx),
+    E(GetDIBits), E(GetDeviceCaps), E(GetMapMode), E(GetObjectA), E(GetObjectType), E(GetObjectW), E(GetPixel),
+    E(GetROP2), E(GetStockObject), E(GetStretchBltMode), E(GetTextAlign), E(GetTextColor), E(GetTextExtentExPointW),
+    E(GetTextExtentPoint32A), E(GetTextExtentPoint32W), { "GetTextExtentPointA", (void *)GetTextExtentPoint32A },
+    { "GetTextExtentPointW", (void *)GetTextExtentPoint32W }, E(GetTextFaceW), E(GetTextMetricsA), E(GetTextMetricsW),
+    E(IntersectClipRect), E(LineTo), E(MoveToEx), E(OffsetViewportOrgEx), E(PatBlt), E(Polygon), E(Polyline),
+    E(PolylineTo), E(Rectangle), E(RestoreDC), E(RoundRect), E(SaveDC), E(SelectClipRgn), E(SelectObject),
+    E(SetBkColor), E(SetBkMode), E(SetBrushOrgEx), E(SetDCBrushColor), E(SetDCPenColor), E(SetDIBits),
+    E(SetDIBitsToDevice), E(SetGraphicsMode), E(SetMapMode), E(SetPixel), E(SetPixelV), E(SetPolyFillMode),
+    E(SetROP2), E(SetStretchBltMode), E(SetTextAlign), E(SetTextColor), E(SetViewportOrgEx), E(SetWindowOrgEx),
+    E(StretchBlt), E(StretchDIBits), E(TextOutA), E(TextOutW),
+    { NULL, NULL }
+};
+USER_DLL(gdi32, "gdi32.dll", gdi32_exports);
+
+/* msimg32.dll: TransparentBlt (colour key not applied yet) */
+static const export_t msimg32_exports[] = { E(TransparentBlt), { NULL, NULL } };
+USER_DLL(msimg32, "msimg32.dll", msimg32_exports);

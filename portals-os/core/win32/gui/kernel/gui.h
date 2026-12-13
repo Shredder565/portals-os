@@ -1,0 +1,200 @@
+/*
+ * gui.h - internal declarations of the kernel half of the Portals GUI: the
+ * drawing layer (gfx.c), the window manager and compositor (wm.c), window
+ * objects and message queues (win32k.c) and GDI (gdi.c).
+ *
+ * Locking: one lock (w32_lock) protects all of it, like Windows' "user
+ * critical section". System calls take it on entry and drop it before they
+ * block; the input and compositor threads take it while they work.
+ */
+#ifndef PORTALS_GUI_H
+#define PORTALS_GUI_H
+
+#include "kglue.h"
+#include "../shared/w32.h"
+
+/* ==== gfx.c: surfaces and drawing ======================================== */
+typedef struct { int l, t, r, b; } rect_t;                 /* same layout as RECT */
+typedef struct { u32 *px; int w, h, stride; } surf_t;      /* px = row 0; stride in pixels, may be < 0 */
+
+static inline int rmin(int a, int b) { return a < b ? a : b; }
+static inline int rmax(int a, int b) { return a > b ? a : b; }
+static inline rect_t mkrect(int l, int t, int r, int b) { rect_t x = { l, t, r, b }; return x; }
+static inline int r_empty(const rect_t *r) { return r->r <= r->l || r->b <= r->t; }
+static inline rect_t r_and(rect_t a, rect_t b) { return mkrect(rmax(a.l, b.l), rmax(a.t, b.t), rmin(a.r, b.r), rmin(a.b, b.b)); }
+static inline rect_t r_or(rect_t a, rect_t b)
+{
+    if (r_empty(&a)) return b;
+    if (r_empty(&b)) return a;
+    return mkrect(rmin(a.l, b.l), rmin(a.t, b.t), rmax(a.r, b.r), rmax(a.b, b.b));
+}
+static inline rect_t r_off(rect_t a, int dx, int dy) { return mkrect(a.l + dx, a.t + dy, a.r + dx, a.b + dy); }
+static inline int r_has(const rect_t *r, int x, int y) { return x >= r->l && x < r->r && y >= r->t && y < r->b; }
+#define SPX(s, x, y) ((s)->px[(long long)(y) * (s)->stride + (x)])
+
+/* fonts: our 8x16 bitmap font, scaled 1x-4x (2x and 4x smoothed), proportional or fixed */
+typedef struct { int scale, bold, italic, underline, strike, fixed; } gfont;
+extern const gfont g_font_ui, g_font_bold, g_font_fixed, g_font_title;
+
+void gfx_init(void);
+static inline u32 g_blend(u32 d, u32 s, int a)        /* a = 0..256 */
+{
+    u32 rb = (((s & 0xFF00FF) * a + (d & 0xFF00FF) * (256 - a)) >> 8) & 0xFF00FF;
+    u32 g = (((s & 0x00FF00) * a + (d & 0x00FF00) * (256 - a)) >> 8) & 0x00FF00;
+    return rb | g;
+}
+void g_fill(surf_t *s, rect_t clip, rect_t r, u32 c);
+void g_fill_blend(surf_t *s, rect_t clip, rect_t r, u32 c, int a);
+void g_fill_round(surf_t *s, rect_t clip, rect_t r, int rad, u32 c);
+void g_frame_round(surf_t *s, rect_t clip, rect_t r, int rad, u32 c);
+void g_frame(surf_t *s, rect_t clip, rect_t r, u32 c);
+void g_pixel(surf_t *s, rect_t clip, int x, int y, u32 c);
+void g_line(surf_t *s, rect_t clip, int x0, int y0, int x1, int y1, u32 c, int width);
+void g_line_aa(surf_t *s, rect_t clip, float x0, float y0, float x1, float y1, u32 c);
+void g_ellipse(surf_t *s, rect_t clip, rect_t r, int fill, u32 fc, int outline, u32 oc, int ow);
+void g_circle_aa(surf_t *s, rect_t clip, float cx, float cy, float rad, u32 c);
+void g_blit(surf_t *d, rect_t clip, int dx, int dy, const surf_t *src, int sx, int sy, int w, int h);
+void g_stretch(surf_t *d, rect_t clip, rect_t dr, const surf_t *src, rect_t sr);
+int  g_char_w(const gfont *f, wchar ch);
+int  g_text_w(const gfont *f, const wchar *s, int n);
+int  g_font_h(const gfont *f);
+int  g_font_ascent(const gfont *f);
+int  g_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, const gfont *f, u32 c);
+int  g_text_a(surf_t *s, rect_t clip, int x, int y, const char *t, const gfont *f, u32 c);
+int  g_text_w_a(const gfont *f, const char *t);
+void g_icon(surf_t *s, rect_t clip, int x, int y, int size, int kind, const char *name);
+void g_cursor(surf_t *s, rect_t clip, int x, int y, int kind);
+void g_cursor_rect(int kind, int x, int y, rect_t *r);
+
+
+/* ==== window objects (user32.c) ========================================== */
+typedef struct wclass {
+    struct wclass *next;
+    u32     pid;                   /* process that registered it */
+    u16     atom;
+    wchar   name[64];
+    UINT    style;
+    WNDPROC proc;
+    int     unicode;
+    int     cls_extra, wnd_extra;
+    HINSTANCE inst;
+    HICON   icon, icon_sm;
+    HCURSOR cursor;
+    HBRUSH  bg;
+    long long cls_data[8];
+} wclass;
+
+typedef struct wnd {
+    u32     magic;
+    HWND    hwnd;
+    struct wnd *parent, *owner_wnd;
+    struct wnd *child, *next;      /* children: first = topmost */
+    struct wnd *znext;             /* top-level z-order list, first = topmost */
+    wclass *cls;
+    WNDPROC proc;                  /* a user-mode address, valid in the owner process */
+    int     unicode;
+    u32     tid, pid;              /* owning thread (message queue) and process */
+    UINT    style, exstyle;
+    int     x, y, w, h;            /* window rect: screen (top-level) or parent client coords */
+    int     ncl, nct, ncr, ncb;    /* non-client insets */
+    wchar  *text;  int textcap;
+    ULONG_PTR id;                  /* control id / menu */
+    HINSTANCE inst;
+    LONG_PTR userdata;
+    u8     *extra;  int cbextra;
+    surf_t  surf;                  /* top-level windows: their own pixels (incl. frame) */
+    rect_t  upd;  int has_upd, erase;
+    int     destroying, minimized, maximized;
+    rect_t  restore;
+    HICON   icon;
+    HFONT   font;
+    void   *ctl;                   /* built-in control state */
+    int     hot, pressed;          /* caption button under the mouse / pressed */
+    int     created;
+    int     minw, minh;            /* WM_GETMINMAXINFO, reported by user mode */
+} wnd;
+
+#define WND_MAGIC 0x574E4421u
+wnd *wnd_get(HWND h);              /* NULL if not a live window */
+wnd *wnd_top(wnd *w);              /* top-level ancestor */
+int  wnd_visible(wnd *w);          /* it and all its parents visible */
+void wnd_client_screen(wnd *w, int *x, int *y);   /* client origin on the screen */
+void wnd_window_screen(wnd *w, int *x, int *y);   /* window origin on the screen */
+void wnd_origin_in_top(wnd *w, int *x, int *y);   /* window origin inside the top-level surface */
+rect_t wnd_client_clip_in_top(wnd *w);            /* visible client area in top-level surface coords */
+void nc_metrics(UINT style, UINT exstyle, int child, int *l, int *t, int *r, int *b);
+int  wnd_min_track(wnd *w, int *minw, int *minh);
+void wnd_post(wnd *w, UINT msg, WPARAM wp, LPARAM lp);
+void wnd_invalidate(wnd *w, const rect_t *client_rect, int erase);
+void wnd_set_pos(wnd *w, int x, int y, int cx, int cy, int move, int size);
+void wnd_activate(wnd *w, int how);
+void wnd_set_focus(wnd *w);
+void wnd_destroy(wnd *w);
+void wnd_show(wnd *w, int cmd);
+void wnd_set_text(wnd *w, const wchar *t);
+extern wnd *g_active, *g_focus, *g_capture;
+
+/* ==== message queues (one per thread) ==================================== */
+void queue_post(u32 tid, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, int sent);
+void wnd_post_sent(wnd *w, UINT msg, WPARAM wp, LPARAM lp);   /* "SendMessage" from the kernel: delivered by the owner's message loop */
+void user_thread_exit(u32 tid, u32 pid, int last);
+extern u8 g_async_keys[256];       /* GetAsyncKeyState (as keys are pressed) */
+extern spinlock_t w32_lock;
+#define W32_LOCK() spin_lock(&w32_lock)
+#define W32_UNLOCK() spin_unlock(&w32_lock)
+
+/* ==== wm.c: window manager and compositor ================================ */
+extern int  g_gui_active;          /* the desktop owns the screen */
+extern int  g_scr_w, g_scr_h;
+extern int  g_mouse_x, g_mouse_y, g_mouse_buttons;
+#define TASKBAR_H 48
+#define CAPTION_H 32
+int  gui_enter(void);              /* take over the screen, start the desktop threads (lock held) */
+void gui_maybe_leave(void);        /* the last window closed and nobody asked for the desktop */
+void wm_kick(void);                /* something to compose: wake the compositor */
+void wm_dirty(rect_t r);           /* screen rectangle must be composed again */
+void wm_dirty_window(wnd *w);
+void wm_dirty_surface(wnd *top, rect_t r);   /* r in top-level surface coords */
+void wm_window_added(wnd *w);
+void wm_window_removed(wnd *w);
+void wm_window_changed(wnd *w);    /* title, icon, state: taskbar and frame */
+void wm_window_resized(wnd *w);    /* re-allocate the surface */
+void wm_raise(wnd *w);
+void wm_paint_nc(wnd *w);
+int  wm_hit_test(wnd *top, int sx, int sy);
+void wm_set_cursor(int kind);
+int  wm_cursor_kind_from_handle(HCURSOR h);
+void wm_caret_create(wnd *w, int width, int height);
+void wm_caret_destroy(void);
+void wm_caret_show(wnd *w, int show);
+void wm_caret_pos(int x, int y);
+void wm_caret_get(int *x, int *y);
+void wm_work_area(rect_t *r);
+void wm_stats(void);
+extern wnd *g_ztop;
+surf_t *wm_screen_surface(void);
+
+/* ==== gdi32.c ============================================================ */
+HDC   gdi_window_dc(wnd *w, int client, const rect_t *clip_client);   /* window/client DC */
+void  gdi_release_window_dc(HDC h);
+void  gdi_process_exit(u32 pid);
+HFONT gdi_stock_font(int which);
+const gfont *gdi_font_of(HFONT f);    /* never NULL */
+HBRUSH gdi_sys_brush(int index);
+u32   gdi_brush_color(HBRUSH b, int *is_null);
+COLORREF gdi_sys_color(int index);
+HGDIOBJ gdi_stock(int i);
+/* direct drawing: the DC's surface, clip and origin */
+int   gdi_dc_target(HDC h, surf_t **s, rect_t *clip, int *ox, int *oy);
+void  gdi_dc_touched(HDC h, rect_t r);
+
+/* ==== helpers ============================================================ */
+int   wstrlen(const wchar *s);
+void  wstrcpyn(wchar *d, const wchar *s, int n);
+int   wstricmp(const wchar *a, const wchar *b);
+void  a2w(const char *s, wchar *d, int n);       /* UTF-8 -> UTF-16, NUL-terminated */
+int   ucopy_w(wchar *d, const wchar *user_s, int n);   /* a wide string from user memory; -1 if bad */
+void  w2a(const wchar *s, char *d, int n);
+wchar *wdup(const wchar *s);
+
+#endif

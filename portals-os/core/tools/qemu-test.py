@@ -200,7 +200,46 @@ def main():
             pos = max(pos, ser.wait_for("portals> ", left(), max(p, pos)))
             time.sleep(0.5)
 
-            # 4. screenshot of the framebuffer console
+            # 4. processes: a CPU-bound program in the background while an
+            #    interactive one runs in the foreground; ps, kill, Ctrl+C
+            ser.send("start spin\r")
+            p = ser.wait_for("started spin.exe (process ", left(), pos)
+            pid = ""
+            if p >= 0:
+                t = ser.text()
+                while p < len(t) and t[p].isdigit():
+                    pid += t[p]
+                    p += 1
+            step("background", bool(pid), "(spin.exe is process %s)" % pid)
+            pos = max(pos, ser.wait_for("portals> ", left(), max(p, pos)))
+            before = ser.text()[pos:].count("spin alive")
+            ser.send("input fair\r")
+            p = ser.wait_for("Type a line: ", left(), pos)
+            if p >= 0:
+                time.sleep(1.0)
+                ser.send("typed while spin runs\r")
+                p = ser.wait_for("RESULT input fair line=[typed while spin runs]", left(), p)
+            alive = ser.text()[pos:].count("spin alive") - before
+            step("fairness", p >= 0 and alive >= 3, "(spin printed %d lines meanwhile)" % alive)
+            pos = max(pos, ser.wait_for("portals> ", left(), max(p, pos)))
+            ser.send("ps\r")
+            p = ser.wait_for("spin.exe", left(), pos)
+            step("ps", p >= 0)
+            pos = max(pos, ser.wait_for("portals> ", left(), max(p, pos)))
+            ser.send("kill %s\r" % pid)
+            p = ser.wait_for("spin.exe exited with code 1 ", left(), pos)
+            step("kill", p >= 0)
+            pos = max(pos, ser.wait_for("portals> ", left(), max(p, pos)))
+            ser.send("spin\r")
+            p = ser.wait_for("spin alive 2", left(), pos)
+            if p >= 0:
+                ser.send("\x03")
+                p = ser.wait_for("spin.exe exited with code -1073741510 ", left(), p)
+            step("ctrl-c", p >= 0)
+            pos = max(pos, ser.wait_for("portals> ", left(), max(p, pos)))
+            time.sleep(0.3)
+
+            # 5. screenshot of the framebuffer console
             ppm = os.path.join(tmp, "screen.ppm")
             mon.cmd("screendump " + ppm)
             for _ in range(50):
@@ -213,7 +252,7 @@ def main():
             except Exception as e:  # noqa: BLE001
                 step("screenshot", False, str(e))
 
-            # 5. power off from the PS/2 keyboard; QEMU must exit by itself
+            # 6. power off from the PS/2 keyboard; QEMU must exit by itself
             type_ps2(mon, "shutdown\n")
             try:
                 rc = qemu.wait(timeout=min(30, left()))

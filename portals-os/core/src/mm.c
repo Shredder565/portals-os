@@ -1,21 +1,24 @@
 /*
- * mm.c - memory: physical pages, page tables and the kernel heap.
+ * mm.c - memory: physical pages, page tables, address spaces, kernel heap.
  *
  * Physical pages: one bit per 4 KB page (1 = in use), built from the UEFI
  * memory map. Free at first: "conventional" memory above 1 MB. The
- * firmware's boot-services memory joins later (mm_release_boot_memory),
- * once nothing of the firmware's (old page tables, ACPI root pointer) is
- * needed any more. Our own image and everything boot.c allocated (the RAM
- * disk, the memory map) is "loader" memory and stays reserved.
+ * firmware's boot-services memory joins later (mm_release_boot_memory).
+ * page_alloc() (kernel use) returns pages inside the identity map, so the
+ * physical address is also the kernel pointer; page_alloc_any() (user
+ * memory) returns pages anywhere, reached through the direct map.
  *
- * Page tables: an identity map (virtual address = physical address) of
- * everything up to the highest address the machine reports (at least
- * 4 GB, at most 512 GB), with 2 MB pages. A 2 MB page is split into 4 KB
- * pages when part of it needs different rights:
- *   - page 0 is not mapped, so a NULL pointer access faults;
- *   - program code is read-only + executable, program data no-execute;
- *   - a guard page under each program stack;
- *   - the framebuffer uses write-combining (much faster on real PCs).
+ * The kernel's view (the same in every address space, supervisor-only):
+ *   0 .. ident_top (>= 4 GB)   identity map with 2 MB pages (split to 4 KB
+ *                              where rights differ: page 0 unmapped, guard
+ *                              pages under kernel stacks, the framebuffer
+ *                              write-combining)
+ *   DMAP_BASE ..               all RAM (direct map, no-execute)
+ *   MMIO_BASE ..               map_mmio() windows (uncached / WC)
+ * User space of each process: user_min (= ident_top) .. USER_TOP, with its
+ * own page tables. Pages are committed lazily: a committed but untouched
+ * page is a not-present PTE marked SW_COMMIT; the first touch allocates a
+ * zeroed page (demand-zero). Stacks get SW_GUARD pages below them.
  *
  * Heap: kmalloc/kfree, a first-fit list of free blocks inside 1 MB arenas
  * taken from the page allocator; big requests get their own pages.
@@ -24,7 +27,11 @@
 
 /* ---- physical page allocator ------------------------------------------- */
 static u8    *bitmap;
-static size_t n_pages, free_count, total_count, hint;
+static size_t n_pages, free_count, total_count, hint, hint_any, ident_pages;
+static spinlock_t pg_lock = SPINLOCK_INIT;
+u64 user_min = 4ull << 30;
+static u64 ident_top = 4ull << 30, ram_top;
+static int paging_ready;
 
 static int  bit_get(size_t p) { return bitmap[p >> 3] & (1 << (p & 7)); }
 static void bit_set(size_t p) { bitmap[p >> 3] |= (u8)(1 << (p & 7)); }
@@ -42,36 +49,57 @@ static void mark_used(u64 addr, u64 pages)
         if (!bit_get(p)) { bit_set(p); free_count--; }
 }
 
-u64 page_alloc(size_t pages)
+void *phys_to_virt(u64 phys)
 {
-    if (!pages) return 0;
-    u64 f = irq_save();
+    if (!paging_ready || phys + 1 <= ident_top) return (void *)phys;
+    return (void *)(DMAP_BASE + phys);
+}
+
+static u64 alloc_range(size_t pages, size_t lo, size_t hi, size_t *hintp)
+{
+    u64 f = spin_lock_irqsave(&pg_lock);
     for (int pass = 0; pass < 2; pass++) {
-        size_t start = pass ? 256 : hint, run = 0;
-        for (size_t p = start; p < n_pages; p++) {
+        size_t start = pass ? lo : (*hintp > lo ? *hintp : lo), run = 0;
+        for (size_t p = start; p < hi; p++) {
             if (bit_get(p)) { run = 0; continue; }
             if (++run == pages) {
                 size_t first = p + 1 - pages;
                 for (size_t q = first; q <= p; q++) bit_set(q);
                 free_count -= pages;
-                if (pages == 1) hint = p + 1;
-                irq_restore(f);
-                memset((void *)(first * PAGE_SIZE), 0, pages * PAGE_SIZE);
+                if (pages == 1) *hintp = p + 1;
+                spin_unlock_irqrestore(&pg_lock, f);
+                memset(phys_to_virt(first * PAGE_SIZE), 0, pages * PAGE_SIZE);
                 return first * PAGE_SIZE;
             }
         }
     }
-    irq_restore(f);
+    spin_unlock_irqrestore(&pg_lock, f);
     return 0;
+}
+
+u64 page_alloc(size_t pages)
+{
+    if (!pages) return 0;
+    return alloc_range(pages, 256, ident_pages < n_pages ? ident_pages : n_pages, &hint);
+}
+
+u64 page_alloc_any(size_t pages)
+{
+    if (!pages) return 0;
+    if (n_pages > ident_pages) {                   /* prefer memory the kernel does not need */
+        u64 r = alloc_range(pages, ident_pages, n_pages, &hint_any);
+        if (r) return r;
+    }
+    return page_alloc(pages);
 }
 
 void page_free(u64 addr, size_t pages)
 {
-    u64 f = irq_save();
+    u64 f = spin_lock_irqsave(&pg_lock);
     for (size_t p = addr / PAGE_SIZE; p < addr / PAGE_SIZE + pages && p < n_pages; p++)
         if (bit_get(p)) { bit_clr(p); free_count++; }
     if (addr / PAGE_SIZE < hint) hint = addr / PAGE_SIZE;
-    irq_restore(f);
+    spin_unlock_irqrestore(&pg_lock, f);
 }
 
 size_t mm_free_pages(void) { return free_count; }
@@ -87,39 +115,57 @@ static int usable_later(u32 t) { return t == EfiBootServicesCode || t == EfiBoot
 /* ---- page tables ------------------------------------------------------- */
 #define PTE_P   0x001ull
 #define PTE_W   0x002ull
+#define PTE_U   0x004ull
 #define PTE_PWT 0x008ull
 #define PTE_PCD 0x010ull
 #define PTE_PS  0x080ull                 /* 2 MB page (in a page directory) */
 #define PTE_PAT 0x080ull                 /* PAT bit (in a 4 KB page table entry) */
+#define SW_COMMIT   0x200ull             /* user page is committed */
+#define SW_GUARD    0x400ull             /* PAGE_GUARD: first touch raises an exception */
+#define SW_FRAME    0x800ull             /* the address bits hold a page */
+#define SW_NOACCESS (1ull << 52)         /* PAGE_NOACCESS */
 #define PTE_NX  (1ull << 63)
 #define ADDR_MASK 0x000FFFFFFFFFF000ull
+#define MMIO_BASE 0xFFFFC00000000000ull
 
-static u64 *pml4, *pdpt;
+u64 *kernel_pml4;
+static u64 *kpdpt;
 static u64 nx_bit;                        /* PTE_NX if the CPU supports it, else 0 */
+static u64 mmio_next = MMIO_BASE;
 
 static void invlpg(u64 a) { __asm__ volatile("invlpg (%0)" : : "r"(a) : "memory"); }
+static u64 *tab(u64 e) { return (u64 *)(e & ADDR_MASK); }       /* tables live in the identity map */
 
-/* The 4 KB page table entry for an address, splitting a 2 MB page if needed. */
-static u64 *pte_of(u64 addr)
+/* The 4 KB page table entry for va in the page tables rooted at pml4.
+ * create: allocate missing tables (with the given flags on the upper levels).
+ * A 2 MB page on the way is split into 4 KB pages with the same rights. */
+static u64 *walk(u64 *pml4, u64 va, int create, u64 upper)
 {
-    u64 *pd = (u64 *)(pdpt[(addr >> 30) & 511] & ADDR_MASK);
-    if (!(pdpt[(addr >> 30) & 511] & PTE_P)) return NULL;
-    u64 *pde = &pd[(addr >> 21) & 511];
-    if (*pde & PTE_PS) {
-        u64 *pt = (u64 *)page_alloc(1);
-        if (!pt) return NULL;
-        u64 base = *pde & 0x000FFFFFFFE00000ull, flags = *pde & (PTE_W | PTE_NX | PTE_PCD | PTE_PWT);
-        for (int i = 0; i < 512; i++) pt[i] = (base + i * PAGE_SIZE) | flags | PTE_P;
-        *pde = (u64)pt | PTE_P | PTE_W;
-        for (int i = 0; i < 512; i++) invlpg(base + i * PAGE_SIZE);
+    u64 *t = pml4;
+    for (int level = 39; level >= 21; level -= 9) {
+        u64 *e = &t[(va >> level) & 511];
+        if (!(*e & PTE_P)) {
+            if (!create) return NULL;
+            u64 n = page_alloc(1);
+            if (!n) return NULL;
+            *e = n | upper;
+        } else if (level == 21 && (*e & PTE_PS)) {
+            u64 *pt = (u64 *)page_alloc(1);
+            if (!pt) return NULL;
+            u64 base = *e & 0x000FFFFFFFE00000ull, flags = *e & (PTE_W | PTE_U | PTE_NX | PTE_PCD | PTE_PWT);
+            for (int i = 0; i < 512; i++) pt[i] = (base + i * PAGE_SIZE) | flags | PTE_P;
+            *e = (u64)pt | PTE_P | PTE_W | (*e & PTE_U);
+            for (int i = 0; i < 512; i++) invlpg(base + i * PAGE_SIZE);
+        } else if (upper & PTE_U) *e |= PTE_U;
+        t = tab(*e);
     }
-    return &((u64 *)(*pde & ADDR_MASK))[(addr >> 12) & 511];
+    return &t[(va >> 12) & 511];
 }
 
 void vm_protect(u64 addr, size_t size, int flags)
 {
     for (u64 a = addr & ~(PAGE_SIZE - 1); a < addr + size; a += PAGE_SIZE) {
-        u64 *e = pte_of(a);
+        u64 *e = walk(kernel_pml4, a, 0, 0);
         if (!e) continue;
         u64 v = (a & ADDR_MASK) | (*e & (PTE_PAT | PTE_PCD | PTE_PWT));
         if (flags & VM_PRESENT) v |= PTE_P;
@@ -130,65 +176,115 @@ void vm_protect(u64 addr, size_t size, int flags)
     }
 }
 
-int vm_query(u64 addr)
+u64 virt_to_phys(const void *v)
 {
-    u64 *pde = &((u64 *)(pdpt[(addr >> 30) & 511] & ADDR_MASK))[(addr >> 21) & 511];
-    u64 e = (*pde & PTE_PS) ? *pde : ((u64 *)(*pde & ADDR_MASK))[(addr >> 12) & 511];
-    return (e & PTE_P ? VM_PRESENT : 0) | (e & PTE_W ? VM_WRITE : 0) | (e & nx_bit ? 0 : VM_EXEC);
+    u64 a = (u64)v;
+    if (a < ident_top) return a;
+    if (a >= DMAP_BASE && a < DMAP_BASE + ram_top) return a - DMAP_BASE;
+    u64 cr3; __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    u64 *e = walk((u64 *)(cr3 & ADDR_MASK), a, 0, 0);
+    if (!e || !(*e & (PTE_P | SW_FRAME))) return 0;
+    return (*e & ADDR_MASK) | (a & 4095);
 }
 
-static void build_page_tables(u64 top)
+static void *map_dev(u64 phys, size_t size, u64 cache)
 {
-    pml4 = (u64 *)page_alloc(1);
-    pdpt = (u64 *)page_alloc(1);
-    if (!pml4 || !pdpt) panic("out of memory for page tables");
-    pml4[0] = (u64)pdpt | PTE_P | PTE_W;
-    for (u64 g = 0; g < top >> 30; g++) {
-        u64 *pd = (u64 *)page_alloc(1);
-        if (!pd) panic("out of memory for page tables");
-        for (u64 i = 0; i < 512; i++) pd[i] = ((g << 30) + (i << 21)) | PTE_P | PTE_W | PTE_PS;
-        pdpt[g] = (u64)pd | PTE_P | PTE_W;
+    u64 off = phys & 4095, base = phys - off;
+    size_t pages = (off + size + 4095) / 4096;
+    u64 f = spin_lock_irqsave(&pg_lock);
+    u64 va = mmio_next;
+    mmio_next += (pages + 1) * PAGE_SIZE;          /* one unmapped page between windows */
+    spin_unlock_irqrestore(&pg_lock, f);
+    for (size_t i = 0; i < pages; i++) {
+        u64 *e = walk(kernel_pml4, va + i * PAGE_SIZE, 1, PTE_P | PTE_W);
+        if (!e) return NULL;
+        *e = (base + i * PAGE_SIZE) | PTE_P | PTE_W | nx_bit | cache;
+        invlpg(va + i * PAGE_SIZE);
     }
+    return (void *)(va + off);
 }
 
-static void enable_write_combining(void)
+void *map_mmio(u64 phys, size_t size)    { return map_dev(phys, size, PTE_PCD | PTE_PWT); }
+void *map_mmio_wc(u64 phys, size_t size) { return map_dev(phys, size, PTE_PAT); }   /* PAT entry 4 = WC */
+
+static int has_pat;
+
+static void setup_pat(void)
 {
     u32 a, b, c, d;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-    if (!(d & (1u << 16)) || !boot.fb_base) return;       /* no PAT */
+    if (!(d & (1u << 16))) return;
     u64 pat = rdmsr(0x277);
     pat = (pat & ~(0xFFull << 32)) | (0x01ull << 32);     /* PAT entry 4 = write-combining */
     __asm__ volatile("wbinvd" ::: "memory");
     wrmsr(0x277, pat);
+    has_pat = 1;
+}
+
+static void enable_write_combining(void)
+{
+    if (!has_pat || !boot.fb_base || boot.fb_base + boot.fb_size > ident_top) return;
     for (u64 a2 = boot.fb_base & ~(PAGE_SIZE - 1); a2 < boot.fb_base + boot.fb_size; a2 += PAGE_SIZE) {
-        u64 *e = pte_of(a2);
+        u64 *e = walk(kernel_pml4, a2, 0, 0);
         if (e) *e = (*e & ~(PTE_PCD | PTE_PWT)) | PTE_PAT;     /* index 4 */
     }
 }
 
+static void build_page_tables(void)
+{
+    kernel_pml4 = (u64 *)page_alloc(1);
+    kpdpt = (u64 *)page_alloc(1);
+    if (!kernel_pml4 || !kpdpt) panic("out of memory for page tables");
+    kernel_pml4[0] = (u64)kpdpt | PTE_P | PTE_W;
+    for (u64 g = 0; g < ident_top >> 30; g++) {
+        u64 *pd = (u64 *)page_alloc(1);
+        if (!pd) panic("out of memory for page tables");
+        for (u64 i = 0; i < 512; i++) pd[i] = ((g << 30) + (i << 21)) | PTE_P | PTE_W | PTE_PS;
+        kpdpt[g] = (u64)pd | PTE_P | PTE_W;
+    }
+    /* direct map of all RAM, 2 MB pages, no-execute */
+    for (u64 g = 0; g < (ram_top + (1ull << 30) - 1) >> 30; g++) {
+        u64 va = DMAP_BASE + (g << 30);
+        u64 *l4 = &kernel_pml4[(va >> 39) & 511];
+        if (!(*l4 & PTE_P)) *l4 = page_alloc(1) | PTE_P | PTE_W;
+        u64 *pd = (u64 *)page_alloc(1);
+        if (!pd) panic("out of memory for page tables");
+        for (u64 i = 0; i < 512; i++) pd[i] = ((g << 30) + (i << 21)) | PTE_P | PTE_W | PTE_PS | nx_bit;
+        tab(*l4)[(va >> 30) & 511] = (u64)pd | PTE_P | PTE_W;
+    }
+    /* the MMIO window's top table exists from the start, so every address
+     * space (which copies the kernel half of the PML4) sees later mappings */
+    kernel_pml4[(MMIO_BASE >> 39) & 511] = page_alloc(1) | PTE_P | PTE_W;
+}
+
 void mm_init(void)
 {
-    /* How far do usable memory and all reported addresses go? */
-    u64 ram_top = 0, top = 4ull << 30;
+    /* How far do memory and the regions the kernel must reach go? */
+    u64 top = 4ull << 30;
     FOR_EACH_DESC(d) {
         u64 end = d->PhysicalStart + d->NumberOfPages * PAGE_SIZE;
-        if ((usable_now(d->Type) || usable_later(d->Type) || d->Type == EfiLoaderCode || d->Type == EfiLoaderData) && end > ram_top)
-            ram_top = end;
-        /* Above 4 GB map only memory, not reserved areas or device windows
-         * (64-bit PCI): no driver needs them yet, and they would cost page tables. */
-        if (end > top && d->Type != EfiMemoryMappedIO && d->Type != EfiMemoryMappedIOPortSpace &&
-            d->Type != EfiReservedMemoryType && d->Type != EfiUnusableMemory) top = end;
+        u32 t = d->Type;
+        if ((usable_now(t) || usable_later(t) || t == EfiLoaderCode || t == EfiLoaderData ||
+             t == EfiACPIReclaimMemory || t == EfiACPIMemoryNVS || t == EfiRuntimeServicesCode ||
+             t == EfiRuntimeServicesData) && end > ram_top) ram_top = end;
+        /* what the kernel itself uses (our image, boot allocations, ACPI) must be identity mapped */
+        if ((t == EfiLoaderCode || t == EfiLoaderData || t == EfiACPIReclaimMemory || t == EfiACPIMemoryNVS ||
+             t == EfiRuntimeServicesCode || t == EfiRuntimeServicesData) && end > top) top = end;
     }
-    if (boot.fb_base + boot.fb_size > top) top = boot.fb_base + boot.fb_size;
+    if (boot.fb_base + boot.fb_size > top && boot.fb_base < (64ull << 30)) top = boot.fb_base + boot.fb_size;
     top = (top + (1ull << 30) - 1) & ~((1ull << 30) - 1);
-    if (top > (512ull << 30)) top = 512ull << 30;
-    if (ram_top > top) ram_top = top;
+    if (top > (256ull << 30)) top = 256ull << 30;
+    if (ram_top > (256ull << 30)) ram_top = 256ull << 30;
+    ident_top = top;
+    user_min = top;
 
     /* Place the bitmap in the first conventional region big enough for it. */
     n_pages = ram_top / PAGE_SIZE;
+    ident_pages = ident_top / PAGE_SIZE;
     size_t bm_bytes = (n_pages + 7) / 8, bm_pages = (bm_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
     FOR_EACH_DESC(d) {
-        if (!bitmap && usable_now(d->Type) && d->PhysicalStart >= 0x100000 && d->NumberOfPages >= bm_pages)
+        if (!bitmap && usable_now(d->Type) && d->PhysicalStart >= 0x100000 && d->NumberOfPages >= bm_pages &&
+            d->PhysicalStart + bm_bytes <= ident_top)
             bitmap = (u8 *)d->PhysicalStart;
     }
     if (!bitmap) panic("no memory for the page bitmap");
@@ -199,24 +295,412 @@ void mm_init(void)
         if (usable_now(d->Type) || usable_later(d->Type)) total_count += d->NumberOfPages;
     }
     mark_used((u64)bitmap, bm_pages);
-    hint = 256;
+    hint = 256; hint_any = ident_pages;
 
     u32 a, b, c, dd;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(dd) : "a"(0x80000001), "c"(0));
     nx_bit = (dd & (1u << 20)) ? PTE_NX : 0;
 
-    build_page_tables(top);
-    __asm__ volatile("mov %0, %%cr3" : : "r"(pml4) : "memory");
+    setup_pat();
+    build_page_tables();
+    __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_pml4) : "memory");
+    paging_ready = 1;
     vm_protect(0, PAGE_SIZE, 0);                          /* NULL pointers fault */
     enable_write_combining();
     __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
-    kprintf("[portals] memory: %llu MB usable, page tables map %llu GB%s\n",
-            (u64)total_count * PAGE_SIZE >> 20, top >> 30, nx_bit ? " (no-execute on)" : "");
+    kprintf("[portals] memory: %llu MB usable, identity map %llu GB, direct map %llu MB%s\n",
+            (u64)total_count * PAGE_SIZE >> 20, ident_top >> 30, ram_top >> 20, nx_bit ? " (no-execute on)" : "");
 }
 
 void mm_release_boot_memory(void)
 {
     FOR_EACH_DESC(d) if (usable_later(d->Type)) mark_free(d->PhysicalStart, d->NumberOfPages);
+}
+
+/* Kernel stacks: a guard page below, so an overflow faults (double fault). */
+void *kstack_alloc(size_t pages, u64 *top)
+{
+    u64 b = page_alloc(pages + 1);
+    if (!b) return NULL;
+    vm_protect(b, PAGE_SIZE, 0);
+    *top = b + (pages + 1) * PAGE_SIZE;
+    return (void *)b;
+}
+
+void kstack_free(void *base, size_t pages)
+{
+    vm_protect((u64)base, PAGE_SIZE, VM_PRESENT | VM_WRITE);
+    page_free((u64)base, pages + 1);
+}
+
+/* ---- user address spaces ------------------------------------------------- */
+u64 *as_create(void)
+{
+    u64 *pml4 = (u64 *)page_alloc(1), *pdpt = (u64 *)page_alloc(1);
+    if (!pml4 || !pdpt) { if (pml4) page_free((u64)pml4, 1); if (pdpt) page_free((u64)pdpt, 1); return NULL; }
+    for (int i = 256; i < 512; i++) pml4[i] = kernel_pml4[i];
+    for (u64 g = 0; g < ident_top >> 30; g++) pdpt[g] = kpdpt[g];      /* the identity map, supervisor */
+    pml4[0] = (u64)pdpt | PTE_P | PTE_W | PTE_U;
+    return pml4;
+}
+
+void as_switch(u64 *pml4)
+{
+    u64 cur;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cur));
+    if ((cur & ADDR_MASK) != (u64)pml4) __asm__ volatile("mov %0, %%cr3" : : "r"(pml4) : "memory");
+}
+
+void as_destroy(process_t *p)
+{
+    u64 *pml4 = p->pml4;
+    if (!pml4) return;
+    for (int i = 0; i < 256; i++) {
+        if (!(pml4[i] & PTE_P)) continue;
+        u64 *pdpt = tab(pml4[i]);
+        for (int j = (i == 0 ? (int)(ident_top >> 30) : 0); j < 512; j++) {
+            if (!(pdpt[j] & PTE_P)) continue;
+            u64 *pd = tab(pdpt[j]);
+            for (int k = 0; k < 512; k++) {
+                if (!(pd[k] & PTE_P)) continue;
+                u64 *pt = tab(pd[k]);
+                for (int l = 0; l < 512; l++)
+                    if (pt[l] & (PTE_P | SW_FRAME)) page_free(pt[l] & ADDR_MASK, 1);
+                page_free((u64)pt, 1);
+            }
+            page_free((u64)pd, 1);
+        }
+        page_free((u64)pdpt, 1);
+    }
+    page_free((u64)pml4, 1);
+    p->pml4 = NULL;
+    while (p->vads) { vad_t *v = p->vads; p->vads = v->next; kfree(v); }
+}
+
+/* Windows PAGE_* protection <-> PTE bits */
+static int prot_bits(u32 prot, u64 *bits)
+{
+    u64 b = PTE_U;
+    switch (prot & 0xFF) {
+    case 0x01: b |= SW_NOACCESS | nx_bit; break;          /* PAGE_NOACCESS */
+    case 0x02: b |= nx_bit; break;                        /* PAGE_READONLY */
+    case 0x04: case 0x08: b |= PTE_W | nx_bit; break;     /* PAGE_READWRITE / WRITECOPY */
+    case 0x10: case 0x20: break;                          /* PAGE_EXECUTE / EXECUTE_READ */
+    case 0x40: case 0x80: b |= PTE_W; break;              /* PAGE_EXECUTE_READWRITE / WRITECOPY */
+    default: return -1;
+    }
+    if (prot & 0x100) b |= SW_GUARD;
+    *bits = b;
+    return 0;
+}
+
+static u32 pte_prot(u64 e)
+{
+    if (!(e & SW_COMMIT)) return 0;
+    if (e & SW_NOACCESS) return 0x01;
+    int exec = nx_bit && !(e & nx_bit);
+    u32 p = exec ? ((e & PTE_W) ? 0x40 : 0x20) : ((e & PTE_W) ? 0x04 : 0x02);
+    return p | ((e & SW_GUARD) ? 0x100 : 0);
+}
+
+/* Build a PTE from a frame (0 = none yet) and rights bits. */
+static u64 make_pte(u64 frame, u64 bits)
+{
+    u64 e = bits | SW_COMMIT;
+    if (frame) e |= frame | SW_FRAME;
+    if (frame && !(bits & (SW_NOACCESS | SW_GUARD))) e |= PTE_P;
+    return e;
+}
+
+static vad_t *vad_find(process_t *p, u64 a)
+{
+    for (vad_t *v = p->vads; v; v = v->next) if (a >= v->base && a < v->base + v->size) return v;
+    return NULL;
+}
+
+static int range_free(process_t *p, u64 base, u64 size)
+{
+    if (base < user_min || base + size > USER_TOP || base + size < base) return 0;
+    for (vad_t *v = p->vads; v; v = v->next)
+        if (base < v->base + v->size && v->base < base + size) return 0;
+    return 1;
+}
+
+static void vad_insert(process_t *p, vad_t *n)
+{
+    vad_t **pp = &p->vads;
+    while (*pp && (*pp)->base < n->base) pp = &(*pp)->next;
+    n->next = *pp;
+    *pp = n;
+}
+
+static u64 find_gap(process_t *p, u64 size)
+{
+    u64 a = user_min;
+    for (vad_t *v = p->vads; v; v = v->next) {
+        if (v->base >= a + size) break;
+        if (v->base + v->size > a) a = (v->base + v->size + 0xFFFF) & ~0xFFFFull;
+    }
+    return a + size <= USER_TOP ? a : 0;
+}
+
+static int commit(process_t *p, u64 a, u64 end, u64 bits)
+{
+    int cur = (process_t *)current_process() == p;
+    for (; a < end; a += PAGE_SIZE) {
+        u64 *e = walk(p->pml4, a, 1, PTE_P | PTE_W | PTE_U);
+        if (!e) return -1;
+        u64 frame = (*e & SW_FRAME) ? (*e & ADDR_MASK) : 0;
+        *e = make_pte(frame, bits);
+        if (cur) invlpg(a);
+    }
+    return 0;
+}
+
+u64 uvm_alloc(process_t *p, u64 addr, u64 size, u32 type, u32 prot, u32 memtype)
+{
+    u64 bits;
+    if (!size || size > (64ull << 30) || prot_bits(prot, &bits) < 0) return 0;
+    u64 f = spin_lock_irqsave(&p->lock);
+    u64 r = 0;
+    if (addr && !(type & MEM_RESERVE)) {                 /* commit inside a reserved region */
+        vad_t *v = vad_find(p, addr);
+        u64 a = addr & ~4095ull, end = (addr + size + 4095) & ~4095ull;
+        if (v && end <= v->base + v->size && commit(p, a, end, bits) == 0) r = a;
+    } else {
+        u64 base = addr & ~0xFFFFull;
+        u64 end = (addr + size + 4095) & ~4095ull;
+        if (!addr) { end = (size + 4095) & ~4095ull; base = find_gap(p, end); end += base; }
+        vad_t *v = kmalloc(sizeof *v);
+        if (base && v && range_free(p, base, end - base)) {
+            v->base = base; v->size = end - base; v->type = memtype; v->alloc_prot = prot;
+            vad_insert(p, v);
+            r = base;
+            if ((type & MEM_COMMIT) && commit(p, base, end, bits) < 0) r = 0;
+        } else kfree(v);
+    }
+    spin_unlock_irqrestore(&p->lock, f);
+    return r;
+}
+
+/* Pages taken out of an address space are freed only after the other
+ * CPUs have dropped them from their TLBs (smp.c tlb_shootdown). */
+typedef struct { u64 head; } frame_list;
+void tlb_shootdown(process_t *p);
+static void defer_free(frame_list *l, u64 frame) { *(u64 *)phys_to_virt(frame) = l->head; l->head = frame; }
+static void free_deferred(frame_list *l)
+{
+    while (l->head) { u64 f = l->head; l->head = *(u64 *)phys_to_virt(f); page_free(f, 1); }
+}
+
+static void decommit(process_t *p, u64 a, u64 end, frame_list *fl)
+{
+    int cur = current_process() == p;
+    for (; a < end; a += PAGE_SIZE) {
+        u64 *e = walk(p->pml4, a, 0, 0);
+        if (!e) continue;
+        if (*e & (PTE_P | SW_FRAME)) defer_free(fl, *e & ADDR_MASK);
+        *e = 0;
+        if (cur) invlpg(a);
+    }
+}
+
+int uvm_free(process_t *p, u64 addr, u64 size, u32 type)
+{
+    frame_list fl = { 0 };
+    u64 f = spin_lock_irqsave(&p->lock);
+    int r = -1;
+    vad_t *v = vad_find(p, addr);
+    if (v && (type & MEM_RELEASE) && addr == v->base && !size) {
+        decommit(p, v->base, v->base + v->size, &fl);
+        for (vad_t **pp = &p->vads; *pp; pp = &(*pp)->next) if (*pp == v) { *pp = v->next; break; }
+        kfree(v);
+        r = 0;
+    } else if (v && (type & MEM_DECOMMIT)) {
+        u64 end = size ? (addr + size + 4095) & ~4095ull : v->base + v->size;
+        if (end <= v->base + v->size) { decommit(p, addr & ~4095ull, end, &fl); r = 0; }
+    }
+    spin_unlock_irqrestore(&p->lock, f);
+    if (fl.head) { tlb_shootdown(p); free_deferred(&fl); }
+    return r;
+}
+
+int uvm_protect(process_t *p, u64 addr, u64 size, u32 prot, u32 *old)
+{
+    u64 bits;
+    if (prot_bits(prot, &bits) < 0) return -1;
+    u64 f = spin_lock_irqsave(&p->lock);
+    int r = -1;
+    u64 a = addr & ~4095ull, end = (addr + (size ? size : 1) + 4095) & ~4095ull;
+    vad_t *v = vad_find(p, addr);
+    if (v && end <= v->base + v->size) {
+        r = 0;
+        for (u64 x = a; x < end; x += PAGE_SIZE) {         /* all pages must be committed */
+            u64 *e = walk(p->pml4, x, 0, 0);
+            if (!e || !(*e & SW_COMMIT)) { r = -1; break; }
+            if (x == a && old) *old = pte_prot(*e);
+        }
+        if (r == 0) commit(p, a, end, bits);
+    }
+    spin_unlock_irqrestore(&p->lock, f);
+    if (r == 0) tlb_shootdown(p);
+    return r;
+}
+
+typedef struct {
+    u64 BaseAddress, AllocationBase; u32 AllocationProtect; u16 PartitionId, pad;
+    u64 RegionSize; u32 State, Protect, Type, pad2;
+} MBI;
+
+int uvm_query(process_t *p, u64 addr, void *out)
+{
+    MBI *m = out;
+    memset(m, 0, sizeof *m);
+    u64 a = addr & ~4095ull;
+    if (addr >= USER_TOP) return -1;
+    u64 f = spin_lock_irqsave(&p->lock);
+    vad_t *v = vad_find(p, a);
+    m->BaseAddress = a;
+    if (!v) {
+        u64 next = USER_TOP;
+        for (vad_t *w = p->vads; w; w = w->next) if (w->base > a) { next = w->base; break; }
+        m->RegionSize = next - a;
+        m->State = 0x10000;                                /* MEM_FREE */
+        m->Protect = 0x01;
+    } else {
+        m->AllocationBase = v->base;
+        m->AllocationProtect = v->alloc_prot;
+        m->Type = v->type;
+        u64 *e = walk(p->pml4, a, 0, 0);
+        u64 first = e ? *e : 0;
+        u32 prot = pte_prot(first);
+        u64 x = a + PAGE_SIZE;
+        for (; x < v->base + v->size; x += PAGE_SIZE) {
+            u64 *e2 = walk(p->pml4, x, 0, 0);
+            if (pte_prot(e2 ? *e2 : 0) != prot) break;
+        }
+        m->RegionSize = x - a;
+        m->State = prot ? 0x1000 : 0x2000;                 /* MEM_COMMIT / MEM_RESERVE */
+        m->Protect = prot;
+    }
+    spin_unlock_irqrestore(&p->lock, f);
+    return 0;
+}
+
+int uvm_owner_range(process_t *p, u64 addr, u64 *base, u64 *size)
+{
+    vad_t *v = vad_find(p, addr);
+    if (!v) return 0;
+    *base = v->base; *size = v->size;
+    return 1;
+}
+
+/* A page fault in user space: demand-zero pages and guard pages. */
+int uvm_fault(process_t *p, u64 addr, u64 err, int *guard)
+{
+    *guard = 0;
+    if (addr < user_min || addr >= USER_TOP) return 0;
+    u64 f = spin_lock_irqsave(&p->lock);
+    int r = 0;
+    u64 *e = walk(p->pml4, addr, 0, 0);
+    if (e && (*e & SW_COMMIT) && !(*e & PTE_P)) {
+        if (*e & SW_GUARD) {                               /* one-shot: becomes a normal page */
+            *e &= ~SW_GUARD;
+            *guard = 1;
+        }
+        if (!(*e & SW_NOACCESS)) {
+            if (!(*e & SW_FRAME)) {
+                u64 pg = page_alloc_any(1);
+                if (pg) *e |= pg | SW_FRAME;
+            }
+            if (*e & SW_FRAME) { *e |= PTE_P; r = !*guard; }
+        }
+        invlpg(addr & ~4095ull);
+    }
+    (void)err;
+    spin_unlock_irqrestore(&p->lock, f);
+    return r;
+}
+
+/* Write into another (or this) process's memory through the direct map,
+ * allocating pages as needed. src NULL writes zeros. Ignores page rights. */
+int uvm_write(process_t *p, u64 va, const void *src, u64 n)
+{
+    u64 f = spin_lock_irqsave(&p->lock);
+    int r = 0;
+    while (n) {
+        u64 off = va & 4095, chunk = 4096 - off < n ? 4096 - off : n;
+        u64 *e = walk(p->pml4, va, 0, 0);
+        if (!e || !(*e & SW_COMMIT)) { r = -1; break; }
+        if (!(*e & SW_FRAME)) {
+            u64 pg = page_alloc_any(1);
+            if (!pg) { r = -1; break; }
+            *e |= pg | SW_FRAME;
+            if (!(*e & (SW_NOACCESS | SW_GUARD))) *e |= PTE_P;
+        }
+        u8 *dst = (u8 *)phys_to_virt(*e & ADDR_MASK) + off;
+        if (src) { memcpy(dst, src, chunk); src = (const u8 *)src + chunk; }
+        else memset(dst, 0, chunk);
+        va += chunk; n -= chunk;
+    }
+    spin_unlock_irqrestore(&p->lock, f);
+    return r;
+}
+
+/* ---- checked access to user memory (current process) ---------------------- */
+int user_ok(const void *uaddr, size_t len, int write)
+{
+    process_t *p = current_process();
+    u64 a = (u64)uaddr;
+    if (!p || a < user_min || a + len > USER_TOP || a + len < a) return 0;
+    if (!len) return 1;
+    u64 f = spin_lock_irqsave(&p->lock);
+    int ok = 1;
+    for (u64 x = a & ~4095ull; x < a + len && ok; x += PAGE_SIZE) {
+        u64 *e = walk(p->pml4, x, 0, 0);
+        if (!e || !(*e & (PTE_P | SW_COMMIT))) { ok = 0; break; }
+        if (write && !(*e & PTE_W)) { ok = 0; break; }
+        if (!(*e & PTE_P)) {
+            if (*e & (SW_NOACCESS | SW_GUARD)) { ok = 0; break; }
+            if (!(*e & SW_FRAME)) {
+                u64 pg = page_alloc_any(1);
+                if (!pg) { ok = 0; break; }
+                *e |= pg | SW_FRAME;
+            }
+            *e |= PTE_P;
+            invlpg(x);
+        }
+    }
+    spin_unlock_irqrestore(&p->lock, f);
+    return ok;
+}
+
+int copy_from_user(void *dst, const void *usrc, size_t n)
+{
+    if (!user_ok(usrc, n, 0)) return -1;
+    memcpy(dst, usrc, n);
+    return 0;
+}
+
+int copy_to_user(void *udst, const void *src, size_t n)
+{
+    if (!user_ok(udst, n, 1)) return -1;
+    memcpy(udst, src, n);
+    return 0;
+}
+
+/* Copy a NUL-terminated string (at most max-1 bytes + NUL). -1 on a bad address. */
+int strncpy_from_user(char *dst, const char *usrc, size_t max)
+{
+    size_t i = 0;
+    for (; i + 1 < max; i++) {
+        if (((u64)(usrc + i) & 4095) == 0 || i == 0)
+            if (!user_ok(usrc + i, 1, 0)) return -1;
+        dst[i] = usrc[i];
+        if (!dst[i]) return (int)i;
+    }
+    dst[i] = 0;
+    return (int)i;
 }
 
 /* ---- kernel heap --------------------------------------------------------- */
@@ -234,6 +718,7 @@ typedef struct hblock {
 #define BIG_LIMIT  (256 * 1024)
 
 static hblock *free_list;
+static spinlock_t heap_lock = SPINLOCK_INIT;
 
 static void insert_free(hblock *b)
 {
@@ -255,15 +740,15 @@ static void insert_free(hblock *b)
 void *kmalloc(size_t size)
 {
     if (size > (1ull << 36)) return NULL;
-    u64 f = irq_save();
-    void *r = NULL;
     if (size >= BIG_LIMIT) {
         size_t pages = (size + sizeof(hblock) + PAGE_SIZE - 1) / PAGE_SIZE;
         hblock *b = (hblock *)page_alloc(pages);
-        if (b) { b->size = pages; b->magic = MAGIC_BIG; r = b + 1; }
-        irq_restore(f);
-        return r;
+        if (!b) return NULL;
+        b->size = pages; b->magic = MAGIC_BIG;
+        return b + 1;
     }
+    u64 f = spin_lock_irqsave(&heap_lock);
+    void *r = NULL;
     size_t need = (size + sizeof(hblock) + 15) & ~(size_t)15;
     for (int tries = 0; tries < 2 && !r; tries++) {
         for (hblock **pp = &free_list; *pp; pp = &(*pp)->next) {
@@ -288,17 +773,24 @@ void *kmalloc(size_t size)
             insert_free(a);
         }
     }
-    irq_restore(f);
+    spin_unlock_irqrestore(&heap_lock, f);
     return r;
+}
+
+void *kzalloc(size_t size)
+{
+    void *p = kmalloc(size);
+    if (p) memset(p, 0, size);
+    return p;
 }
 
 void kfree(void *p)
 {
     if (!p) return;
     hblock *b = (hblock *)p - 1;
-    u64 f = irq_save();
-    if (b->magic == MAGIC_BIG) { b->magic = 0; page_free((u64)b, b->size); }
-    else if (b->magic == MAGIC_USED) insert_free(b);
+    if (b->magic == MAGIC_BIG) { b->magic = 0; page_free((u64)b, b->size); return; }
+    u64 f = spin_lock_irqsave(&heap_lock);
+    if (b->magic == MAGIC_USED) insert_free(b);
     else kprintf("[portals] kfree: bad pointer %p ignored\n", p);
-    irq_restore(f);
+    spin_unlock_irqrestore(&heap_lock, f);
 }

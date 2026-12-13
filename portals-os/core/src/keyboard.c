@@ -15,7 +15,7 @@
 #define KBD_STATUS 0x64           /* read: status; write: controller command */
 
 int kbd_use_irq;
-static int present, shift_l, shift_r, ctrl, caps, extended;
+static int present, shift_l, shift_r, ctrl, alt, caps, extended;
 
 /* Scan code set 1 -> character, without and with Shift. 0 = no character. */
 static const char normal[0x3A] = {
@@ -35,38 +35,76 @@ static int wait_write(void) { for (int i = 0; i < 100000; i++) if (!(inb(KBD_STA
 static int wait_read(void)  { for (int i = 0; i < 100000; i++) if (inb(KBD_STATUS) & 1) return 1; return 0; }
 static void ctl_cmd(u8 c) { if (wait_write()) outb(KBD_STATUS, c); }
 
+/* Windows virtual-key code of a scan code (for the GUI's input events). */
+static u16 vk_of(u8 code, int ext)
+{
+    if (ext) {
+        switch (code) {
+        case 0x48: return 0x26; case 0x50: return 0x28; case 0x4B: return 0x25; case 0x4D: return 0x27;
+        case 0x47: return 0x24; case 0x4F: return 0x23; case 0x49: return 0x21; case 0x51: return 0x22;
+        case 0x52: return 0x2D; case 0x53: return 0x2E; case 0x1C: return 0x0D; case 0x1D: return 0xA3;
+        case 0x38: return 0xA5; case 0x35: return 0x6F; case 0x5B: return 0x5B; case 0x5C: return 0x5C;
+        }
+        return 0;
+    }
+    switch (code) {
+    case 0x01: return 0x1B; case 0x0E: return 0x08; case 0x0F: return 0x09; case 0x1C: return 0x0D;
+    case 0x1D: return 0xA2; case 0x2A: return 0xA0; case 0x36: return 0xA1; case 0x38: return 0xA4;
+    case 0x39: return 0x20; case 0x3A: return 0x14; case 0x57: return 0x7A; case 0x58: return 0x7B;
+    case 0x45: return 0x90; case 0x46: return 0x91;
+    }
+    if (code >= 0x3B && code <= 0x44) return (u16)(0x70 + code - 0x3B);        /* F1-F10 */
+    if (code < sizeof normal) {
+        char c = normal[code];
+        if (c >= 'a' && c <= 'z') return (u16)(c - 32);
+        if (c >= '0' && c <= '9') return (u16)c;
+        switch (c) {
+        case ';': return 0xBA; case '=': return 0xBB; case ',': return 0xBC; case '-': return 0xBD;
+        case '.': return 0xBE; case '/': return 0xBF; case '`': return 0xC0; case '[': return 0xDB;
+        case '\\': return 0xDC; case ']': return 0xDD; case '\'': return 0xDE; case '*': return 0x6A;
+        }
+    }
+    return 0;
+}
+
 static void handle_scancode(u8 sc)
 {
     if (sc == 0xE0) { extended = 1; return; }
     int release = sc & 0x80, ext = extended;
     u8 code = sc & 0x7F;
     extended = 0;
+    u8 mods = (u8)(((shift_l || shift_r) ? KMOD_SHIFT : 0) | (ctrl ? KMOD_CTRL : 0) | (alt ? KMOD_ALT : 0) | (caps ? KMOD_CAPS : 0));
+    u16 vk = vk_of(code, ext);
     switch (code) {
-    case 0x2A: shift_l = !release; return;
-    case 0x36: shift_r = !release; return;
-    case 0x1D: ctrl = !release; return;                 /* left or right (E0) Ctrl */
-    case 0x3A: if (!release) caps = !caps; return;
+    case 0x2A: shift_l = !release; input_key_event(sc & 0x7F, vk, 0, !release, mods); return;
+    case 0x36: shift_r = !release; input_key_event(sc & 0x7F, vk, 0, !release, mods); return;
+    case 0x1D: ctrl = !release; input_key_event((u16)((ext ? 0xE000 : 0) | code), vk, 0, !release, mods); return;
+    case 0x38: alt = !release; input_key_event((u16)((ext ? 0xE000 : 0) | code), vk, 0, !release, mods); return;
+    case 0x3A: if (!release) caps = !caps; input_key_event(code, vk, 0, !release, mods); return;
     }
+    char c = 0;
+    if (!ext && code < sizeof normal) {
+        int shift = shift_l || shift_r;
+        c = shift ? shifted[code] : normal[code];
+        if (caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
+    } else if (ext && code == 0x1C) c = '\r';
+    else if (ext && code == 0x35) c = '/';
+    char typed = c;
+    if (ctrl && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) typed = (char)((c | 0x20) - 'a' + 1);
+    input_key_event((u16)((ext ? 0xE000 : 0) | code), vk, (u8)c, !release, mods);
     if (release) return;
-    if (ext) {
-        if (code == 0x1C) con_input_push('\r');        /* keypad Enter */
-        else if (code == 0x35) con_input_push('/');    /* keypad / */
-        return;                                        /* arrows etc.: not used yet */
-    }
-    if (code >= sizeof normal) return;
-    int shift = shift_l || shift_r;
-    char c = shift ? shifted[code] : normal[code];
-    if (caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
-    if (ctrl && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) c = (char)((c | 0x20) - 'a' + 1);
-    if (c) con_input_push((u8)c);
+    if (typed && !con_screen_released()) con_input_push((u8)typed);   /* the desktop has the keyboard */
 }
+
+static void kbd_handler(int v, void *ctx) { (void)v; (void)ctx; kbd_irq(); }
 
 void kbd_irq(void)
 {
     for (int i = 0; i < 16 && (inb(KBD_STATUS) & 1); i++) {
         u8 st = inb(KBD_STATUS);
+        if (st & 0x20) break;                           /* a mouse byte: the mouse driver (IRQ 12) reads it */
         u8 sc = inb(KBD_DATA);
-        if (!(st & 0x20)) handle_scancode(sc);          /* bit 5 set = mouse byte: ignore */
+        handle_scancode(sc);
     }
 }
 
@@ -89,9 +127,6 @@ void kbd_init(void)
     if (wait_write()) outb(KBD_DATA, 0xF4);            /* keyboard: enable scanning */
     if (wait_read()) inb(KBD_DATA);                    /* its 0xFA acknowledgement */
     present = 1;
-    if (acpi_ioapic_base) {
-        ioapic_route(1, VEC_KEYBOARD);
-        kbd_use_irq = 1;
-    }
+    if (acpi_ioapic_base && irq_register_isa(1, kbd_handler, NULL) >= 0) kbd_use_irq = 1;
     kprintf("[portals] keyboard: PS/2, US layout, %s\n", kbd_use_irq ? "IRQ 1 via the I/O APIC" : "polled");
 }

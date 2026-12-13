@@ -1,160 +1,98 @@
 /*
- * process.c - load and run one Windows program (PE32+, x86-64).
+ * process.c - processes: creating them from an .exe, their handle tables,
+ * and ending them.
  *
  * What happens when you type "hello":
- *   1. read \PORTALS\APPS\hello.exe (refused if over 2 MB);
- *   2. check the DOS and NT headers (x64 console executable);
- *   3. allocate memory for the image, copy headers and sections;
- *   4. apply base relocations if the image could not sit at its preferred address;
- *   5. fill the import table from our built-in kernel32/msvcrt/ntdll tables
- *      (anything missing gets a stub that reports its name if it is called);
- *   6. set up TLS, a stack, and minimal Windows thread/process blocks
- *      (TEB/PEB, reachable through the GS register like on Windows);
- *   7. call TLS callbacks and the entry point on the program's own stack;
- *   8. come back here through longjmp when the program calls ExitProcess,
- *      exit, returns, or crashes with a CPU exception, and free everything.
- *
- * One program runs at a time, in the same address space and privilege level
- * as the kernel (user mode comes in milestone 3). Its memory does get page
- * rights: code read-only and executable, data and stack no-execute, a guard
- * page under the stack, so many bugs end in a clean CPU exception.
+ *   1. read \PORTALS\APPS\hello.exe from the RAM disk (refused if over 2 MB);
+ *   2. make a new address space (its own page tables; the kernel half shared);
+ *   3. map the program at its preferred ImageBase (relocate it if that is
+ *      taken or below user space), and map portals.dll - the user-mode half
+ *      of kernel32/msvcrt/ntdll, embedded in the kernel - at 0x7FF000000000;
+ *   4. write the PEB with the process parameters (command line, image path,
+ *      environment) and, for the first thread, a TEB and a stack (with guard
+ *      pages) - real Windows x64 layouts, found through GS like on Windows;
+ *   5. start the thread in ring 3 at portals.dll's loader (ldr_start), which
+ *      resolves the program's imports, sets up TLS, runs TLS callbacks and
+ *      calls the entry point.
+ * A process ends when its last thread ends (ExitProcess ends all of them).
  */
 #include "core.h"
 
-process *cur;
+process_t *all_procs;
+static spinlock_t proc_lock = SPINLOCK_INIT;
+static u32 next_pid = 100;
+void mutexes_abandon(thread_t *t);
+void thread_discard(thread_t *t);
+int uvm_write(process_t *p, u64 va, const void *src, u64 n);
 
-/* ---- tracked heap ------------------------------------------------------
- * Every heap block of the program is kept in a list so that everything is
- * freed when the program ends, even if it leaks. Blocks are 16-byte aligned. */
+#define ULIB_BASE 0x7FF000000000ull
 
-void *proc_alloc(size_t size)
+/* ---- handles ------------------------------------------------------------------ */
+#define HANDLE_BASE 0x400
+u64 handle_add(process_t *p, kobj *o)
 {
-    if (!cur || size > (1ull << 32)) return NULL;
-    void *raw = kmalloc(size + sizeof(mem_block));
-    if (!raw) return NULL;
-    mem_block *b = raw;
-    b->raw = raw;
-    b->size = size;
-    b->next = cur->heap.next;
-    b->prev = &cur->heap;
-    cur->heap.next->prev = b;
-    cur->heap.next = b;
-    return b + 1;
+    u64 f = spin_lock_irqsave(&p->lock);
+    u64 h = 0;
+    for (int i = 0; i < MAX_HANDLES; i++)
+        if (!p->handles[i]) { p->handles[i] = o; kobj_ref(o); h = HANDLE_BASE + 4 * (u64)i; break; }
+    spin_unlock_irqrestore(&p->lock, f);
+    return h;
 }
 
-static mem_block *block_of(void *p) { return (mem_block *)p - 1; }
-
-int proc_owns(void *p)
+/* Returns the object with a reference added (kobj_unref when done), or NULL. */
+kobj *handle_get(process_t *p, u64 h, int type)
 {
-    if (!cur || !p) return 0;
-    for (mem_block *b = cur->heap.next; b != &cur->heap; b = b->next)
-        if (b + 1 == p) return 1;
+    kobj *o = NULL;
+    if (h == ~0ull) o = &p->h;                                   /* GetCurrentProcess() */
+    else if (h == ~1ull) o = &current_thread()->h;               /* GetCurrentThread() */
+    else if (h >= HANDLE_BASE && h < HANDLE_BASE + 4 * MAX_HANDLES && !(h & 3)) {
+        u64 f = spin_lock_irqsave(&p->lock);
+        o = p->handles[(h - HANDLE_BASE) / 4];
+        if (o) kobj_ref(o);
+        spin_unlock_irqrestore(&p->lock, f);
+        if (o && type && o->type != type) { kobj_unref(o); o = NULL; }
+        return o;
+    }
+    if (o && type && o->type != type) return NULL;
+    if (o) kobj_ref(o);
+    return o;
+}
+
+int handle_close(process_t *p, u64 h)
+{
+    if (h < HANDLE_BASE || h >= HANDLE_BASE + 4 * MAX_HANDLES || (h & 3)) return -1;
+    u64 f = spin_lock_irqsave(&p->lock);
+    kobj *o = p->handles[(h - HANDLE_BASE) / 4];
+    p->handles[(h - HANDLE_BASE) / 4] = NULL;
+    spin_unlock_irqrestore(&p->lock, f);
+    if (!o) return -1;
+    kobj_unref(o);
     return 0;
 }
 
-void proc_free(void *p)
+void handles_close_all(process_t *p)
 {
-    if (!p || !cur) return;
-    mem_block *b = block_of(p);
-    b->prev->next = b->next;
-    b->next->prev = b->prev;
-    kfree(b->raw);
-}
-
-size_t proc_size(void *p) { return p ? block_of(p)->size : 0; }
-
-void *proc_realloc(void *p, size_t size)
-{
-    if (!p) return proc_alloc(size);
-    if (!size) { proc_free(p); return NULL; }
-    size_t old = block_of(p)->size;
-    void *n = proc_alloc(size);
-    if (!n) return NULL;
-    memcpy(n, p, old < size ? old : size);
-    proc_free(p);
-    return n;
-}
-
-/* ---- stdout / stderr --------------------------------------------------- */
-void proc_flush_stdout(void)
-{
-    if (cur && cur->outlen) { con_write(cur->outbuf, cur->outlen); cur->outlen = 0; }
-}
-
-/* fd 1 = stdout (line buffered), fd 2 = stderr (unbuffered) */
-void proc_write(int fd, const char *s, size_t n)
-{
-    if (!cur || fd != 1) { proc_flush_stdout(); con_write(s, n); return; }
-    for (size_t i = 0; i < n; i++) {
-        cur->outbuf[cur->outlen++] = s[i];
-        if (s[i] == '\n' || cur->outlen == (int)sizeof cur->outbuf) proc_flush_stdout();
+    for (int i = 0; i < MAX_HANDLES; i++) {
+        u64 f = spin_lock_irqsave(&p->lock);
+        kobj *o = p->handles[i];
+        p->handles[i] = NULL;
+        spin_unlock_irqrestore(&p->lock, f);
+        if (o) kobj_unref(o);
     }
 }
 
-/* ---- leaving the program ---------------------------------------------- */
-void proc_exit(int code)
+void process_free(process_t *p) { kfree(p); }
+
+process_t *process_by_pid(u32 pid)
 {
-    if (!cur->exiting) {
-        cur->exiting = 1;
-        while (cur->n_onexit > 0) cur->onexit[--cur->n_onexit]();   /* atexit, newest first */
-    }
-    proc_flush_stdout();
-    cur->exit_code = code;
-    core_longjmp(&cur->exit_jmp, 1);
+    u64 f = spin_lock_irqsave(&proc_lock);
+    process_t *r = NULL;
+    for (process_t *p = all_procs; p; p = p->next) if (p->pid == pid) { r = p; kobj_ref(&p->h); break; }
+    spin_unlock_irqrestore(&proc_lock, f);
+    return r;
 }
 
-/* Called through a stub when the program uses an API we do not have. */
-static void WINAPI missing_api_called(const char *dll, const char *name)
-{
-    proc_flush_stdout();
-    if ((uintptr_t)name < 0x10000)
-        kprintf("\n[portals] %s called %s ordinal %u, which Portals does not implement yet\n",
-                cur->name, dll, (unsigned)(uintptr_t)name);
-    else
-        kprintf("\n[portals] %s called %s!%s, which Portals does not implement yet\n", cur->name, dll, name);
-    cur->exiting = 1;               /* do not run atexit handlers: state is unknown */
-    proc_exit((int)0xC0000139);     /* STATUS_ENTRYPOINT_NOT_FOUND */
-}
-
-/* ---- CPU exceptions ----------------------------------------------------
- * cpu.c calls exc_program_fault() from the interrupt handler, then makes the
- * CPU continue in exc_recover (arch.S), which calls exc_recover_c() here on a
- * clean stack. */
-static u64 exc_vector, exc_rip, exc_cr2;
-
-void exc_program_fault(intr_frame *f)
-{
-    exc_vector = f->vector;
-    exc_rip = f->rip;
-    __asm__ volatile("mov %%cr2, %0" : "=r"(exc_cr2));
-    cur->running = 0;
-}
-
-const char *cpu_exception_name(int v);
-
-void exc_recover_c(void)
-{
-    proc_flush_stdout();
-    kprintf("\n[portals] %s crashed: CPU exception %d (%s) at RIP=0x%llx",
-            cur->name, (int)exc_vector, cpu_exception_name((int)exc_vector), exc_rip);
-    if (exc_rip >= (u64)cur->image && exc_rip < (u64)cur->image + cur->image_pages * 4096)
-        kprintf(" (image+0x%llx)", exc_rip - (u64)cur->image);
-    if (exc_vector == 14) kprintf(", address 0x%llx", exc_cr2);
-    kprintf("\n");
-    cur->exiting = 1;
-    cur->exit_code = (exc_vector == 0) ? (int)0xC0000094 :      /* integer divide by zero */
-                     (exc_vector == 6) ? (int)0xC000001D :      /* illegal instruction */
-                     (exc_vector == 3) ? (int)0x80000003 :      /* breakpoint */
-                     (exc_vector == 8 || (exc_vector == 14 && exc_cr2 >= (u64)cur->stack &&
-                      exc_cr2 < (u64)cur->stack + 4096)) ? (int)0xC00000FD :   /* stack overflow */
-                                           (int)0xC0000005;       /* access violation */
-    core_longjmp(&cur->exit_jmp, 2);
-}
-
-/* ---- GS base: Windows x64 finds the TEB through GS ---------------------- */
-#define MSR_GS_BASE 0xC0000101
-
-/* ---- PE structures (only the fields we read) --------------------------- */
+/* ---- PE images ----------------------------------------------------------------- */
 #pragma pack(push, 1)
 typedef struct { u16 e_magic; u8 pad[58]; u32 e_lfanew; } dos_header;
 typedef struct { u16 Machine, NumberOfSections; u32 TimeDateStamp, PointerToSymbolTable, NumberOfSymbols;
@@ -171,153 +109,69 @@ typedef struct {
 typedef struct { u32 Signature; file_header fh; opt_header64 oh; } nt_headers;
 typedef struct { char Name[8]; u32 VirtualSize, VirtualAddress, SizeOfRawData, PointerToRawData;
                  u32 PtrReloc, PtrLines; u16 NReloc, NLines; u32 Characteristics; } section_header;
-typedef struct { u32 OriginalFirstThunk, TimeDateStamp, ForwarderChain, Name, FirstThunk; } import_desc;
-typedef struct { u64 StartData, EndData, AddressOfIndex, AddressOfCallBacks; u32 SizeOfZeroFill, Characteristics; } tls_dir;
 #pragma pack(pop)
+#define DIR_RELOC 5
 
-#define DIR_IMPORT 1
-#define DIR_RELOC  5
-#define DIR_TLS    9
+typedef struct { u64 base, size, entry, stack_reserve; } image_info;
 
-/* Free everything the program owned. */
-static void release(u64 addr, size_t pages)
+/* Map a PE32+ image into p. Messages name the program; returns 0 or -1. */
+static int load_image(process_t *p, const u8 *file, size_t fsize, const char *name, int is_exe, image_info *ii)
 {
-    if (!addr) return;
-    vm_protect(addr, pages * PAGE_SIZE, VM_DEFAULT);       /* back to normal kernel rights */
-    page_free(addr, pages);
-}
-
-static void proc_cleanup(process *p)
-{
-    while (p->heap.next != &p->heap) proc_free(p->heap.next + 1);
-    for (vregion *v = p->vregions; v; ) { vregion *n = v->next; release(v->base, v->pages); kfree(v); v = n; }
-    release((u64)p->image, p->image_pages);
-    release((u64)p->stack, p->stack_pages);
-    release((u64)p->stubs, p->stub_pages);
-    release((u64)p->teb, 3);
-}
-
-/* Give each section of the loaded image the rights its flags ask for. */
-static void protect_image(process *p)
-{
-    nt_headers *nt = (nt_headers *)(p->image + ((dos_header *)p->image)->e_lfanew);
-    section_header *sec = (section_header *)((u8 *)&nt->oh + nt->fh.SizeOfOptionalHeader);
-    vm_protect((u64)p->image, p->image_pages * PAGE_SIZE, VM_PRESENT);        /* headers etc.: read-only */
-    for (int i = 0; i < nt->fh.NumberOfSections; i++) {
-        u32 ch = sec[i].Characteristics, size = sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData;
-        int fl = VM_PRESENT | ((ch & 0x80000000) ? VM_WRITE : 0) | ((ch & 0x20000000) ? VM_EXEC : 0);
-        vm_protect((u64)p->image + sec[i].VirtualAddress, size, fl);
-    }
-}
-
-/* Split a command line into argv the way the Microsoft C runtime does
- * (spaces separate, double quotes group, \" is a literal quote). */
-static void split_args(process *p)
-{
-    const char *s = p->cmdline;
-    char *o = p->argbuf;
-    p->argc = 0;
-    while (*s && p->argc < 31) {
-        while (*s == ' ' || *s == '\t') s++;
-        if (!*s) break;
-        p->argv[p->argc++] = o;
-        int inq = 0;
-        while (*s && (inq || (*s != ' ' && *s != '\t'))) {
-            if (*s == '\\' && s[1] == '"') { *o++ = '"'; s += 2; }
-            else if (*s == '"') { inq = !inq; s++; }
-            else *o++ = *s++;
-        }
-        *o++ = 0;
-    }
-    p->argv[p->argc] = NULL;
-    /* wide copies for __wgetmainargs / CommandLineToArgvW users */
-    wchar *w = p->wargbuf;
-    for (int i = 0; i < p->argc; i++) {
-        size_t n = utf8_to_utf16(p->argv[i], strlen(p->argv[i]), w, 128);
-        p->wargv[i] = w;
-        w[n] = 0;
-        w += n + 1;
-    }
-    p->wargv[p->argc] = NULL;
-    size_t n = utf8_to_utf16(p->cmdline, strlen(p->cmdline), p->cmdlineW, 511);
-    p->cmdlineW[n] = 0;
-}
-
-/* Fill an import address table entry that we cannot resolve with a stub:
- *   mov rcx, dll ; mov rdx, name ; mov rax, missing_api_called ; jmp rax */
-static void *make_stub(process *p, const char *dll, const char *name)
-{
-    size_t max = p->stub_pages * 4096 / 32;
-    static size_t used;
-    if (!p->stubs) {
-        p->stub_pages = 4;
-        p->stubs = (u8 *)page_alloc(p->stub_pages);
-        if (!p->stubs) { p->stub_pages = 0; return NULL; }
-        used = 0;
-        max = p->stub_pages * 4096 / 32;
-    }
-    if (used >= max) return NULL;
-    u8 *c = p->stubs + used++ * 32;
-    c[0] = 0x48; c[1] = 0xB9; *(u64 *)(c + 2) = (u64)dll;
-    c[10] = 0x48; c[11] = 0xBA; *(u64 *)(c + 12) = (u64)name;
-    c[20] = 0x48; c[21] = 0xB8; *(u64 *)(c + 22) = (u64)missing_api_called;
-    c[30] = 0xFF; c[31] = 0xE0;
-    return c;
-}
-
-/* Load the PE image from file data. Returns 0 on success, prints the reason otherwise. */
-static int pe_load(process *p, u8 *file, size_t fsize)
-{
-    dos_header *dos = (dos_header *)file;
-    if (fsize < sizeof(dos_header) || dos->e_magic != 0x5A4D) { kprintf("[portals] %s: not an executable (no MZ header)\n", p->name); return -1; }
-    if (dos->e_lfanew > fsize - sizeof(nt_headers)) { kprintf("[portals] %s: bad PE header offset\n", p->name); return -1; }
-    nt_headers *nt = (nt_headers *)(file + dos->e_lfanew);
-    if (nt->Signature != 0x00004550) { kprintf("[portals] %s: no PE signature\n", p->name); return -1; }
+    const dos_header *dos = (const dos_header *)file;
+    if (fsize < sizeof(dos_header) || dos->e_magic != 0x5A4D) { kprintf("[portals] %s: not an executable (no MZ header)\n", name); return -1; }
+    if (dos->e_lfanew > fsize - sizeof(nt_headers)) { kprintf("[portals] %s: bad PE header offset\n", name); return -1; }
+    const nt_headers *nt = (const nt_headers *)(file + dos->e_lfanew);
+    if (nt->Signature != 0x00004550) { kprintf("[portals] %s: no PE signature\n", name); return -1; }
     if (nt->fh.Machine != 0x8664 || nt->oh.Magic != 0x20B) {
-        kprintf("[portals] %s: not a 64-bit x86-64 program (machine 0x%x); only PE32+ x64 is supported\n", p->name, nt->fh.Machine);
+        kprintf("[portals] %s: not a 64-bit x86-64 program (machine 0x%x); only PE32+ x64 is supported\n", name, nt->fh.Machine);
         return -1;
     }
-    if (nt->fh.Characteristics & 0x2000) { kprintf("[portals] %s: is a DLL, not a program\n", p->name); return -1; }
-    if (nt->oh.Subsystem != 3) {
-        kprintf("[portals] %s: subsystem %u is not a console program (GUI programs come in a later milestone)\n", p->name, nt->oh.Subsystem);
+    if (is_exe && (nt->fh.Characteristics & 0x2000)) { kprintf("[portals] %s: is a DLL, not a program\n", name); return -1; }
+    if (is_exe && nt->oh.Subsystem != 3 && nt->oh.Subsystem != 2) {     /* console or GUI (win32/gui) */
+        kprintf("[portals] %s: subsystem %u is not a console program (GUI programs come in a later milestone)\n", name, nt->oh.Subsystem);
         return -1;
     }
-    opt_header64 *oh = &nt->oh;
-    size_t img_size = oh->SizeOfImage;
-    if (img_size == 0 || img_size > 64u * 1024 * 1024 || oh->SizeOfHeaders > fsize) { kprintf("[portals] %s: bad image size\n", p->name); return -1; }
-
-    /* One address space for now: the image goes wherever there is free
-     * memory and is relocated (programs get their own address space, and
-     * their preferred address, in milestone 3). */
-    p->image_pages = (img_size + 4095) / 4096;
-    u64 base = page_alloc(p->image_pages);
-    if (!base) { kprintf("[portals] %s: out of memory for the image\n", p->name); return -1; }
-    p->image = (u8 *)base;
-    memcpy(p->image, file, oh->SizeOfHeaders);
-
-    section_header *sec = (section_header *)((u8 *)&nt->oh + nt->fh.SizeOfOptionalHeader);
+    const opt_header64 *oh0 = &nt->oh;
+    size_t img_size = oh0->SizeOfImage;
+    if (img_size == 0 || img_size > 64u * 1024 * 1024 || oh0->SizeOfHeaders > fsize || oh0->SizeOfHeaders > img_size) {
+        kprintf("[portals] %s: bad image size\n", name);
+        return -1;
+    }
+    u8 *img = kmalloc(img_size);
+    if (!img) { kprintf("[portals] %s: out of memory for the image\n", name); return -1; }
+    memset(img, 0, img_size);
+    memcpy(img, file, oh0->SizeOfHeaders);
+    const section_header *sec = (const section_header *)((const u8 *)&nt->oh + nt->fh.SizeOfOptionalHeader);
     for (int i = 0; i < nt->fh.NumberOfSections; i++) {
         u32 raw = sec[i].SizeOfRawData, vsz = sec[i].VirtualSize;
         if (vsz && raw > vsz) raw = vsz;
-        if (sec[i].VirtualAddress + (u64)(vsz > raw ? vsz : raw) > p->image_pages * 4096 ||
+        if (sec[i].VirtualAddress + (u64)(vsz > raw ? vsz : raw) > img_size ||
             (raw && (u64)sec[i].PointerToRawData + raw > fsize)) {
-            kprintf("[portals] %s: section %d is outside the file or image\n", p->name, i);
+            kprintf("[portals] %s: section %d is outside the file or image\n", name, i);
+            kfree(img);
             return -1;
         }
-        if (raw) memcpy(p->image + sec[i].VirtualAddress, file + sec[i].PointerToRawData, raw);
+        if (raw) memcpy(img + sec[i].VirtualAddress, file + sec[i].PointerToRawData, raw);
     }
+    nt_headers *nti = (nt_headers *)(img + dos->e_lfanew);
+    opt_header64 *oh = &nti->oh;
 
-    /* Base relocations (DIR64; HIGHLOW too for completeness). */
-    nt = (nt_headers *)(p->image + dos->e_lfanew);
-    oh = &nt->oh;
-    long long delta = (long long)(base - oh->ImageBase);
-    if (delta) {
+    /* at the preferred address if possible, else anywhere (needs relocations) */
+    u64 pref = oh->ImageBase, base = 0;
+    if (pref >= user_min && pref + img_size <= USER_TOP && !(pref & 0xFFFF))
+        base = uvm_alloc(p, pref, img_size, MEM_RESERVE | MEM_COMMIT, 0x04, MEM_IMAGE);
+    if (!base) {
         data_dir *rd = &oh->dir[DIR_RELOC];
-        if (oh->NumberOfRvaAndSizes <= DIR_RELOC || !rd->Size || (nt->fh.Characteristics & 1)) {
-            kprintf("[portals] %s: cannot load at its preferred address and has no relocations\n", p->name);
+        if (oh->NumberOfRvaAndSizes <= DIR_RELOC || !rd->Size || (nti->fh.Characteristics & 1)) {
+            kprintf("[portals] %s: cannot load at its preferred address 0x%llx and has no relocations\n", name, pref);
+            kfree(img);
             return -1;
         }
-        u8 *r = p->image + rd->VirtualAddress, *end = r + rd->Size;
+        base = uvm_alloc(p, 0, img_size, MEM_RESERVE | MEM_COMMIT, 0x04, MEM_IMAGE);
+        if (!base) { kprintf("[portals] %s: out of memory\n", name); kfree(img); return -1; }
+        long long delta = (long long)(base - pref);
+        u8 *r = img + rd->VirtualAddress, *end = r + rd->Size;
+        if (rd->VirtualAddress + (u64)rd->Size > img_size) end = r;
         while (r + 8 <= end) {
             u32 page = *(u32 *)r, bsize = *(u32 *)(r + 4);
             if (bsize < 8) break;
@@ -325,179 +179,289 @@ static int pe_load(process *p, u8 *file, size_t fsize)
             for (u32 i = 0; i < (bsize - 8) / 2; i++) {
                 int type = e[i] >> 12;
                 u32 off = page + (e[i] & 0xFFF);
-                if (off + 8 > p->image_pages * 4096) continue;
-                if (type == 10) *(u64 *)(p->image + off) += delta;          /* IMAGE_REL_BASED_DIR64 */
-                else if (type == 3) *(u32 *)(p->image + off) += (u32)delta; /* HIGHLOW */
+                if (off + 8 > img_size) continue;
+                if (type == 10) *(u64 *)(img + off) += delta;          /* IMAGE_REL_BASED_DIR64 */
+                else if (type == 3) *(u32 *)(img + off) += (u32)delta; /* HIGHLOW */
             }
             r += bsize;
         }
         oh->ImageBase = base;
     }
-
-    /* Imports */
-    int missing = 0;
-    const char *first_missing_dll = NULL, *first_missing = NULL;
-    data_dir *id = &oh->dir[DIR_IMPORT];
-    if (oh->NumberOfRvaAndSizes > DIR_IMPORT && id->Size) {
-        for (import_desc *d = (import_desc *)(p->image + id->VirtualAddress); d->Name; d++) {
-            const char *dllname = (const char *)(p->image + d->Name);
-            const dll_t *dll = find_dll(dllname);
-            u64 *lookup = (u64 *)(p->image + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
-            u64 *iat = (u64 *)(p->image + d->FirstThunk);
-            for (; *lookup; lookup++, iat++) {
-                const char *fname;
-                void *addr = NULL;
-                if (*lookup >> 63) fname = (const char *)(uintptr_t)(*lookup & 0xFFFF);   /* by ordinal */
-                else {
-                    fname = (const char *)(p->image + (u32)*lookup + 2);                 /* skip the hint */
-                    if (dll) addr = find_export(dll, fname);
-                }
-                if (!addr) {
-                    if (!missing) { first_missing_dll = dllname; first_missing = fname; }
-                    missing++;
-                    addr = make_stub(p, dllname, fname);
-                    if (!addr) { kprintf("[portals] %s: too many missing imports\n", p->name); return -1; }
-                }
-                *iat = (u64)addr;
-            }
-        }
+    if (uvm_write(p, base, img, img_size) < 0) { kprintf("[portals] %s: out of memory\n", name); kfree(img); return -1; }
+    /* page rights per section: code read-only + executable, data no-execute */
+    uvm_protect(p, base, oh->SizeOfHeaders ? oh->SizeOfHeaders : 1, 0x02, NULL);
+    for (int i = 0; i < nt->fh.NumberOfSections; i++) {
+        u32 ch = sec[i].Characteristics, size = sec[i].VirtualSize ? sec[i].VirtualSize : sec[i].SizeOfRawData;
+        if (!size) continue;
+        int w = (ch & 0x80000000) != 0, x = (ch & 0x20000000) != 0;
+        uvm_protect(p, base + sec[i].VirtualAddress, size, x ? (w ? 0x40 : 0x20) : (w ? 0x04 : 0x02), NULL);
     }
-    if (missing) {
-        if ((uintptr_t)first_missing < 0x10000)
-            kprintf("[portals] note: %d imported function(s) not implemented yet (first: %s ordinal %u); the program stops if it calls one\n",
-                    missing, first_missing_dll, (unsigned)(uintptr_t)first_missing);
-        else
-            kprintf("[portals] note: %d imported function(s) not implemented yet (first: %s!%s); the program stops if it calls one\n",
-                    missing, first_missing_dll, first_missing);
-    }
+    ii->base = base;
+    ii->size = img_size;
+    ii->entry = oh->AddressOfEntryPoint ? base + oh->AddressOfEntryPoint : 0;
+    ii->stack_reserve = oh->SizeOfStackReserve;
+    kfree(img);
     return 0;
 }
 
-/* Runs on the program's stack: TLS callbacks, then the entry point. */
-static u64 WINAPI program_start(process *p)
+/* ---- threads of a process ------------------------------------------------------ */
+#define TEB_SIZE 0x2000
+#define TEB_TLS_ARRAY 0x1A00          /* our ThreadLocalStoragePointer array (in the TEB) */
+
+thread_t *thread_create_user(process_t *p, u64 rip, u64 rcx, u64 rdx, u64 stack_reserve, int suspended)
 {
-    nt_headers *nt = (nt_headers *)(p->image + ((dos_header *)p->image)->e_lfanew);
-    data_dir *td = &nt->oh.dir[DIR_TLS];
-    if (nt->oh.NumberOfRvaAndSizes > DIR_TLS && td->Size) {
-        tls_dir *t = (tls_dir *)(p->image + td->VirtualAddress);
-        if (t->AddressOfCallBacks) {
-            typedef void (WINAPI *tls_cb)(void *, u32, void *);
-            for (u64 *cb = (u64 *)t->AddressOfCallBacks; *cb; cb++)
-                ((tls_cb)*cb)(p->image, 1 /* DLL_PROCESS_ATTACH */, NULL);
-        }
+    if (stack_reserve < 256 * 1024) stack_reserve = 256 * 1024;
+    if (stack_reserve > 16 * 1024 * 1024) stack_reserve = 16 * 1024 * 1024;
+    stack_reserve = (stack_reserve + 0xFFFF) & ~0xFFFFull;
+    char nm[24];
+    fmt_snprintf(nm, sizeof nm, "%s", p->name);
+    thread_t *t = thread_alloc(nm, p);
+    if (!t) return NULL;
+    kobj_ref(&p->h);                                   /* the thread keeps its process alive */
+    /* stack: [hard guard (reserved)][3 guard pages][stack ... top] */
+    u64 sb = uvm_alloc(p, 0, stack_reserve, MEM_RESERVE, 0x04, MEM_PRIVATE);
+    u64 teb = uvm_alloc(p, 0, TEB_SIZE, MEM_RESERVE | MEM_COMMIT, 0x04, MEM_PRIVATE);
+    if (!sb || !teb || !uvm_alloc(p, sb + 0x4000, stack_reserve - 0x4000, MEM_COMMIT, 0x04, MEM_PRIVATE) ||
+        !uvm_alloc(p, sb + 0x1000, 0x3000, MEM_COMMIT, 0x104, MEM_PRIVATE)) {
+        if (sb) uvm_free(p, sb, 0, MEM_RELEASE);
+        if (teb) uvm_free(p, teb, 0, MEM_RELEASE);
+        kobj_unref(&p->h);
+        thread_discard(t);
+        return NULL;
     }
-    typedef int (WINAPI *entry_fn)(void *);
-    int r = ((entry_fn)(p->image + nt->oh.AddressOfEntryPoint))(p->peb);
-    proc_exit(r);       /* returning from the entry point = ExitProcess(r) */
-    return 0;
+    u64 top = sb + stack_reserve;
+    u8 *tb = kzalloc(TEB_SIZE);
+    if (tb) {
+        *(u64 *)(tb + 0x08) = top;                     /* StackBase */
+        *(u64 *)(tb + 0x10) = sb + 0x4000;             /* StackLimit */
+        *(u64 *)(tb + 0x30) = teb;                     /* Self */
+        *(u64 *)(tb + 0x40) = p->pid;                  /* ClientId.UniqueProcess */
+        *(u64 *)(tb + 0x48) = t->tid;                  /* ClientId.UniqueThread */
+        *(u64 *)(tb + 0x58) = teb + TEB_TLS_ARRAY;     /* ThreadLocalStoragePointer */
+        *(u64 *)(tb + 0x60) = p->peb;                  /* ProcessEnvironmentBlock */
+        *(u64 *)(tb + 0x1478) = sb;                    /* DeallocationStack */
+        uvm_write(p, teb, tb, TEB_SIZE);
+        kfree(tb);
+    }
+    t->teb = teb;
+    t->stack_base = sb;
+    t->stack_size = stack_reserve;
+    t->user_start = rip;
+    t->user_arg = rcx;
+    t->user_rdx = rdx;
+    t->user_rsp = top - 0x38;                          /* as after a call: [rsp] = return address 0 */
+    t->suspend = suspended ? 1 : 0;
+    u64 f = spin_lock_irqsave(&proc_lock);
+    t->next_in_proc = p->threads;
+    p->threads = t;
+    p->n_threads++;
+    spin_unlock_irqrestore(&proc_lock, f);
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    sched_ready(t);
+    spin_unlock_irqrestore(&sched_lock, fl);
+    return t;
 }
 
-/* Set up TEB, PEB and the TLS block. Offsets are the real Windows x64 ones. */
-static int setup_thread(process *p)
+/* ---- creating a process ----------------------------------------------------------- */
+static const char default_env[] =
+    "OS=Portals\0PATH=C:\\PORTALS\\APPS\0PORTALS_VERSION=" PORTALS_VERSION "\0"
+    "PROCESSOR_ARCHITECTURE=AMD64\0COMSPEC=C:\\PORTALS\\SHELL\0";
+
+static size_t wput(wchar *dst, const char *s)
 {
-    p->teb = (u8 *)page_alloc(3);
-    if (!p->teb) return -1;
-    p->peb = p->teb + 0x2000;
-    u64 *tls_array = (u64 *)(p->teb + 0x2800);
-    u8 *stack_top = p->stack + p->stack_pages * 4096;
-
-    *(u64 *)(p->teb + 0x00) = ~0ull;                     /* NT_TIB.ExceptionList (none) */
-    *(u64 *)(p->teb + 0x08) = (u64)stack_top;            /* StackBase  */
-    *(u64 *)(p->teb + 0x10) = (u64)p->stack + 4096;      /* StackLimit (above the guard page) */
-    *(u64 *)(p->teb + 0x30) = (u64)p->teb;               /* Self       */
-    *(u64 *)(p->teb + 0x40) = 4;                         /* ClientId.UniqueProcess */
-    *(u64 *)(p->teb + 0x48) = 8;                         /* ClientId.UniqueThread  */
-    *(u64 *)(p->teb + 0x58) = (u64)tls_array;            /* ThreadLocalStoragePointer */
-    *(u64 *)(p->teb + 0x60) = (u64)p->peb;               /* ProcessEnvironmentBlock */
-    *(u64 *)(p->peb + 0x10) = (u64)p->image;             /* ImageBaseAddress */
-    *(u64 *)(p->peb + 0x30) = 0x48454150;                /* ProcessHeap (our handle "HEAP") */
-
-    /* Static TLS: copy the template data and register it as slot 0. */
-    nt_headers *nt = (nt_headers *)(p->image + ((dos_header *)p->image)->e_lfanew);
-    data_dir *td = &nt->oh.dir[DIR_TLS];
-    if (nt->oh.NumberOfRvaAndSizes > DIR_TLS && td->Size) {
-        tls_dir *t = (tls_dir *)(p->image + td->VirtualAddress);
-        size_t dsize = t->EndData - t->StartData;
-        if (dsize > 1u << 20) return -1;
-        u8 *blk = proc_alloc(dsize + t->SizeOfZeroFill + 16);
-        if (!blk) return -1;
-        memcpy(blk, (void *)t->StartData, dsize);
-        memset(blk + dsize, 0, t->SizeOfZeroFill + 16);
-        tls_array[0] = (u64)blk;
-        if (t->AddressOfIndex) *(u32 *)t->AddressOfIndex = 0;
-    }
-    return 0;
+    size_t n = utf8_to_utf16(s, strlen(s), dst, 4096);
+    dst[n] = 0;
+    return n;
 }
 
-/* Run "name [args]" from \PORTALS\APPS. Returns the exit code, or -1 if it could not start. */
-int run_program(const char *cmdline)
+process_t *process_create(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err)
 {
-    process *p;
     char name[64];
     int n = 0;
-    while (*cmdline == ' ') cmdline++;
-    while (cmdline[n] && cmdline[n] != ' ' && n < 50) { name[n] = cmdline[n]; n++; }
+    const char *s = cmdline;
+    *err = 2;                                          /* ERROR_FILE_NOT_FOUND */
+    if (main_thread) *main_thread = NULL;
+    while (*s == ' ') s++;
+    /* the program name: first word (or quoted), without any folder */
+    const char *ns = s, *ne;
+    if (*s == '"') { ns = ++s; while (*s && *s != '"') s++; ne = s; if (*s) s++; }
+    else { while (*s && *s != ' ') s++; ne = s; }
+    for (const char *q = ns; q < ne; q++) if (*q == '\\' || *q == '/' || *q == ':') ns = q + 1;
+    for (const char *q = ns; q < ne && n < 50; q++) name[n++] = *q;
     name[n] = 0;
-    if (n == 0) return -1;
+    if (n == 0) return NULL;
     if (n < 4 || stricmp_(name + n - 4, ".exe") != 0) strcat(name, ".exe");
 
-    p = kmalloc(sizeof(process));
-    if (!p) return -1;
-    memset(p, 0, sizeof *p);
-    strcpy(p->name, name);
-    fmt_snprintf(p->path, sizeof p->path, "\\PORTALS\\APPS\\%s", name);
-    fmt_snprintf(p->cmdline, sizeof p->cmdline, "%s%s", name, cmdline + n);
-    p->heap.next = p->heap.prev = &p->heap;
-    split_args(p);
-
-    const rd_file *f = fs_find(p->path);
+    char path[128];
+    fmt_snprintf(path, sizeof path, "\\PORTALS\\APPS\\%s", name);
+    const rd_file *f = fs_find(path);
     if (!f || !f->data) {
-        if (f && f->size > MAX_APP_SIZE) kprintf("[portals] %s is larger than 2 MB; Portals only runs programs under 2 MB for now\n", name);
+        if (f && f->size > MAX_APP_SIZE) { kprintf("[portals] %s is larger than 2 MB; Portals only runs programs under 2 MB for now\n", name); *err = 8; }
         else kprintf("[portals] %s: not found in \\PORTALS\\APPS\n", name);
-        kfree(p);
-        return -1;
+        return NULL;
     }
 
-    cur = p;
-    k32_reset();
-    crt_reset();
-    int ok = pe_load(p, f->data, f->size) == 0;
-    if (ok) {
-        /* the stack: what the program asks for, between 256 KB and 8 MB */
-        nt_headers *nt = (nt_headers *)(p->image + ((dos_header *)p->image)->e_lfanew);
-        u64 want = nt->oh.SizeOfStackReserve;
-        if (want < 256 * 1024) want = 256 * 1024;
-        if (want > 8 * 1024 * 1024) want = 8 * 1024 * 1024;
-        p->stack_pages = (want + 4095) / 4096 + 1;       /* + the guard page */
-        p->stack = (u8 *)page_alloc(p->stack_pages);
-        if (!p->stack) ok = 0;
-        if (ok && setup_thread(p) != 0) ok = 0;
-        if (ok) {
-            protect_image(p);
-            vm_protect((u64)p->stack, PAGE_SIZE, 0);                                  /* guard page */
-            vm_protect((u64)p->stack + PAGE_SIZE, (p->stack_pages - 1) * PAGE_SIZE, VM_PRESENT | VM_WRITE);
-            vm_protect((u64)p->stubs, p->stub_pages * PAGE_SIZE, VM_PRESENT | VM_EXEC);
-        }
-        if (!ok) kprintf("[portals] %s: out of memory\n", name);
-    }
+    process_t *p = kzalloc(sizeof *p);
+    if (!p) { *err = 8; return NULL; }
+    obj_init(&p->h, OBJ_PROCESS);                      /* refs = 1: "alive" */
+    kobj_ref(&p->h);                                   /* the caller's reference */
+    strcpy(p->name, name);
+    strcpy(p->path, path);
+    p->pml4 = as_create();
+    *err = 193;                                        /* ERROR_BAD_EXE_FORMAT */
+    image_info exe, ulib;
+    if (!p->pml4 || load_image(p, f->data, f->size, name, 1, &exe) < 0 ||
+        load_image(p, ulib_image, (size_t)(ulib_image_end - ulib_image), "portals.dll", 0, &ulib) < 0)
+        goto fail;
+    p->image_base = exe.base;
+    p->image_size = exe.size;
+    p->entry = exe.entry;
+    p->ulib_base = ulib.base;
 
-    int code = -1;
-    if (ok) {
-        u64 old_gs = rdmsr(MSR_GS_BASE);
-        wrmsr(MSR_GS_BASE, (u64)p->teb);
-        if (core_setjmp(&p->exit_jmp) == 0) {
-            p->running = 1;
-            call_on_stack((void *)program_start, p, p->stack + p->stack_pages * 4096 - 64);
-        }
-        /* every way out of the program arrives here */
-        p->running = 0;
-        wrmsr(MSR_GS_BASE, old_gs);
-        proc_flush_stdout();
-        code = p->exit_code;
-        kprintf("[portals] %s exited with code %d (0x%X)\n", name, code, (unsigned)code);
+    /* PEB, process parameters, command line, image path, environment */
+    size_t envlen = 0;
+    if (env) { while (envlen < 16384 && (env[envlen] || env[envlen + 1])) envlen++; envlen += 2; }
+    else envlen = sizeof default_env;
+    size_t clen = strlen(cmdline);
+    u64 psize = 0x1000 + 0x400 + (clen + 1) * 2 + 512 + envlen * 2 + 64;
+    psize = (psize + 4095) & ~4095ull;
+    u64 peb = uvm_alloc(p, 0, psize, MEM_RESERVE | MEM_COMMIT, 0x04, MEM_PRIVATE);
+    u8 *pb = peb ? kzalloc(psize) : NULL;
+    if (!pb) { *err = 8; goto fail; }
+    p->peb = peb;
+    *(u64 *)(pb + 0x10) = exe.base;                    /* ImageBaseAddress */
+    *(u64 *)(pb + 0x20) = peb + 0x1000;                /* ProcessParameters */
+    *(u32 *)(pb + 0xB8) = (u32)n_cpus;                 /* NumberOfProcessors */
+    *(u32 *)(pb + 0x118) = 10;                         /* OSMajorVersion */
+    *(u32 *)(pb + 0x11C) = 0;
+    *(u16 *)(pb + 0x120) = 19045;                      /* OSBuildNumber */
+    *(u32 *)(pb + 0x124) = 2;                          /* OSPlatformId: VER_PLATFORM_WIN32_NT */
+    u8 *pp = pb + 0x1000;
+    *(u32 *)(pp + 0x00) = 0x400;
+    *(u32 *)(pp + 0x04) = 0x400;
+    *(u32 *)(pp + 0x08) = 1;                           /* normalized */
+    *(u64 *)(pp + 0x20) = 0x100; *(u64 *)(pp + 0x28) = 0x104; *(u64 *)(pp + 0x30) = 0x108;   /* std handles */
+    wchar *w = (wchar *)(pp + 0x400);
+    u64 wva = peb + 0x1400;
+#define USTR(off, str) do { size_t l_ = wput(w, str); *(u16 *)(pp + off) = (u16)(l_ * 2); \
+        *(u16 *)(pp + off + 2) = (u16)(l_ * 2 + 2); *(u64 *)(pp + off + 8) = wva; w += l_ + 1; wva += (l_ + 1) * 2; } while (0)
+    USTR(0x38, "C:\\PORTALS\\APPS\\");                 /* CurrentDirectory */
+    char ipath[160];
+    fmt_snprintf(ipath, sizeof ipath, "C:%s", path);
+    USTR(0x60, ipath);                                 /* ImagePathName */
+    USTR(0x70, cmdline);                               /* CommandLine */
+    wva = (wva + 15) & ~15ull;
+    w = (wchar *)(pb + (wva - peb));
+    *(u64 *)(pp + 0x80) = wva;                         /* Environment */
+    *(u64 *)(pp + 0x3F0) = envlen * 2;                 /* EnvironmentSize */
+    if (env) memcpy(w, env, envlen * 2);
+    else for (size_t i = 0; i < envlen; i++) w[i] = (u8)default_env[i];
+    uvm_write(p, peb, pb, psize);
+    kfree(pb);
+
+    u64 f2 = spin_lock_irqsave(&proc_lock);
+    p->pid = next_pid;
+    next_pid += 4;
+    p->start_ms = tick_ms();
+    p->next = all_procs;
+    all_procs = p;
+    spin_unlock_irqrestore(&proc_lock, f2);
+
+    thread_t *t = thread_create_user(p, ulib.entry, exe.base, peb, exe.stack_reserve, suspended);
+    if (!t) {
+        *err = 8;
+        f2 = spin_lock_irqsave(&proc_lock);
+        for (process_t **q = &all_procs; *q; q = &(*q)->next) if (*q == p) { *q = p->next; break; }
+        spin_unlock_irqrestore(&proc_lock, f2);
+        goto fail;
     }
-    proc_cleanup(p);
-    cur = NULL;
+    if (main_thread) { kobj_ref(&t->h); *main_thread = t; }
+    *err = 0;
+    return p;
+fail:
+    as_destroy(p);
     kfree(p);
-    return code;
+    return NULL;
+}
+
+/* ---- ending -------------------------------------------------------------------------- */
+void process_terminate(process_t *p, u32 code)
+{
+    u64 f = spin_lock_irqsave(&proc_lock);
+    if (!p->exiting) {
+        p->exiting = 1;
+        p->exit_code = code;
+        for (thread_t *t = p->threads; t; t = t->next_in_proc) thread_terminate(t, code);
+    }
+    spin_unlock_irqrestore(&proc_lock, f);
+}
+
+/* The current thread t of process p is ending (called by sched_exit_current). */
+static kapi_thread_exit_fn exit_hooks[8];
+static int n_exit_hooks;
+int kapi_on_thread_exit(kapi_thread_exit_fn fn)
+{
+    if (n_exit_hooks >= 8) return -1;
+    exit_hooks[n_exit_hooks++] = fn;
+    return 0;
+}
+
+u32 kapi_process_start(const char *cmdline)
+{
+    u32 err = 0;
+    process_t *p = process_create(cmdline, NULL, 0, NULL, &err);
+    if (!p) return 0;
+    u32 pid = p->pid;
+    kobj_unref(&p->h);
+    return pid;
+}
+
+void net_process_exit(u32 pid) __attribute__((weak));      /* drivers/net */
+
+void process_thread_exited(thread_t *t)
+{
+    process_t *p = t->proc;
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    mutexes_abandon(t);
+    spin_unlock_irqrestore(&sched_lock, fl);
+    u64 f = spin_lock_irqsave(&proc_lock);
+    for (thread_t **pp = &p->threads; *pp; pp = &(*pp)->next_in_proc)
+        if (*pp == t) { *pp = t->next_in_proc; break; }
+    int last = --p->n_threads == 0;
+    if (last && !p->exiting) { p->exiting = 1; p->exit_code = t->exit_code; }
+    if (last) for (process_t **q = &all_procs; *q; q = &(*q)->next) if (*q == p) { *q = p->next; break; }
+    spin_unlock_irqrestore(&proc_lock, f);
+    for (int i = 0; i < n_exit_hooks; i++) exit_hooks[i](t->tid, p->pid, last);   /* GUI: its windows go */
+    if (!last) {                                       /* free this thread's stack and TEB */
+        uvm_free(p, t->stack_base, 0, MEM_RELEASE);
+        uvm_free(p, t->teb, 0, MEM_RELEASE);
+        return;
+    }
+    kprintf("[portals] %s exited with code %d (0x%X)\n", p->name, (int)p->exit_code, p->exit_code);
+    handles_close_all(p);
+    if (net_process_exit) net_process_exit(p->pid);
+    as_switch(kernel_pml4);
+    t->teb = 0;
+    as_destroy(p);
+    fl = spin_lock_irqsave(&sched_lock);
+    p->h.signaled = 1;
+    kobj_signal(&p->h);
+    spin_unlock_irqrestore(&sched_lock, fl);
+    t->proc = NULL;                                    /* from here on a kernel thread */
+    kobj_unref(&p->h);                                 /* the thread's reference */
+    kobj_unref(&p->h);                                 /* "alive" */
+}
+
+/* shell "ps" */
+void process_list(void)
+{
+    kprintf("  PID  THREADS  CPU(ms)  UPTIME(s)  NAME\n");
+    u64 f = spin_lock_irqsave(&proc_lock);
+    for (process_t *p = all_procs; p; p = p->next) {
+        u64 cpu = 0;
+        for (thread_t *t = p->threads; t; t = t->next_in_proc) cpu += t->cpu_ms;
+        kprintf("  %-4u %7d  %7llu  %9llu  %s%s\n", p->pid, p->n_threads, cpu, (tick_ms() - p->start_ms) / 1000,
+                p->name, p->exiting ? " (ending)" : "");
+    }
+    spin_unlock_irqrestore(&proc_lock, f);
 }

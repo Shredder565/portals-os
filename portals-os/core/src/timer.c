@@ -19,6 +19,8 @@ int timer_running;
 static volatile u32 *lapic;
 static int x2apic;
 static u64 tsc0;
+static u32 apic_counts_ms;
+static volatile u32 *ioapic;
 
 u64 rdtsc_(void) { u32 lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((u64)hi << 32) | lo; }
 
@@ -26,6 +28,17 @@ u64 rdtsc_(void) { u32 lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); r
 static u32 lapic_read(u32 reg) { return x2apic ? (u32)rdmsr(0x800 + (reg >> 4)) : lapic[reg / 4]; }
 static void lapic_write(u32 reg, u32 v) { if (x2apic) wrmsr(0x800 + (reg >> 4), v); else lapic[reg / 4] = v; }
 void lapic_eoi(void) { lapic_write(0xB0, 0); }
+u32 lapic_id(void) { return x2apic ? lapic_read(0x20) : lapic_read(0x20) >> 24; }
+
+/* Send an inter-processor interrupt (fixed vector, INIT, SIPI, NMI...). */
+void lapic_send_ipi(u32 apic_id, u32 icr_low)
+{
+    if (!lapic && !x2apic) return;
+    if (x2apic) { wrmsr(0x830, ((u64)apic_id << 32) | icr_low); return; }
+    lapic_write(0x310, apic_id << 24);
+    lapic_write(0x300, icr_low);
+    for (int i = 0; i < 100000 && (lapic_read(0x300) & (1 << 12)); i++) cpu_relax();
+}
 
 #define LAPIC_ID      0x20
 #define LAPIC_TPR     0x80
@@ -84,9 +97,11 @@ void timer_init(void)
     u64 base = rdmsr(0x1B);                                  /* IA32_APIC_BASE */
     x2apic = (base & (1 << 10)) != 0;
     if (!(base & (1 << 11))) wrmsr(0x1B, base | (1 << 11));  /* enable the local APIC */
-    lapic = (volatile u32 *)(acpi_lapic_base ? acpi_lapic_base : (base & ~0xFFFull));
+    lapic = (volatile u32 *)map_mmio(acpi_lapic_base ? acpi_lapic_base : (base & ~0xFFFull), 4096);
+    if (acpi_ioapic_base) ioapic = (volatile u32 *)map_mmio(acpi_ioapic_base, 4096);
     lapic_write(LAPIC_TPR, 0);
     lapic_write(LAPIC_SVR, 0x100 | VEC_SPURIOUS);
+    cpus[0].apic_id = lapic_id();
     lapic_write(LAPIC_TMR_DIV, 0x3);                         /* divide by 16 */
     lapic_write(LAPIC_LVT_TMR, 1 << 16);                     /* masked while we measure */
 
@@ -100,30 +115,49 @@ void timer_init(void)
 
     lapic_write(LAPIC_LVT_TMR, VEC_TIMER | (1 << 17));       /* periodic */
     lapic_write(LAPIC_TMR_INIT, apic_per_ms);
+    apic_counts_ms = apic_per_ms;
     timer_running = 1;
     kprintf("[portals] timer: local APIC%s, 1000 Hz (%u counts/ms); TSC %llu MHz; calibrated with the %s\n",
             x2apic ? " (x2APIC mode)" : "", apic_per_ms, g_tsc_hz / 1000000, src);
 }
 
-/* ---- I/O APIC: route an ISA interrupt to a vector on this CPU ----------- */
-static u32 ioapic_read(u32 reg) { volatile u32 *io = (volatile u32 *)acpi_ioapic_base; io[0] = reg; return io[4]; }
-static void ioapic_write(u32 reg, u32 v) { volatile u32 *io = (volatile u32 *)acpi_ioapic_base; io[0] = reg; io[4] = v; }
+/* The other CPUs: same timer setup, using the boot CPU's calibration. */
+void timer_init_ap(void)
+{
+    u64 base = rdmsr(0x1B), want = base | (1 << 11) | (x2apic ? (1 << 10) : 0);
+    if (base != want) wrmsr(0x1B, want);
+    lapic_write(LAPIC_TPR, 0);
+    lapic_write(LAPIC_SVR, 0x100 | VEC_SPURIOUS);
+    lapic_write(LAPIC_TMR_DIV, 0x3);
+    lapic_write(LAPIC_LVT_TMR, VEC_TIMER | (1 << 17));
+    lapic_write(LAPIC_TMR_INIT, apic_counts_ms);
+}
+
+/* ---- I/O APIC: route an interrupt to a vector on the boot CPU ------------ */
+static u32 ioapic_read(u32 reg) { ioapic[0] = reg; return ioapic[4]; }
+static void ioapic_write(u32 reg, u32 v) { ioapic[0] = reg; ioapic[4] = v; }
+
+void ioapic_route_gsi(u32 gsi, u8 vector, int level, int low)
+{
+    if (!ioapic) return;
+    u32 max = (ioapic_read(1) >> 16) & 0xFF;
+    if (gsi < acpi_ioapic_gsi_base || gsi - acpi_ioapic_gsi_base > max) return;
+    u32 idx = 0x10 + 2 * (gsi - acpi_ioapic_gsi_base);
+    ioapic_write(idx + 1, cpus[0].apic_id << 24);
+    ioapic_write(idx, vector | (low ? 1 << 13 : 0) | (level ? 1 << 15 : 0));
+}
 
 void ioapic_route(u32 isa_irq, u8 vector)
 {
     int low, level;
     u32 gsi = acpi_isa_irq(isa_irq, &low, &level);
-    u32 max = (ioapic_read(1) >> 16) & 0xFF;
-    if (gsi < acpi_ioapic_gsi_base || gsi - acpi_ioapic_gsi_base > max) return;
-    u32 idx = 0x10 + 2 * (gsi - acpi_ioapic_gsi_base);
-    u32 apic_id = x2apic ? lapic_read(LAPIC_ID) : lapic_read(LAPIC_ID) >> 24;
-    ioapic_write(idx + 1, apic_id << 24);
-    ioapic_write(idx, vector | (low ? 1 << 13 : 0) | (level ? 1 << 15 : 0));
+    ioapic_route_gsi(gsi, vector, level, low);
 }
 
 /* ---- the tick ---------------------------------------------------------- */
 void timer_tick(void)
 {
+    if (this_cpu()->id != 0) return;          /* the clock counts on the boot CPU */
     g_ticks++;
     serial_poll();
     if (!kbd_use_irq) kbd_poll();
@@ -131,15 +165,6 @@ void timer_tick(void)
 
 u64 tick_ms(void) { return g_ticks; }
 
-/* Sleep: halt the CPU until enough timer ticks have passed. */
-void sleep_ms(u64 ms)
-{
-    if (!timer_running) { udelay(ms * 1000); return; }
-    u64 end = g_ticks + ms;
-    u64 f = irq_save();
-    while (g_ticks < end) __asm__ volatile("sti; hlt; cli" ::: "memory");
-    irq_restore(f);
-}
 
 void udelay(u64 us)
 {

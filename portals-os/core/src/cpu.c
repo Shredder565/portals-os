@@ -1,46 +1,53 @@
 /*
- * cpu.c - our own GDT, TSS and IDT, and what happens on an interrupt.
+ * cpu.c - GDT, TSS and IDT (one GDT/TSS per CPU), system call MSRs, and
+ * what happens on an interrupt or CPU exception.
  *
- * GDT layout (the order syscall/sysret will need in milestone 3):
+ * GDT layout (the order SYSCALL/SYSRET need):
  *   0x00 null   0x08 kernel code   0x10 kernel data
  *   0x18 user code (32-bit, unused)  0x20 user data  0x28 user code (64-bit)
  *   0x30 TSS (16 bytes)
- * The TSS gives the double-fault and page-fault handlers their own stacks
- * (IST1, IST2), so even a program that overflows its stack cannot take the
- * kernel down with it. The ring-0 stack pointer (RSP0) is there for when
- * programs run in ring 3.
+ * The TSS holds RSP0 (the running thread's kernel stack, loaded by the CPU
+ * on an interrupt from ring 3) and IST1, the double-fault stack, so even a
+ * kernel stack overflow ends in a readable panic.
  *
- * Every interrupt enters through a stub in arch.S, which saves all
- * registers and the SSE state and calls isr_dispatch() below.
+ * CPU exceptions in user mode go to syscall.c (exception_from_user), which
+ * hands them to the program's own exception handling (SEH) or ends it.
  */
 #include "core.h"
 
-static u64 gdt[8] __attribute__((aligned(16)));
-static u8  tss[104] __attribute__((aligned(16)));
-static u8  idt[64 * 16] __attribute__((aligned(16)));
-static u8  ist_df[8192] __attribute__((aligned(16)));     /* double fault stack */
-static u8  ist_pf[16384] __attribute__((aligned(16)));    /* page fault stack */
-static u8  rsp0_stack[16384] __attribute__((aligned(16)));
-static u8  recover_stack[16384] __attribute__((aligned(16)));   /* where a faulting program is ended */
+percpu_t cpus[MAX_CPUS];
+int n_cpus = 1;
+static u64 gdts[MAX_CPUS][8] __attribute__((aligned(16)));
+static u8  tsss[MAX_CPUS][104] __attribute__((aligned(16)));
+static u8  idt[256 * 16] __attribute__((aligned(16)));
+static u8  ist_df[MAX_CPUS][4096] __attribute__((aligned(16)));     /* double fault stacks */
+static u8  ist_nmi[MAX_CPUS][4096] __attribute__((aligned(16)));
 
 typedef struct __attribute__((packed)) { u16 limit; u64 base; } table_ptr;
 
-static void set_gate(int v, int ist)
+static void set_gate(int v, int ist, int dpl)
 {
     u64 a = (u64)(isr_stub_table + v * 16);
     u8 *g = idt + v * 16;
     g[0] = (u8)a; g[1] = (u8)(a >> 8);
     g[2] = 0x08; g[3] = 0;                       /* kernel code selector */
     g[4] = (u8)ist;
-    g[5] = 0x8E;                                 /* present, ring 0, interrupt gate */
+    g[5] = (u8)(0x8E | (dpl << 5));              /* present, interrupt gate */
     g[6] = (u8)(a >> 16); g[7] = (u8)(a >> 24);
     *(u32 *)(g + 8) = (u32)(a >> 32);
     *(u32 *)(g + 12) = 0;
 }
 
-void cpu_init(void)
+void cpu_set_rsp0(u64 top)
 {
-    /* Flat segments: base 0, limit 4 GB, long mode code has the L bit. */
+    *(u64 *)(this_cpu()->tss + 4) = top;
+}
+
+/* Load this CPU's GDT, TSS, the shared IDT, and turn on what we use. */
+static void cpu_load(int id)
+{
+    u64 *gdt = gdts[id];
+    u8 *tss = tsss[id];
     gdt[0] = 0;
     gdt[1] = 0x00AF9A000000FFFFull;              /* kernel code, 64-bit */
     gdt[2] = 0x00CF92000000FFFFull;              /* kernel data */
@@ -48,31 +55,52 @@ void cpu_init(void)
     gdt[4] = 0x00CFF2000000FFFFull;              /* user data */
     gdt[5] = 0x00AFFA000000FFFFull;              /* user code, 64-bit */
     u64 t = (u64)tss;
-    gdt[6] = (sizeof tss - 1) | ((t & 0xFFFFFF) << 16) | (0x89ull << 40) | (((t >> 24) & 0xFF) << 56);
+    gdt[6] = (104 - 1) | ((t & 0xFFFFFF) << 16) | (0x89ull << 40) | (((t >> 24) & 0xFF) << 56);
     gdt[7] = t >> 32;
-    memset(tss, 0, sizeof tss);
-    *(u64 *)(tss + 4)  = (u64)(rsp0_stack + sizeof rsp0_stack);     /* RSP0 */
-    *(u64 *)(tss + 36) = (u64)(ist_df + sizeof ist_df);             /* IST1 */
-    *(u64 *)(tss + 44) = (u64)(ist_pf + sizeof ist_pf);             /* IST2 */
-    *(u16 *)(tss + 102) = sizeof tss;                               /* no I/O permission bitmap */
+    memset(tss, 0, 104);
+    *(u64 *)(tss + 36) = (u64)(ist_df[id] + sizeof ist_df[id]);     /* IST1 */
+    *(u64 *)(tss + 44) = (u64)(ist_nmi[id] + sizeof ist_nmi[id]);   /* IST2 */
+    *(u16 *)(tss + 102) = 104;                                      /* no I/O permission bitmap */
 
-    table_ptr g = { sizeof gdt - 1, (u64)gdt };
+    table_ptr g = { 8 * 8 - 1, (u64)gdt };
     gdt_load(&g, 0x08, 0x10);
     __asm__ volatile("ltr %w0" : : "r"(0x30));
-
-    for (int v = 0; v < 64; v++) set_gate(v, v == 8 ? 1 : v == 14 ? 2 : 0);
     table_ptr i = { sizeof idt - 1, (u64)idt };
     __asm__ volatile("lidt %0" : : "m"(i));
 
-    /* Let the CPU honour read-only pages in ring 0 too (CR0.WP), and turn on
-     * the no-execute bit if the CPU has it (EFER.NXE). */
-    u64 cr0;
+    percpu_t *c = &cpus[id];
+    c->self = c;
+    c->id = (u32)id;
+    c->tss = tss;
+    wrmsr(MSR_GS_BASE, (u64)c);
+    wrmsr(MSR_KERNEL_GS_BASE, 0);
+
+    /* CR0.WP: honour read-only pages in ring 0 too. CR4: SSE (OSFXSR,
+     * OSXMMEXCPT). EFER: no-execute (if the CPU has it) and SYSCALL. */
+    u64 cr0, cr4;
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
-    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | (1ull << 16)));
-    u32 a, b, c, d;
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000001), "c"(0));
-    if (d & (1u << 20)) wrmsr(0xC0000080, rdmsr(0xC0000080) | (1ull << 11));
+    cr0 = (cr0 | (1ull << 16) | (1ull << 1)) & ~((1ull << 2) | (1ull << 3));   /* WP, MP; no EM, no TS */
+    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0));
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 | (1ull << 9) | (1ull << 10)));
+    u32 a, b, cc, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(cc), "=d"(d) : "a"(0x80000001), "c"(0));
+    u64 efer = rdmsr(0xC0000080) | 1;                                /* SCE */
+    if (d & (1u << 20)) efer |= 1ull << 11;                         /* NXE */
+    wrmsr(0xC0000080, efer);
+    wrmsr(0xC0000081, (0x18ull << 48) | (0x08ull << 32));           /* STAR: sysret base 0x18, syscall CS 0x08 */
+    wrmsr(0xC0000082, (u64)syscall_entry);                          /* LSTAR */
+    wrmsr(0xC0000084, 0x47700);                                     /* SFMASK: IF TF DF AC NT */
+    c->online = 1;
 }
+
+void cpu_init(void)
+{
+    for (int v = 0; v < 256; v++) set_gate(v, v == 8 ? 1 : v == 2 ? 2 : 0, (v == 3 || v == 4) ? 3 : 0);
+    cpu_load(0);
+}
+
+void cpu_init_ap(int id) { cpu_load(id); }
 
 static const char *exc_name(int v)
 {
@@ -83,49 +111,67 @@ static const char *exc_name(int v)
         "alignment check", "machine check", "SIMD FP error", "virtualization", "control protection" };
     return v < 22 ? names[v] : "reserved";
 }
+const char *cpu_exception_name(int v) { return exc_name(v); }
+
+static spinlock_t panic_lock = SPINLOCK_INIT;
+int panicking;                               /* console.c: print without taking locks */
 
 void panic(const char *fmt, ...)
 {
     cli();
+    spin_lock(&panic_lock);
+    panicking = 1;
     char buf[256];
     va_list ap; va_start(ap, fmt);
     fmt_vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     kprintf("\n[portals] KERNEL PANIC: %s\n[portals] The machine is halted. Restart it to continue.\n", buf);
+    for (int i = 0; i < n_cpus; i++)                       /* stop the other CPUs */
+        if (cpus[i].online && i != (int)this_cpu()->id) lapic_send_ipi(cpus[i].apic_id, 0x4400);   /* NMI */
     for (;;) __asm__ volatile("cli; hlt");
 }
 
-/* A CPU exception: if a program is running it ends (the kernel lives on);
- * otherwise it is a kernel bug and we stop with a register dump. */
-static void exception(intr_frame *f)
+/* A CPU exception in the kernel is a bug: register dump and stop. A page
+ * fault on user memory from kernel code (copying arguments) is resolved
+ * like a user page fault. */
+static void exception(intr_frame *f, u8 *fx)
 {
-    if (cur && cur->running && f->vector != 2 && f->vector != 18) {
-        exc_program_fault(f);                    /* records what happened */
-        f->rip = (u64)exc_recover;               /* "return" into the recovery code */
-        f->rsp = (u64)(recover_stack + sizeof recover_stack);
-        f->cs = 0x08;
-        f->ss = 0x10;
-        return;
-    }
     u64 cr2;
     __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-    kprintf("\n[portals] CPU exception %d (%s) in the kernel, error code 0x%llx\n",
-            (int)f->vector, exc_name((int)f->vector), f->error);
+    if (f->cs & 3) { exception_from_user(f, cr2, fx); return; }
+    if (f->vector == 14 && cr2 >= user_min && cr2 < USER_TOP && current_process()) {
+        int guard;
+        if (uvm_fault(current_process(), cr2, f->error, &guard)) return;
+        /* A system call touched user memory that another thread just freed:
+         * end that process (Windows would fail the call), not the kernel. */
+        process_t *p = current_process();
+        kprintf("\n[portals] %s passed a bad address (0x%llx) to the kernel\n", p->name, cr2);
+        process_terminate(p, 0xC0000005);
+        sched_exit_current();
+    }
+    if (f->vector == 2) {                        /* NMI: another CPU panicked, or hardware */
+        if (panic_lock.locked) for (;;) __asm__ volatile("cli; hlt");
+        kprintf("[portals] NMI received\n");
+        return;
+    }
+    thread_t *t = current_thread();
+    kprintf("\n[portals] CPU exception %d (%s) in the kernel, error code 0x%llx, CPU %u, thread %s\n",
+            (int)f->vector, exc_name((int)f->vector), f->error, this_cpu()->id, t ? t->name : "?");
     kprintf("  RIP=%016llx RSP=%016llx RFLAGS=%llx CR2=%016llx\n", f->rip, f->rsp, f->rflags, cr2);
     kprintf("  RAX=%016llx RBX=%016llx RCX=%016llx RDX=%016llx\n", f->rax, f->rbx, f->rcx, f->rdx);
     kprintf("  RSI=%016llx RDI=%016llx RBP=%016llx kernel at %llx\n", f->rsi, f->rdi, f->rbp, boot.image_base);
-    if (f->vector == 2) return;                  /* NMI: report and carry on */
+    if (f->rsp > 0x100000 && f->rsp < user_min)
+        for (int i = 0; i < 8; i++) kprintf("  [rsp+%02x] %016llx\n", i * 8, ((u64 *)f->rsp)[i]);
     panic("unexpected CPU exception");
 }
 
-const char *cpu_exception_name(int v) { return exc_name(v); }
-
-void isr_dispatch(intr_frame *f)
+void isr_dispatch(intr_frame *f, u8 *fx)
 {
     u64 v = f->vector;
-    if (v < 32) exception(f);
-    else if (v == VEC_TIMER) { timer_tick(); lapic_eoi(); }
-    else if (v == VEC_KEYBOARD) { kbd_irq(); lapic_eoi(); }
-    /* 0x20..0x2F: the legacy PIC (masked) can still send spurious IRQ 7/15
-     * there; VEC_SPURIOUS is the local APIC's. Neither needs an EOI. */
+    if (v < 32) exception(f, fx);
+    else if (v == VEC_TIMER) { lapic_eoi(); timer_tick(); sched_tick(f); }
+    else if (v == VEC_RESCHED) { lapic_eoi(); this_cpu()->need_resched = 1; }
+    else if (v == VEC_SPURIOUS || (v >= 0x20 && v < 0x30)) { }   /* spurious: no EOI */
+    else { irq_dispatch((int)v); lapic_eoi(); }
+    if (f->cs & 3) user_return_work(f);
 }

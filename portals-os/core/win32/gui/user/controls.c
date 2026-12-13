@@ -1,0 +1,885 @@
+/*
+ * controls.c - the built-in window classes and MessageBox, in user mode.
+ *
+ *   BUTTON  push (and default push) buttons, check boxes, radio buttons
+ *           (automatic or not, 3-state), group boxes; Windows 11 look in the
+ *           Portals colours (rounded, accent-filled default button).
+ *   STATIC  text (left/centre/right, word wrap, vertical centre), simple
+ *           rectangles and frames, etched lines, an icon.
+ *   EDIT    single-line and multi-line text: caret, selection with the mouse
+ *           and Shift+arrows, Home/End, Delete/Backspace, Ctrl+A/C/X/V (a
+ *           clipboard of this process for now), password, read-only, number
+ *           and upper/lower case styles, EN_CHANGE/EN_SETFOCUS/EN_KILLFOCUS.
+ *   MessageBox  our own dialog: icon, wrapped text, the standard buttons,
+ *           modal (its owner is disabled while it is open).
+ * They are registered in every process that creates a window (classes are
+ * per process). Programs can subclass them as on Windows.
+ */
+#include "u.h"
+
+#define BN_CLICKED 0
+#define EN_SETFOCUS 0x100
+#define EN_KILLFOCUS 0x200
+#define EN_CHANGE 0x300
+#define EN_MAXTEXT 0x501
+#define BM_GETCHECK 0xF0
+#define BM_SETCHECK 0xF1
+#define BM_GETSTATE 0xF2
+#define BM_SETSTATE 0xF3
+#define BM_SETSTYLE 0xF4
+#define BM_CLICK 0xF5
+
+/* ---- per-control state, found by window handle -------------------------- */
+#define MAXCTL 512
+static struct { HWND h; void *p; } ctls[MAXCTL];
+
+static void *ctl_get(HWND h, size_t size)
+{
+    int free_i = -1;
+    for (int i = 0; i < MAXCTL; i++) {
+        if (ctls[i].h == h) return ctls[i].p;
+        if (!ctls[i].h && free_i < 0) free_i = i;
+    }
+    if (free_i < 0 || !size) return NULL;
+    void *p = proc_alloc(size);
+    if (!p) return NULL;
+    memset(p, 0, size);
+    ctls[free_i].h = h; ctls[free_i].p = p;
+    return p;
+}
+void ctl_forget(HWND h)
+{
+    for (int i = 0; i < MAXCTL; i++) if (ctls[i].h == h) { proc_free(ctls[i].p); ctls[i].h = NULL; ctls[i].p = NULL; }
+}
+
+static int info(HWND h, wnd_info *i) { return (int)SYS(NtWndInfo, h, i); }
+static void notify(HWND h, int code)
+{
+    wnd_info i;
+    if (!info(h, &i) || !i.parent) return;
+    send_msg(i.parent, WM_COMMAND, ((WPARAM)(u16)code << 16) | (u16)i.id, (LPARAM)h);
+}
+static void inval(HWND h) { InvalidateRect(h, NULL, TRUE); }
+
+/* The parent's background for a control (WM_CTLCOLORxxx); also sets the text colour in *text. */
+static u32 ctl_bg(HWND h, HDC dc, UINT msg, u32 *text)
+{
+    wnd_info i;
+    HBRUSH b = NULL;
+    if (info(h, &i) && i.parent) b = (HBRUSH)send_msg(i.parent, msg, (WPARAM)dc, (LPARAM)h);
+    if (!b) b = GetSysColorBrush(15);
+    if ((ULONG_PTR)b <= 31) b = GetSysColorBrush((int)(ULONG_PTR)b - 1);
+    LOGBRUSH lb;
+    u32 c = TH_FACE;
+    if (GetObjectW(b, sizeof lb, &lb)) c = lb.lbStyle == 1 ? cref2px(GetBkColor(dc)) : cref2px(lb.lbColor);
+    if (text) *text = cref2px(GetTextColor(dc));
+    return c;
+}
+
+static int text_of(HWND h, wchar *buf, int n) { buf[0] = 0; return (int)SYS(NtText, 0, h, buf, n); }
+
+/* ==== BUTTON ============================================================= */
+typedef struct { int check, hot, pressed, captured; } btn_t;
+enum { BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_CHECKBOX, BS_AUTOCHECKBOX, BS_RADIOBUTTON, BS_3STATE, BS_AUTO3STATE,
+       BS_GROUPBOX, BS_USERBUTTON, BS_AUTORADIOBUTTON };
+
+static void btn_paint(HWND h, btn_t *b, wnd_info *wi)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    if (!dc) return;
+    int type = wi->style & 0xF, en = !(wi->style & WS_DISABLED), W = wi->client_cx, H = wi->client_cy;
+    int push = type == BS_PUSHBUTTON || type == BS_DEFPUSHBUTTON || type == BS_USERBUTTON;
+    u32 txt = TH_CTRL_TEXT;
+    u32 bg = ctl_bg(h, dc, push ? WM_CTLCOLORBTN : WM_CTLCOLORSTATIC, push ? NULL : &txt);
+    pd_fill(dc, 0, 0, W, H, bg);
+    wchar t[256];
+    int len = text_of(h, t, 256);
+    const int *fw = pd_widths(dc);
+    int tw = 0;
+    for (int i = 0; i < len; i++) tw += fw[(t[i] >= 32 && t[i] < 127) ? t[i] - 32 : '?' - 32];
+    int th = fw[95];
+    HWND focus = GetFocus();
+    if (push) {
+        int def = type == BS_DEFPUSHBUTTON;
+        u32 fill = def ? (b->pressed ? 0xA44E0E : b->hot ? 0xD26A1C : 0xC45F15) : (b->pressed ? 0xECE6E0 : b->hot ? 0xF5F1ED : 0xFDFCFB);
+        u32 border = def ? 0xA9500F : TH_CTRL_BORDER;
+        txt = def ? 0xFFFFFF : TH_CTRL_TEXT;
+        if (!en) { fill = 0xF3F0ED; border = 0xE0D8D0; txt = 0xA89C90; }
+        pd_round(dc, PD_FILL_ROUND, 0, 0, W, H, 5, border);
+        pd_round(dc, PD_FILL_ROUND, 1, 1, W - 1, H - 1, 4, fill);
+        if (!def && en) pd_fill(dc, 4, H - 1, W - 4, H, 0xB9AB9C);
+        if (focus == h && !def) pd_round(dc, PD_FRAME_ROUND, 2, 2, W - 2, H - 2, 3, TH_ACCENT);
+        pd_text(dc, (W - tw) / 2, (H - th) / 2 + (b->pressed ? 1 : 0), txt, t, len);
+    } else if (type == BS_GROUPBOX) {
+        pd_round(dc, PD_FRAME_ROUND, 0, th / 2, W, H, 6, TH_CTRL_BORDER);
+        if (len) pd_fill(dc, 8, 0, 16 + tw, th, bg);
+        pd_text(dc, 12, 0, en ? txt : 0xA89C90, t, len);
+    } else {
+        int radio = type == BS_RADIOBUTTON || type == BS_AUTORADIOBUTTON;
+        int bs = 18, by = (H - bs) / 2, bx = 1;
+        u32 acc = b->pressed ? TH_ACCENT_DARK : TH_ACCENT;
+        if (radio) {
+            float cx = bx + bs / 2.0f, cy = by + bs / 2.0f;
+            if (b->check) {
+                pd_circle(dc, cx, cy, bs / 2.0f, en ? acc : 0xC8BCB0);
+                pd_circle(dc, cx, cy, b->hot ? 5.0f : 4.0f, 0xFFFFFF);
+            } else {
+                pd_circle(dc, cx, cy, bs / 2.0f, en ? 0x8F8277 : 0xC8BCB0);
+                pd_circle(dc, cx, cy, bs / 2.0f - 1, b->pressed ? 0xE6DED6 : b->hot ? 0xF3EEE9 : 0xFDFCFB);
+            }
+        } else if (b->check) {
+            pd_round(dc, PD_FILL_ROUND, bx, by, bx + bs, by + bs, 4, en ? acc : 0xC8BCB0);
+            if (b->check == 1)
+                for (int k = 0; k < 2; k++) {
+                    pd_line(dc, bx + 4.5f, by + 9.0f + k * 0.7f, bx + 7.5f, by + 12.5f + k * 0.7f, 0xFFFFFF);
+                    pd_line(dc, bx + 7.5f, by + 12.5f + k * 0.7f, bx + 13.5f, by + 5.0f + k * 0.7f, 0xFFFFFF);
+                }
+            else pd_fill(dc, bx + 5, by + 8, bx + 13, by + 10, 0xFFFFFF);
+        } else {
+            pd_round(dc, PD_FILL_ROUND, bx, by, bx + bs, by + bs, 4, en ? 0x8F8277 : 0xC8BCB0);
+            pd_round(dc, PD_FILL_ROUND, bx + 1, by + 1, bx + bs - 1, by + bs - 1, 3, b->pressed ? 0xE6DED6 : b->hot ? 0xF3EEE9 : 0xFDFCFB);
+        }
+        int tx = bx + bs + 8;
+        pd_text(dc, tx, (H - th) / 2, en ? txt : 0xA89C90, t, len);
+        if (focus == h) pd_fill(dc, tx, (H + th) / 2, tx + tw, (H + th) / 2 + 1, TH_ACCENT);
+    }
+    EndPaint(h, &ps);
+}
+
+static void btn_click(HWND h, btn_t *b, wnd_info *wi)
+{
+    int type = wi->style & 0xF;
+    if (type == BS_AUTOCHECKBOX) b->check = !b->check;
+    else if (type == BS_AUTO3STATE) b->check = (b->check + 1) % 3;
+    else if (type == BS_AUTORADIOBUTTON && wi->parent) {
+        HWND kids[128];
+        int n = (int)SYS(NtListWindows, wi->parent, kids, 128);
+        for (int i = 0; i < n; i++) {
+            if (kids[i] == h) continue;
+            btn_t *o = ctl_get(kids[i], 0);
+            wnd_info ki;
+            if (o && o->check && info(kids[i], &ki) && (ki.style & 0xF) == BS_AUTORADIOBUTTON) { o->check = 0; inval(kids[i]); }
+        }
+        b->check = 1;
+    }
+    inval(h);
+    notify(h, BN_CLICKED);
+}
+
+static LRESULT WINAPI ButtonProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    btn_t *b = ctl_get(h, sizeof(btn_t));
+    wnd_info wi;
+    if (!b || !info(h, &wi)) return DefWindowProcW(h, msg, wp, lp);
+    int type = wi.style & 0xF;
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: btn_paint(h, b, &wi); return 0;
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
+        if (type == BS_GROUPBOX) return 0;
+        b->pressed = 1; b->captured = 1;
+        SetCapture(h);
+        SetFocus(h);
+        inval(h);
+        return 0;
+    case WM_MOUSEMOVE: {
+        int x = (short)(lp & 0xFFFF), y = (short)(lp >> 16);
+        int in = x >= 0 && y >= 0 && x < wi.cx && y < wi.cy;
+        if (b->captured && in != b->pressed) { b->pressed = in; inval(h); }
+        if (!b->hot && in) { b->hot = 1; inval(h); }
+        if (b->hot && !in && !b->captured) { b->hot = 0; inval(h); }
+        return 0;
+    }
+    case WM_MOUSELEAVE: if (b->hot) { b->hot = 0; inval(h); } return 0;
+    case WM_LBUTTONUP:
+        if (b->captured) {
+            int fire = b->pressed;
+            b->captured = 0; b->pressed = 0;
+            ReleaseCapture();
+            inval(h);
+            if (fire) btn_click(h, b, &wi);
+        }
+        return 0;
+    case WM_CAPTURECHANGED: if (b->captured) { b->captured = 0; b->pressed = 0; inval(h); } return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_SPACE) { b->pressed = 1; inval(h); }
+        else if (wp == VK_RETURN && (type == BS_PUSHBUTTON || type == BS_DEFPUSHBUTTON)) btn_click(h, b, &wi);
+        return 0;
+    case WM_KEYUP:
+        if (wp == VK_SPACE && b->pressed) { b->pressed = 0; btn_click(h, b, &wi); }
+        return 0;
+    case WM_CHAR: return 0;
+    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_ENABLE: inval(h); return 0;
+    case BM_GETCHECK: return b->check;
+    case BM_SETCHECK: if (b->check != (int)wp) { b->check = (int)wp; inval(h); } return 0;
+    case BM_GETSTATE: return b->check | (b->pressed ? 4 : 0) | (GetFocus() == h ? 8 : 0);
+    case BM_SETSTATE: b->pressed = wp != 0; inval(h); return 0;
+    case BM_SETSTYLE: SYS(NtSetLong, h, (u64)(s64)-16, (wi.style & ~0xFu) | (UINT)(wp & 0xF), 4, 1); if (lp) inval(h); return 0;
+    case BM_CLICK: btn_click(h, b, &wi); return 0;
+    case WM_GETDLGCODE: return type == BS_DEFPUSHBUTTON ? 0x10 : type == BS_PUSHBUTTON ? 0x20 : 0;
+    case WM_SETTEXT: { LRESULT r = DefWindowProcW(h, msg, wp, lp); inval(h); return r; }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+/* ==== STATIC ============================================================= */
+static LRESULT WINAPI StaticProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        wnd_info wi;
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        if (!dc || !info(h, &wi)) { EndPaint(h, &ps); return 0; }
+        int type = wi.style & 0x1F, W = wi.client_cx, H = wi.client_cy;
+        u32 txt;
+        if (type == 4 || type == 5 || type == 6) pd_fill(dc, 0, 0, W, H, type == 4 ? 0x231A13 : type == 5 ? 0xA0948A : 0xFFFFFF);
+        else if (type == 7 || type == 8 || type == 9) pd_frame(dc, 0, 0, W, H, type == 7 ? 0x231A13 : type == 8 ? 0xA0948A : 0xFFFFFF);
+        else if (type >= 0x10 && type <= 0x12) {                  /* SS_ETCHEDHORZ/VERT/FRAME */
+            pd_fill(dc, 0, 0, W, H, ctl_bg(h, dc, WM_CTLCOLORSTATIC, &txt));
+            if (type == 0x10) pd_fill(dc, 0, 0, W, 1, TH_CTRL_BORDER);
+            else if (type == 0x11) pd_fill(dc, 0, 0, 1, H, TH_CTRL_BORDER);
+            else pd_frame(dc, 0, 0, W, H, TH_CTRL_BORDER);
+        } else if (type == 3) {                                   /* SS_ICON */
+            pd_fill(dc, 0, 0, W, H, ctl_bg(h, dc, WM_CTLCOLORSTATIC, &txt));
+            pd_icon(dc, 0, 0, 32, ICON_APP, "A");
+        } else {
+            pd_fill(dc, 0, 0, W, H, ctl_bg(h, dc, WM_CTLCOLORSTATIC, &txt));
+            SetBkMode(dc, 1);
+            SetTextColor(dc, px2cref((wi.style & WS_DISABLED) ? 0xA89C90 : txt));
+            wchar t[1024];
+            text_of(h, t, 1024);
+            RECT rc = { 0, 0, W, H };
+            UINT fmt = (type == 1 ? 1 : type == 2 ? 2 : 0) | ((wi.style & 0x80) ? 0x800 : 0);
+            if (wi.style & 0x200) fmt |= 0x20 | 4;              /* SS_CENTERIMAGE: one line, vertically centred */
+            else if (type == 0xB || type == 0xC) fmt |= 0x20;    /* SS_SIMPLE, SS_LEFTNOWORDWRAP */
+            else fmt |= 0x10;                                    /* word wrap */
+            if (wi.style & 0xC000) fmt |= 0x8000;               /* SS_ENDELLIPSIS etc. */
+            DrawTextW(dc, t, -1, &rc, fmt);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_SETTEXT: { LRESULT r = DefWindowProcW(h, msg, wp, lp); inval(h); return r; }
+    case WM_ENABLE: inval(h); return 0;
+    case WM_LBUTTONDOWN: { wnd_info wi; if (info(h, &wi) && (wi.style & 0x100)) notify(h, 0); return 0; }   /* SS_NOTIFY: STN_CLICKED */
+    case WM_LBUTTONDBLCLK: { wnd_info wi; if (info(h, &wi) && (wi.style & 0x100)) notify(h, 1); return 0; }
+    case 0x0170: return SYS(NtSetLong, h, (u64)(s64)GWLP_PORTALS_ICON, wp, 8, 1);            /* STM_SETICON */
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+/* ==== EDIT =============================================================== */
+typedef struct {
+    wchar *buf; int len, cap;
+    int caret, anchor;          /* selection = [min, max) of the two */
+    int scrollx, topline;
+    int limit, modified, selecting, focused;
+    int cw[97];                 /* advances of ' '..'~', height, ascent */
+} edit_t;
+
+#define ES_MULTILINE 4
+#define ES_UPPERCASE 8
+#define ES_LOWERCASE 0x10
+#define ES_PASSWORD 0x20
+#define ES_NOHIDESEL 0x100
+#define ES_READONLY 0x800
+#define ES_NUMBER 0x2000
+
+static wchar *clip_text;        /* the clipboard of this process until there is a system one */
+
+static int ed_selmin(edit_t *e) { return e->caret < e->anchor ? e->caret : e->anchor; }
+static int ed_selmax(edit_t *e) { return e->caret > e->anchor ? e->caret : e->anchor; }
+static int cwid(edit_t *e, wchar c) { return c == '\t' ? e->cw[0] * 4 : e->cw[(c >= 32 && c < 127) ? c - 32 : '?' - 32]; }
+
+static void ed_metrics(HWND h, edit_t *e)
+{
+    HDC dc = GetDC(h);
+    const int *w = pd_widths(dc);
+    memcpy(e->cw, w, sizeof e->cw);
+    ReleaseDC(h, dc);
+}
+
+static int ed_reserve(edit_t *e, int n)
+{
+    if (n + 1 <= e->cap) return 1;
+    int cap = n + 1 > e->cap * 2 + 64 ? n + 1 : e->cap * 2 + 64;
+    wchar *b = proc_alloc((size_t)cap * 2);
+    if (!b) return 0;
+    if (e->buf) { memcpy(b, e->buf, (size_t)e->len * 2); proc_free(e->buf); }
+    e->buf = b; e->cap = cap;
+    e->buf[e->len] = 0;
+    return 1;
+}
+
+static int line_start(edit_t *e, int pos) { while (pos > 0 && e->buf[pos - 1] != '\n') pos--; return pos; }
+static int line_end(edit_t *e, int pos) { while (pos < e->len && e->buf[pos] != '\n' && e->buf[pos] != '\r') pos++; return pos; }
+static int line_of(edit_t *e, int pos) { int n = 0; for (int i = 0; i < pos && i < e->len; i++) if (e->buf[i] == '\n') n++; return n; }
+static int line_index(edit_t *e, int line) { int p = 0; for (int n = 0; n < line && p < e->len; p++) if (e->buf[p] == '\n') n++; return p; }
+static int line_count(edit_t *e) { return line_of(e, e->len) + 1; }
+
+static int text_x(edit_t *e, UINT style, int from, int to)
+{
+    int x = 0;
+    for (int i = from; i < to; i++) x += (style & ES_PASSWORD) ? cwid(e, '*') : cwid(e, e->buf[i]);
+    return x;
+}
+
+static void ed_caret_xy(edit_t *e, wnd_info *wi, int *x, int *y)
+{
+    int multi = (wi->style & ES_MULTILINE) != 0, lh = e->cw[95];
+    int ls = multi ? line_start(e, e->caret) : 0;
+    *x = 4 + text_x(e, wi->style, ls, e->caret) - e->scrollx;
+    *y = multi ? 2 + (line_of(e, e->caret) - e->topline) * lh : (wi->client_cy - lh) / 2;
+}
+
+static void ed_update_caret(HWND h, edit_t *e, wnd_info *wi)
+{
+    if (!e->focused) return;
+    int cw = wi->client_cx - 8, lh = e->cw[95], multi = (wi->style & ES_MULTILINE) != 0;
+    int ls = multi ? line_start(e, e->caret) : 0;
+    int cx = text_x(e, wi->style, ls, e->caret);
+    int ox = e->scrollx, ot = e->topline;
+    if (cx - e->scrollx > cw) e->scrollx = cx - cw + cw / 4;
+    if (cx < e->scrollx) e->scrollx = cx - cw / 4 > 0 ? cx - cw / 4 : 0;
+    if (multi) {
+        int ln = line_of(e, e->caret), vis = (wi->client_cy - 4) / lh;
+        if (vis < 1) vis = 1;
+        if (ln < e->topline) e->topline = ln;
+        if (ln >= e->topline + vis) e->topline = ln - vis + 1;
+    }
+    if (ox != e->scrollx || ot != e->topline) inval(h);
+    int x, y;
+    ed_caret_xy(e, wi, &x, &y);
+    SYS(NtCaret, 4, 0, x, y);
+}
+
+static void ed_changed(HWND h, edit_t *e, wnd_info *wi)
+{
+    e->modified = 1;
+    inval(h);
+    ed_update_caret(h, e, wi);
+    notify(h, EN_CHANGE);
+}
+
+/* replace the selection with t[0..n) */
+static int ed_replace(HWND h, edit_t *e, wnd_info *wi, const wchar *t, int n, int user)
+{
+    int a = ed_selmin(e), b = ed_selmax(e);
+    wchar *tmp = NULL;
+    if (n > 0 && ((user && (wi->style & (ES_UPPERCASE | ES_LOWERCASE | ES_NUMBER))) || !(wi->style & ES_MULTILINE))) {
+        tmp = proc_alloc((size_t)n * 2 + 2);
+        if (!tmp) return 0;
+        int k = 0;
+        for (int i = 0; i < n; i++) {
+            wchar c = t[i];
+            if (!(wi->style & ES_MULTILINE) && (c == '\r' || c == '\n')) continue;
+            if (user && (wi->style & ES_NUMBER) && (c < '0' || c > '9')) continue;
+            if (user && (wi->style & ES_UPPERCASE) && c >= 'a' && c <= 'z') c = (wchar)(c - 32);
+            if (user && (wi->style & ES_LOWERCASE) && c >= 'A' && c <= 'Z') c = (wchar)(c + 32);
+            tmp[k++] = c;
+        }
+        t = tmp; n = k;
+    }
+    int limit = e->limit > 0 ? e->limit : 0x7FFFFFFE;
+    if (e->len - (b - a) + n > limit) { n = limit - (e->len - (b - a)); if (n < 0) n = 0; if (user) notify(h, EN_MAXTEXT); }
+    if (!ed_reserve(e, e->len - (b - a) + n)) { proc_free(tmp); return 0; }
+    memmove(e->buf + a + n, e->buf + b, (size_t)(e->len - b) * 2);
+    if (n) memcpy(e->buf + a, t, (size_t)n * 2);
+    e->len += n - (b - a);
+    e->buf[e->len] = 0;
+    e->caret = e->anchor = a + n;
+    proc_free(tmp);
+    return 1;
+}
+
+static int ed_pos_from_xy(edit_t *e, wnd_info *wi, int x, int y)
+{
+    int lh = e->cw[95], ls = 0, le = e->len;
+    if (wi->style & ES_MULTILINE) {
+        int ln = y < 2 ? e->topline - 1 : e->topline + (y - 2) / lh;
+        if (ln < 0) ln = 0;
+        if (ln >= line_count(e)) ln = line_count(e) - 1;
+        ls = line_index(e, ln);
+        le = line_end(e, ls);
+    }
+    int tx = x - 4 + e->scrollx, best = ls, px = 0;
+    for (int p = ls; p <= le; p++) {
+        if (px <= tx) best = p;
+        if (p < le) {
+            int w = (wi->style & ES_PASSWORD) ? cwid(e, '*') : cwid(e, e->buf[p]);
+            if (px + w / 2 <= tx) best = p + 1;
+            px += w;
+        }
+    }
+    return best;
+}
+
+static void ed_paint(HWND h, edit_t *e, wnd_info *wi)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    if (!dc) return;
+    int lh = e->cw[95], ro = (wi->style & ES_READONLY) || (wi->style & WS_DISABLED), multi = (wi->style & ES_MULTILINE) != 0;
+    int W = wi->client_cx, H = wi->client_cy;
+    u32 txt = TH_CTRL_TEXT, bg = ro ? 0xF8F5F2 : 0xFFFFFF;
+    if (wi->parent) {
+        HBRUSH b = (HBRUSH)send_msg(wi->parent, ro ? WM_CTLCOLORSTATIC : WM_CTLCOLOREDIT, (WPARAM)dc, (LPARAM)h);
+        LOGBRUSH lb;
+        if (b && (ULONG_PTR)b > 31 && GetObjectW(b, sizeof lb, &lb) && lb.lbStyle != 1 && !(ro && b == GetSysColorBrush(15))) bg = cref2px(lb.lbColor);
+        txt = cref2px(GetTextColor(dc));
+    }
+    if (wi->style & WS_DISABLED) txt = 0xA89C90;
+    pd_fill(dc, 0, 0, W, H, bg);
+    RECT clip = { 2, 1, W - 2, H - 1 };
+    SYS(NtClip, dc, 1, 0, 0, &clip);
+    int smin = ed_selmin(e), smax = ed_selmax(e);
+    int show_sel = (e->focused || (wi->style & ES_NOHIDESEL)) && smin != smax;
+    int nl = multi ? line_count(e) : 1;
+    int y0 = multi ? 2 : (H - lh) / 2;
+    int pos = multi ? line_index(e, e->topline) : 0;
+    wchar run[256];
+    for (int ln = multi ? e->topline : 0; ln < nl; ln++) {
+        int y = y0 + (ln - (multi ? e->topline : 0)) * lh;
+        if (y > H) break;
+        int le = multi ? line_end(e, pos) : e->len;
+        int x = 4 - e->scrollx;
+        /* draw runs of characters with the same selection state */
+        int i = pos;
+        while (i < le) {
+            int sel = show_sel && i >= smin && i < smax, n = 0, x0 = x;
+            while (i < le && n < 255 && (show_sel && i >= smin && i < smax) == sel) {
+                wchar c = (wi->style & ES_PASSWORD) ? '*' : e->buf[i];
+                run[n++] = c == '\t' ? ' ' : c;
+                x += cwid(e, c);
+                i++;
+            }
+            if (x >= 0 && x0 < W) {
+                if (sel) pd_fill(dc, x0, y, x, y + lh, e->focused ? TH_ACCENT : 0xD8CCC0);
+                pd_text(dc, x0, y, sel && e->focused ? 0xFFFFFF : txt, run, n);
+            }
+        }
+        if (show_sel && multi && le >= smin && le < smax) pd_fill(dc, x, y, x + 4, y + lh, TH_ACCENT);
+        pos = le;
+        if (pos < e->len && e->buf[pos] == '\r') pos++;
+        if (pos < e->len && e->buf[pos] == '\n') pos++;
+        if (!multi) break;
+    }
+    SYS(NtClip, dc, 0, 0);
+    if (e->focused && !ro) pd_fill(dc, 0, H - 2, W, H, TH_ACCENT);       /* Windows 11: an accent line under the focused box */
+    EndPaint(h, &ps);
+}
+
+static void ed_copy(edit_t *e)
+{
+    int a = ed_selmin(e), b = ed_selmax(e);
+    if (a == b) return;
+    proc_free(clip_text);
+    clip_text = proc_alloc((size_t)(b - a + 1) * 2);
+    if (!clip_text) return;
+    memcpy(clip_text, e->buf + a, (size_t)(b - a) * 2);
+    clip_text[b - a] = 0;
+}
+
+static void ed_move(HWND h, edit_t *e, wnd_info *wi, int pos, int extend)
+{
+    if (pos < 0) pos = 0;
+    if (pos > e->len) pos = e->len;
+    int had_sel = e->caret != e->anchor;
+    e->caret = pos;
+    if (!extend) e->anchor = pos;
+    if (had_sel || extend) inval(h);
+    ed_update_caret(h, e, wi);
+}
+
+static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    edit_t *e = ctl_get(h, sizeof(edit_t));
+    wnd_info wi;
+    if (!e || !info(h, &wi)) return DefWindowProcW(h, msg, wp, lp);
+    if (!e->cw[95]) { ed_reserve(e, 16); ed_metrics(h, e); }
+    int shift = (SYS(NtKeyState, 0, VK_SHIFT) & 0x8000) != 0, ctrl = (SYS(NtKeyState, 0, VK_CONTROL) & 0x8000) != 0;
+    int ro = (wi.style & ES_READONLY) != 0, multi = (wi.style & ES_MULTILINE) != 0;
+    switch (msg) {
+    case WM_NCCREATE: {
+        const CREATESTRUCTW *cs = (const CREATESTRUCTW *)lp;
+        if (cs && cs->lpszName && !IS_INTRES(cs->lpszName)) { ed_replace(h, e, &wi, cs->lpszName, wlen(cs->lpszName), 0); e->caret = e->anchor = 0; }
+        return TRUE;
+    }
+    case WM_NCDESTROY: proc_free(e->buf); e->buf = NULL; return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: ed_paint(h, e, &wi); return 0;
+    case WM_SETFOCUS:
+        e->focused = 1;
+        SYS(NtCaret, 0, h, 1, e->cw[95]);
+        ed_update_caret(h, e, &wi);
+        SYS(NtCaret, 2, h);
+        inval(h);
+        notify(h, EN_SETFOCUS);
+        return 0;
+    case WM_KILLFOCUS:
+        e->focused = 0;
+        SYS(NtCaret, 1, 0);
+        e->selecting = 0;
+        inval(h);
+        notify(h, EN_KILLFOCUS);
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (GetFocus() != h) SetFocus(h);
+        ed_move(h, e, &wi, ed_pos_from_xy(e, &wi, (short)(lp & 0xFFFF), (short)(lp >> 16)), shift);
+        e->selecting = 1;
+        SetCapture(h);
+        inval(h);
+        return 0;
+    case WM_LBUTTONDBLCLK: {                              /* select a word */
+        int a = e->caret, b = e->caret;
+        while (a > 0 && e->buf[a - 1] > ' ') a--;
+        while (b < e->len && e->buf[b] > ' ') b++;
+        e->anchor = a; e->caret = b;
+        inval(h);
+        ed_update_caret(h, e, &wi);
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (e->selecting && (wp & MK_LBUTTON)) {
+            int pos = ed_pos_from_xy(e, &wi, (short)(lp & 0xFFFF), (short)(lp >> 16));
+            if (pos != e->caret) { e->caret = pos; inval(h); ed_update_caret(h, e, &wi); }
+        }
+        return 0;
+    case WM_LBUTTONUP: if (e->selecting) { e->selecting = 0; ReleaseCapture(); } return 0;
+    case WM_MOUSEWHEEL:
+        if (multi) {
+            int d = (short)(wp >> 16) / 40, t = e->topline - d;
+            if (t > line_count(e) - 1) t = line_count(e) - 1;
+            if (t < 0) t = 0;
+            e->topline = t;
+            inval(h);
+            int x, y;
+            ed_caret_xy(e, &wi, &x, &y);
+            if (e->focused) SYS(NtCaret, 4, 0, x, y);
+            return 0;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    case WM_KEYDOWN: {
+        int ext = shift;
+        switch (wp) {
+        case VK_LEFT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmin(e) : e->caret - ((e->caret >= 2 && e->buf[e->caret - 1] == '\n' && e->buf[e->caret - 2] == '\r') ? 2 : 1), ext); return 0;
+        case VK_RIGHT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmax(e) : e->caret + ((e->caret < e->len && e->buf[e->caret] == '\r') ? 2 : 1), ext); return 0;
+        case VK_HOME: ed_move(h, e, &wi, (ctrl || !multi) ? 0 : line_start(e, e->caret), ext); return 0;
+        case VK_END: ed_move(h, e, &wi, (ctrl || !multi) ? e->len : line_end(e, e->caret), ext); return 0;
+        case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT:
+            if (multi) {
+                int x, y, lh = e->cw[95];
+                ed_caret_xy(e, &wi, &x, &y);
+                int ln = line_of(e, e->caret) + ((wp == VK_UP) ? -1 : (wp == VK_DOWN) ? 1 : (wp == VK_PRIOR) ? -10 : 10);
+                if (ln < 0) ln = 0;
+                if (ln >= line_count(e)) ln = line_count(e) - 1;
+                if (ln < e->topline) { e->topline = ln; inval(h); }
+                int pos = ed_pos_from_xy(e, &wi, x, 2 + (ln - e->topline) * lh);
+                ed_move(h, e, &wi, pos, ext);
+            }
+            return 0;
+        case VK_DELETE:
+            if (ro) return 0;
+            if (e->caret == e->anchor) {
+                if (e->caret >= e->len) return 0;
+                e->anchor = e->caret + ((e->buf[e->caret] == '\r' && e->caret + 1 < e->len) ? 2 : 1);
+            }
+            if (shift) ed_copy(e);
+            ed_replace(h, e, &wi, NULL, 0, 0);
+            ed_changed(h, e, &wi);
+            return 0;
+        case VK_INSERT:
+            if (ctrl) ed_copy(e);
+            else if (shift && clip_text && !ro) { ed_replace(h, e, &wi, clip_text, wlen(clip_text), 1); ed_changed(h, e, &wi); }
+            return 0;
+        }
+        return 0;
+    }
+    case WM_CHAR: {
+        wchar c = (wchar)wp;
+        if (c == 1) { e->anchor = 0; e->caret = e->len; inval(h); ed_update_caret(h, e, &wi); return 0; }      /* Ctrl+A */
+        if (c == 3) { ed_copy(e); return 0; }                                                                       /* Ctrl+C */
+        if (ro) return 0;
+        if (c == 24) { ed_copy(e); ed_replace(h, e, &wi, NULL, 0, 0); ed_changed(h, e, &wi); return 0; }          /* Ctrl+X */
+        if (c == 22) { if (clip_text) { ed_replace(h, e, &wi, clip_text, wlen(clip_text), 1); ed_changed(h, e, &wi); } return 0; }   /* Ctrl+V */
+        if (c == 8) {
+            if (e->caret == e->anchor) {
+                if (!e->caret) return 0;
+                e->anchor = e->caret - ((e->caret >= 2 && e->buf[e->caret - 1] == '\n' && e->buf[e->caret - 2] == '\r') ? 2 : 1);
+            }
+            ed_replace(h, e, &wi, NULL, 0, 0);
+            ed_changed(h, e, &wi);
+            return 0;
+        }
+        if (c == '\r') {
+            if (!multi) return 0;
+            ed_replace(h, e, &wi, (const wchar *)L"\r\n", 2, 0);
+            ed_changed(h, e, &wi);
+            return 0;
+        }
+        if (c == '\t' && !multi) return 0;
+        if (c < 32 && c != '\t') return 0;
+        ed_replace(h, e, &wi, &c, 1, 1);
+        ed_changed(h, e, &wi);
+        return 0;
+    }
+    case WM_SETTEXT: {
+        const wchar *t = lp ? (const wchar *)lp : (const wchar *)L"";
+        e->anchor = 0; e->caret = e->len;
+        ed_replace(h, e, &wi, t, wlen(t), 0);
+        e->caret = e->anchor = 0;
+        e->scrollx = 0; e->topline = 0; e->modified = 0;
+        inval(h);
+        ed_update_caret(h, e, &wi);
+        notify(h, EN_CHANGE);
+        return TRUE;
+    }
+    case WM_GETTEXT: {
+        int n = (int)wp;
+        if (n <= 0 || !lp) return 0;
+        int k = n - 1 < e->len ? n - 1 : e->len;
+        memcpy((wchar *)lp, e->buf, (size_t)k * 2);
+        ((wchar *)lp)[k] = 0;
+        return k;
+    }
+    case WM_GETTEXTLENGTH: return e->len;
+    case 0x00B0:                                         /* EM_GETSEL */
+        if (wp) *(DWORD *)wp = (DWORD)ed_selmin(e);
+        if (lp) *(DWORD *)lp = (DWORD)ed_selmax(e);
+        return ((LRESULT)(u16)ed_selmax(e) << 16) | (u16)ed_selmin(e);
+    case 0x00B1: {                                       /* EM_SETSEL */
+        int a = (int)wp, b = (int)lp;
+        if (a < 0) e->anchor = e->caret;
+        else {
+            if (b < 0 || b > e->len) b = e->len;
+            if (a > e->len) a = e->len;
+            e->anchor = a; e->caret = b;
+        }
+        inval(h);
+        ed_update_caret(h, e, &wi);
+        return 0;
+    }
+    case 0x00C2: {                                       /* EM_REPLACESEL */
+        const wchar *t = lp ? (const wchar *)lp : (const wchar *)L"";
+        ed_replace(h, e, &wi, t, wlen(t), 0);
+        ed_changed(h, e, &wi);
+        return 0;
+    }
+    case 0x00C5: e->limit = (int)wp; return 0;           /* EM_LIMITTEXT */
+    case 0x00D5: return e->limit > 0 ? e->limit : 0x7FFFFFFE;   /* EM_GETLIMITTEXT */
+    case 0x00BA: return line_count(e);                   /* EM_GETLINECOUNT */
+    case 0x00BB: return (int)wp == -1 ? line_start(e, e->caret) : line_index(e, (int)wp);   /* EM_LINEINDEX */
+    case 0x00C1: { int ls = (int)wp == -1 ? line_start(e, e->caret) : line_start(e, (int)wp); return line_end(e, ls) - ls; }   /* EM_LINELENGTH */
+    case 0x00C9: return line_of(e, (int)wp == -1 ? e->caret : (int)wp);   /* EM_LINEFROMCHAR */
+    case 0x00CE: return e->topline;                      /* EM_GETFIRSTVISIBLELINE */
+    case 0x00B8: return e->modified;                     /* EM_GETMODIFY */
+    case 0x00B9: e->modified = (int)wp; return 0;        /* EM_SETMODIFY */
+    case 0x00B7: ed_update_caret(h, e, &wi); return 0;   /* EM_SCROLLCARET */
+    case 0x00CF:                                         /* EM_SETREADONLY */
+        SYS(NtSetLong, h, (u64)(s64)-16, wp ? (wi.style | ES_READONLY) : (wi.style & ~(UINT)ES_READONLY), 4, 1);
+        inval(h);
+        return TRUE;
+    case 0x0301: ed_copy(e); return 0;                   /* WM_COPY */
+    case 0x0300: if (!ro) { ed_copy(e); ed_replace(h, e, &wi, NULL, 0, 0); ed_changed(h, e, &wi); } return 0;   /* WM_CUT */
+    case 0x0302: if (!ro && clip_text) { ed_replace(h, e, &wi, clip_text, wlen(clip_text), 1); ed_changed(h, e, &wi); } return 0;
+    case 0x0303: if (!ro) { ed_replace(h, e, &wi, NULL, 0, 0); ed_changed(h, e, &wi); } return 0;   /* WM_CLEAR */
+    case WM_SETFONT: DefWindowProcW(h, msg, wp, lp); ed_metrics(h, e); inval(h); return 0;
+    case WM_GETDLGCODE: return 0x81 | 0x4 | (multi ? 0x2 : 0);
+    case WM_ENABLE: inval(h); return 0;
+    case WM_SIZE: ed_update_caret(h, e, &wi); return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+/* ==== MessageBox ========================================================= */
+typedef struct { int result, done, buttons, icon, cancel_id; wchar *text; RECT text_r; } mbox_t;
+static const char *mb_names[] = { "", "OK", "Cancel", "Abort", "Retry", "Ignore", "Yes", "No", "", "", "Try Again", "Continue" };
+
+static LRESULT WINAPI MsgBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    mbox_t *m = (mbox_t *)SYS(NtGetLong, h, (u64)(s64)-21, 8);         /* GWLP_USERDATA */
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        if (m && dc) {
+            int cw = rc.right, ch = rc.bottom;
+            pd_fill(dc, 0, 0, cw, ch - 64, 0xFFFFFF);
+            pd_fill(dc, 0, ch - 64, cw, ch, TH_FACE);
+            pd_fill(dc, 0, ch - 64, cw, ch - 63, 0xE6DED6);
+            if (m->icon >= 0) pd_icon(dc, 24, 24, 32, m->icon, NULL);
+            SetBkMode(dc, 1);
+            SetTextColor(dc, px2cref(TH_CTRL_TEXT));
+            RECT r = m->text_r;
+            DrawTextW(dc, m->text, -1, &r, 0x10 | 0x800);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = (int)(wp & 0xFFFF);
+        if (!m) return 0;
+        if (id == 2 && !m->cancel_id) { if (m->buttons == 0) id = 1; else return 0; }
+        if (id == 2) id = m->cancel_id;
+        m->result = id; m->done = 1;
+        return 0;
+    }
+    case WM_CLOSE:
+        if (m) { if (m->cancel_id) { m->result = m->cancel_id; m->done = 1; } else if (m->buttons == 0) { m->result = 1; m->done = 1; } }
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+int WINAPI MessageBoxW(HWND owner, const wchar *text, const wchar *caption, UINT type)
+{
+    proc_flush_stdout();
+    char ta[200], ca[80];
+    w2a(text ? text : (const wchar *)L"", ta, sizeof ta);
+    w2a(caption ? caption : (const wchar *)L"Error", ca, sizeof ca);
+    static const int sets[7][3] = { { 1 }, { 1, 2 }, { 3, 4, 5 }, { 6, 7, 2 }, { 6, 7 }, { 4, 2 }, { 2, 10, 11 } };
+    int set = type & 0xF;
+    if (set > 6) set = 0;
+    ctl_register_classes();
+    mbox_t m;
+    memset(&m, 0, sizeof m);
+    m.buttons = set;
+    int ic = (type >> 4) & 0xF;
+    m.icon = ic == 1 ? ICON_ERROR : ic == 2 ? ICON_QUESTION : ic == 3 ? ICON_WARN : ic == 4 ? ICON_INFO : -1;
+    int n = wlen(text);
+    m.text = proc_alloc((size_t)n * 2 + 2);
+    if (!m.text) return 0;
+    wcpy(m.text, text ? text : (const wchar *)L"", n + 1);
+    int nb = 0;
+    for (int i = 0; i < 3 && sets[set][i]; i++) { nb++; if (sets[set][i] == 2) m.cancel_id = 2; }
+    int defidx = (type >> 8) & 0xF;
+    if (defidx >= nb) defidx = 0;
+
+    /* measure the text, at most 480 pixels wide */
+    HDC sdc = GetDC(NULL);
+    RECT tr = { 0, 0, 480, 0 };
+    DrawTextW(sdc, m.text, -1, &tr, 0x10 | 0x400 | 0x800);         /* DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX */
+    ReleaseDC(NULL, sdc);
+    int tw = tr.right, th = tr.bottom;
+    int tx = m.icon >= 0 ? 72 : 24;
+    int cw = tx + tw + 28;
+    if (cw < nb * 108 + 36) cw = nb * 108 + 36;
+    if (cw < 300) cw = 300;
+    int body = th + 48 > (m.icon >= 0 ? 80 : 0) ? th + 48 : 80;
+    int ch = body + 64;
+    m.text_r.left = tx; m.text_r.top = (m.icon >= 0 && th < 32) ? 24 + (32 - th) / 2 : 24;
+    m.text_r.right = tx + tw + 8; m.text_r.bottom = m.text_r.top + th + 8;
+    int l, t, r, b;
+    nc_metrics(WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, &l, &t, &r, &b);
+    int ww = cw + l + r, wh = ch + t + b;
+    HWND ow = owner ? (HWND)SYS(NtQuery, Q_GETANCESTOR, owner) : NULL;
+    if (!ow) {
+        HWND a = (HWND)SYS(NtFocus, FOC_GETACTIVE, 0);
+        wnd_info ai;
+        if (a && SYS(NtWndInfo, a, &ai) && ai.tid == current_tid_u()) ow = a;
+    }
+    RECT orc, wa;
+    int wx, wy;
+    SYS(NtMetrics, 1, 0, &wa);
+    if (ow && SYS(NtQuery, Q_ISVISIBLE, ow) && SYS(NtGetRect, ow, 1, &orc)) { wx = orc.left + (orc.right - orc.left - ww) / 2; wy = orc.top + (orc.bottom - orc.top - wh) / 2; }
+    else { wx = (wa.right - ww) / 2; wy = (wa.bottom - wh) / 2; }
+    if (wx < 0) wx = 0;
+    if (wy < 0) wy = 0;
+    HWND dlg = CreateWindowExW(0, (const wchar *)L"PortalsMessageBox", caption ? caption : (const wchar *)L"Error",
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU, wx, wy, ww, wh, ow, NULL, NULL, NULL);
+    if (!dlg) { proc_free(m.text); return 0; }
+    SYS(NtSetLong, dlg, (u64)(s64)-21, &m, 8, 1);
+    HWND first = NULL, btns[3];
+    for (int i = 0; i < nb; i++) {
+        int id = sets[set][i];
+        wchar lbl[16];
+        a2w(mb_names[id], lbl, 16);
+        int bx = cw - 24 - (nb - i) * 108 + 8;
+        btns[i] = CreateWindowExW(0, (const wchar *)L"BUTTON", lbl, WS_CHILD | WS_VISIBLE | WS_TABSTOP | (i == defidx ? BS_DEFPUSHBUTTON : 0),
+                                  bx, ch - 48, 100, 32, dlg, (HMENU)(ULONG_PTR)id, NULL, NULL);
+        if (i == defidx) first = btns[i];
+    }
+    int owner_was_enabled = 0;
+    if (ow && SYS(NtQuery, Q_ISENABLED, ow)) { EnableWindow(ow, FALSE); owner_was_enabled = 1; }
+    ShowWindow(dlg, SW_SHOW);
+    if (first) SetFocus(first);
+    gui_log("[gui] MessageBox \"%s\" open: %s\n", ca, ta);
+
+    int quit = 0, quit_code = 0;
+    while (!m.done && IsWindow(dlg)) {
+        MSG msg;
+        if (!GetMessageW(&msg, NULL, 0, 0)) { quit = 1; quit_code = (int)msg.wParam; break; }
+        if (msg.message == WM_KEYDOWN && (msg.hwnd == dlg || SYS(NtQuery, Q_ISCHILD, dlg, msg.hwnd))) {
+            if (msg.wParam == VK_ESCAPE) { send_msg(dlg, WM_COMMAND, 2, 0); continue; }
+            if (msg.wParam == VK_RETURN) {
+                HWND f = GetFocus();
+                int id = sets[set][defidx];
+                for (int i = 0; i < nb; i++) if (btns[i] == f) id = sets[set][i];
+                send_msg(dlg, WM_COMMAND, (WPARAM)id, 0);
+                continue;
+            }
+            if (msg.wParam == VK_TAB || msg.wParam == VK_RIGHT || msg.wParam == VK_LEFT) {
+                HWND f = GetFocus();
+                int cur = 0;
+                for (int i = 0; i < nb; i++) if (btns[i] == f) cur = i;
+                int back = msg.wParam == VK_LEFT || (SYS(NtKeyState, 0, VK_SHIFT) & 0x8000);
+                SetFocus(btns[(cur + (back ? nb - 1 : 1)) % nb]);
+                continue;
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (owner_was_enabled && IsWindow(ow)) EnableWindow(ow, TRUE);
+    if (IsWindow(dlg)) { SYS(NtSetLong, dlg, (u64)(s64)-21, 0, 8, 1); DestroyWindow(dlg); }
+    if (ow && IsWindow(ow)) { SYS(NtFocus, FOC_SETACTIVE, ow); deliver_sent(); }
+    proc_free(m.text);
+    if (quit) SYS(NtPostMessage, 0, WM_QUIT, (u64)(s64)quit_code, 0, 2);
+    int res = m.done ? m.result : (m.cancel_id ? m.cancel_id : sets[set][0]);
+    gui_log("[gui] MessageBox \"%s\" closed: %s\n", ca, mb_names[res < 12 ? res : 0]);
+    return res;
+}
+
+int WINAPI MessageBoxA(HWND owner, const char *text, const char *caption, UINT type)
+{
+    wchar *t = a2w_dup(text ? text : ""), c[128];
+    a2w(caption ? caption : "Error", c, 128);
+    int r = MessageBoxW(owner, t, c, type);
+    proc_free(t);
+    return r;
+}
+int WINAPI MessageBoxExW(HWND o, const wchar *t, const wchar *c, UINT type, WORD lang) { (void)lang; return MessageBoxW(o, t, c, type); }
+int WINAPI MessageBoxExA(HWND o, const char *t, const char *c, UINT type, WORD lang) { (void)lang; return MessageBoxA(o, t, c, type); }
+typedef struct { UINT cbSize; HWND hwndOwner; HINSTANCE hInstance; const wchar *lpszText, *lpszCaption; DWORD dwStyle; } MSGBOXPARAMSW_;
+int WINAPI MessageBoxIndirectW(const void *p)
+{
+    const MSGBOXPARAMSW_ *m = p;
+    return m ? MessageBoxW(m->hwndOwner, m->lpszText, m->lpszCaption, m->dwStyle) : 0;
+}
+
+/* ==== registration (once per process) ===================================== */
+void ctl_register_classes(void)
+{
+    static volatile int done;
+    if (done) return;
+    done = 1;
+    static const struct { const wchar *name; WNDPROC proc; UINT style; u32 cursor; } c[] = {
+        { (const wchar *)L"BUTTON", ButtonProc, CS_DBLCLKS, 32512 },
+        { (const wchar *)L"STATIC", StaticProc, 0, 32512 },
+        { (const wchar *)L"EDIT", EditProc, CS_DBLCLKS, 32513 },
+        { (const wchar *)L"PortalsMessageBox", MsgBoxProc, 0, 32512 },
+    };
+    for (int i = 0; i < 4; i++) {
+        WNDCLASSEX_ wc;
+        memset(&wc, 0, sizeof wc);
+        wc.cbSize = sizeof wc; wc.style = c[i].style; wc.lpfnWndProc = c[i].proc;
+        wc.hCursor = (HCURSOR)(ULONG_PTR)(CURSOR_TAG | c[i].cursor); wc.lpszClassName = c[i].name;
+        SYS(NtRegisterClass, &wc, 1);
+    }
+}

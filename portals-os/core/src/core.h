@@ -1,32 +1,22 @@
 /*
- * core.h - shared declarations for Portals Core.
+ * core.h - internal declarations of Portals Core (the kernel).
+ * The interface for drivers is kapi.h; this file adds what only the core uses.
  */
 #ifndef PORTALS_CORE_H
 #define PORTALS_CORE_H
 
+#include "kapi.h"
 #include "efi.h"
 
-typedef unsigned long long size_t;
-typedef long long          ssize_t;
-typedef unsigned long long uintptr_t;
-typedef unsigned char      u8;
-typedef unsigned short     u16;
-typedef unsigned int       u32;
-typedef unsigned long long u64;
-typedef unsigned short     wchar;           /* Windows WCHAR is 16 bits */
 typedef __builtin_va_list  va_list;
 #define va_start(v, l) __builtin_va_start(v, l)
 #define va_end(v)      __builtin_va_end(v)
 #define va_arg(v, t)   __builtin_va_arg(v, t)
-#define NULL ((void *)0)
 
-/* Every function a Windows program can call uses the Microsoft x64 ABI. */
-#define WINAPI __attribute__((ms_abi))
-
-#define PORTALS_VERSION  "0.2.0"
-#define PORTALS_MILESTONE 2
+#define PORTALS_VERSION  "0.3.0"
+#define PORTALS_MILESTONE 3
 #define MAX_APP_SIZE     (2u * 1024 * 1024)    /* size rule for programs */
-#define PAGE_SIZE        4096ull
+#define MAX_CPUS         16
 
 /* ---- what boot.c collects from the firmware before ExitBootServices ---- */
 typedef struct {
@@ -45,108 +35,158 @@ typedef struct {
 } bootinfo_t;
 extern bootinfo_t boot;
 
-/* ---- console.c: serial port, framebuffer console, keyboard queue ---- */
+/* ---- console.c ---- */
 void serial_init(void);
-void serial_poll(void);                      /* timer interrupt: move received bytes to the input queue */
+void serial_poll(void);
 void fb_init(void);
 void con_write(const char *s, size_t n);
 void con_puts(const char *s);
 void con_clear(void);
-void con_set_attr(u8 attr);                  /* Windows console colours: low 4 bits text, high 4 background */
+void con_set_attr(u8 attr);
 u8   con_get_attr(void);
 void con_get_size(int *cols, int *rows, int *x, int *y);
-void con_input_push(u8 c);                   /* called from interrupt handlers */
-int  con_readkey(void);                      /* blocks until a key; returns the character */
-int  con_readline(char *buf, int size);      /* returns the length */
-int  kprintf(const char *fmt, ...);
+int  con_screen_released(void);              /* a GUI owns the screen (kapi.h con_release_screen) */
+void con_input_push(u8 c);                   /* from interrupt handlers */
+int  con_readkey(void);                      /* blocks; -1 if the thread is being terminated */
+int  con_readline(char *buf, int size);      /* returns the length, -1 if terminated */
+extern kevent_t con_ctrl_c;                  /* set when Ctrl+C is typed */
 extern const unsigned char font8x16[95][16];
 
-/* ---- cpu.c: GDT, TSS, IDT, interrupts and CPU exceptions ---- */
-typedef struct {                             /* what arch.S saves on an interrupt */
+/* ---- cpu.c ---- */
+typedef struct {                             /* what arch.S saves on an interrupt or system call */
     u64 r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax;
     u64 vector, error, rip, cs, rflags, rsp, ss;
 } intr_frame;
+#define VEC_SYSCALL 0x100                    /* frame->vector of a system call */
+#define USER_CS 0x2B
+#define USER_SS 0x23
+
+struct thread;
+typedef struct percpu {                      /* GS base in kernel mode */
+    struct percpu *self;                     /* 0x00 */
+    u64 user_rsp;                            /* 0x08 scratch for the syscall entry */
+    u64 kstack_top;                          /* 0x10 current thread's kernel stack top */
+    struct thread *current;                  /* 0x18 */
+    u32 id, apic_id;                         /* 0x20 */
+    struct thread *idle;
+    struct thread *prev_dead;                /* a thread that exited; freed after the switch */
+    int need_resched;
+    u8 *tss;
+    u64 ticks;
+    int online;
+} percpu_t;
+extern percpu_t cpus[MAX_CPUS];
+extern int n_cpus;
+static inline percpu_t *this_cpu(void) { percpu_t *p; __asm__ volatile("mov %%gs:0, %0" : "=r"(p)); return p; }
+
 void cpu_init(void);
-void panic(const char *fmt, ...) __attribute__((noreturn));
-static inline void outb(u16 port, u8 v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }
-static inline void outw(u16 port, u16 v) { __asm__ volatile("outw %0, %1" : : "a"(v), "Nd"(port)); }
-static inline void outl(u16 port, u32 v) { __asm__ volatile("outl %0, %1" : : "a"(v), "Nd"(port)); }
-static inline u8  inb(u16 port) { u8 v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
-static inline u16 inw(u16 port) { u16 v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(port)); return v; }
-static inline u32 inl(u16 port) { u32 v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(port)); return v; }
+void cpu_init_ap(int id);
+void cpu_set_rsp0(u64 top);
+const char *cpu_exception_name(int v);
 static inline u64 rdmsr(u32 msr) { u32 lo, hi; __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr)); return ((u64)hi << 32) | lo; }
 static inline void wrmsr(u32 msr, u64 v) { __asm__ volatile("wrmsr" : : "c"(msr), "a"((u32)v), "d"((u32)(v >> 32))); }
 static inline void cli(void) { __asm__ volatile("cli" ::: "memory"); }
 static inline void sti(void) { __asm__ volatile("sti" ::: "memory"); }
 static inline u64 irq_save(void) { u64 f; __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) :: "memory"); return f; }
 static inline void irq_restore(u64 f) { if (f & 0x200) sti(); }
+#define MSR_FS_BASE        0xC0000100
+#define MSR_GS_BASE        0xC0000101
+#define MSR_KERNEL_GS_BASE 0xC0000102
 
-/* ---- mm.c: physical pages, page tables, kernel heap ---- */
-void  mm_init(void);                         /* page allocator + own page tables */
-void  mm_release_boot_memory(void);          /* give firmware boot memory to the allocator */
-u64   page_alloc(size_t pages);              /* contiguous, zeroed; 0 if out of memory */
-void  page_free(u64 addr, size_t pages);
+/* ---- mm.c ---- */
+void  mm_init(void);
+void  mm_release_boot_memory(void);
+u64   page_alloc_any(size_t pages);          /* anywhere in RAM (use phys_to_virt); zeroed */
 #define VM_PRESENT 1
 #define VM_WRITE   2
 #define VM_EXEC    4
 #define VM_DEFAULT (VM_PRESENT | VM_WRITE | VM_EXEC)
-void  vm_protect(u64 addr, size_t size, int flags);   /* change page rights (4 KB granularity) */
-int   vm_query(u64 addr);                    /* VM_* flags of one page */
-void *kmalloc(size_t size);                  /* 16-byte aligned */
-void  kfree(void *p);
+void  vm_protect(u64 addr, size_t size, int flags);   /* kernel identity map rights */
 size_t mm_free_pages(void);
 size_t mm_total_pages(void);
+extern u64 *kernel_pml4;
+extern u64 user_min;                         /* lowest user address (above the identity map) */
+#define USER_TOP 0x00007FFFFFFF0000ull
+void *kstack_alloc(size_t pages, u64 *top); /* kernel stack with a guard page below */
+void  kstack_free(void *base, size_t pages);
 
-/* ---- acpi.c: tables, power off and restart ---- */
+struct process;
+/* user address spaces */
+typedef struct vad {                         /* one VirtualAlloc / image / stack region */
+    struct vad *next;
+    u64 base, size;
+    u32 type;                                /* MEM_IMAGE / MEM_PRIVATE */
+    u32 alloc_prot;
+} vad_t;
+u64 *as_create(void);                        /* new PML4 sharing the kernel half */
+void  as_destroy(struct process *p);
+void  as_switch(u64 *pml4);
+u64   uvm_alloc(struct process *p, u64 addr, u64 size, u32 type, u32 prot, u32 memtype);  /* returns base or 0 */
+int   uvm_free(struct process *p, u64 addr, u64 size, u32 type);
+int   uvm_protect(struct process *p, u64 addr, u64 size, u32 prot, u32 *old);
+int   uvm_query(struct process *p, u64 addr, void *mbi);
+int   uvm_fault(struct process *p, u64 addr, u64 err, int *guard);   /* 1 = handled */
+int   uvm_owner_range(struct process *p, u64 addr, u64 *base, u64 *size);
+#define MEM_COMMIT  0x1000
+#define MEM_RESERVE 0x2000
+#define MEM_DECOMMIT 0x4000
+#define MEM_RELEASE 0x8000
+#define MEM_PRIVATE 0x20000
+#define MEM_IMAGE   0x1000000
+int strncpy_from_user(char *dst, const char *usrc, size_t max);
+
+/* ---- acpi.c ---- */
 void acpi_init(void);
-extern u64 acpi_lapic_base, acpi_ioapic_base;
+extern u64 acpi_lapic_base, acpi_ioapic_base, acpi_mcfg_base;
 extern u32 acpi_ioapic_gsi_base;
+extern u8  acpi_mcfg_bus_start, acpi_mcfg_bus_end;
 extern u16 acpi_pm_timer_port;
 extern int acpi_pm_timer_32bit, acpi_has_8042;
-u32  acpi_isa_irq(u32 irq, int *active_low, int *level);   /* ISA IRQ -> global system interrupt */
-void acpi_poweroff(void);                    /* returns only if it failed */
-void acpi_reboot(void);                      /* returns only if it failed */
+extern u32 acpi_cpu_apic_ids[MAX_CPUS];
+extern int acpi_n_cpus;
+u32  acpi_isa_irq(u32 irq, int *active_low, int *level);
+void acpi_poweroff(void);
+void acpi_reboot(void);
 
-/* ---- timer.c: legacy PIC off, local APIC timer, I/O APIC ---- */
+/* ---- timer.c ---- */
 void timer_init(void);
+void timer_init_ap(void);
 void ioapic_route(u32 isa_irq, u8 vector);
+void ioapic_route_gsi(u32 gsi, u8 vector, int level, int active_low);
 void lapic_eoi(void);
+u32  lapic_id(void);
+void lapic_send_ipi(u32 apic_id, u32 icr_low);
 void timer_tick(void);
-extern volatile u64 g_ticks;                 /* milliseconds since the timer started */
+extern volatile u64 g_ticks;
 extern u64 g_tsc_hz;
+extern int timer_running;
 u64  rdtsc_(void);
-u64  tick_ms(void);
-void sleep_ms(u64 ms);
-void udelay(u64 us);
-u64  filetime_now(void);                     /* 100 ns units since 1601 */
 #define VEC_TIMER    0x30
 #define VEC_KEYBOARD 0x31
-#define VEC_SPURIOUS 0x3F
+#define VEC_RESCHED  0x32
+#define VEC_SPURIOUS 0xFF
+#define VEC_DYN_FIRST 0x40                   /* irq_alloc_vector range */
+#define VEC_DYN_LAST  0xEF
 
-/* ---- keyboard.c: PS/2 keyboard (i8042) ---- */
+/* ---- irq.c / pci.c / devices.c ---- */
+void irq_dispatch(int vector);
+int  irq_has_handler(int vector);
+void pci_init(void);
+void drivers_init(void);
+void input_key_event(u16 scancode, u16 vk, u32 ch, int pressed, u8 mods);
+
+/* ---- keyboard.c ---- */
 void kbd_init(void);
 void kbd_irq(void);
 void kbd_poll(void);
 extern int kbd_use_irq;
 
-/* ---- fmt.c: printf engine shared by the core and the C runtime ---- */
+/* ---- fmt.c / libc.c ---- */
 typedef void (*fmt_out_fn)(void *ctx, char c);
 int fmt_vformat(fmt_out_fn out, void *ctx, const char *fmt, va_list ap);
 int fmt_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap);
-int fmt_snprintf(char *buf, size_t size, const char *fmt, ...);
 extern int fmt_exp_digits;
-
-/* ---- libc.c: string and memory helpers (also exported to programs) ---- */
-void  *memcpy(void *d, const void *s, size_t n);
-void  *memmove(void *d, const void *s, size_t n);
-void  *memset(void *d, int c, size_t n);
-int    memcmp(const void *a, const void *b, size_t n);
-size_t strlen(const char *s);
-int    strcmp(const char *a, const char *b);
-int    strncmp(const char *a, const char *b, size_t n);
 int    stricmp_(const char *a, const char *b);
-char  *strcpy(char *d, const char *s);
-char  *strncpy(char *d, const char *s, size_t n);
 char  *strcat(char *d, const char *s);
 char  *strchr(const char *s, int c);
 char  *strrchr(const char *s, int c);
@@ -158,100 +198,165 @@ unsigned long long strtoull(const char *s, char **end, int base);
 size_t utf8_to_utf16(const char *s, size_t n, wchar *out, size_t outmax);
 size_t utf16_to_utf8(const wchar *s, size_t n, char *out, size_t outmax);
 
-/* ---- ramdisk.c: files copied from the boot volume before ExitBootServices ---- */
-typedef struct { char name[64]; u64 size; u8 *data; } rd_file;   /* data is NULL if too big */
-int   ramdisk_load(EFI_HANDLE image, EFI_BOOT_SERVICES *bs);   /* before ExitBootServices */
-const rd_file *fs_find(const char *path);     /* e.g. "\PORTALS\APPS\hello.exe" */
+/* ---- ramdisk.c ---- */
+typedef struct { char name[64]; u64 size; u8 *data; } rd_file;
+int   ramdisk_load(EFI_HANDLE image, EFI_BOOT_SERVICES *bs);
+const rd_file *fs_find(const char *path);
 typedef void (*fs_dir_fn)(const char *name, u64 size, void *ctx);
 int   fs_list_dir(const char *path, fs_dir_fn fn, void *ctx);
 size_t ramdisk_count(void), ramdisk_bytes(void);
 
 /* ---- arch.S ---- */
-typedef struct { u64 regs[32]; } jmp_buf_t;
-int  WINAPI core_setjmp(jmp_buf_t *jb);
-void WINAPI core_longjmp(jmp_buf_t *jb, int val) __attribute__((noreturn));
 u64  WINAPI call_on_stack(void *fn, void *arg, void *stack_top);
 void WINAPI gdt_load(void *gdtr, u64 code_sel, u64 data_sel);
-extern char isr_stub_table[];                /* 64 interrupt entry stubs, 16 bytes apart */
-void exc_recover(void);                      /* where a faulting program resumes (arch.S) */
+void WINAPI switch_context(u64 *save_rsp, u64 new_rsp, u8 *save_fpu, u8 *load_fpu);
+void thread_entry_stub(void);                /* first "return" of a new thread */
+void syscall_entry(void);
+extern char isr_stub_table[];                /* 256 interrupt entry stubs, 16 bytes apart */
+extern char ap_trampoline_start[], ap_trampoline_end[];
 
-/* ---- kernel32.c ---- */
-void k32_reset(void);
-void crt_reset(void);
-int  k32_read_stdin(char *buf, int n);
+/* ---- sched.c: threads, scheduler, waiting ---- */
+#define T_READY   1
+#define T_RUNNING 2
+#define T_BLOCKED 3
+#define T_DEAD    4
+#define T_SUSPENDED 5
 
-/* ---- process.c: the running Windows program ---- */
-typedef struct mem_block {               /* header in front of every heap block */
-    struct mem_block *next, *prev;
-    size_t size;                         /* bytes the program asked for */
-    void  *raw;                          /* what kmalloc returned */
-} mem_block;
+/* the dispatcher object header (shared with kevent_t in kapi.h) */
+#define OBJ_EVENT     1
+#define OBJ_MUTEX     2
+#define OBJ_SEMAPHORE 3
+#define OBJ_PROCESS   4
+#define OBJ_THREAD    5
+typedef struct kwaiter {
+    struct kwaiter *next, **pprev;
+    struct thread *thread;
+} kwaiter;
+typedef struct kobj {
+    int type;
+    int refs;
+    kwaiter *waiters;
+    int signaled;
+} kobj;
+typedef struct kmutex { kobj h; struct thread *owner; u32 count; int abandoned; } kmutex;
+typedef struct ksem   { kobj h; s32 count, max; } ksem;
 
-typedef struct vregion {                 /* one VirtualAlloc region */
-    struct vregion *next;
-    u64 base;
-    size_t pages;
-} vregion;
+typedef struct thread {
+    kobj   h;                                /* waitable: signalled when it ends */
+    u32    tid;
+    char   name[24];
+    struct process *proc;                    /* NULL for kernel threads */
+    int    state;
+    int    prio;                             /* 0..31, normal 8 */
+    int    quantum;
+    int    suspend;                          /* suspend count */
+    u64    ksp;                              /* saved kernel stack pointer */
+    u8    *kstack; size_t kstack_pages; u64 kstack_top;
+    u8    *fpu;                              /* 512-byte fxsave area, 16-aligned */
+    u8     fpu_buf[512 + 16];
+    u64    teb;                              /* user GS base */
+    u64    stack_base, stack_size;           /* user stack region */
+    u64    wake_time;                        /* 0 = no timeout */
+    int    wait_result;
+    int    terminating;                      /* TerminateThread/Process asked to end */
+    u32    exit_code;
+    int    cpu;                              /* last CPU it ran on */
+    struct thread *next_run;                 /* run queue link */
+    struct thread *next_all;                 /* all threads list */
+    struct thread *next_in_proc;
+    u64    futex_addr;                       /* WaitOnAddress */
+    struct thread *next_futex;
+    intr_frame *uframe;                      /* user registers while in the kernel */
+    int    in_exception;                     /* nested fault guard */
+    u64    fault_vector, fault_rip, fault_addr; u32 fault_code;
+    void (*kfn)(void *);                     /* kernel thread body */
+    void  *karg;
+    u64    user_start, user_arg, user_rdx, user_rsp;   /* user thread start */
+    u64    cpu_ms;                           /* time used (ticks) */
+} thread_t;
 
-#define MAX_ONEXIT 64
-typedef void (WINAPI *onexit_fn)(void);
+void   sched_init(void);
+void   sched_start_ap(void);
+thread_t *current_thread(void);
+void   schedule(void);                       /* call with interrupts off */
+void   sched_ready(thread_t *t);             /* make runnable (interrupts off) */
+void   sched_tick(intr_frame *f);
+void   sched_exit_current(void) __attribute__((noreturn));
+thread_t *thread_alloc(const char *name, struct process *p);
+void   thread_start_user(thread_t *t, u64 rip, u64 rsp, u64 rcx, u64 rdx);
+void   thread_free(thread_t *t);
+void   thread_terminate(thread_t *t, u32 code);
+void   user_return_work(intr_frame *f);      /* before returning to ring 3 */
+extern thread_t *all_threads;
+extern spinlock_t sched_lock;
 
+/* waiting on dispatcher objects (object.c) */
+#define WAIT_OBJECT_0  0
+#define WAIT_ABANDONED 0x80
+#define WAIT_TIMEOUT   0x102
+#define WAIT_FAILED    0xFFFFFFFF
+#define WAIT_KILLED    0x101                 /* internal: thread is being terminated */
+u32  kwait_multiple(kobj **objs, int n, int wait_all, u64 timeout_ms);
+void kobj_signal(kobj *o);                   /* wake waiters after a state change (irqs off) */
+void kobj_ref(kobj *o);
+void kobj_unref(kobj *o);
+void obj_init(kobj *o, int type);
+void futex_wait(u64 addr, u64 timeout_ms, int *result);
+int  futex_wake(struct process *p, u64 addr, int all);
+void wake_timeouts(void);
+
+/* ---- process.c ---- */
+#define MAX_HANDLES 256
 typedef struct process {
-    char   name[64];                     /* e.g. "hello.exe" */
-    char   path[128];                    /* e.g. "\PORTALS\APPS\hello.exe" */
-    char   cmdline[512];                 /* full command line, Windows style */
-    wchar  cmdlineW[512];
-    int    argc;
-    char  *argv[32];
-    wchar *wargv[32];
-    char   argbuf[512];
-    wchar  wargbuf[512];
-    u8    *image;  size_t image_pages;
-    u8    *stack;  size_t stack_pages;       /* the lowest page is a guard page */
-    void  *tls_block;
-    u8    *teb, *peb;                    /* fake Windows thread/process blocks */
-    u8    *stubs;                        /* trampolines for missing imports */
-    size_t stub_pages;
-    mem_block heap;                      /* list head of live heap blocks */
-    vregion  *vregions;
-    onexit_fn onexit[MAX_ONEXIT];
-    int    n_onexit;
+    kobj   h;                                /* waitable: signalled when it ends */
+    u32    pid;
+    char   name[64];
+    char   path[128];
+    u64   *pml4;
+    vad_t *vads;
+    u64    image_base, image_size, entry;
+    u64    ulib_base;                        /* portals.dll */
+    u64    peb;
+    u64    user_thread_start, user_exc_dispatch, user_exc_return;   /* set by portals.dll at startup */
+    kobj  *handles[MAX_HANDLES];
+    thread_t *threads;
+    int    n_threads;
     int    exiting;
-    int    running;                      /* CPU exceptions now end this program */
-    jmp_buf_t exit_jmp;
-    int    exit_code;
-    u32    last_error;
-    int    errno_;
-    char   outbuf[256];                  /* line buffer for stdout */
-    int    outlen;
-} process;
+    u32    exit_code;
+    struct process *next;
+    struct process *parent;
+    u64    start_ms;
+    int    foreground;
+    spinlock_t lock;
+} process_t;
+extern process_t *all_procs;
+process_t *current_process(void);
+/* Create a process from a command line ("name args"); env is a UTF-16 block
+ * (NULL = default). Returns the process with one reference held by the
+ * caller, or NULL (*err = Windows error). */
+process_t *process_create(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err);
+void process_terminate(process_t *p, u32 code);
+void process_thread_exited(thread_t *t);
+process_t *process_by_pid(u32 pid);
+u64  handle_add(process_t *p, kobj *o);      /* 0 if the table is full */
+kobj *handle_get(process_t *p, u64 h, int type);   /* type 0 = any; adds no reference */
+int  handle_close(process_t *p, u64 h);
+void handles_close_all(process_t *p);
+void process_list(void);                     /* shell "ps" */
 
-extern process *cur;
-
-void *proc_alloc(size_t size);           /* 16-byte aligned, tracked */
-void  proc_free(void *p);
-void *proc_realloc(void *p, size_t size);
-size_t proc_size(void *p);
-int   proc_owns(void *p);
-void  proc_flush_stdout(void);
-void  proc_write(int fd, const char *s, size_t n);
-void  proc_exit(int code) __attribute__((noreturn));
-int   run_program(const char *cmdline);  /* returns exit code, or -1 */
-
-/* ---- builtin DLL tables (kernel32.c, msvcrt.c) ---- */
-typedef struct { const char *name; void *addr; } export_t;
-typedef struct { const char *name; const export_t *exports; } dll_t;
-extern const export_t kernel32_exports[];
-extern const export_t msvcrt_exports[];
-extern const export_t ntdll_exports[];
-const dll_t *find_dll(const char *name);
-void *find_export(const dll_t *dll, const char *name);
-
-void  exc_program_fault(intr_frame *f);  /* cpu.c: a CPU exception inside the program */
+/* ---- syscall.c ---- */
+void syscall_init(void);
+void exception_from_user(intr_frame *f, u64 cr2, u8 *fx);
+extern const u8 ulib_image[];
+extern const u8 ulib_image_end[];
 
 /* ---- main.c ---- */
 void sys_reset(int shutdown) __attribute__((noreturn));
 void kmain(void);
 void print_banner(void);
+
+/* the GPT partition we booted from (boot.c fills it; storage makes it C:) */
+extern u8  storage_boot_guid[16];
+extern int storage_boot_guid_valid;
 
 #endif

@@ -45,6 +45,12 @@ check() {   # check NAME EXPECTED_LINE EXIT_CODE
     else echo "FAIL $name: expected \"$line\" and exit code $code"; fail=1; fi
 }
 
+step_check() {   # step_check NAME DESCRIPTION: a step of tools/qemu-test.py
+    if grep -qF "STEP $1 ok" <<<"$STEPS"; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi
+}
+line_check() {   # line_check TEXT DESCRIPTION: a line in the serial log
+    if grep -qF -- "$1" <<<"$CLEAN"; then echo "PASS $2"; else echo "FAIL $2 (no \"$1\")"; fail=1; fi
+}
 check hello    "RESULT hello OK"                                     0
 check args     "RESULT args OK argc=4"                               0
 check heap     "RESULT heap OK checksum=613026906"                   0
@@ -60,16 +66,25 @@ check rocode   "RESULT rocode about to write into its own code"      -1073741819
 check sleep    "RESULT sleep OK"                                     0
 check input    "RESULT input serial line=[typed over serial]"        0
 check missing  "called KERNEL32.dll!Beep, which Portals does not implement yet" -1073741511
+check threads  "RESULT threads OK counter=40000"                     0
+check tls      "RESULT tls OK"                                       0
+check process  "RESULT process OK child exit code 7"                 0
+check child    "RESULT child OK argc=3 env=inherited"                7
+check isolate  "RESULT isolate OK victim=0 attacker=0xc0000005"      0
+check cppexc   "RESULT cppexc OK caught=3 dtors=10 thread=77"        0
+check seh      "RESULT seh OK veh=2"                                 0
+check smp      "RESULT smp OK"                                       0
+check stress   "RESULT stress OK threads=200"                        0
+MEMS=$(grep "^Memory: " <<<"$CLEAN" | sed 's/Memory: \([0-9]*\) MB.*/\1/')
+if [ "$(echo "$MEMS" | head -1)" = "$(echo "$MEMS" | tail -1)" ] && [ -n "$MEMS" ]; then
+    echo "PASS no memory leaked by the programs ($(echo "$MEMS" | tail -1) MB free before and after)"
+else echo "FAIL memory leaked: free MB at boot and after the programs: $(echo $MEMS)"; fail=1; fi
+line_check "attack: 7 of 7 attempts faulted"    "isolation: kernel memory and privileged instructions fault in user mode"
+line_check "isolate.exe exited with code -1073741819 " "isolation: the attacking process alone was ended"
 
 if grep -qF "big.exe is larger than 2 MB" <<<"$CLEAN"; then echo "PASS big (over 2 MB, refused)"
 else echo "FAIL big: a file over 2 MB was not refused"; fail=1; fi
 
-step_check() {   # step_check NAME DESCRIPTION: a step of tools/qemu-test.py
-    if grep -qF "STEP $1 ok" <<<"$STEPS"; then echo "PASS $2"; else echo "FAIL $2"; fail=1; fi
-}
-line_check() {   # line_check TEXT DESCRIPTION: a line in the serial log
-    if grep -qF -- "$1" <<<"$CLEAN"; then echo "PASS $2"; else echo "FAIL $2 (no \"$1\")"; fail=1; fi
-}
 line_check "Portals Core"                       "boot banner"
 line_check "ExitBootServices ok"                "ExitBootServices"
 line_check "own GDT, TSS and IDT loaded"        "own GDT/TSS/IDT"
@@ -78,10 +93,48 @@ line_check "keyboard: PS/2"                     "PS/2 keyboard driver"
 step_check serial-input                         "serial console input runs a program"
 step_check ps2-input                            "PS/2 keyboard input runs a program"
 line_check "RESULT input ps2 line=[Hello, PS/2 World]" "PS/2 typed text (US layout, Shift)"
+step_check background                           "start: a program runs in the background"
+step_check fairness                             "scheduler: an interactive program runs while a CPU-bound one keeps going"
+step_check ps                                   "ps lists the background program"
+step_check kill                                 "kill ends the background program"
+step_check ctrl-c                               "Ctrl+C ends the foreground program"
 step_check screenshot                           "framebuffer screenshot ($SCREEN)"
 line_check "[portals] ACPI power off"           "ACPI power off requested"
 if grep -qF "did not work" <<<"$CLEAN"; then echo "FAIL ACPI power off did not work (firmware fallback used)"; fail=1; fi
 step_check acpi-poweroff                        "QEMU powered off by itself"
+
+# ---- second boot: the same image on 4 CPUs (SMP) ----------------------------
+if [ "${SKIP_SMP:-0}" != 1 ]; then
+    LOG4=out/serial-smp.log
+    cp "$OVMF_VARS" "$VARS"
+    echo "== booting again with 4 CPUs (QEMU -smp 4)"
+    start=$(date +%s)
+    STEPS4=$(timeout --kill-after=10 $((TIMEOUT + 30)) python3 tools/qemu-test.py --img "$IMG" \
+            --code "$OVMF_CODE" --vars "$VARS" --log "$LOG4" --screen out/screen-smp.png --timeout "$TIMEOUT" \
+            --extra "-smp 4 $QEMU_EXTRA")
+    echo "$STEPS4" | grep -v " ok" | sed 's/^/   /'
+    echo "   finished in $(( $(date +%s) - start ))s"
+    CLEAN4=$(tr -d '\r' < "$LOG4" 2>/dev/null)
+    smp_check() {   # smp_check TEXT DESCRIPTION
+        if grep -qF -- "$1" <<<"$CLEAN4"; then echo "PASS $2"; else echo "FAIL $2 (no \"$1\")"; fail=1; fi
+    }
+    smp_check "[portals] SMP: 4 CPUs running"        "SMP: 4 CPUs started (ACPI MADT, INIT-SIPI-SIPI)"
+    smp_check "RESULT smp OK cpus=4 used="           "SMP: threads ran on different CPUs"
+    smp_check "RESULT threads OK counter=40000"      "SMP: threads + critical section on 4 CPUs"
+    smp_check "RESULT cppexc OK"                     "SMP: C++ exceptions on 4 CPUs"
+    smp_check "RESULT isolate OK"                    "SMP: isolation on 4 CPUs"
+    if grep -q "STEP .* FAILED" <<<"$STEPS4"; then echo "FAIL SMP: interactive steps (see above)"; fail=1
+    else echo "PASS SMP: shell, background/fairness, kill, Ctrl+C and power off on 4 CPUs"; fi
+fi
+
+# ---- drivers and the desktop (each boots its own images; set SKIP_EXTRA=1 to leave out) ----
+if [ "${SKIP_EXTRA:-0}" != 1 ]; then
+    tests/storage/run-host.sh || fail=1
+    tests/storage/run-qemu.sh || fail=1
+    tests/net/run-host-tests.sh || fail=1
+    python3 tests/net/net-test.py --img out/portals-core-test.img --log out --wsget || fail=1
+    if [ "${GUI_TESTS:-1}" = 1 ]; then tests/gui/run.sh || fail=1; fi
+fi
 
 if [ $fail != 0 ]; then
     echo "== FAILED. Serial log ($LOG):"

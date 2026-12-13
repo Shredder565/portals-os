@@ -1,0 +1,1286 @@
+/*
+ * wm.c - the Portals desktop: window manager and compositor.
+ *
+ * It runs in two kernel threads: "gui-input" turns input events (kapi.h
+ * queue: PS/2 keyboard, drivers/input/ps2mouse.c) into window messages and
+ * handles title bars, borders, the taskbar and the Start menu; "gui-compose"
+ * composes the screen when something changed, blinks the caret and keeps
+ * the clock right. Both take w32_lock while they work.
+ *
+ * Composition. Every top-level window has its own pixels (window->surf, the
+ * frame included); programs and the built-in controls draw into them. The
+ * screen is composed in a back buffer from, bottom to top: the wallpaper,
+ * the windows (soft shadow, rounded corners with anti-aliased edges), the
+ * taskbar, the Start menu, a toast, the text caret and the mouse pointer.
+ * Only rectangles that changed ("dirty") are composed and copied to the
+ * framebuffer, and only when something changed: an idle desktop costs no
+ * CPU: both threads sleep until an input event or a change wakes them.
+ *
+ * Input. Mouse and keyboard messages go to the window under the pointer /
+ * with the focus; the window manager itself handles what Windows handles in
+ * its own code: dragging title bars, resizing from the borders, the
+ * minimise/maximise/close buttons, the taskbar and the Start menu.
+ */
+#include "gui.h"
+
+int g_gui_active, g_scr_w, g_scr_h;
+int g_mouse_x, g_mouse_y, g_mouse_buttons;
+wnd *g_ztop;
+
+static fb_info_t fb;
+static int fb_native, threads_started;
+static kevent_t wm_ev, desktop_done;
+static surf_t back;                 /* the composed screen */
+static u32 *wall;                   /* wallpaper, W*H */
+static surf_t taskbar, startm;
+static int cursor_kind;
+static int desktop_mode;
+static char pending_launch[64];
+
+#define MAXDIRTY 24
+static rect_t dirty[MAXDIRTY];
+static int ndirty;
+static u64 last_compose_ms;
+
+/* statistics: composed frames and pixels, time the CPU spent halted */
+static u64 st_frames, st_pixels, st_work_tsc, st_start_tsc, st_compose_tsc, st_events;
+
+/* drag state */
+enum { DRAG_NONE, DRAG_MOVE, DRAG_SIZE, DRAG_CAPBTN };
+static int drag, drag_ht, drag_mx, drag_my;
+static rect_t drag_rect;
+static wnd *drag_w;
+static u64 last_click_ms;
+static int last_click_x, last_click_y;
+static HWND last_click_hwnd;
+static int last_click_btn;
+
+/* caret (one per desktop, like Windows' system caret) */
+static wnd *caret_w;
+static int caret_x, caret_y, caret_cw, caret_ch, caret_shown, caret_on;
+static u64 caret_toggle_ms;
+
+/* taskbar and Start menu */
+#define MAXTB 32
+static struct { HWND h; rect_t r; } tb_btn[MAXTB];
+static int tb_n, tb_hot = -2;
+static rect_t tb_start_r;
+static int clock_minute = -1;
+static int start_open, start_hot = -1, start_pressed = -1, eat_up;
+static rect_t start_r;
+#define MAXAPPS 48
+static char apps[MAXAPPS][40];
+static rect_t app_r[MAXAPPS];
+static int napps;
+enum { SB_CONSOLE = 100, SB_RESTART, SB_SHUTDOWN };
+static rect_t sb_r[3];
+static char toast[120];
+static u64 toast_until;
+static rect_t toast_r;
+static u64 tsc_hz;
+static int pending_power;
+
+#define R 8                         /* window corner radius */
+#define SH 14                       /* shadow size */
+#define SH_DY 4
+static u8 cov_tab[R][R], ring_tab[R][R];
+static u8 sh_tab[SH + 1][SH + 1];
+
+static void taskbar_draw(void);
+static void start_draw(void);
+static void wm_compose(void);
+static void gui_leave_locked(void);
+static __attribute__((unused)) void desktop_cmd(const char *args);
+static void set_hover(wnd *w);
+static void caret_dirty(void);
+
+/* ---- dirty rectangles ------------------------------------------------- */
+void wm_dirty(rect_t r)
+{
+    if (!g_gui_active) return;
+    r = r_and(r, mkrect(0, 0, g_scr_w, g_scr_h));
+    if (r_empty(&r)) return;
+    for (int i = 0; i < ndirty; i++) {
+        rect_t u = r_or(dirty[i], r);
+        long long au = (long long)(u.r - u.l) * (u.b - u.t);
+        long long a1 = (long long)(dirty[i].r - dirty[i].l) * (dirty[i].b - dirty[i].t);
+        long long a2 = (long long)(r.r - r.l) * (r.b - r.t);
+        if (au <= (a1 + a2) * 5 / 4 + 4096) { dirty[i] = u; return; }
+    }
+    if (ndirty == MAXDIRTY) {
+        for (int i = 1; i < ndirty; i++) dirty[0] = r_or(dirty[0], dirty[i]);
+        ndirty = 1;
+        dirty[0] = r_or(dirty[0], r);
+        return;
+    }
+    dirty[ndirty++] = r;
+}
+
+static int framed(wnd *w) { return !(w->style & WS_CHILD) && (w->ncl || w->nct); }
+
+void wm_dirty_window(wnd *w)
+{
+    if (!g_gui_active || !w) return;
+    int x, y;
+    wnd_window_screen(w, &x, &y);
+    rect_t r = mkrect(x, y, x + w->w, y + w->h);
+    if (!w->parent && framed(w)) r = mkrect(r.l - SH, r.t - SH, r.r + SH, r.b + SH + SH_DY);
+    wm_dirty(r);
+}
+
+void wm_dirty_surface(wnd *top, rect_t r)
+{
+    if (!g_gui_active || !top || top->parent || top->minimized || !(top->style & WS_VISIBLE)) return;
+    wm_dirty(r_off(r, top->x, top->y));
+}
+
+/* ---- non-client metrics and drawing ----------------------------------- */
+void nc_metrics(UINT style, UINT exstyle, int child, int *l, int *t, int *r, int *b)
+{
+    int e = (exstyle & WS_EX_CLIENTEDGE) ? 2 : 0;
+    if (child) {
+        int bw = (style & WS_BORDER) ? 1 : 0;
+        if (e) bw = 1;
+        *l = *r = *t = *b = bw;
+        return;
+    }
+    if ((style & WS_CAPTION) == WS_CAPTION) { *l = *r = *b = 1; *t = CAPTION_H; }
+    else if (style & (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME)) { *l = *r = *t = *b = 1; }
+    else { *l = *r = *t = *b = 0; }
+    *l += e; *r += e; *t += e; *b += e;
+}
+
+/* caption buttons: 0 close, 1 maximise/restore, 2 minimise */
+static int cap_has(wnd *w, int which)
+{
+    if ((w->style & WS_CAPTION) != WS_CAPTION || !(w->style & WS_SYSMENU)) return 0;
+    if (which == 0) return 1;
+    return (w->style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) && !(w->exstyle & WS_EX_TOOLWINDOW);
+}
+
+static rect_t cap_btn(wnd *w, int which)
+{
+    int bw = 46, x = w->w - 1 - bw * (which + 1);
+    return mkrect(x, 1, x + bw, CAPTION_H);
+}
+
+void wm_paint_nc(wnd *w)
+{
+    if (!w || w->destroying) return;
+    wnd *top = wnd_top(w);
+    if (!top->surf.px) return;
+    surf_t *s = &top->surf;
+    if (w->parent) {                          /* a child with a border */
+        if (!w->ncl) return;
+        int x, y;
+        wnd_origin_in_top(w, &x, &y);
+        rect_t clip = mkrect(0, 0, s->w, s->h);
+        u32 c = (w == g_focus && (w->exstyle & WS_EX_CLIENTEDGE)) ? TH_ACCENT : TH_CTRL_BORDER;
+        g_frame(s, clip, mkrect(x, y, x + w->w, y + w->h), c);
+        if (w->ncl > 1) g_frame(s, clip, mkrect(x + 1, y + 1, x + w->w - 1, y + w->h - 1), TH_WINDOW);
+        wm_dirty_surface(top, mkrect(x, y, x + w->w, y + w->h));
+        return;
+    }
+    rect_t clip = mkrect(0, 0, s->w, s->h);
+    int active = (w == g_active);
+    u32 bar = active ? TH_BAR : TH_BAR_INACTIVE, text = active ? TH_TEXT : TH_TEXT_INACTIVE;
+    u32 outline = active ? TH_OUTLINE : TH_OUTLINE_INACTIVE;
+    if (w->nct >= CAPTION_H) {
+        g_fill(s, clip, mkrect(0, 0, w->w, w->nct), bar);
+        int tx = 12;
+        if (!(w->exstyle & WS_EX_TOOLWINDOW)) {
+            char nm[40];
+            w2a(w->text ? w->text : (const wchar *)L"", nm, sizeof nm);
+            g_icon(s, clip, 12, 8, 16, ICON_APP, nm);
+            tx = 38;
+        }
+        int right = w->w - 8;
+        for (int i = 0; i < 3; i++) if (cap_has(w, i)) right = cap_btn(w, i).l;
+        rect_t tclip = r_and(clip, mkrect(0, 0, right - 4, w->nct));
+        if (w->text) g_text(s, tclip, tx, (CAPTION_H - 16) / 2, w->text, wstrlen(w->text), &g_font_title, text);
+        for (int i = 0; i < 3; i++) {
+            if (!cap_has(w, i)) continue;
+            rect_t b = cap_btn(w, i);
+            int hot = (w->hot == i + 1), pressed = (w->pressed == i + 1);
+            int enabled = i == 0 || (i == 1 && (w->style & WS_MAXIMIZEBOX)) || (i == 2 && (w->style & WS_MINIMIZEBOX));
+            u32 fg = enabled ? text : g_blend(bar, text, 90);
+            if (enabled && (hot || pressed)) {
+                if (i == 0) { g_fill(s, clip, b, pressed ? 0xA52618 : TH_CLOSE_HOVER); fg = 0xFFFFFF; }
+                else g_fill(s, clip, b, g_blend(bar, TH_TEXT, pressed ? 13 : 23));
+            }
+            float cx = b.l + 23, cy = b.t + 15;
+            if (i == 0) {
+                g_line_aa(s, clip, cx - 5, cy - 5, cx + 5, cy + 5, fg);
+                g_line_aa(s, clip, cx + 5, cy - 5, cx - 5, cy + 5, fg);
+            } else if (i == 1) {
+                if (w->maximized) {
+                    g_frame_round(s, clip, mkrect((int)cx - 5, (int)cy - 3, (int)cx + 4, (int)cy + 6), 2, fg);
+                    g_fill(s, clip, mkrect((int)cx - 3, (int)cy - 5, (int)cx + 5, (int)cy - 4), fg);
+                    g_fill(s, clip, mkrect((int)cx + 5, (int)cy - 5, (int)cx + 6, (int)cy + 3), fg);
+                } else g_frame_round(s, clip, mkrect((int)cx - 5, (int)cy - 5, (int)cx + 6, (int)cy + 6), 2, fg);
+            } else g_fill(s, clip, mkrect((int)cx - 5, (int)cy, (int)cx + 6, (int)cy + 1), fg);
+        }
+    }
+    /* outline: the straight parts; the compositor draws the rounded corners */
+    if (w->ncl) {
+        g_fill(s, clip, mkrect(0, 0, w->w, 1), outline);
+        g_fill(s, clip, mkrect(0, w->h - 1, w->w, w->h), outline);
+        g_fill(s, clip, mkrect(0, 0, 1, w->h), outline);
+        g_fill(s, clip, mkrect(w->w - 1, 0, w->w, w->h), outline);
+    }
+    if (w->ncl > 1) {                         /* WS_EX_CLIENTEDGE on a top-level window */
+        rect_t in = mkrect(w->ncl - 2, w->nct - 2, w->w - w->ncr + 2, w->h - w->ncb + 2);
+        g_frame(s, clip, in, TH_CTRL_BORDER);
+        g_frame(s, clip, mkrect(in.l + 1, in.t + 1, in.r - 1, in.b - 1), TH_WINDOW);
+    }
+    wm_dirty_surface(w, mkrect(0, 0, w->w, w->nct));
+    wm_dirty_surface(w, mkrect(0, 0, 1, w->h));
+    wm_dirty_surface(w, mkrect(w->w - 1, 0, w->w, w->h));
+    wm_dirty_surface(w, mkrect(0, w->h - 1, w->w, w->h));
+}
+
+int wm_hit_test(wnd *w, int sx, int sy)
+{
+    int x = sx - w->x, y = sy - w->y;
+    int resizable = (w->style & WS_THICKFRAME) && !w->maximized;
+    if (x < 0 || y < 0 || x >= w->w || y >= w->h) {
+        if (!resizable) return HTNOWHERE;
+        if (x < -6 || y < -6 || x >= w->w + 6 || y >= w->h + 6) return HTNOWHERE;
+    }
+    if (resizable) {
+        int c = 12, l = x < 4, r = x >= w->w - 4, t = y < 4, b = y >= w->h - 4;
+        int lc = x < c, rc = x >= w->w - c, tc = y < c, bc = y >= w->h - c;
+        if ((t && lc) || (l && tc)) return HTTOPLEFT;
+        if ((t && rc) || (r && tc)) return HTTOPRIGHT;
+        if ((b && lc) || (l && bc)) return HTBOTTOMLEFT;
+        if ((b && rc) || (r && bc)) return HTBOTTOMRIGHT;
+        if (l) return HTLEFT;
+        if (r) return HTRIGHT;
+        if (t) return HTTOP;
+        if (b) return HTBOTTOM;
+    }
+    if (y < w->nct && (w->style & WS_CAPTION) == WS_CAPTION) {
+        for (int i = 0; i < 3; i++) {
+            if (!cap_has(w, i)) continue;
+            rect_t b = cap_btn(w, i);
+            if (x >= b.l && x < b.r) return i == 0 ? HTCLOSE : i == 1 ? HTMAXBUTTON : HTMINBUTTON;
+        }
+        if (x < 34 && !(w->exstyle & WS_EX_TOOLWINDOW)) return HTSYSMENU;
+        return HTCAPTION;
+    }
+    if (x >= w->ncl && x < w->w - w->ncr && y >= w->nct && y < w->h - w->ncb) return HTCLIENT;
+    return HTBORDER;
+}
+
+/* ---- surfaces ---------------------------------------------------------- */
+void wm_window_resized(wnd *w)
+{
+    if (w->parent) return;
+    int nw = rmax(w->w, 1), nh = rmax(w->h, 1);
+    if (w->surf.px && w->surf.w == nw && w->surf.h == nh) return;
+    u32 *px = kg_alloc((size_t)nw * nh * 4);
+    if (!px) return;
+    for (long long i = 0; i < (long long)nw * nh; i++) px[i] = TH_WINDOW;
+    if (w->surf.px) {
+        surf_t ns = { px, nw, nh, nw };
+        g_blit(&ns, mkrect(0, 0, nw, nh), 0, 0, &w->surf, 0, 0, w->surf.w, w->surf.h);
+        kg_free(w->surf.px);
+    }
+    w->surf.px = px; w->surf.w = nw; w->surf.h = nh; w->surf.stride = nw;
+}
+
+void wm_window_added(wnd *w)
+{
+    if (w->parent) return;
+    wm_window_resized(w);
+    w->znext = NULL;
+    /* new windows go on top (below topmost ones unless they are topmost) */
+    if (!g_ztop || (w->exstyle & WS_EX_TOPMOST) || !(g_ztop->exstyle & WS_EX_TOPMOST)) { w->znext = g_ztop; g_ztop = w; }
+    else {
+        wnd *p = g_ztop;
+        while (p->znext && (p->znext->exstyle & WS_EX_TOPMOST)) p = p->znext;
+        w->znext = p->znext; p->znext = w;
+    }
+    taskbar_draw();
+}
+
+/* a window is about to be freed: drop every pointer to it */
+void wm_forget(wnd *w)
+{
+    if (caret_w == w) { caret_dirty(); caret_w = NULL; }
+    if (drag_w == w) { drag = DRAG_NONE; drag_w = NULL; }
+}
+
+void wm_window_removed(wnd *w)
+{
+    wm_forget(w);
+    if (w->parent) return;
+    wm_dirty_window(w);
+    for (wnd **pp = &g_ztop; *pp; pp = &(*pp)->znext)
+        if (*pp == w) { *pp = w->znext; break; }
+    if (w->surf.px) { kg_free(w->surf.px); w->surf.px = NULL; }
+    taskbar_draw();
+}
+
+void wm_window_changed(wnd *w)
+{
+    if (!w->parent) { wm_paint_nc(w); taskbar_draw(); }
+}
+
+void wm_raise(wnd *w)
+{
+    w = wnd_top(w);
+    if (g_ztop == w) return;
+    for (wnd **pp = &g_ztop; *pp; pp = &(*pp)->znext)
+        if (*pp == w) { *pp = w->znext; break; }
+    if ((w->exstyle & WS_EX_TOPMOST) || !g_ztop || !(g_ztop->exstyle & WS_EX_TOPMOST)) { w->znext = g_ztop; g_ztop = w; }
+    else {
+        wnd *p = g_ztop;
+        while (p->znext && (p->znext->exstyle & WS_EX_TOPMOST)) p = p->znext;
+        w->znext = p->znext; p->znext = w;
+    }
+    /* owned windows (dialogs) stay above their owner */
+    for (wnd *o = g_ztop; o; o = o->znext)
+        if (o->owner_wnd == w && o != w) { wm_raise(o); break; }
+    wm_dirty_window(w);
+}
+
+surf_t *wm_screen_surface(void) { return g_gui_active ? &back : NULL; }
+
+void wm_work_area(rect_t *r) { *r = mkrect(0, 0, g_scr_w ? g_scr_w : 1024, (g_scr_h ? g_scr_h : 768) - TASKBAR_H); }
+
+/* ---- mouse pointer and caret ------------------------------------------ */
+static void cursor_dirty(void)
+{
+    rect_t r;
+    g_cursor_rect(cursor_kind, g_mouse_x, g_mouse_y, &r);
+    wm_dirty(mkrect(r.l - 2, r.t - 2, r.r + 2, r.b + 2));
+}
+
+void wm_set_cursor(int kind)
+{
+    if (kind == cursor_kind) return;
+    cursor_dirty();
+    cursor_kind = kind;
+    cursor_dirty();
+}
+
+static rect_t caret_screen(void)
+{
+    int x, y;
+    wnd_client_screen(caret_w, &x, &y);
+    return mkrect(x + caret_x, y + caret_y, x + caret_x + caret_cw, y + caret_y + caret_ch);
+}
+
+static void caret_dirty(void) { if (caret_w && g_gui_active) wm_dirty(caret_screen()); }
+
+void wm_caret_create(wnd *w, int width, int height)
+{
+    caret_dirty();
+    caret_w = w; caret_cw = width > 0 ? width : 1; caret_ch = height > 0 ? height : 16;
+    caret_x = caret_y = 0; caret_shown = 0; caret_on = 1;
+    caret_toggle_ms = kg_ms();
+}
+void wm_caret_destroy(void) { caret_dirty(); caret_w = NULL; }
+void wm_caret_show(wnd *w, int show)
+{
+    if (!caret_w || (w && w != caret_w)) return;
+    caret_dirty();
+    caret_shown += show ? 1 : -1;
+    if (caret_shown > 1) caret_shown = 1;
+    caret_on = 1; caret_toggle_ms = kg_ms();
+    caret_dirty();
+}
+void wm_caret_pos(int x, int y)
+{
+    if (!caret_w) return;
+    caret_dirty();
+    caret_x = x; caret_y = y; caret_on = 1; caret_toggle_ms = kg_ms();
+    caret_dirty();
+}
+void wm_caret_get(int *x, int *y) { *x = caret_x; *y = caret_y; }
+
+int wm_cursor_kind_from_handle(HCURSOR h)
+{
+    ULONG_PTR v = (ULONG_PTR)h;
+    if ((v & 0xFFFF0000) != 0x00C70000) return -1;
+    switch (v & 0xFFFF) {
+    case 32512: return CUR_ARROW;  case 32513: return CUR_IBEAM;  case 32514: return CUR_WAIT;
+    case 32515: return CUR_CROSS;  case 32516: return CUR_UPARROW; case 32642: return CUR_SIZENWSE;
+    case 32643: return CUR_SIZENESW; case 32644: return CUR_SIZEWE; case 32645: return CUR_SIZENS;
+    case 32646: return CUR_SIZEALL; case 32648: return CUR_NO; case 32649: return CUR_HAND;
+    case 32650: return CUR_WAIT;
+    }
+    return CUR_ARROW;
+}
+
+/* ---- wallpaper --------------------------------------------------------- */
+static void make_wallpaper(void)
+{
+    int W = g_scr_w, H = g_scr_h;
+    float gx = W * 0.5f, gy = H * 1.05f, grad = W * 0.75f;
+    for (int y = 0; y < H; y++) {
+        float t = (float)y / H;
+        int a = (int)(t * t * 256);
+        u32 base = g_blend(TH_DESK_TOP, TH_DESK_BOTTOM, a);
+        for (int x = 0; x < W; x++) {
+            float dx = x - gx, dy = (y - gy) * 1.6f;
+            float d = __builtin_sqrtf(dx * dx + dy * dy);
+            u32 p = base;
+            float g = 1 - d / grad;
+            if (g > 0) p = g_blend(p, 0xD9782A, (int)(g * g * 150));
+            /* two soft "portal" rings */
+            float r1 = H * 0.62f, r2 = H * 0.80f;
+            float e1 = d - r1, e2 = d - r2;
+            if (e1 > -30 && e1 < 30) { float k = 1 - (e1 < 0 ? -e1 : e1) / 30; p = g_blend(p, 0xF2A65A, (int)(k * k * k * 38)); }
+            if (e2 > -22 && e2 < 22) { float k = 1 - (e2 < 0 ? -e2 : e2) / 22; p = g_blend(p, 0xF2A65A, (int)(k * k * k * 22)); }
+            wall[(long long)y * W + x] = p;
+        }
+    }
+}
+
+/* ---- taskbar ----------------------------------------------------------- */
+static int tb_wants(wnd *w)
+{
+    return !w->parent && !w->owner_wnd && (w->style & WS_VISIBLE || w->minimized) &&
+           !(w->exstyle & WS_EX_TOOLWINDOW) && (w->style & WS_CAPTION) == WS_CAPTION;
+}
+
+static void civil(u64 ft, int *Y, int *M, int *D, int *h, int *m)
+{
+    u64 ms = ft / 10000, days = ms / 86400000ull, rem = ms % 86400000ull;
+    long long z = (long long)days - 134774 + 719468;
+    long long era = z / 146097, doe = z - era * 146097;
+    long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    long long doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    *D = (int)(doy - (153 * mp + 2) / 5 + 1); *M = (int)(mp < 10 ? mp + 3 : mp - 9);
+    *Y = (int)(yoe + era * 400 + (*M <= 2));
+    *h = (int)(rem / 3600000); *m = (int)(rem / 60000 % 60);
+}
+
+static void taskbar_draw(void)
+{
+    if (!g_gui_active || !taskbar.px) return;
+    int W = g_scr_w, H = g_scr_h, y0 = H - TASKBAR_H;
+    surf_t *s = &taskbar;
+    rect_t clip = mkrect(0, 0, W, TASKBAR_H);
+    for (int y = 0; y < TASKBAR_H; y++)
+        for (int x = 0; x < W; x++) SPX(s, x, y) = g_blend(wall[(long long)(y0 + y) * W + x], TH_TASKBAR, 225);
+    g_fill(s, clip, mkrect(0, 0, W, 1), 0x4A3527);
+
+    /* the centred group: Start, then one button per window */
+    int widths[MAXTB], n = 0, total = 44;
+    HWND hs[MAXTB];
+    wnd *list[MAXTB];
+    int nl = 0;
+    for (wnd *w = g_ztop; w && nl < MAXTB; w = w->znext) if (tb_wants(w)) list[nl++] = w;
+    /* creation order is more stable than z-order: sort by handle */
+    for (int i = 1; i < nl; i++) for (int j = i; j > 0 && (ULONG_PTR)list[j]->hwnd < (ULONG_PTR)list[j - 1]->hwnd; j--) { wnd *t = list[j]; list[j] = list[j - 1]; list[j - 1] = t; }
+    for (int i = 0; i < nl; i++) {
+        wnd *w = list[i];
+        int tw = w->text ? g_text_w(&g_font_ui, w->text, wstrlen(w->text)) : 0;
+        if (tw > 120) tw = 120;
+        widths[n] = 40 + tw + 12;
+        hs[n] = w->hwnd;
+        total += widths[n] + 4;
+        n++;
+    }
+    int x = (W - total) / 2;
+    tb_start_r = mkrect(x, 4, x + 44, TASKBAR_H - 4);
+    if (tb_hot == -1 || start_open) g_fill_round(s, clip, tb_start_r, 5, start_open ? 0x4A3628 : 0x3D2C20);
+    g_icon(s, clip, x + 11, 13, 22, ICON_PORTALS, NULL);
+    x += 48;
+    tb_n = n;
+    for (int i = 0; i < n; i++) {
+        wnd *w = wnd_get(hs[i]);
+        rect_t r = mkrect(x, 4, x + widths[i], TASKBAR_H - 4);
+        tb_btn[i].h = hs[i]; tb_btn[i].r = r;
+        int act = (w == g_active && !w->minimized);
+        if (tb_hot == i || act) g_fill_round(s, clip, r, 5, act ? 0x45322A : 0x3A2A1F);
+        char nm[40];
+        w2a(w->text ? w->text : (const wchar *)L"", nm, sizeof nm);
+        g_icon(s, clip, x + 10, 12, 24, ICON_APP, nm);
+        if (w->text) g_text(s, mkrect(r.l, r.t, r.r - 8, r.b), x + 42, 16, w->text, wstrlen(w->text), &g_font_ui, act ? TH_TEXT : 0xD8C6B2);
+        int pw = act ? 18 : 8;
+        g_fill_round(s, clip, mkrect(r.l + (widths[i] - pw) / 2, TASKBAR_H - 7, r.l + (widths[i] + pw) / 2, TASKBAR_H - 4), 1,
+                     act ? TH_ACCENT : 0x9C8570);
+        x += widths[i] + 4;
+    }
+
+    /* the clock (UTC until there is a time zone setting) */
+    int Y, M, D, hh, mm;
+    civil(kg_filetime(), &Y, &M, &D, &hh, &mm);
+    clock_minute = hh * 60 + mm;
+    char t1[16], t2[16];
+    fmt_snprintf(t1, sizeof t1, "%02d:%02d", hh, mm);
+    fmt_snprintf(t2, sizeof t2, "%04d-%02d-%02d", Y, M, D);
+    int w1 = g_text_w_a(&g_font_ui, t1), w2 = g_text_w_a(&g_font_ui, t2), cw = rmax(w1, w2);
+    g_text_a(s, clip, W - 16 - (cw + w1) / 2, 6, t1, &g_font_ui, TH_TEXT);
+    g_text_a(s, clip, W - 16 - (cw + w2) / 2, 25, t2, &g_font_ui, TH_TEXT);
+    wm_dirty(mkrect(0, y0, W, H));
+}
+
+/* ---- Start menu -------------------------------------------------------- */
+static int is_gui_exe(const char *name)
+{
+    char path[96];
+    fmt_snprintf(path, sizeof path, "\\PORTALS\\APPS\\%s", name);
+    const kg_rd_file *f = fs_find(path);
+    if (!f || !f->data || f->size < 0x200) return 0;
+    u32 pe = *(u32 *)(f->data + 0x3C);
+    if (pe + 0x60 > f->size || *(u32 *)(f->data + pe) != 0x4550) return 0;
+    return *(u16 *)(f->data + pe + 24 + 68) == 2;     /* OptionalHeader.Subsystem == GUI */
+}
+
+static void app_found(const char *name, u64 size, void *ctx)
+{
+    (void)ctx; (void)size;
+    size_t n = strlen(name);
+    if (napps >= MAXAPPS || n < 5 || n > 36 || stricmp_(name + n - 4, ".exe") != 0 || !is_gui_exe(name)) return;
+    memcpy(apps[napps], name, n - 4);
+    apps[napps][n - 4] = 0;
+    napps++;
+}
+
+static void start_layout(void)
+{
+    int w = 620, h = 560;
+    if (h > g_scr_h - TASKBAR_H - 24) h = g_scr_h - TASKBAR_H - 24;
+    start_r = mkrect((g_scr_w - w) / 2, g_scr_h - TASKBAR_H - 12 - h, (g_scr_w + w) / 2, g_scr_h - TASKBAR_H - 12);
+    napps = 0;
+    fs_list_dir("\\PORTALS\\APPS", app_found, NULL);
+    for (int i = 1; i < napps; i++)                   /* alphabetical */
+        for (int j = i; j > 0 && stricmp_(apps[j], apps[j - 1]) < 0; j--) {
+            char t[40]; strcpy(t, apps[j]); strcpy(apps[j], apps[j - 1]); strcpy(apps[j - 1], t);
+        }
+    int cols = 6, cw = (w - 48) / cols;
+    for (int i = 0; i < napps; i++)
+        app_r[i] = mkrect(24 + (i % cols) * cw, 104 + (i / cols) * 92, 24 + (i % cols) * cw + cw - 4, 104 + (i / cols) * 92 + 86);
+    int by = h - 52;
+    for (int i = 0; i < napps; i++)
+        kg_log("[gui] start menu item %s at %d,%d\n", apps[i], start_r.l + (app_r[i].l + app_r[i].r) / 2, start_r.t + (app_r[i].t + app_r[i].b) / 2);
+    sb_r[2] = mkrect(w - 24 - 100, by + 10, w - 24, by + 42);
+    sb_r[1] = mkrect(sb_r[2].l - 8 - 84, by + 10, sb_r[2].l - 8, by + 42);
+    sb_r[0] = mkrect(sb_r[1].l - 8 - 84, by + 10, sb_r[1].l - 8, by + 42);
+    static const char *names[3] = { "console", "restart", "shutdown" };
+    for (int i = 0; i < 3; i++)
+        kg_log("[gui] start menu item %s at %d,%d\n", names[i], start_r.l + (sb_r[i].l + sb_r[i].r) / 2, start_r.t + (sb_r[i].t + sb_r[i].b) / 2);
+}
+
+static void start_draw(void)
+{
+    if (!startm.px) return;
+    surf_t *s = &startm;
+    int w = s->w, h = s->h;
+    rect_t clip = mkrect(0, 0, w, h);
+    g_fill(s, clip, clip, TH_MENU_BG);
+    g_fill_round(s, clip, mkrect(24, 22, w - 24, 58), 18, 0x1E140E);
+    g_frame_round(s, clip, mkrect(24, 22, w - 24, 58), 18, 0x5A4536);
+    g_text_a(s, clip, 46, 32, "Search for apps, settings and documents", &g_font_ui, TH_TEXT_INACTIVE);
+    g_text_a(s, clip, 32, 76, "Pinned", &g_font_bold, TH_TEXT);
+    if (!napps) g_text_a(s, clip, 32, 112, "No programs with windows in \\PORTALS\\APPS yet.", &g_font_ui, TH_TEXT_INACTIVE);
+    for (int i = 0; i < napps; i++) {
+        rect_t r = app_r[i];
+        if (start_hot == i) g_fill_round(s, clip, r, 6, TH_MENU_ITEM_HOVER);
+        g_icon(s, clip, (r.l + r.r) / 2 - 20, r.t + 10, 40, ICON_APP, apps[i]);
+        int tw = g_text_w_a(&g_font_ui, apps[i]);
+        g_text_a(s, mkrect(r.l + 2, r.t, r.r - 2, r.b), (r.l + r.r - tw) / 2, r.t + 58, apps[i], &g_font_ui, TH_TEXT);
+    }
+    int by = h - 52;
+    g_fill(s, clip, mkrect(0, by, w, h), 0x241911);
+    g_fill(s, clip, mkrect(0, by, w, by + 1), 0x3E2C20);
+    g_circle_aa(s, clip, 46, by + 26, 15, 0x6B4A33);
+    g_text_a(s, clip, 42, by + 18, "P", &g_font_bold, TH_TEXT);
+    g_text_a(s, clip, 70, by + 18, "Portals", &g_font_ui, TH_TEXT);
+    static const char *lbl[3] = { "Console", "Restart", "Shut down" };
+    for (int i = 0; i < 3; i++) {
+        rect_t r = sb_r[i];
+        g_fill_round(s, clip, r, 5, start_hot == SB_CONSOLE + i ? (i == 2 ? TH_ACCENT_DARK : 0x4A3628) : 0x33241A);
+        int tw = g_text_w_a(&g_font_ui, lbl[i]);
+        g_text_a(s, clip, (r.l + r.r - tw) / 2, r.t + 8, lbl[i], &g_font_ui, TH_TEXT);
+    }
+    wm_dirty(mkrect(start_r.l - SH, start_r.t - SH, start_r.r + SH, start_r.b + SH + SH_DY));
+}
+
+static void start_show(int open)
+{
+    if (open == start_open) return;
+    if (open) {
+        start_layout();
+        int w = start_r.r - start_r.l, h = start_r.b - start_r.t;
+        if (!startm.px || startm.w != w || startm.h != h) {
+            kg_free(startm.px);
+            startm.px = kg_alloc((size_t)w * h * 4);
+            if (!startm.px) return;
+            startm.w = w; startm.h = h; startm.stride = w;
+        }
+        start_hot = -1;
+        start_open = 1;
+        start_draw();
+    } else {
+        start_open = 0;
+        wm_dirty(mkrect(start_r.l - SH, start_r.t - SH, start_r.r + SH, start_r.b + SH + SH_DY));
+    }
+    taskbar_draw();
+}
+
+static int start_item_at(int x, int y)
+{
+    x -= start_r.l; y -= start_r.t;
+    for (int i = 0; i < napps; i++) if (r_has(&app_r[i], x, y)) return i;
+    for (int i = 0; i < 3; i++) if (r_has(&sb_r[i], x, y)) return SB_CONSOLE + i;
+    return -1;
+}
+
+static void show_toast(const char *t)
+{
+    strncpy(toast, t, sizeof toast - 1);
+    toast[sizeof toast - 1] = 0;
+    toast_until = kg_ms() + 4000;
+    int w = g_text_w_a(&g_font_ui, toast) + 32;
+    wm_dirty(toast_r);
+    toast_r = mkrect(g_scr_w - w - 12, g_scr_h - TASKBAR_H - 12 - 44, g_scr_w - 12, g_scr_h - TASKBAR_H - 12);
+    wm_dirty(mkrect(toast_r.l - SH, toast_r.t - SH, toast_r.r + SH, toast_r.b + SH + SH_DY));
+}
+
+static void start_launch(const char *name)
+{
+    start_show(0);
+    if (pending_launch[0]) return;
+    strcpy(pending_launch, name);           /* started by the input thread once the lock is dropped */
+    char t[120];
+    fmt_snprintf(t, sizeof t, "Starting %s...", name);
+    show_toast(t);
+    kg_log("[gui] start menu: launch %s\n", name);
+}
+
+/* ---- composition ------------------------------------------------------- */
+static void shadow(rect_t wr, rect_t d, int strength)
+{
+    rect_t sr = mkrect(wr.l - SH, wr.t - SH + SH_DY, wr.r + SH, wr.b + SH + SH_DY);
+    rect_t r = r_and(d, sr);
+    if (r_empty(&r)) return;
+    rect_t inner = mkrect(wr.l, wr.t + SH_DY, wr.r, wr.b + SH_DY);
+    for (int y = r.t; y < r.b; y++) {
+        int dy = y < inner.t ? inner.t - y : y >= inner.b ? y - inner.b + 1 : 0;
+        if (dy > SH) continue;
+        int full_inside = (y >= wr.t + R && y < wr.b - R);
+        u32 *row = &SPX(&back, 0, y);
+        for (int x = r.l; x < r.r; x++) {
+            if (full_inside && x >= wr.l && x < wr.r) { x = wr.r - 1; continue; }
+            int dx = x < inner.l ? inner.l - x : x >= inner.r ? x - inner.r + 1 : 0;
+            if (dx > SH) continue;
+            int a = sh_tab[dx][dy] * strength >> 8;
+            if (a) row[x] = g_blend(row[x], 0x000000, a);
+        }
+    }
+}
+
+/* copy a surface to the back buffer with rounded, anti-aliased corners */
+static void blit_rounded(const surf_t *src, rect_t wr, rect_t d, int rounded, u32 outline)
+{
+    rect_t r = r_and(d, wr);
+    if (r_empty(&r)) return;
+    int ww = wr.r - wr.l, wh = wr.b - wr.t, n = r.r - r.l;
+    for (int y = r.t; y < r.b; y++) {
+        int sy = y - wr.t;
+        u32 *dst = &SPX(&back, r.l, y);
+        const u32 *sp = &SPX(src, r.l - wr.l, sy);
+        int cr = -1;
+        if (rounded) { if (sy < R) cr = sy; else if (sy >= wh - R) cr = wh - 1 - sy; }
+        if (cr < 0) { memcpy(dst, sp, (size_t)n * 4); continue; }
+        for (int x = r.l; x < r.r; x++, dst++, sp++) {
+            int sx = x - wr.l, cc = sx < R ? sx : sx >= ww - R ? ww - 1 - sx : -1;
+            if (cc < 0) { *dst = *sp; continue; }
+            int a = cov_tab[cr][cc], ring = ring_tab[cr][cc];
+            u32 v = a >= 255 ? *sp : g_blend(*dst, *sp, a);
+            if (ring) v = g_blend(v, outline, ring);
+            *dst = v;
+        }
+    }
+}
+
+static void flush_rect(rect_t r)
+{
+    for (int y = r.t; y < r.b; y++) {
+        u32 *src = &SPX(&back, r.l, y);
+        u32 *dst = (u32 *)fb.base + (long long)y * fb.stride + r.l;
+        int n = r.r - r.l;
+        if (fb_native) { for (int i = 0; i < n; i++) dst[i] = src[i]; }
+        else for (int i = 0; i < n; i++) {
+            u32 p = src[i];
+            dst[i] = ((p >> 16) & 0xFF) << fb.rshift | ((p >> 8) & 0xFF) << fb.gshift | (p & 0xFF) << fb.bshift;
+        }
+    }
+}
+
+static void compose_rect(rect_t d)
+{
+    int W = g_scr_w;
+    for (int y = d.t; y < d.b; y++) memcpy(&SPX(&back, d.l, y), wall + (long long)y * W + d.l, (size_t)(d.r - d.l) * 4);
+    wnd *list[256];
+    int n = 0;
+    for (wnd *w = g_ztop; w && n < 256; w = w->znext)
+        if ((w->style & WS_VISIBLE) && !w->minimized && w->surf.px) list[n++] = w;
+    for (int i = n - 1; i >= 0; i--) {
+        wnd *w = list[i];
+        rect_t wr = mkrect(w->x, w->y, w->x + w->w, w->y + w->h);
+        int round = framed(w) && !w->maximized;
+        if (round) shadow(wr, d, w == g_active ? 256 : 150);
+        blit_rounded(&w->surf, wr, d, round, w == g_active ? TH_OUTLINE : TH_OUTLINE_INACTIVE);
+    }
+    if (d.b > g_scr_h - TASKBAR_H) g_blit(&back, d, 0, g_scr_h - TASKBAR_H, &taskbar, 0, 0, W, TASKBAR_H);
+    if (start_open && startm.px) {
+        shadow(start_r, d, 300);
+        blit_rounded(&startm, start_r, d, 1, 0x5A4536);
+    }
+    if (toast[0]) {                           /* everything below clips to d */
+        shadow(toast_r, d, 200);
+        g_fill_round(&back, d, toast_r, 8, TH_MENU_BG);
+        g_frame_round(&back, d, toast_r, 8, 0x5A4536);
+        g_text_a(&back, d, toast_r.l + 16, toast_r.t + 14, toast, &g_font_ui, TH_TEXT);
+    }
+    if (caret_w && caret_shown > 0 && caret_on && wnd_visible(caret_w) && wnd_top(caret_w) == g_active) {
+        rect_t cr = r_and(caret_screen(), d);
+        int cx, cy;
+        wnd_client_screen(caret_w, &cx, &cy);
+        rect_t vis = wnd_client_clip_in_top(caret_w);
+        wnd *top = wnd_top(caret_w);
+        cr = r_and(cr, r_off(vis, top->x, top->y));
+        for (int y = cr.t; y < cr.b; y++) for (int x = cr.l; x < cr.r; x++) SPX(&back, x, y) ^= 0xFFFFFF;
+    }
+    g_cursor(&back, d, g_mouse_x, g_mouse_y, cursor_kind);
+}
+
+static void wm_compose(void)
+{
+    if (!g_gui_active || !ndirty) return;
+    u64 t0 = kg_tsc();
+    int n = ndirty;
+    rect_t list[MAXDIRTY];
+    memcpy(list, dirty, sizeof(rect_t) * n);
+    ndirty = 0;
+    for (int i = 0; i < n; i++) {
+        compose_rect(list[i]);
+        flush_rect(list[i]);
+        st_pixels += (u64)(list[i].r - list[i].l) * (list[i].b - list[i].t);
+    }
+    st_frames++;
+    last_compose_ms = kg_ms();
+    st_compose_tsc += kg_tsc() - t0;
+}
+
+void wm_stats(void)
+{
+    u64 total = kg_tsc() - st_start_tsc, hz = tsc_hz ? tsc_hz : 1;
+    u64 work = st_work_tsc + st_compose_tsc;
+    kg_log("[gui] stats: %llu frames, %llu Kpixels composed, compose %llu ms, GUI threads busy %llu ms = %llu.%llu%% of %llu s, %llu input events\n",
+           st_frames, st_pixels / 1000, st_compose_tsc * 1000 / hz, work * 1000 / hz, total ? work * 100 / total : 0,
+           total ? work * 1000 / total % 10 : 0, total / hz, st_events);
+}
+
+/* ---- input: mouse ------------------------------------------------------ */
+static wnd *window_at(int x, int y, int *ht)
+{
+    for (wnd *w = g_ztop; w; w = w->znext) {
+        if (!(w->style & WS_VISIBLE) || w->minimized) continue;
+        int h = wm_hit_test(w, x, y);
+        if (h != HTNOWHERE) { *ht = h; return w; }
+    }
+    *ht = HTNOWHERE;
+    return NULL;
+}
+
+static wnd *child_at(wnd *w, int sx, int sy)
+{
+    for (;;) {
+        int cx, cy;
+        wnd_client_screen(w, &cx, &cy);
+        wnd *hit = NULL;
+        for (wnd *c = w->child; c; c = c->next) {
+            if (!(c->style & WS_VISIBLE)) continue;
+            int x = sx - cx, y = sy - cy;
+            if (x >= c->x && y >= c->y && x < c->x + c->w && y < c->y + c->h) { hit = c; break; }
+        }
+        if (!hit) return w;
+        if (hit->style & WS_DISABLED) return hit;
+        /* static controls are transparent to the mouse unless SS_NOTIFY */
+        if (hit->cls && !wstricmp(hit->cls->name, (const wchar *)L"STATIC") && !(hit->style & 0x100)) return w;
+        w = hit;
+    }
+}
+
+static int cursor_for_ht(int ht)
+{
+    switch (ht) {
+    case HTLEFT: case HTRIGHT: return CUR_SIZEWE;
+    case HTTOP: case HTBOTTOM: return CUR_SIZENS;
+    case HTTOPLEFT: case HTBOTTOMRIGHT: return CUR_SIZENWSE;
+    case HTTOPRIGHT: case HTBOTTOMLEFT: return CUR_SIZENESW;
+    }
+    return CUR_ARROW;
+}
+
+static HWND hot_hwnd;
+static void set_hot(wnd *w, int hot)
+{
+    wnd *old = wnd_get(hot_hwnd);
+    if (old && old != w && old->hot) { old->hot = 0; wm_paint_nc(old); }
+    hot_hwnd = w ? w->hwnd : NULL;
+    if (w && w->hot != hot) { w->hot = hot; wm_paint_nc(w); }
+}
+
+static UINT mk_flags(void)
+{
+    UINT f = 0;
+    if (g_mouse_buttons & 1) f |= MK_LBUTTON;
+    if (g_mouse_buttons & 2) f |= MK_RBUTTON;
+    if (g_mouse_buttons & 4) f |= MK_MBUTTON;
+    if (g_async_keys[VK_SHIFT] & 0x80) f |= MK_SHIFT;
+    if (g_async_keys[VK_CONTROL] & 0x80) f |= MK_CONTROL;
+    return f;
+}
+
+static void post_mouse(wnd *w, UINT msg)
+{
+    int cx, cy;
+    wnd_client_screen(w, &cx, &cy);
+    int x = g_mouse_x - cx, y = g_mouse_y - cy;
+    queue_post(w->tid, w->hwnd, msg, mk_flags(), (LPARAM)(((u32)(u16)y << 16) | (u16)x), 0);
+}
+
+static void apply_drag(void)
+{
+    wnd *w = drag_w;
+    int dx = g_mouse_x - drag_mx, dy = g_mouse_y - drag_my;
+    rect_t r = drag_rect;
+    if (drag == DRAG_MOVE) {
+        if (w->maximized) {                   /* dragging a maximised window restores it under the pointer */
+            int rw = w->restore.r - w->restore.l;
+            wnd_show(w, SW_RESTORE);
+            drag_rect = mkrect(g_mouse_x - rw / 2, 0, g_mouse_x - rw / 2 + rw, w->h);
+            drag_mx = g_mouse_x; drag_my = g_mouse_y;
+            r = drag_rect; dx = dy = 0;
+        }
+        int ny = r.t + dy;
+        if (ny < 0) ny = 0;
+        if (ny > g_scr_h - TASKBAR_H - 8) ny = g_scr_h - TASKBAR_H - 8;
+        wnd_set_pos(w, r.l + dx, ny, 0, 0, 1, 0);
+        return;
+    }
+    int minw = 140, minh = w->nct + 20;
+    wnd_min_track(w, &minw, &minh);
+    if (drag_ht == HTLEFT || drag_ht == HTTOPLEFT || drag_ht == HTBOTTOMLEFT) r.l = rmin(r.l + dx, r.r - minw);
+    if (drag_ht == HTRIGHT || drag_ht == HTTOPRIGHT || drag_ht == HTBOTTOMRIGHT) r.r = rmax(r.r + dx, r.l + minw);
+    if (drag_ht == HTTOP || drag_ht == HTTOPLEFT || drag_ht == HTTOPRIGHT) r.t = rmin(r.t + dy, r.b - minh);
+    if (drag_ht == HTBOTTOM || drag_ht == HTBOTTOMLEFT || drag_ht == HTBOTTOMRIGHT) r.b = rmax(r.b + dy, r.t + minh);
+    wnd_set_pos(w, r.l, r.t, r.r - r.l, r.b - r.t, 1, 1);
+}
+
+static void mouse_event(const input_event_t *e)
+{
+    int ox = g_mouse_x, oy = g_mouse_y, ob = g_mouse_buttons;
+    int nx = ox + e->dx, ny = oy + e->dy;
+    if (nx < 0) nx = 0;
+    if (ny < 0) ny = 0;
+    if (nx >= g_scr_w) nx = g_scr_w - 1;
+    if (ny >= g_scr_h) ny = g_scr_h - 1;
+    int moved = nx != ox || ny != oy;
+    if (moved) { cursor_dirty(); g_mouse_x = nx; g_mouse_y = ny; cursor_dirty(); }
+    g_mouse_buttons = e->buttons & 7;
+    g_async_keys[VK_LBUTTON] = (e->buttons & 1) ? 0x80 : 0;
+    g_async_keys[VK_RBUTTON] = (e->buttons & 2) ? 0x80 : 0;
+    g_async_keys[VK_MBUTTON] = (e->buttons & 4) ? 0x80 : 0;
+    int ldown = (e->buttons & 1) && !(ob & 1), lup = !(e->buttons & 1) && (ob & 1);
+    int rdown = (e->buttons & 2) && !(ob & 2), rup = !(e->buttons & 2) && (ob & 2);
+    int mdown = (e->buttons & 4) && !(ob & 4), mup = !(e->buttons & 4) && (ob & 4);
+    int x = g_mouse_x, y = g_mouse_y;
+
+    /* 1. a drag in progress (move/resize/caption button) */
+    if (drag) {
+        wnd *w = drag_w;
+        if (drag == DRAG_CAPBTN) {
+            int ht = wm_hit_test(w, x, y), want = drag_ht == HTCLOSE ? 1 : drag_ht == HTMAXBUTTON ? 2 : 3;
+            int hit = ht == drag_ht;
+            if ((w->pressed == want) != hit) { w->pressed = hit ? want : 0; w->hot = hit ? want : 0; wm_paint_nc(w); }
+            if (lup) {
+                w->pressed = 0; w->hot = 0; wm_paint_nc(w);
+                drag = DRAG_NONE;
+                if (hit) {
+                    UINT sc = drag_ht == HTCLOSE ? SC_CLOSE : drag_ht == HTMINBUTTON ? SC_MINIMIZE : w->maximized ? SC_RESTORE : SC_MAXIMIZE;
+                    queue_post(w->tid, w->hwnd, WM_SYSCOMMAND, sc, 0, 0);
+                }
+            }
+            return;
+        }
+        if (moved) apply_drag();
+        if (lup) drag = DRAG_NONE;
+        return;
+    }
+
+    /* a release that belongs to a press the shell took (Start menu, taskbar) goes nowhere */
+    if (lup && eat_up) { eat_up = 0; if (!start_open || !r_has(&start_r, x, y)) return; }
+
+    /* 2. the Start menu: items act on release, like Windows */
+    if (start_open) {
+        int in = r_has(&start_r, x, y);
+        int hot = in ? start_item_at(x, y) : -1;
+        if (hot != start_hot) { start_hot = hot; start_draw(); }
+        if (ldown && in) { start_pressed = hot; eat_up = 1; return; }
+        if (lup && in) {
+            int item = start_pressed == hot ? hot : -1;
+            start_pressed = -1;
+            if (item >= 0 && item < napps) start_launch(apps[item]);
+            else if (item == SB_CONSOLE) { start_show(0); pending_power = 3; }
+            else if (item == SB_RESTART) { start_show(0); pending_power = 2; }
+            else if (item == SB_SHUTDOWN) { start_show(0); pending_power = 1; }
+            return;
+        }
+        if (ldown && !r_has(&tb_start_r, x, y - (g_scr_h - TASKBAR_H))) { start_show(0); eat_up = 1; return; }
+        if (in) { wm_set_cursor(CUR_ARROW); return; }
+    }
+
+    /* 3. capture: the window that asked for the mouse gets everything */
+    if (g_capture && wnd_get(g_capture->hwnd) == g_capture) {
+        if (moved) post_mouse(g_capture, WM_MOUSEMOVE);
+        if (ldown) post_mouse(g_capture, WM_LBUTTONDOWN);
+        if (lup) post_mouse(g_capture, WM_LBUTTONUP);
+        if (rdown) post_mouse(g_capture, WM_RBUTTONDOWN);
+        if (rup) post_mouse(g_capture, WM_RBUTTONUP);
+        if (mdown) post_mouse(g_capture, WM_MBUTTONDOWN);
+        if (mup) post_mouse(g_capture, WM_MBUTTONUP);
+        return;
+    }
+
+    /* 4. the taskbar */
+    if (y >= g_scr_h - TASKBAR_H) {
+        set_hover(NULL);
+        int ty = y - (g_scr_h - TASKBAR_H), hot = -2;
+        if (r_has(&tb_start_r, x, ty)) hot = -1;
+        for (int i = 0; i < tb_n; i++) if (r_has(&tb_btn[i].r, x, ty)) hot = i;
+        if (hot != tb_hot) { tb_hot = hot; taskbar_draw(); }
+        set_hot(NULL, 0);
+        wm_set_cursor(CUR_ARROW);
+        if (ldown) {
+            eat_up = 1;
+            if (hot == -1) start_show(!start_open);
+            else if (hot >= 0) {
+                wnd *w = wnd_get(tb_btn[hot].h);
+                if (w) {
+                    if (w == g_active && !w->minimized) wnd_show(w, SW_MINIMIZE);
+                    else { if (w->minimized) wnd_show(w, SW_RESTORE); wnd_activate(w, WA_CLICKACTIVE); }
+                }
+            }
+        }
+        return;
+    }
+    if (tb_hot != -2) { tb_hot = -2; taskbar_draw(); }
+
+    /* 5. windows */
+    int ht;
+    wnd *top = window_at(x, y, &ht);
+    if (!top) {
+        set_hover(NULL);
+        set_hot(NULL, 0);
+        wm_set_cursor(CUR_ARROW);
+        if (ldown && g_active) wnd_activate(NULL, 0);
+        return;
+    }
+    /* a window with a modal dialog open (disabled) only brings the dialog up */
+    if (top->style & WS_DISABLED) {
+        wm_set_cursor(CUR_ARROW);
+        if (ldown || rdown)
+            for (wnd *o = g_ztop; o; o = o->znext) if (o->owner_wnd == top && (o->style & WS_VISIBLE)) { wnd_activate(o, WA_CLICKACTIVE); break; }
+        return;
+    }
+    if ((ldown || rdown || mdown) && top != g_active) wnd_activate(top, WA_CLICKACTIVE);
+    if (ht != HTCLIENT) {
+        set_hover(NULL);
+        int hot = ht == HTCLOSE ? 1 : ht == HTMAXBUTTON ? 2 : ht == HTMINBUTTON ? 3 : 0;
+        set_hot(top, hot);
+        wm_set_cursor(cursor_for_ht(ht));
+        if (ldown) {
+            u64 now = kg_ms();
+            int dbl = (ht == HTCAPTION && last_click_hwnd == top->hwnd && last_click_btn == -1 && now - last_click_ms < 500);
+            last_click_hwnd = top->hwnd; last_click_ms = now; last_click_btn = -1;
+            if (dbl && (top->style & WS_MAXIMIZEBOX)) {
+                queue_post(top->tid, top->hwnd, WM_SYSCOMMAND, top->maximized ? SC_RESTORE : SC_MAXIMIZE, 0, 0);
+                last_click_hwnd = NULL;
+                return;
+            }
+            if (hot) { drag = DRAG_CAPBTN; drag_ht = ht; drag_w = top; top->pressed = hot; wm_paint_nc(top); return; }
+            if (ht == HTCAPTION || ht == HTSYSMENU) { drag = DRAG_MOVE; }
+            else if (ht >= HTLEFT && ht <= HTBOTTOMRIGHT) { drag = DRAG_SIZE; }
+            else return;
+            drag_ht = ht; drag_w = top; drag_mx = x; drag_my = y;
+            drag_rect = mkrect(top->x, top->y, top->x + top->w, top->y + top->h);
+        }
+        if (rdown && ht == HTCAPTION) {}
+        return;
+    }
+    set_hot(NULL, 0);
+    wnd *w = child_at(top, x, y);
+    set_hover(w);
+    if (w->style & WS_DISABLED) { wm_set_cursor(CUR_ARROW); return; }
+    int ck = w->cls ? wm_cursor_kind_from_handle(w->cls->cursor) : CUR_ARROW;
+    if (ck >= 0) wm_set_cursor(ck);
+    if (moved) post_mouse(w, WM_MOUSEMOVE);
+    if (ldown || rdown || mdown) {
+        u64 now = kg_ms();
+        int btn = ldown ? 0 : rdown ? 1 : 2;
+        int dbl = (w->cls && (w->cls->style & CS_DBLCLKS)) && last_click_hwnd == w->hwnd && last_click_btn == btn &&
+                  now - last_click_ms < 500 && x - last_click_x < 5 && last_click_x - x < 5 && y - last_click_y < 5 && last_click_y - y < 5;
+        last_click_hwnd = dbl ? NULL : w->hwnd; last_click_ms = now; last_click_x = x; last_click_y = y; last_click_btn = btn;
+        UINT base = btn == 0 ? WM_LBUTTONDOWN : btn == 1 ? WM_RBUTTONDOWN : WM_MBUTTONDOWN;
+        post_mouse(w, dbl ? base + 2 : base);
+    }
+    if (lup) post_mouse(w, WM_LBUTTONUP);
+    if (rup) post_mouse(w, WM_RBUTTONUP);
+    if (mup) post_mouse(w, WM_MBUTTONUP);
+    if (e->dz) {
+        int delta = e->dz * 120;
+        wnd *t = g_focus && wnd_top(g_focus) == top ? g_focus : w;
+        queue_post(t->tid, t->hwnd, WM_MOUSEWHEEL, ((WPARAM)(u16)(short)delta << 16) | mk_flags(),
+                   (LPARAM)(((u32)(u16)y << 16) | (u16)x), 0);
+    }
+}
+
+/* ---- input: keyboard ---------------------------------------------------- */
+/* The keyboard driver gives Windows virtual keys with left/right variants;
+ * messages carry the generic VK_SHIFT/VK_CONTROL/VK_MENU like on Windows. */
+static void key_event(const input_event_t *e)
+{
+    UINT vk = e->vk;
+    if (!vk) return;
+    UINT gvk = vk;
+    if (vk == VK_LSHIFT || vk == VK_RSHIFT) gvk = VK_SHIFT;
+    else if (vk == VK_LCONTROL || vk == VK_RCONTROL) gvk = VK_CONTROL;
+    else if (vk == VK_LMENU || vk == VK_RMENU) gvk = VK_MENU;
+    int was = g_async_keys[gvk] & 0x80;
+    if (e->pressed) { g_async_keys[vk] |= 0x80; g_async_keys[gvk] |= 0x80; }
+    else { g_async_keys[vk] &= 0x7F; if (gvk != vk && !(g_async_keys[vk ^ 1] & 0x80)) g_async_keys[gvk] &= 0x7F; if (gvk == vk) g_async_keys[vk] &= 0x7F; }
+    if (vk == VK_CAPITAL && e->pressed) g_async_keys[VK_CAPITAL] ^= 1;
+    int ctrl = g_async_keys[VK_CONTROL] & 0x80, alt = g_async_keys[VK_MENU] & 0x80;
+
+    /* desktop shortcuts */
+    if ((vk == VK_LWIN || vk == VK_RWIN) && e->pressed) { start_show(!start_open); return; }
+    if (vk == VK_LWIN || vk == VK_RWIN) return;
+    if (start_open && e->pressed && vk == VK_ESCAPE) { start_show(0); return; }
+    if (ctrl && alt && e->pressed && vk == 'P') { wm_stats(); return; }
+    if (start_open) return;
+
+    wnd *t = g_focus && wnd_get(g_focus->hwnd) ? g_focus : g_active;
+    if (!t) return;
+    if (wnd_top(t)->style & WS_DISABLED) return;
+    UINT msg = e->pressed ? WM_KEYDOWN : WM_KEYUP;
+    if ((alt && !ctrl) || gvk == VK_MENU) msg = e->pressed ? WM_SYSKEYDOWN : WM_SYSKEYUP;
+    LPARAM lp = 1 | ((LPARAM)(e->scancode & 0xFF) << 16) | ((e->scancode & 0xE000) ? 1 << 24 : 0) |
+                (alt ? 1 << 29 : 0) | (was && e->pressed ? 1 << 30 : 0) | (e->pressed ? 0 : (LPARAM)1 << 31);
+    if (!e->pressed) lp |= 1 << 30;
+    queue_post(t->tid, t->hwnd, msg, gvk, lp, 0);
+}
+
+/* WM_MOUSELEAVE for the window the pointer just left (controls use it for hover) */
+static HWND hover_hwnd;
+static void set_hover(wnd *w)
+{
+    HWND h = w ? w->hwnd : NULL;
+    if (h == hover_hwnd) return;
+    wnd *old = wnd_get(hover_hwnd);
+    if (old) queue_post(old->tid, old->hwnd, 0x02A3, 0, 0, 0);     /* WM_MOUSELEAVE */
+    hover_hwnd = h;
+}
+
+/* ---- the threads ------------------------------------------------------------ */
+static volatile int last_minute = -1;
+
+void wm_kick(void) { if (threads_started) kevent_set(&wm_ev); }
+
+static void input_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        input_event_t e;
+        if (!input_wait(&e, 1000)) continue;
+        W32_LOCK();
+        u64 t0 = kg_tsc();
+        int n = 0;
+        do {
+            st_events++;
+            if (!g_gui_active) continue;
+            if (e.type == INPUT_MOUSE) mouse_event(&e);
+            else if (e.type == INPUT_KEY) key_event(&e);
+        } while (++n < 64 && input_poll(&e));
+        char launch[64];
+        launch[0] = 0;
+        if (pending_launch[0]) { strcpy(launch, pending_launch); pending_launch[0] = 0; }
+        int power = pending_power;
+        pending_power = 0;
+        st_work_tsc += kg_tsc() - t0;
+        W32_UNLOCK();
+        kevent_set(&wm_ev);
+        if (launch[0] && kg_start_program(launch) < 0) kg_log("[gui] could not start %s\n", launch);
+        if (power == 1) { kg_log("[gui] shut down from the Start menu\n"); kg_power(1); }
+        if (power == 2) { kg_log("[gui] restart from the Start menu\n"); kg_power(0); }
+        if (power == 3) {
+            W32_LOCK();
+            desktop_mode = 0;
+            gui_leave_locked();
+            W32_UNLOCK();
+            kevent_set(&desktop_done);
+        }
+    }
+}
+
+static void compose_thread(void *arg)
+{
+    (void)arg;
+    u64 last_sweep = 0;
+    for (;;) {
+        u64 wait = 1000;
+        W32_LOCK();
+        if (g_gui_active) {
+            u64 now = kg_ms();
+            if (caret_w && caret_shown > 0) {
+                if (now - caret_toggle_ms >= 530) { caret_on = !caret_on; caret_toggle_ms = now; caret_dirty(); }
+                u64 left = 530 - (now - caret_toggle_ms);
+                if (left < wait) wait = left;
+            }
+            if (toast[0]) {
+                if (now > toast_until) { toast[0] = 0; wm_dirty(mkrect(toast_r.l - SH, toast_r.t - SH, toast_r.r + SH, toast_r.b + SH + SH_DY)); }
+                else if (toast_until - now < wait) wait = toast_until - now;
+            }
+            int Y, M, D, hh, mm;
+            civil(kg_filetime(), &Y, &M, &D, &hh, &mm);
+            if (hh * 60 + mm != clock_minute) taskbar_draw();
+            extern int user_paint_pending(void);
+            if (ndirty) {
+                u64 since = now - last_compose_ms;
+                /* at most ~60 frames a second, and not halfway through a repaint */
+                if (since >= 16 && (!user_paint_pending() || since >= 100)) wm_compose();
+                else wait = since >= 16 ? 10 : 16 - since;
+            }
+        }
+        W32_UNLOCK();
+        if (kg_ms() - last_sweep > 2000) {           /* windows of programs that ended without telling us */
+            last_sweep = kg_ms();
+            u32 dead[16];
+            int nd = 0;
+            W32_LOCK();
+            for (wnd *t = g_ztop; t && nd < 16; t = t->znext) {
+                int seen = 0;
+                for (int i = 0; i < nd; i++) if (dead[i] == t->pid) seen = 1;
+                if (!seen) dead[nd++] = t->pid;
+            }
+            W32_UNLOCK();
+            for (int i = 0; i < nd; i++)
+                if (!kg_process_alive(dead[i])) win32k_thread_exit(0, dead[i], 1);
+        }
+        kevent_wait(&wm_ev, wait);
+    }
+}
+
+void wm_init(void)
+{
+    kevent_init(&wm_ev, 0, 0);
+    kevent_init(&desktop_done, 0, 0);
+#ifdef KAPI_SHELL_COMMANDS
+    kapi_shell_command("desktop", "show the Portals desktop (Start > Console comes back)", desktop_cmd);
+#endif
+}
+
+/* ---- entering and leaving the desktop (w32_lock held) -------------------------- */
+int gui_enter(void)
+{
+    if (g_gui_active) return 1;
+    const fb_info_t *f = fb_get();
+    if (!f || f->width < 640 || f->height < 480) { kg_log("[gui] no usable framebuffer: windows stay invisible\n"); return 0; }
+    fb = *f;
+    int W = (int)fb.width, H = (int)fb.height;
+    if (!back.px) {
+        back.px = kg_alloc((size_t)W * H * 4);
+        wall = kg_alloc((size_t)W * H * 4);
+        taskbar.px = kg_alloc((size_t)W * TASKBAR_H * 4);
+        if (!back.px || !wall || !taskbar.px) {
+            kg_free(back.px); kg_free(wall); kg_free(taskbar.px);
+            back.px = wall = taskbar.px = NULL;
+            kg_log("[gui] not enough memory for the desktop\n");
+            return 0;
+        }
+        back.w = W; back.h = H; back.stride = W;
+        taskbar.w = W; taskbar.h = TASKBAR_H; taskbar.stride = W;
+        g_scr_w = W; g_scr_h = H;
+        fb_native = fb.rshift == 16 && fb.gshift == 8 && fb.bshift == 0;
+        gfx_init();
+        for (int i = 0; i < R; i++)
+            for (int j = 0; j < R; j++) {
+                float dx = R - (j + 0.5f), dy = R - (i + 0.5f), d = __builtin_sqrtf(dx * dx + dy * dy);
+                float a = R - d + 0.5f, b = (R - 1) - d + 0.5f;
+                a = a < 0 ? 0 : a > 1 ? 1 : a; b = b < 0 ? 0 : b > 1 ? 1 : b;
+                cov_tab[i][j] = (u8)(a * 255);
+                ring_tab[i][j] = (u8)((a - b) * 255);
+            }
+        for (int i = 0; i <= SH; i++)
+            for (int j = 0; j <= SH; j++) {
+                float d = __builtin_sqrtf((float)(i * i + j * j)) / SH;
+                float v = d >= 1 ? 0 : (1 - d) * (1 - d);
+                sh_tab[i][j] = (u8)(v * 70);
+            }
+        make_wallpaper();
+        /* TSC speed, for the statistics */
+        u64 t0 = kg_tsc(), m0 = kg_ms();
+        while (kg_ms() - m0 < 20) cpu_relax();
+        tsc_hz = (kg_tsc() - t0) * 50;
+        g_mouse_x = W / 2; g_mouse_y = H / 2;
+    }
+    g_gui_active = 1;
+    con_release_screen(1);
+    cursor_kind = CUR_ARROW;
+    ndirty = 0;
+    st_start_tsc = kg_tsc(); st_work_tsc = st_frames = st_pixels = st_compose_tsc = st_events = 0;
+    taskbar_draw();
+    wm_dirty(mkrect(0, 0, W, H));
+    if (!threads_started) {
+        threads_started = 1;
+        kthread_create("gui-input", input_thread, NULL);
+        kthread_create("gui-compose", compose_thread, NULL);
+    }
+    kevent_set(&wm_ev);
+    kg_log("[gui] desktop on: %dx%d, framebuffer %s\n", W, H, fb_native ? "XRGB (direct copy)" : "converted");
+    return 1;
+}
+
+static void gui_leave_locked(void)
+{
+    if (!g_gui_active) return;
+    wm_stats();
+    start_open = 0;
+    drag = DRAG_NONE;
+    g_gui_active = 0;
+    con_release_screen(0);
+    kg_log("[gui] desktop off, back to the console\n");
+}
+
+/* The last window closed: give the screen back unless the desktop was asked for. */
+void gui_maybe_leave(void)
+{
+    W32_LOCK();
+    if (g_gui_active && !desktop_mode && !g_ztop) gui_leave_locked();
+    else if (g_gui_active) taskbar_draw();
+    W32_UNLOCK();
+}
+
+/* The shell command "desktop": show the desktop until Start > Console. */
+static __attribute__((unused)) void desktop_cmd(const char *args) { (void)args; gui_desktop(); }
+
+void gui_desktop(void)
+{
+    W32_LOCK();
+    desktop_mode = 1;
+    int ok = gui_enter();
+    W32_UNLOCK();
+    if (!ok) { desktop_mode = 0; return; }
+    kg_log("[gui] desktop ready: click Start (or press the Windows key)\n");
+    kevent_reset(&desktop_done);
+    while (desktop_mode) kevent_wait(&desktop_done, 1000);
+}

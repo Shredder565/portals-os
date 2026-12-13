@@ -1,0 +1,141 @@
+/*
+ * u.h - the user-mode half of the Portals GUI (user32.dll and gdi32.dll
+ * inside portals.dll): system call stubs into the kernel half and shared
+ * helpers. Everything here runs in ring 3, in the program's own threads.
+ */
+#ifndef PORTALS_GUI_U_H
+#define PORTALS_GUI_U_H
+
+#include "../../../src/user/user.h"
+#include "../shared/w32.h"
+
+/* System call stubs (Windows x64 convention: mov r10, rcx; mov eax, NR;
+ * syscall). SYS(name, args...) passes up to six arguments as u64. */
+#define GUI_SYSCALL(name, nr) \
+    __asm__(".text\n.globl " #name "\n" #name ":\n mov %rcx, %r10\n mov $" #nr ", %eax\n syscall\n ret\n"); \
+    u64 name(u64, u64, u64, u64, u64, u64)
+#define SYS_(f, a, b, c, d, e, g, ...) f((u64)(a), (u64)(b), (u64)(c), (u64)(d), (u64)(e), (u64)(g))
+#define SYS(...) SYS_(__VA_ARGS__, 0, 0, 0, 0, 0, 0)
+
+u64 NtRegisterClass(u64, u64, u64, u64, u64, u64);
+u64 NtUnregisterClass(u64, u64, u64, u64, u64, u64);
+u64 NtGetClassInfo(u64, u64, u64, u64, u64, u64);
+u64 NtCreateWindow(u64, u64, u64, u64, u64, u64);
+u64 NtDestroyWindow(u64, u64, u64, u64, u64, u64);
+u64 NtWndInfo(u64, u64, u64, u64, u64, u64);
+u64 NtShowWindow(u64, u64, u64, u64, u64, u64);
+u64 NtSetWindowPos(u64, u64, u64, u64, u64, u64);
+u64 NtGetRect(u64, u64, u64, u64, u64, u64);
+u64 NtMapPoints(u64, u64, u64, u64, u64, u64);
+u64 NtFocus(u64, u64, u64, u64, u64, u64);
+u64 NtQuery(u64, u64, u64, u64, u64, u64);
+u64 NtGetLong(u64, u64, u64, u64, u64, u64);
+u64 NtSetLong(u64, u64, u64, u64, u64, u64);
+u64 NtClassLong(u64, u64, u64, u64, u64, u64);
+u64 NtText(u64, u64, u64, u64, u64, u64);
+u64 NtInvalidate(u64, u64, u64, u64, u64, u64);
+u64 NtBeginPaint(u64, u64, u64, u64, u64, u64);
+u64 NtEndPaint(u64, u64, u64, u64, u64, u64);
+u64 NtGetMessage(u64, u64, u64, u64, u64, u64);
+u64 NtPostMessage(u64, u64, u64, u64, u64, u64);
+u64 NtTranslate(u64, u64, u64, u64, u64, u64);
+u64 NtTimer(u64, u64, u64, u64, u64, u64);
+u64 NtKeyState(u64, u64, u64, u64, u64, u64);
+u64 NtCursor(u64, u64, u64, u64, u64, u64);
+u64 NtCaret(u64, u64, u64, u64, u64, u64);
+u64 NtMetrics(u64, u64, u64, u64, u64, u64);
+u64 NtProp(u64, u64, u64, u64, u64, u64);
+u64 NtFindWindow(u64, u64, u64, u64, u64, u64);
+u64 NtListWindows(u64, u64, u64, u64, u64, u64);
+u64 NtSetMinTrack(u64, u64, u64, u64, u64, u64);
+u64 NtMsgInfo(u64, u64, u64, u64, u64, u64);
+u64 NtHitTest(u64, u64, u64, u64, u64, u64);
+u64 NtLog(u64, u64, u64, u64, u64, u64);
+u64 NtGetDC(u64, u64, u64, u64, u64, u64);
+u64 NtReleaseDC(u64, u64, u64, u64, u64, u64);
+u64 NtCreateCompatibleDC(u64, u64, u64, u64, u64, u64);
+u64 NtDeleteDC(u64, u64, u64, u64, u64, u64);
+u64 NtSaveRestoreDC(u64, u64, u64, u64, u64, u64);
+u64 NtStock(u64, u64, u64, u64, u64, u64);
+u64 NtCreateObj(u64, u64, u64, u64, u64, u64);
+u64 NtDeleteObject(u64, u64, u64, u64, u64, u64);
+u64 NtSelectObject(u64, u64, u64, u64, u64, u64);
+u64 NtGetObject(u64, u64, u64, u64, u64, u64);
+u64 NtObjInfo(u64, u64, u64, u64, u64, u64);
+u64 NtDCAttr(u64, u64, u64, u64, u64, u64);
+u64 NtClip(u64, u64, u64, u64, u64, u64);
+u64 NtDraw(u64, u64, u64, u64, u64, u64);
+u64 NtBlt(u64, u64, u64, u64, u64, u64);
+u64 NtDIB(u64, u64, u64, u64, u64, u64);
+u64 NtTextOut(u64, u64, u64, u64, u64, u64);
+u64 NtDrawText(u64, u64, u64, u64, u64, u64);
+u64 NtTextExtent(u64, u64, u64, u64, u64, u64);
+u64 NtTextMetrics(u64, u64, u64, u64, u64, u64);
+u64 NtDeviceCaps(u64, u64, u64, u64, u64, u64);
+u64 NtScrollWindow(u64, u64, u64, u64, u64, u64);
+u64 NtPortalsDraw(u64, u64, u64, u64, u64, u64);
+
+/* ---- user32.c ---- */
+int     wlen(const wchar *s);
+void    wcpy(wchar *d, const wchar *s, int n);
+int     wicmp(const wchar *a, const wchar *b);
+void    a2w(const char *s, wchar *d, int n);
+void    w2a(const wchar *s, char *d, int n);
+wchar  *a2w_dup(const char *s);
+char   *w2a_dup(const wchar *s);
+LRESULT send_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+void    deliver_sent(void);
+void    gui_log(const char *fmt, ...);
+LRESULT WINAPI DefWindowProcW(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+HWND    WINAPI CreateWindowExW(DWORD ex, const wchar *cls, const wchar *title, DWORD style, int x, int y, int cx, int cy,
+                               HWND parent, HMENU menu, HINSTANCE inst, void *param);
+BOOL    WINAPI DestroyWindow(HWND h);
+BOOL    WINAPI ShowWindow(HWND h, int cmd);
+HWND    WINAPI SetFocus(HWND h);
+HWND    WINAPI GetFocus(void);
+HWND    WINAPI SetCapture(HWND h);
+BOOL    WINAPI ReleaseCapture(void);
+BOOL    WINAPI EnableWindow(HWND h, BOOL en);
+BOOL    WINAPI InvalidateRect(HWND h, const RECT *r, BOOL erase);
+BOOL    WINAPI GetClientRect(HWND h, RECT *r);
+HDC     WINAPI BeginPaint(HWND h, PAINTSTRUCT *ps);
+BOOL    WINAPI EndPaint(HWND h, const PAINTSTRUCT *ps);
+BOOL    WINAPI GetMessageW(MSG *m, HWND h, UINT lo, UINT hi);
+BOOL    WINAPI TranslateMessage(const MSG *m);
+LRESULT WINAPI DispatchMessageW(const MSG *m);
+LRESULT WINAPI SendMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+HWND    WINAPI GetParent(HWND h);
+BOOL    WINAPI IsWindow(HWND h);
+int     WINAPI GetWindowTextW(HWND h, wchar *buf, int n);
+void    nc_metrics(UINT style, UINT exstyle, int child, int *l, int *t, int *r, int *b);
+void    ctl_register_classes(void);
+void    ctl_forget(HWND h);
+
+/* ---- gdi32.c ---- */
+HGDIOBJ  WINAPI GetStockObject(int i);
+HGDIOBJ  WINAPI SelectObject(HDC hdc, HGDIOBJ o);
+COLORREF WINAPI SetTextColor(HDC hdc, COLORREF c);
+COLORREF WINAPI SetBkColor(HDC hdc, COLORREF c);
+COLORREF WINAPI GetTextColor(HDC hdc);
+COLORREF WINAPI GetBkColor(HDC hdc);
+int      WINAPI SetBkMode(HDC hdc, int m);
+int      WINAPI FillRect(HDC hdc, const RECT *r, HBRUSH b);
+int      WINAPI DrawTextW(HDC hdc, const wchar *s, int n, RECT *r, UINT fmt);
+HBRUSH   WINAPI GetSysColorBrush(int i);
+int      WINAPI GetObjectW(HGDIOBJ h, int size, void *out);
+HDC      WINAPI GetDC(HWND h);
+int      WINAPI ReleaseDC(HWND h, HDC dc);
+/* Portals drawing helpers for the built-in controls (PD_*) */
+void pd_fill(HDC dc, int l, int t, int r, int b, u32 c);
+void pd_round(HDC dc, int op, int l, int t, int r, int b, int rad, u32 c);
+void pd_frame(HDC dc, int l, int t, int r, int b, u32 c);
+void pd_circle(HDC dc, float cx, float cy, float rad, u32 c);
+void pd_line(HDC dc, float x0, float y0, float x1, float y1, u32 c);
+void pd_icon(HDC dc, int x, int y, int size, int kind, const char *name);
+void pd_text(HDC dc, int x, int y, u32 c, const wchar *t, int n);
+const int *pd_widths(HDC dc);     /* [0..94] advances of ' '..'~', [95] height, [96] ascent */
+
+#define WM_MOUSELEAVE 0x02A3
+#define PM_REMOVE 1
+
+#endif

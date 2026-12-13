@@ -24,7 +24,7 @@ defaults:
 jobs:
   build-test-release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
@@ -32,7 +32,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            mingw-w64 mtools qemu-system-x86 ovmf xorriso python3
+            mingw-w64 g++-mingw-w64-x86-64 mtools qemu-system-x86 ovmf xorriso python3 \
+            gcc dosfstools ntfs-3g
 
       - name: Allow QEMU to use KVM (faster; test.sh falls back to emulation)
         run: |
@@ -46,7 +47,7 @@ jobs:
       - name: Build
         run: core/build.sh
 
-      - name: Test in QEMU (UEFI; serial and PS/2 input, screenshot, ACPI power off)
+      - name: Test in QEMU (UEFI; 1 and 4 CPUs; processes, threads, exceptions, storage, network, desktop)
         run: core/test.sh
 
       - name: Upload build output
@@ -59,7 +60,9 @@ jobs:
             portals-os/core/out/portals-core.iso
             portals-os/core/out/BOOTX64.EFI
             portals-os/core/out/serial.log
+            portals-os/core/out/serial-smp.log
             portals-os/core/out/screen.png
+            portals-os/core/out/screen-smp.png
           if-no-files-found: ignore
           retention-days: 14
 
@@ -75,10 +78,14 @@ jobs:
           cat > notes.md <<EOF
           WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
 
-          Portals Core milestone 2, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
-          Boots on x86-64 UEFI, leaves the firmware behind (own memory management, interrupts,
-          APIC timer, PS/2 keyboard, framebuffer console, ACPI power off) and runs small
-          64-bit Windows console programs (under 2 MB).
+          Portals Core milestone 3, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
+          Boots on x86-64 UEFI with its own kernel (memory management, interrupts, APIC timer,
+          SMP, PCI, PS/2 keyboard, framebuffer console, ACPI power off) and runs small 64-bit
+          Windows console programs (under 2 MB) as processes in user mode: threads, waits,
+          events/mutexes/semaphores, CreateProcess, TLS, structured exceptions and C++ exceptions.
+          Also: disks (virtio-blk, AHCI/SATA, NVMe; FAT32 read/write, NTFS read-only), networking
+          (virtio-net, Intel e1000/e1000e, RTL8139; DHCP, DNS, TCP/IP, Winsock) and a Windows 11-style
+          desktop for small GUI programs (type "desktop"; PS/2 mouse).
 
           - portals-core.img: GPT disk image (FAT EFI system partition). Attach it as a disk.
           - portals-core.iso: UEFI-bootable ISO.

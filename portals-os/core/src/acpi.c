@@ -18,7 +18,10 @@
  */
 #include "core.h"
 
-u64 acpi_lapic_base, acpi_ioapic_base;
+u64 acpi_lapic_base, acpi_ioapic_base, acpi_mcfg_base;
+u8  acpi_mcfg_bus_start, acpi_mcfg_bus_end;
+u32 acpi_cpu_apic_ids[MAX_CPUS];
+int acpi_n_cpus;
 u32 acpi_ioapic_gsi_base;
 u16 acpi_pm_timer_port;
 int acpi_pm_timer_32bit, acpi_has_8042 = 1;
@@ -113,7 +116,9 @@ static void parse_madt(const u8 *t)
     for (u32 o = 44; o + 2 <= len; o += t[o + 1]) {
         const u8 *e = t + o;
         if (e[1] < 2) break;
-        if (e[0] == 1 && !acpi_ioapic_base) { acpi_ioapic_base = f32(e, 4); acpi_ioapic_gsi_base = f32(e, 8); }
+        if (e[0] == 0 && (f32(e, 4) & 1) && acpi_n_cpus < MAX_CPUS) acpi_cpu_apic_ids[acpi_n_cpus++] = e[3];   /* enabled CPU */
+        else if (e[0] == 9 && (f32(e, 8) & 1) && acpi_n_cpus < MAX_CPUS) acpi_cpu_apic_ids[acpi_n_cpus++] = f32(e, 4);   /* x2APIC CPU */
+        else if (e[0] == 1 && !acpi_ioapic_base) { acpi_ioapic_base = f32(e, 4); acpi_ioapic_gsi_base = f32(e, 8); }
         else if (e[0] == 2 && n_iso < MAX_ISO) { iso[n_iso].irq = e[3]; iso[n_iso].gsi = f32(e, 4); iso[n_iso].flags = f16(e, 8); n_iso++; }
         else if (e[0] == 5) acpi_lapic_base = f64(e, 4);
     }
@@ -147,9 +152,13 @@ void acpi_init(void)
         if (!t) continue;
         if (!memcmp(t, "FACP", 4)) parse_fadt(t);
         else if (!memcmp(t, "APIC", 4)) parse_madt(t);
+        else if (!memcmp(t, "MCFG", 4) && ((const sdt_header *)t)->length >= 44 + 16) {
+            /* first allocation: base address, segment, start bus, end bus */
+            if (f16(t, 44 + 8) == 0) { acpi_mcfg_base = f64(t, 44); acpi_mcfg_bus_start = t[44 + 10]; acpi_mcfg_bus_end = t[44 + 11]; }
+        }
     }
-    kprintf("[portals] ACPI %s: PM1a_CNT=0x%x, PM timer=0x%x, I/O APIC at 0x%llx, \\_S5 %s",
-            xsdt ? "2.0+" : "1.0", pm1a_cnt, acpi_pm_timer_port, acpi_ioapic_base, s5_found ? "found" : "missing");
+    kprintf("[portals] ACPI %s: PM1a_CNT=0x%x, PM timer=0x%x, I/O APIC at 0x%llx, %d CPU(s), \\_S5 %s",
+            xsdt ? "2.0+" : "1.0", pm1a_cnt, acpi_pm_timer_port, acpi_ioapic_base, acpi_n_cpus, s5_found ? "found" : "missing");
     if (s5_found) kprintf(" (SLP_TYP %u/%u)", slp_typa, slp_typb);
     kprintf("\n");
 }

@@ -1,0 +1,352 @@
+/*
+ * sched.c - threads and the scheduler.
+ *
+ * Every thread has its own kernel stack (16 KB + a guard page) and its own
+ * FPU/SSE save area. Kernel threads (the shell, idle, drivers' threads) run
+ * only in ring 0; user threads belong to a process and run in ring 3.
+ *
+ * Scheduling: 32 priority levels like Windows (normal = 8). The highest
+ * non-empty level runs; threads of the same level take turns (round robin)
+ * with a 20 ms quantum counted by the 1000 Hz APIC timer. When a quantum
+ * ends, or a higher-priority thread wakes up, the switch happens the next
+ * time the CPU returns to user mode (the kernel itself is not preempted;
+ * it runs until it blocks or returns). Each CPU has an idle thread that
+ * halts until the next interrupt.
+ *
+ * Locking: one scheduler lock (sched_lock, a spinlock taken with
+ * interrupts off) protects the run queues, thread states and every wait
+ * list. schedule() is called with it held; the lock is handed over to the
+ * thread that runs next, which releases it.
+ */
+#include "core.h"
+
+#define QUANTUM_MS 20
+#define KSTACK_PAGES 4
+
+spinlock_t sched_lock = SPINLOCK_INIT;
+thread_t *all_threads;
+static thread_t *runq_head[32], *runq_tail[32];
+static u32 ready_mask;
+static u32 next_tid = 4;
+static u8 fpu_template[512] __attribute__((aligned(16)));
+int sched_running;
+static void unlink_thread(thread_t *t);
+void thread_free(thread_t *t);
+
+/* ---- spinlocks ------------------------------------------------------------ */
+void spin_lock(spinlock_t *l)
+{
+    while (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE))
+        while (l->locked) cpu_relax();
+}
+void spin_unlock(spinlock_t *l) { __atomic_store_n(&l->locked, 0, __ATOMIC_RELEASE); }
+u64 spin_lock_irqsave(spinlock_t *l) { u64 f = irq_save(); spin_lock(l); return f; }
+void spin_unlock_irqrestore(spinlock_t *l, u64 f) { spin_unlock(l); irq_restore(f); }
+
+thread_t *current_thread(void) { return this_cpu()->current; }
+process_t *current_process(void) { thread_t *t = this_cpu()->current; return t ? t->proc : NULL; }
+u32 current_pid(void) { process_t *p = current_process(); return p ? p->pid : 0; }
+u32 current_tid(void) { thread_t *t = current_thread(); return t ? t->tid : 0; }
+
+/* ---- run queues (sched_lock held) ------------------------------------------ */
+static void enqueue(thread_t *t)
+{
+    int p = t->prio;
+    t->next_run = NULL;
+    if (runq_tail[p]) runq_tail[p]->next_run = t; else runq_head[p] = t;
+    runq_tail[p] = t;
+    ready_mask |= 1u << p;
+}
+
+static thread_t *dequeue(void)
+{
+    if (!ready_mask) return NULL;
+    int p = 31 - __builtin_clz(ready_mask);
+    thread_t *t = runq_head[p];
+    runq_head[p] = t->next_run;
+    if (!runq_head[p]) { runq_tail[p] = NULL; ready_mask &= ~(1u << p); }
+    return t;
+}
+
+void sched_ready(thread_t *t)
+{
+    if (t->state == T_READY || t->state == T_RUNNING || t->state == T_DEAD) return;
+    t->state = T_READY;
+    enqueue(t);
+    percpu_t *c = this_cpu();
+    if (c->current && (c->current == c->idle || t->prio > c->current->prio)) c->need_resched = 1;
+    /* another CPU may be idle: poke it */
+    for (int i = 0; i < n_cpus; i++)
+        if (cpus[i].online && &cpus[i] != c && cpus[i].current == cpus[i].idle) {
+            lapic_send_ipi(cpus[i].apic_id, VEC_RESCHED);
+            break;
+        }
+}
+
+/* After a switch, in the thread that now runs: clean up a thread that died. */
+static void after_switch(void)
+{
+    percpu_t *c = this_cpu();
+    thread_t *d = c->prev_dead;
+    if (d) {
+        c->prev_dead = NULL;
+        kstack_free(d->kstack, d->kstack_pages);
+        d->kstack = NULL;
+        kobj_unref(&d->h);                       /* its "running" reference */
+    }
+}
+
+/* Pick the next thread and switch to it. Interrupts off, sched_lock held. */
+void schedule(void)
+{
+    percpu_t *c = this_cpu();
+    thread_t *prev = c->current;
+    if (prev->state == T_RUNNING && prev != c->idle) { prev->state = T_READY; enqueue(prev); }
+    thread_t *next = dequeue();
+    if (!next) next = c->idle;
+    c->need_resched = 0;
+    if (next == prev) { prev->state = T_RUNNING; return; }
+    if (prev->state == T_RUNNING) prev->state = T_READY;     /* idle */
+    next->state = T_RUNNING;
+    next->cpu = (int)c->id;
+    next->quantum = QUANTUM_MS;
+    if (prev->state == T_DEAD) { c->prev_dead = prev; unlink_thread(prev); }
+    c->current = next;
+    c->kstack_top = next->kstack_top;
+    cpu_set_rsp0(next->kstack_top);
+    wrmsr(MSR_KERNEL_GS_BASE, next->teb);
+    as_switch(next->proc ? next->proc->pml4 : kernel_pml4);
+    switch_context(&prev->ksp, next->ksp, prev->fpu, next->fpu);
+    after_switch();
+}
+
+/* The timer interrupt (interrupts off). */
+void sched_tick(intr_frame *f)
+{
+    percpu_t *c = this_cpu();
+    thread_t *t = c->current;
+    (void)f;
+    c->ticks++;
+    if (!t) return;
+    if (c->id == 0) wake_timeouts();
+    if (t != c->idle) {
+        t->cpu_ms++;
+        if (--t->quantum <= 0) c->need_resched = 1;
+    }
+}
+
+/* Before returning to ring 3: end the thread if asked to, switch if the
+ * quantum is over. Interrupts may be on or off. */
+void user_return_work(intr_frame *f)
+{
+    (void)f;
+    for (;;) {
+        thread_t *t = current_thread();
+        if (t->terminating) sched_exit_current();
+        u64 fl = spin_lock_irqsave(&sched_lock);
+        if (t->suspend > 0 && !t->terminating) {
+            t->state = T_SUSPENDED;
+            schedule();
+            spin_unlock_irqrestore(&sched_lock, fl);
+            continue;
+        }
+        if (this_cpu()->need_resched) {
+            schedule();
+            spin_unlock_irqrestore(&sched_lock, fl);
+            continue;
+        }
+        spin_unlock(&sched_lock);
+        /* return with interrupts off: frame_return must not be interrupted
+         * between swapgs and iretq */
+        return;
+    }
+}
+
+void kthread_yield(void)
+{
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    schedule();
+    spin_unlock_irqrestore(&sched_lock, fl);
+}
+
+/* ---- creating and ending threads ------------------------------------------ */
+thread_t *thread_alloc(const char *name, process_t *p)
+{
+    thread_t *t = kzalloc(sizeof *t);
+    if (!t) return NULL;
+    obj_init(&t->h, OBJ_THREAD);                  /* refs = 1: "running" */
+    t->kstack = kstack_alloc(KSTACK_PAGES, &t->kstack_top);
+    if (!t->kstack) { kfree(t); return NULL; }
+    t->kstack_pages = KSTACK_PAGES;
+    t->fpu = (u8 *)(((u64)t->fpu_buf + 15) & ~15ull);
+    memcpy(t->fpu, fpu_template, 512);
+    strncpy(t->name, name, sizeof t->name - 1);
+    t->proc = p;
+    t->prio = 8;
+    t->state = T_BLOCKED;                         /* not runnable until started */
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    t->tid = next_tid;
+    next_tid += 4;
+    t->next_all = all_threads;
+    all_threads = t;
+    spin_unlock_irqrestore(&sched_lock, fl);
+    /* initial kernel stack: switch_context pops 8 registers, then returns */
+    u64 *sp = (u64 *)((t->kstack_top - sizeof(intr_frame) - 64) & ~15ull);   /* room for the first user frame */
+    *--sp = 0;                                    /* alignment */
+    *--sp = (u64)thread_entry_stub;
+    for (int i = 0; i < 8; i++) *--sp = 0;
+    t->ksp = (u64)sp;
+    return t;
+}
+
+/* Called (by object.c) when the last reference goes. */
+static void unlink_thread(thread_t *t)        /* sched_lock held */
+{
+    for (thread_t **pp = &all_threads; *pp; pp = &(*pp)->next_all)
+        if (*pp == t) { *pp = t->next_all; break; }
+}
+
+/* A thread that never ran (creation failed). */
+void thread_discard(thread_t *t)
+{
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    unlink_thread(t);
+    spin_unlock_irqrestore(&sched_lock, fl);
+    t->proc = NULL;
+    thread_free(t);
+}
+
+/* Last reference gone (object.c); the thread is no longer in all_threads. */
+void thread_free(thread_t *t)
+{
+    if (t->kstack) kstack_free(t->kstack, t->kstack_pages);
+    if (t->proc) kobj_unref(&t->proc->h);
+    kfree(t);
+}
+
+void enter_frame(intr_frame *f) __attribute__((noreturn));
+
+/* First code a new thread runs (from thread_entry_stub), lock held. */
+void thread_first_run(void)
+{
+    after_switch();
+    spin_unlock(&sched_lock);
+    thread_t *t = current_thread();
+    if (t->kfn) {
+        sti();
+        t->kfn(t->karg);
+        sched_exit_current();
+    }
+    /* user thread: enter ring 3 through a frame on the kernel stack */
+    intr_frame *f = (intr_frame *)(t->kstack_top - sizeof(intr_frame));
+    memset(f, 0, sizeof *f);
+    f->rip = t->user_start;
+    f->rsp = t->user_rsp;                         /* set up by process.c */
+    f->rcx = t->user_arg;
+    f->rdx = t->user_rdx;
+    f->cs = USER_CS;
+    f->ss = USER_SS;
+    f->rflags = 0x202;
+    cli();
+    user_return_work(f);
+    enter_frame(f);
+}
+
+int kthread_create(const char *name, void (*fn)(void *), void *arg)
+{
+    thread_t *t = thread_alloc(name, NULL);
+    if (!t) return -1;
+    t->kfn = fn;
+    t->karg = arg;
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    sched_ready(t);
+    spin_unlock_irqrestore(&sched_lock, fl);
+    return (int)t->tid;
+}
+
+/* The current thread ends. */
+void sched_exit_current(void)
+{
+    thread_t *t = current_thread();
+    sti();
+    if (t->proc) process_thread_exited(t);       /* may tear down the process */
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    (void)fl;
+    t->state = T_DEAD;
+    t->h.signaled = 1;
+    kobj_signal(&t->h);
+    schedule();
+    panic("a dead thread ran again");
+}
+
+/* Ask a thread to end (TerminateThread / TerminateProcess). It ends the next
+ * time it is about to return to user mode; a waiting thread is woken. */
+void thread_terminate(thread_t *t, u32 code)
+{
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    if (!t->terminating && t->state != T_DEAD) {
+        t->terminating = 1;
+        t->exit_code = code;
+        if (t->state == T_BLOCKED && (t->kfn == NULL)) { t->wake_time = 0; t->wait_result = WAIT_KILLED; sched_ready(t); }
+        else if (t->state == T_SUSPENDED) sched_ready(t);
+        else if (t->state == T_RUNNING && t->cpu != (int)this_cpu()->id)
+            lapic_send_ipi(cpus[t->cpu].apic_id, VEC_RESCHED);
+    }
+    spin_unlock_irqrestore(&sched_lock, fl);
+}
+
+/* ---- boot ------------------------------------------------------------------ */
+static void idle_loop(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        cli();
+        if (ready_mask) {
+            spin_lock(&sched_lock);
+            schedule();
+            spin_unlock(&sched_lock);
+        }
+        __asm__ volatile("sti; hlt" ::: "memory");
+    }
+}
+
+/* Turn the code running now (kmain on the boot stack) into a thread:
+ * the boot thread becomes this CPU's idle thread after it starts the rest. */
+static void make_idle(percpu_t *c, const char *name)
+{
+    thread_t *t = kzalloc(sizeof *t);
+    if (!t) panic("out of memory for the idle thread");
+    obj_init(&t->h, OBJ_THREAD);
+    strncpy(t->name, name, sizeof t->name - 1);
+    t->fpu = (u8 *)(((u64)t->fpu_buf + 15) & ~15ull);
+    memcpy(t->fpu, fpu_template, 512);
+    t->state = T_RUNNING;
+    t->tid = 0;
+    t->kfn = idle_loop;
+    /* the boot/AP stack: an interrupt from ring 3 never arrives while idle runs */
+    u64 rsp; __asm__ volatile("mov %%rsp, %0" : "=r"(rsp));
+    t->kstack_top = (rsp + 4096) & ~4095ull;
+    c->idle = t;
+    c->current = t;
+    c->kstack_top = t->kstack_top;
+}
+
+void sched_init(void)
+{
+    __asm__ volatile("fninit");
+    u32 mxcsr = 0x1F80;
+    __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
+    __asm__ volatile("fxsave %0" : "=m"(fpu_template));
+    make_idle(&cpus[0], "idle0");
+    sched_running = 1;
+}
+
+/* An application processor enters the scheduler (smp.c). */
+void sched_start_ap(void)
+{
+    make_idle(this_cpu(), "idle");
+    idle_loop(NULL);
+}
+
+/* The boot CPU: become idle forever. */
+void sched_idle_forever(void) { idle_loop(NULL); }

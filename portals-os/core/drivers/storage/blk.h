@@ -1,0 +1,52 @@
+/*
+ * blk.h - block devices: whole disks (from the drivers) and partitions.
+ *
+ * A driver fills in a blkdev and calls blk_register(); the block layer
+ * reads the partition table (GPT or MBR) and registers one more blkdev per
+ * partition. File systems only ever see blkdevs. In the kernel every
+ * blkdev (disks and partitions) is also registered with kapi's
+ * blockdev_register(), so the kernel's fs_automount() mounts partitions.
+ */
+#ifndef PORTALS_BLK_H
+#define PORTALS_BLK_H
+#include "kglue.h"
+
+typedef struct blkdev blkdev;
+struct blkdev {
+    char name[16];                 /* "vblk0", "ahci0", "nvme0", "vblk0p1" ... */
+    u32  sector_size;              /* bytes, usually 512 (NVMe may be 4096) */
+    u64  sectors;
+    /* Driver functions. buf may be any kernel memory (drivers bounce through
+     * their own DMA buffer). Return 0 on success, -1 on a device error. */
+    int (*read)(blkdev *d, u64 lba, u32 count, void *buf);
+    int (*write)(blkdev *d, u64 lba, u32 count, const void *buf);
+    int (*flush)(blkdev *d);
+    void *priv;                    /* driver data */
+    /* Partitions only. */
+    blkdev *parent;
+    u64  start;                    /* first sector on the parent */
+    int  part_no;                  /* 1, 2, ... (0 = whole disk) */
+    u8   mbr_type;                 /* MBR partition type, 0xEE-free GPT: 0 */
+    u8   type_guid[16], uniq_guid[16];   /* GPT only */
+#ifndef KG_HOST
+    blockdev_t kapi;               /* how the rest of the kernel sees it (blockdev_register) */
+    int  foreign;                  /* wraps a blockdev_t another driver registered */
+#endif
+};
+
+int     blk_register(blkdev *d);   /* also scans partitions of whole disks */
+int     blk_count(void);
+blkdev *blk_get(int i);
+int     blk_read(blkdev *d, u64 lba, u32 count, void *buf);    /* bounds-checked */
+int     blk_write(blkdev *d, u64 lba, u32 count, const void *buf);
+int     blk_flush(blkdev *d);
+
+/* part.c */
+int  part_scan(blkdev *disk);      /* number of partitions registered */
+u32  blk_crc32(const void *p, u64 n, u32 crc);
+
+#ifndef KG_HOST
+blkdev *blk_of(blockdev_t *bd);     /* our blkdev behind a kapi block device (wraps foreign ones) */
+int     blk_is_boot(blockdev_t *bd);  /* the partition we booted from? (make it C:) */
+#endif
+#endif

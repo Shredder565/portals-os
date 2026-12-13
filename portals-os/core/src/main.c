@@ -2,10 +2,14 @@
  * main.c - the kernel's main line and its tiny text shell.
  *
  * boot.c leaves boot services and calls kmain() on our own stack. kmain
- * brings up the machine in this order: CPU tables (GDT, TSS, IDT), memory
- * (page allocator, page tables, heap), ACPI, the timer, the keyboard. Then
- * it runs every line of \PORTALS\STARTUP.TXT as a shell command and reads
- * commands from the keyboard or the serial port.
+ * brings up the machine in this order: CPU tables (GDT, TSS, IDT, SYSCALL),
+ * memory (page allocator, page tables, heap), ACPI, the timer, the
+ * scheduler, the other CPUs, PCI, the keyboard and the drivers. Then the
+ * boot code becomes CPU 0's idle thread and the shell runs as a kernel
+ * thread: it runs every line of \PORTALS\STARTUP.TXT, then reads commands
+ * from the keyboard or the serial port. Programs run as processes in ring 3;
+ * the shell waits for a foreground program (Ctrl+C ends it) or lets it run
+ * in the background ("start").
  */
 #include "core.h"
 
@@ -17,8 +21,8 @@ static const char *banner =
     " |  __/ (_) | |  | || (_| | \\__ \\\n"
     " |_|   \\___/|_|   \\__\\__,_|_|___/   Core " PORTALS_VERSION "\n"
     "\n"
-    " Milestone 2: our own kernel (no firmware after boot) running small Windows\n"
-    " console programs (x64, under 2 MB).\n"
+    " Milestone 3: our own kernel; small Windows console programs (x64, under 2 MB)\n"
+    " run as processes in user mode, with threads and exceptions.\n"
     " WARNING: early development. Test in a virtual machine only.\n\n";
 
 void print_banner(void)
@@ -30,9 +34,12 @@ void print_banner(void)
 
 /* Power off or restart: our own ACPI code first, the firmware's runtime
  * services only if that did not work. */
+int vfs_sync(void) __attribute__((weak));        /* core/fs: write everything out first */
+
 void sys_reset(int shutdown)
 {
     kprintf("[portals] %s...\n", shutdown ? "shutting down" : "restarting");
+    if (vfs_sync) vfs_sync();
     if (shutdown) acpi_poweroff(); else acpi_reboot();
     kprintf("[portals] ACPI %s did not work; asking the UEFI firmware\n", shutdown ? "power off" : "restart");
     cli();
@@ -50,19 +57,39 @@ static void dir_entry(const char *name, u64 size, void *ctx)
     (*count)++;
 }
 
+static struct { const char *name, *help; void (*fn)(const char *); } ext_cmds[16];
+static int n_ext_cmds;
+int kapi_shell_command(const char *name, const char *help, void (*fn)(const char *args))
+{
+    if (n_ext_cmds >= 16) return -1;
+    ext_cmds[n_ext_cmds].name = name; ext_cmds[n_ext_cmds].help = help; ext_cmds[n_ext_cmds].fn = fn;
+    n_ext_cmds++;
+    return 0;
+}
+
+void kapi_power(int shutdown) { sys_reset(shutdown); }
+
 static void cmd_help(void)
 {
     con_puts("Commands:\n"
              "  dir                 list programs in \\PORTALS\\APPS\n"
              "  <name> [args]       run a program, e.g. \"hello\" or \"args.exe a b\"\n"
              "  run <name> [args]   same as above\n"
+             "  start <name> [args] run a program in the background\n"
+             "  ps                  list running programs\n"
+             "  kill <pid>          end a program\n"
+             "  Ctrl+C              end the program running in the foreground\n"
              "  echo <text>         print text\n"
              "  ver                 show the version\n"
              "  mem                 show free memory\n"
              "  cls                 clear the screen\n"
+             "  net                 network status (also: ping, nslookup, wget, echod)\n"
              "  reboot / shutdown   restart or power off\n"
              "  help                this list\n");
 }
+
+static void run_program(const char *cmdline, int background);
+int net_shell(const char *cmd, const char *args) __attribute__((weak));   /* drivers/net */
 
 /* Run one shell command line. */
 static void shell_exec(char *line)
@@ -91,15 +118,54 @@ static void shell_exec(char *line)
         else kprintf("  %d program(s)\n", count);
     }
     else if (!strcmp(cmd, "mem")) {
-        kprintf("Memory: %llu MB free of %llu MB\n", (u64)mm_free_pages() * PAGE_SIZE >> 20,
-                (u64)mm_total_pages() * PAGE_SIZE >> 20);
+        kprintf("Memory: %llu MB free of %llu MB (%llu KB free)\n", (u64)mm_free_pages() * PAGE_SIZE >> 20,
+                (u64)mm_total_pages() * PAGE_SIZE >> 20, (u64)mm_free_pages() * 4);
     }
     else if (!strcmp(cmd, "cls") || !strcmp(cmd, "clear")) con_clear();
     else if (!strcmp(cmd, "echo")) kprintf("%s\n", rest);
     else if (!strcmp(cmd, "reboot")) sys_reset(0);
     else if (!strcmp(cmd, "shutdown") || !strcmp(cmd, "poweroff")) sys_reset(1);
-    else if (!strcmp(cmd, "run")) { if (*rest) run_program(rest); else con_puts("usage: run <name> [args]\n"); }
-    else run_program(line);
+    else if (!strcmp(cmd, "run")) { if (*rest) run_program(rest, 0); else con_puts("usage: run <name> [args]\n"); }
+    else if (!strcmp(cmd, "start")) { if (*rest) run_program(rest, 1); else con_puts("usage: start <name> [args]\n"); }
+    else if (!strcmp(cmd, "ps")) process_list();
+    else if (!strcmp(cmd, "kill")) {
+        process_t *p = process_by_pid((u32)strtol(rest, NULL, 10));
+        if (!p) kprintf("kill: no process %s\n", rest);
+        else {
+            process_terminate(p, 1);
+            kobj *o = &p->h;
+            kwait_multiple(&o, 1, 0, 5000);                /* until it is gone (its threads may be busy) */
+            kobj_unref(o);
+        }
+    }
+    else {
+        for (int k = 0; k < n_ext_cmds; k++)
+            if (!strcmp(cmd, ext_cmds[k].name)) { ext_cmds[k].fn(rest); return; }
+        if (net_shell && net_shell(cmd, rest)) return;
+        run_program(line, 0);
+    }
+}
+
+/* Run a program: in the foreground (wait; Ctrl+C ends it) or the background. */
+static void run_program(const char *cmdline, int background)
+{
+    u32 err;
+    process_t *p = process_create(cmdline, NULL, 0, NULL, &err);
+    if (!p) return;
+    if (background) {
+        kprintf("[portals] started %s (process %u)\n", p->name, p->pid);
+        kobj_unref(&p->h);
+        return;
+    }
+    kevent_reset(&con_ctrl_c);
+    kobj *objs[2] = { &p->h, (kobj *)&con_ctrl_c };
+    for (;;) {
+        u32 r = kwait_multiple(objs, 2, 0, KWAIT_INFINITE);
+        if (r == WAIT_OBJECT_0) break;
+        kprintf("^C\n");
+        process_terminate(p, 0xC000013A);                  /* STATUS_CONTROL_C_EXIT */
+    }
+    kobj_unref(&p->h);
 }
 
 static void run_startup(void)
@@ -123,26 +189,40 @@ static void run_startup(void)
     kfree(text);
 }
 
-void kmain(void)
+static void shell_thread(void *arg)
 {
-    cpu_init();
-    kprintf("[portals] CPU: own GDT, TSS and IDT loaded\n");
-    mm_init();
-    acpi_init();                    /* before the firmware's boot memory is reused */
-    mm_release_boot_memory();
-    timer_init();
-    sti();
-    kbd_init();
-
-    kprintf("[portals] screen: %ux%u framebuffer console; %llu MB free memory\n",
-            boot.fb_width, boot.fb_height, (u64)mm_free_pages() * PAGE_SIZE >> 20);
+    (void)arg;
+    /* drivers may wait for their devices' interrupts: they start in thread context */
+    drivers_init();
+    fs_automount();
+    kprintf("[portals] screen: %ux%u framebuffer console; %llu MB free memory; %d CPU(s)\n",
+            boot.fb_width, boot.fb_height, (u64)mm_free_pages() * PAGE_SIZE >> 20, n_cpus);
     run_startup();
-
     con_puts("\nType \"help\" for commands.\n");
     for (;;) {
         char line[256];
         con_puts("portals> ");
-        con_readline(line, sizeof line);
+        if (con_readline(line, sizeof line) < 0) continue;
         shell_exec(line);
     }
+}
+
+void smp_init(void);
+void sched_idle_forever(void) __attribute__((noreturn));
+
+void kmain(void)
+{
+    cpu_init();
+    kprintf("[portals] CPU: own GDT, TSS and IDT loaded; SYSCALL/SYSRET ready\n");
+    mm_init();
+    acpi_init();                    /* before the firmware's boot memory is reused */
+    mm_release_boot_memory();
+    timer_init();
+    sched_init();
+    sti();
+    smp_init();
+    pci_init();
+    kbd_init();
+    kthread_create("shell", shell_thread, NULL);
+    sched_idle_forever();
 }
