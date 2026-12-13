@@ -9,9 +9,10 @@ if ! portals boot assets grub /usr/share/portals/grub/theme; then
 	echo "portals: could not draw the boot menu" >&2
 fi
 
-# Plymouth: our theme as the default (the initramfs is rebuilt by the
-# update-initramfs trigger in DEBIAN/triggers).
-if [ -f /usr/share/plymouth/themes/portals/logo-128.png ]; then
+# Plymouth (only if installed; Portals normally uses portals-splash, which
+# stays off while Plymouth is installed): our theme as the default (the
+# initramfs is rebuilt by the update-initramfs trigger in DEBIAN/triggers).
+if [ -f /usr/share/plymouth/themes/portals/logo-128.png ] && [ -x /usr/sbin/plymouthd ]; then
 	if command -v plymouth-set-default-theme >/dev/null 2>&1; then
 		plymouth-set-default-theme portals || true
 	else

@@ -81,6 +81,33 @@ if [ -d "$share/sddm/themes" ]; then
 	install -d "$root/usr/share/sddm/themes"
 	cp -R "$share/sddm/themes/." "$root/usr/share/sddm/themes/"
 fi
+# Portals shell (taskbar, Start, Quick Settings) for the "Portals (preview)" session.
+# portals-compositor starts it; the user unit is for systemd-managed sessions.
+install -d "$root/usr/share/portals/shell"
+cp -R "$share/shell/qml" "$root/usr/share/portals/shell/"
+install -D -m 644 "$share/shell/systemd/portals-shell.service" "$root/usr/lib/systemd/user/portals-shell.service"
+# Sign-in screen (portals-login) replaces SDDM; SDDM stays installed as a fallback
+install -D -m 755 "$share/login/portals-login" "$root/usr/sbin/portals-login"
+install -D -m 755 "$share/login/portals-login-greeter" "$root/usr/libexec/portals-login-greeter"
+install -D -m 644 "$share/login/systemd/portals-login.service" "$root/usr/lib/systemd/system/portals-login.service"
+for f in "$share"/login/pam.d/*; do
+	install -D -m 644 "$f" "$root/etc/pam.d/$(basename "$f")"
+done
+install -d "$root/usr/share/portals/login"
+cp -R "$share/login/greeter" "$root/usr/share/portals/login/"
+install -m 644 "$share/login/login.conf" "$root/usr/share/portals/login/login.conf"
+
+# Network service (portals-netd). Installed disabled while NetworkManager is the
+# default: sudo portals net use portals  (back: sudo portals net use networkmanager)
+install -D -m 755 "$share/net/portals-netd" "$root/usr/sbin/portals-netd"
+install -D -m 644 "$share/net/portals-netd.service" "$root/usr/lib/systemd/system/portals-netd.service"
+install -D -m 644 "$share/net/netd.conf" "$root/usr/share/portals/net/netd.conf"
+
+# Bluetooth service (portals-bluetooth). Installed disabled while BlueZ is the
+# default: sudo portals bt use portals  (back: sudo portals bt use bluez)
+install -D -m 755 "$share/bt/portals-bluetooth" "$root/usr/sbin/portals-bluetooth"
+install -D -m 644 "$share/bt/portals-bluetooth.service" "$root/usr/lib/systemd/system/portals-bluetooth.service"
+install -D -m 644 "$share/bt/bt.conf" "$root/usr/share/portals/bt/bt.conf"
 
 # Timers
 for kind in system user; do
@@ -107,6 +134,19 @@ install -D -m 644 "$share/apt/base-snapshot" "$root/usr/share/portals/base-snaps
 for f in "$share"/apt/apt.conf.d/*; do
 	install -D -m 644 "$f" "$root/etc/apt/apt.conf.d/$(basename "$f")"
 done
+# Portals packages (portals pkg): trusted repository keys, the apt guard, and
+# the runner for actions recorded while an image was built.
+base=$here/../base
+install -d "$root/usr/share/portals/pkg/keys"
+for f in "$base"/keys/*.pem; do
+	if [ -f "$f" ] && grep -q 'BEGIN PUBLIC KEY' "$f"; then
+		install -m 644 "$f" "$root/usr/share/portals/pkg/keys/"
+	fi
+done
+if [ -d "$base/integration" ]; then
+	install -D -m 644 "$base/integration/50portals-pkg-guard" "$root/etc/apt/apt.conf.d/50portals-pkg-guard"
+	install -D -m 644 "$base/integration/portals-pkg-deferred.service" "$root/usr/lib/systemd/system/portals-pkg-deferred.service"
+fi
 # Let administrators run Portals updates without retyping the password each time
 install -D -m 644 /dev/stdin "$root/usr/share/polkit-1/rules.d/50-portals-update.rules" <<'RULES'
 polkit.addRule(function (action, subject) {
@@ -118,13 +158,14 @@ polkit.addRule(function (action, subject) {
 RULES
 
 mkdir -p "$root/DEBIAN"
+printf '/etc/pam.d/portals-login\n/etc/pam.d/portals-login-autologin\n/etc/pam.d/portals-login-greeter\n' > "$root/DEBIAN/conffiles"
 cat > "$root/DEBIAN/control" <<EOF
 Package: portals
 Version: $version
 Architecture: all
 Maintainer: Portals project <portals@example.invalid>
-Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte, python3-psutil, btrfs-progs, snapper, plymouth
-Recommends: vulkan-tools, plymouth-label, portals-term-core, portals-launch
+Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte, python3-psutil, btrfs-progs, snapper, python3-pyside6.qtqml, python3-pyside6.qtquick, python3-pyside6.qtnetwork, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtqml-workerscript, libpam0g, libpam-systemd, util-linux, openssl
+Recommends: vulkan-tools, portals-splash, portals-term-core, portals-launch, wireplumber, network-manager, wpasupplicant, bluez, power-profiles-daemon, accountsservice, portals-bootmgr, kwin-wayland, python3-pyside6.qtdbus, qml6-module-qtquick-effects, liblayershellqtinterface6, qt6-wayland, qml6-module-qtquick-layouts, qml6-module-qtquick-window, qml6-module-qtqml-models, pulseaudio-utils, rfkill, portals-compositor, portals-audio, libasound2-plugins
 Replaces: portals-run (<< 0.2)
 Breaks: portals-run (<< 0.2)
 Provides: portals-run (= $version)
@@ -245,13 +286,44 @@ if command -v systemctl >/dev/null 2>&1; then
 	systemctl --global enable portals-theme.timer portals-prewarm.timer >/dev/null 2>&1 || true
 	systemctl enable portals-update.timer >/dev/null 2>&1 || true
 	# Windows-style updates: install at restart, check the next start, roll back if needed
-	systemctl enable portals-offline-update.service portals-update-bootcheck.service \
+	systemctl enable portals-offline-update.service portals-update-bootcheck.service portals-pkg-deferred.service \
 		portals-update-confirm.service portals-update-health.timer >/dev/null 2>&1 || true
 	systemctl --global enable portals-update-notify.path portals-update-notify.timer >/dev/null 2>&1 || true
 	if [ -d /run/systemd/system ]; then
 		systemctl daemon-reload >/dev/null 2>&1 || true
 	fi
 fi
+
+# Sign-in screen: portals-login instead of SDDM (SDDM stays installed).
+#   sudo portals-login use sddm      back to SDDM
+#   sudo portals-login use portals   portals-login again
+if ! getent passwd portals-login >/dev/null; then
+	useradd --system --user-group --home-dir /var/lib/portals-login --shell /usr/sbin/nologin \
+		--comment "Portals sign-in screen" portals-login
+fi
+for g in video render input; do
+	if getent group "$g" >/dev/null; then usermod -a -G "$g" portals-login || true; fi
+done
+install -d -o portals-login -g portals-login -m 750 /var/lib/portals-login
+mkdir -p /etc/portals /var/lib/portals
+[ -e /etc/portals/login.conf ] || cp /usr/share/portals/login/login.conf /etc/portals/login.conf
+# Switch only once (first install); a later choice of the administrator is kept.
+if [ ! -e /var/lib/portals/login-switched ] && command -v systemctl >/dev/null 2>&1; then
+	/usr/sbin/portals-login use portals >/dev/null 2>&1 || true
+	touch /var/lib/portals/login-switched
+fi
+
+# Network service: its settings and the root-only folder of saved Wi-Fi
+# networks. The service stays disabled until: sudo portals net use portals
+mkdir -p /etc/portals/net /var/lib/portals/net
+install -d -m 700 /etc/portals/net/connections
+[ -e /etc/portals/net/netd.conf ] || cp /usr/share/portals/net/netd.conf /etc/portals/net/netd.conf
+
+# Bluetooth service: its settings and the root-only folder of paired devices
+# (with their keys). Stays disabled until: sudo portals bt use portals
+mkdir -p /etc/portals/bt
+install -d -m 700 /var/lib/portals/bt
+[ -e /etc/portals/bt/bt.conf ] || cp /usr/share/portals/bt/bt.conf /etc/portals/bt/bt.conf
 
 # Part of the portals postinst ("configure"): start-up look.
 # Pictures and fonts for the splash and the boot menu, drawn from the
@@ -263,9 +335,10 @@ if ! portals boot assets grub /usr/share/portals/grub/theme; then
 	echo "portals: could not draw the boot menu" >&2
 fi
 
-# Plymouth: our theme as the default (the initramfs is rebuilt by the
-# update-initramfs trigger in DEBIAN/triggers).
-if [ -f /usr/share/plymouth/themes/portals/logo-128.png ]; then
+# Plymouth (only if installed; Portals normally uses portals-splash, which
+# stays off while Plymouth is installed): our theme as the default (the
+# initramfs is rebuilt by the update-initramfs trigger in DEBIAN/triggers).
+if [ -f /usr/share/plymouth/themes/portals/logo-128.png ] && [ -x /usr/sbin/plymouthd ]; then
 	if command -v plymouth-set-default-theme >/dev/null 2>&1; then
 		plymouth-set-default-theme portals || true
 	else
@@ -295,6 +368,27 @@ EOF
 cat > "$root/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
+if [ "$1" = remove ] && [ -x /usr/sbin/portals-login ] && [ -e /usr/lib/systemd/system/sddm.service ]; then
+	/usr/sbin/portals-login use sddm >/dev/null 2>&1 || true
+fi
+# Network: hand the network back to NetworkManager before portals-netd goes away.
+if [ "$1" = remove ] && command -v systemctl >/dev/null 2>&1 && \
+	systemctl -q is-enabled portals-netd.service 2>/dev/null; then
+	if [ -e /usr/lib/systemd/system/NetworkManager.service ]; then
+		portals net use networkmanager >/dev/null 2>&1 || true
+	else
+		systemctl disable portals-netd.service >/dev/null 2>&1 || true
+	fi
+fi
+# Bluetooth: hand it back to BlueZ (with the devices paired meanwhile) first.
+if [ "$1" = remove ] && command -v systemctl >/dev/null 2>&1 && \
+	systemctl -q is-enabled portals-bluetooth.service 2>/dev/null; then
+	if [ -e /usr/lib/systemd/system/bluetooth.service ]; then
+		portals bt use bluez >/dev/null 2>&1 || true
+	else
+		systemctl disable portals-bluetooth.service >/dev/null 2>&1 || true
+	fi
+fi
 if [ "$1" = remove ] && command -v update-alternatives >/dev/null 2>&1; then
 	update-alternatives --remove x-terminal-emulator /usr/bin/portals-terminal >/dev/null 2>&1 || true
 fi
@@ -353,6 +447,10 @@ esac
 if [ "$1" = purge ]; then
 	rm -rf /usr/share/wallpapers/PortalsAutumn /var/cache/portals
 	rm -f /var/lib/portals/wallpaper-version /var/lib/portals/update-state.json
+	# portals-netd: leases, and the saved Wi-Fi networks (with their passwords)
+	rm -rf /var/lib/portals/net /etc/portals/net
+	# portals-bluetooth: paired devices (with their keys) and settings
+	rm -rf /var/lib/portals/bt /etc/portals/bt
 fi
 exit 0
 EOF

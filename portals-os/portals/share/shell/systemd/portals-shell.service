@@ -1,0 +1,25 @@
+# Portals shell (taskbar, Start, Quick Settings, notifications, desktop) for
+# Wayland sessions whose compositor has wlr-layer-shell (the "Portals
+# (preview)" session with portals-compositor; also sway, labwc, Wayfire).
+# Started by the session's graphical-session.target; the compositor may run
+# `portals shell` itself instead (see autostart/portals-shell.desktop).
+[Unit]
+Description=Portals shell
+Documentation=https://github.com/Shredder565/portals-os
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.portals.Shell
+ExecStart=/usr/bin/portals shell
+Restart=on-failure
+RestartSec=2
+Slice=session.slice
+# "start light": the shell normally needs ~110 MB; never let it grow past this
+MemoryHigh=200M
+MemoryMax=300M
+
+[Install]
+WantedBy=graphical-session.target

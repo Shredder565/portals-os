@@ -23,6 +23,12 @@ Commands:
                                       start (needs sudo; --dry-run shows the steps)
   portals boot assets plymouth DIR    draw the start-up screen pictures
   portals boot assets grub DIR        draw the boot menu pictures and fonts
+  portals boot install-bootmgr        start Portals with the Portals Boot Manager
+                                      (GRUB stays as the fallback; --dry-run)
+  portals boot uninstall-bootmgr      go back to GRUB
+  portals boot sync-bootmgr           copy kernels and snapshots to the EFI partition
+  portals boot --menu-next-boot       show the boot menu at the next start
+  portals boot bootmgr-status         what the boot manager will start
 
 To open the boot menu, hold Shift or press Esc while the computer starts.
 """
@@ -108,6 +114,9 @@ def main(argv=None):
         return cmd_restore(rest)
     if cmd == "assets":
         return cmd_assets(rest)
+    from . import bootmgr
+    if cmd in bootmgr.COMMANDS:          # install-bootmgr, --menu-next-boot, ...
+        return bootmgr.main(argv)
     print(f"portals boot: unknown command '{cmd}'\n", file=sys.stderr)
     print(HELP, end="", file=sys.stderr)
     return 2

@@ -1,0 +1,6 @@
+LIBPAM_1.0 {
+  global:
+    pam_start; pam_end; pam_authenticate; pam_setcred; pam_acct_mgmt;
+    pam_strerror; pam_set_item; pam_get_item;
+  local: *;
+};

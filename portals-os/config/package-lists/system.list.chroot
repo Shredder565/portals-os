@@ -5,6 +5,9 @@ live-config-systemd
 user-setup
 systemd-sysv
 network-manager
+# Wi-Fi association for portals-netd (and NetworkManager); the image is built
+# without Recommends, so it is listed explicitly
+wpasupplicant
 sudo
 locales
 console-setup
@@ -19,6 +22,7 @@ libgl1-mesa-dri
 vulkan-tools
 pipewire-audio
 wireplumber
+libasound2-plugins
 # CPU microcode and common firmware
 intel-microcode
 amd64-microcode
@@ -52,5 +56,3 @@ cryptsetup
 icoutils
 python3-pil
 ca-certificates
-plymouth
-plymouth-label

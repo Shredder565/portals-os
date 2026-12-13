@@ -1,0 +1,2 @@
+module org.kde.plasma.workspace.components
+KeyboardLayoutSwitcher 2.0 KeyboardLayoutSwitcher.qml

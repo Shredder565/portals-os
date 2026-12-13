@@ -1,0 +1,21 @@
+#!/usr/bin/python3 -I
+"""portals-netd: the Portals network service (portals-netd.service runs this).
+
+  portals-netd [--config /etc/portals/net/netd.conf]
+
+Use `portals net` to talk to it, `sudo portals net use portals|networkmanager`
+to choose which service manages the network.
+"""
+import os
+import sys
+
+_here = os.path.dirname(os.path.realpath(__file__))
+_repo_lib = os.path.normpath(os.path.join(_here, "..", "..", "lib"))
+if os.path.isfile(os.path.join(_repo_lib, "portals", "net", "daemon.py")):
+    sys.path.insert(0, _repo_lib)  # running from the source tree
+else:
+    sys.path.insert(0, "/usr/lib/portals")
+
+from portals.net import daemon  # noqa: E402
+
+sys.exit(daemon.main(sys.argv[1:]))

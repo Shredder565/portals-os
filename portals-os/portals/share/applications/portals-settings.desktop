@@ -2,10 +2,10 @@
 Type=Application
 Name=Portals Settings
 GenericName=System Settings
-Comment=Appearance, updates, default apps and Windows programs
+Comment=Display, sound, network, Bluetooth, power, accounts, time, appearance and updates
 Exec=portals settings
 Icon=portals-settings
 Terminal=false
 Categories=Settings;
-Keywords=theme;dark;light;updates;default;about;portals;
+Keywords=theme;dark;light;updates;default;about;portals;display;resolution;night light;sound;volume;wifi;network;bluetooth;mouse;keyboard;power;battery;sleep;account;password;user;time;timezone;language;
 StartupNotify=true

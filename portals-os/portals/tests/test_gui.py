@@ -334,7 +334,9 @@ def test_settings_pages():
     w = settings.SettingsWindow()
     assert w.windowTitle() == "Portals Settings"
     assert [w.nav.item(i).text() for i in range(w.nav.count())] == \
-        ["Appearance", "Windows apps", "Updates", "Default apps", "About"]
+        ["System", "Bluetooth & devices", "Network & internet", "Personalization", "Apps",
+         "Accounts", "Time & language", "Portals Update"]
+    # More pages (Display, Sound, ...) are tested in tests/settings/.
 
     # Appearance
     p = w.show_page("appearance")

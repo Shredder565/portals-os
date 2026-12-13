@@ -1,0 +1,34 @@
+# Portals sign-in screen (display manager). Replaces sddm.service.
+#
+# Runs as root on VT1; the greeter itself runs as the portals-login system
+# user inside KWin (see /etc/portals/login.conf, key "compositor").
+# Hand-over from the start-up screen: like SDDM's drop-in, portals-splash is
+# asked to let go of the screen first (it waits at most 5 s; "-" = start
+# anyway if it is missing or fails).
+# If the greeter cannot start, the daemon runs a text login on tty1 itself;
+# if the daemon keeps crashing, the start limit hits and getty@tty1 starts.
+[Unit]
+Description=Portals sign-in screen
+Conflicts=getty@tty1.service sddm.service
+After=systemd-user-sessions.service getty@tty1.service plymouth-quit.service systemd-logind.service portals-splash.service
+Wants=systemd-logind.service
+OnFailure=getty@tty1.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/portals-splash --quit
+ExecStart=/usr/sbin/portals-login daemon
+Restart=always
+RestartSec=1s
+# SIGTERM to the daemon only; it stops the greeter itself and leaves a
+# running user session alone (a restarted daemon waits for it to end).
+KillMode=mixed
+TimeoutStopSec=15s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=portals-login
+
+[Install]
+Alias=display-manager.service

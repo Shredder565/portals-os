@@ -25,7 +25,7 @@ USER_GROUPS = ["sudo", "adm", "audio", "video", "netdev", "plugdev", "lpadmin"]
 RESERVED_USERS = {
     "root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news", "uucp",
     "proxy", "www-data", "backup", "list", "irc", "gnats", "nobody", "systemd-network",
-    "systemd-resolve", "systemd-timesync", "messagebus", "sddm", "polkitd", "avahi",
+    "systemd-resolve", "systemd-timesync", "messagebus", "sddm", "portals-login", "polkitd", "avahi",
     "pulse", "rtkit", "colord", "saned", "geoclue", "sudo", "portals",
 }
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")

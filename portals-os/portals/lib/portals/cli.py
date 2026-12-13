@@ -24,7 +24,8 @@ Commands:
                             (example: portals run --capsule NAME wineboot -u;
                             see portals run --help)
   portals apps              open the Portals Apps window
-  portals settings          open the Portals Settings window
+  portals settings [PAGE]   open Portals Settings (PAGE: display, sound, network, bluetooth,
+                            mouse, power, accounts, time, appearance, apps, defaults, updates, about)
   portals files [PATH]      open the Files window (the Portals file manager)
   portals terminal          open the Terminal (--workdir DIR, -e CMD ...)
   portals taskmgr           open Task Manager (--page performance|startup|details|services)
@@ -39,12 +40,22 @@ Commands:
   portals theme             switch between light and dark by time of day
   portals prewarm           get recently used apps ready in the background (--off, --on)
   portals boot ...          start-up helpers: snapshots, restore N (see portals boot --help)
+  portals shell             the Portals desktop shell (preview session; --toggle start)
+  portals login ...         sign-in screen: status, use portals|sddm, preview
+  portals net ...           network: status, wifi list|connect|forget, airplane on|off,
+                            ip, use portals|networkmanager (see portals net --help)
+  portals bt ...            Bluetooth: status, list, scan, pair|unpair|connect|disconnect ADDR,
+                            on|off, use portals|bluez (see portals bt --help)
+  portals audio ...         sound: status, devices, volume [N|+N|-N], mute, default DEVICE,
+                            use portals|pipewire (see portals audio --help)
+  portals pkg ...           Portals packages (.ppkg): refresh, install, remove,
+                            upgrade, list, files, owns, verify (see portals pkg --help)
   portals version           show the Portals version
 
 The old commands portals-run and portals-install still work.
 """
 
-COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "taskmgr", "notepad", "regedit", "os-install", "update", "theme", "prewarm", "boot", "version")
+COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "taskmgr", "notepad", "regedit", "os-install", "update", "theme", "prewarm", "boot", "login", "shell", "net", "bt", "audio", "pkg", "version")
 
 
 def _call(module, prog, args):
@@ -157,6 +168,23 @@ def main(argv=None):
     if cmd == "boot":
         from .boot import cli as bootcli
         return bootcli.main(rest)
+    if cmd == "shell":
+        return _gui("shell", rest)
+    if cmd == "login":
+        from .login import cli as logincli
+        return logincli.main(rest)
+    if cmd == "net":
+        from .net import cli as netcli
+        return netcli.main(rest)
+    if cmd == "audio":
+        from .audio import cli as audiocli
+        return audiocli.main(rest)
+    if cmd == "pkg":
+        from .pkg import cli as pkgcli
+        return pkgcli.main(rest)
+    if cmd == "bt":
+        from .bt import cli as btcli
+        return btcli.main(rest)
     if cmd == "theme":
         from . import theme
         return theme.main(rest)

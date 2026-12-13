@@ -1,0 +1,32 @@
+#%PAM-1.0
+# Portals sign-in screen: password sign-in. Modelled on Debian's sddm file.
+
+# Load environment from /etc/environment and ~/.pam_environment
+auth      required  pam_env.so
+@include common-auth
+# Unlock KWallet with the sign-in password (if installed)
+-auth     optional  pam_kwallet5.so
+-auth     optional  pam_kwallet6.so
+-auth     optional  pam_gnome_keyring.so
+
+@include common-account
+
+# SELinux needs to be the first session rule.
+session [success=ok ignore=ignore module_unknown=ignore default=bad] pam_selinux.so close
+# Create a new session keyring.
+session   optional  pam_keyinit.so force revoke
+session   required  pam_limits.so
+session   required  pam_loginuid.so
+# common-session includes pam_systemd (registers the logind session)
+@include common-session
+session [success=ok ignore=ignore module_unknown=ignore default=bad] pam_selinux.so open
+-session  optional  pam_kwallet5.so auto_start
+-session  optional  pam_kwallet6.so auto_start
+-session  optional  pam_gnome_keyring.so auto_start
+
+# Expired passwords are changed on the sign-in screen
+@include common-password
+
+# Load environment from /etc/environment and /etc/default/locale (last on the stack)
+session   required  pam_env.so
+session   required  pam_env.so envfile=/etc/default/locale

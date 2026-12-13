@@ -1,0 +1,40 @@
+# Portals Bluetooth service: adapter, pairing, LE and classic mice/keyboards.
+# Installed disabled while BlueZ is the default; switch with:
+#   sudo portals bt use portals      (back: sudo portals bt use bluez)
+[Unit]
+Description=Portals Bluetooth service
+Documentation=file:///usr/share/doc/portals/
+ConditionPathIsDirectory=/sys/class/bluetooth
+Conflicts=bluetooth.service
+# (ordered after it, so switching stops bluetoothd before we start)
+After=systemd-udevd.service bluetooth.service
+Before=bluetooth.target
+Wants=bluetooth.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStart=/usr/sbin/portals-bluetooth
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=portals-bluetooth
+# Hardening: the management socket needs CAP_NET_ADMIN; /dev/uhid and
+# /dev/rfkill are root's; state lives in /var/lib/portals/bt (0700).
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_BLUETOOTH
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=bluetooth.target

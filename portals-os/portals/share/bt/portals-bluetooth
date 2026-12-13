@@ -1,0 +1,21 @@
+#!/usr/bin/python3 -I
+"""portals-bluetooth: the Portals Bluetooth service (portals-bluetooth.service runs this).
+
+  portals-bluetooth [--config /etc/portals/bt/bt.conf]
+
+Use `portals bt` to talk to it, `sudo portals bt use portals|bluez` to choose
+which service runs Bluetooth.
+"""
+import os
+import sys
+
+_here = os.path.dirname(os.path.realpath(__file__))
+_repo_lib = os.path.normpath(os.path.join(_here, "..", "..", "lib"))
+if os.path.isfile(os.path.join(_repo_lib, "portals", "bt", "daemon.py")):
+    sys.path.insert(0, _repo_lib)  # running from the source tree
+else:
+    sys.path.insert(0, "/usr/lib/portals")
+
+from portals.bt import daemon  # noqa: E402
+
+sys.exit(daemon.main(sys.argv[1:]))

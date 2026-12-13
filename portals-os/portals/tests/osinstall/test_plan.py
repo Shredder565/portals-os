@@ -78,6 +78,8 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(boot[1], base + ["--removable", "--no-nvram"])
         self.assertEqual(boot[2], ["chroot", T, "update-initramfs", "-u", "-k", "all"])
         self.assertEqual(boot[3], ["chroot", T, "update-grub"])
+        self.assertEqual(boot[4], ["chroot", T, "portals", "boot", "install-bootmgr",
+                                   "--if-possible"])
         mounts = argvs(p, "chroot")
         self.assertIn(["mount", "-t", "efivarfs", "efivarfs", T + "/sys/firmware/efi/efivars"],
                       mounts)

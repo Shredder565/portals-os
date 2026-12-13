@@ -453,6 +453,11 @@ def _bootloader(plan, probe):
     initrd = "-u" if probe.kernels_in_boot() and probe.has_initrd() else "-c"
     acts += [chroot(plan.target, "update-initramfs", initrd, "-k", "all"),
              chroot(plan.target, "update-grub")]
+    if not plan.bios:
+        # Portals Boot Manager first in BootOrder; GRUB (above) stays as the fallback.
+        # --if-possible keeps GRUB when Secure Boot is on or portals-bootmgr is missing.
+        acts.append(chroot(plan.target, "portals", "boot", "install-bootmgr", "--if-possible",
+                           check=False))
     return acts
 
 

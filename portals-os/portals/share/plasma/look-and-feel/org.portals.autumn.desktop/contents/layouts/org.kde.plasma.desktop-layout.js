@@ -34,7 +34,7 @@ tasks.writeConfig("launchers", [
     "applications:portals-files.desktop",
     "applications:firefox-esr.desktop",
     "applications:portals-terminal.desktop",
-    "applications:systemsettings.desktop"
+    "applications:portals-settings.desktop"
 ].join(","));
 
 panel.addWidget("org.kde.plasma.panelspacer");

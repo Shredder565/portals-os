@@ -43,6 +43,7 @@ PlasmoidItem {
         vertical: root.vertical
         showDate: Plasmoid.configuration.showDate
         showSeconds: Plasmoid.configuration.showSeconds
+        timeFormat: Plasmoid.configuration.timeFormat
         onToggleRequested: root.expanded = !wasExpanded
     }
 

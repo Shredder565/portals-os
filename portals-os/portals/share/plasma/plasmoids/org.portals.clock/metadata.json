@@ -1,0 +1,23 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Portals OS"
+            }
+        ],
+        "Category": "Date and Time",
+        "Description": "Time and date with a calendar and notification center flyout",
+        "EnabledByDefault": true,
+        "Icon": "preferences-system-time",
+        "Id": "org.portals.clock",
+        "License": "GPL-2.0+",
+        "Name": "Portals Clock",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-Provides": [
+        "org.kde.plasma.time",
+        "org.kde.plasma.date"
+    ]
+}

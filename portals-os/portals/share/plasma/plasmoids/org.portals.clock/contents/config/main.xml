@@ -13,5 +13,9 @@
             <label>Show seconds in the panel clock.</label>
             <default>false</default>
         </entry>
+        <entry name="timeFormat" type="String">
+            <label>Clock format: empty = as the region, "12" or "24" (set by Portals Settings).</label>
+            <default></default>
+        </entry>
     </group>
 </kcfg>

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Started by the greeter compositor (see "compositor" in /etc/portals/login.conf).
+exec /usr/sbin/portals-login greeter "$@"

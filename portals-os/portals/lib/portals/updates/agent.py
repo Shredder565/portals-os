@@ -22,6 +22,7 @@ import subprocess
 
 from .. import update as U
 from . import aptstage, base, rollback
+from ..pkg import updates as ppkg_updates
 
 HISTORY_MAX = 30
 DEFAULT_SETTINGS = {"use_base": True, "paused_until": "", "health_minutes": 10}
@@ -160,6 +161,10 @@ class Agent:
         manifest the pin should move to (or None)."""
         state["settings"] = dict(DEFAULT_SETTINGS, **(state.get("settings") or {}))
         todo = U.check(state, releases)
+        for kind in ppkg_updates.handed_over(self.paths.root):
+            todo.pop(kind, None)          # updated through the Portals package index now
+            if kind in state.get("available", {}):
+                state["available"][kind] = None
         blocked = state.get("blocked") or {}
         for kind in list(todo):
             if blocked.get(kind) and U.tag_number(kind, todo[kind]["tag_name"]) <= \
@@ -233,6 +238,13 @@ class Agent:
             items.append({"kind": "apt", "packages": sys_pkgs,
                           "title": f"{len(sys_pkgs)} Debian package update"
                                    + ("s" if len(sys_pkgs) != 1 else "")})
+        try:
+            ppkg_item = ppkg_updates.download(self.paths.root, self.log)
+        except Exception as e:  # noqa: BLE001 - must never block the Debian updates
+            self.log(f"Portals packages: {e}")
+            ppkg_item = None
+        if ppkg_item:
+            items.append(ppkg_item)
         if not items:
             state["phase"] = "idle"
             state["pending"] = None
@@ -298,6 +310,7 @@ class Agent:
             self.save(state)
             return self.finish(after)
 
+        self.splash("--progress", "0")
         rc, out = self.sx.run(["snapper", "--no-dbus", "-c", "root", "create", "--type", "pre",
                                "--print-number", "--cleanup-algorithm", "number",
                                "--userdata", "important=yes",
@@ -310,20 +323,28 @@ class Agent:
                              "Could not take a snapshot first, so nothing was installed.")
             state["notify"] = {"id": pending.get("id", "") + "-nosnap", "kind": "failed"}
             self.save(state)
+            self.splash("--message", "We couldn’t complete the updates\nDon’t turn off your computer")
             return self.finish("reboot")
 
         self.write_check({"pre": int(pre), "phase": "installing", "boots": 0,
                           "id": pending.get("id", ""), "items": titles})
         state["phase"] = "installing"
         self.save(state)
+        self.splash("--progress", "10")
 
         debs = [d for d in pending.get("debs", []) if os.path.exists(d)]
         ok = len(debs) == len(pending.get("debs", []))
         if ok:
             self.stage.prepare(pending.get("snapshot") or None)
+            self.splash("--progress", "20")
             ok = self.stage.install(debs)
+        for item in pending.get("items", []):
+            if ok and item["kind"] == "ppkg":
+                self.splash("--progress", "60")
+                ok = ppkg_updates.install(self.paths.root, item, self.log)
         if not ok:
             self.log("installing failed; going back to the snapshot taken before")
+            self.splash("--message", "We couldn’t complete the updates\nUndoing changes. Don’t turn off your computer")
             if self.roll_back(int(pre), state, "The update could not be installed.") == 2:
                 return 0   # restarting into the restored system
             # Could not go back: at least leave dpkg in a consistent state.
@@ -331,6 +352,7 @@ class Agent:
             self.stage.apt("--no-download", "-f", *aptstage.KEEP_CONFIG, "install")
             return self.finish("reboot")
 
+        self.splash("--progress", "90")
         self.sx.run(["snapper", "--no-dbus", "-c", "root", "create", "--type", "post",
                      "--pre-number", pre, "--cleanup-algorithm", "number",
                      "--description", "after Portals update"])
@@ -355,7 +377,14 @@ class Agent:
         self.write_check({"pre": int(pre), "phase": "installed", "boots": 0,
                           "id": pending.get("id", ""), "items": titles,
                           "installed": iso(self.sx.now())})
+        self.splash("--progress", "100")
         return self.finish(after)
+
+    def splash(self, *args):
+        """Tell the start-up screen (portals-splash) how the update goes:
+        "Working on updates N%". Returns at once; does nothing when
+        portals-splash is not installed (System.run gives 127) or not running."""
+        self.sx.run(["portals-splash", *args])
 
     def finish(self, after):
         self.sx.run(["systemctl", "--no-block", "poweroff" if after == "poweroff" else "reboot"])

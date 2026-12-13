@@ -443,6 +443,23 @@ class Offline(Base):
         self.assertEqual(self.sx.calls[-1], ("systemctl", "--no-block", "reboot"))
         self.assertFalse(self.sx.ran("btrfs"))
 
+    def test_splash_progress(self):
+        self.ready()
+        self.ag.offline_install()
+        splash = [c for c in self.sx.calls if c[0] == "portals-splash"]
+        self.assertEqual(splash[0], ("portals-splash", "--progress", "0"))
+        self.assertEqual(splash[-1], ("portals-splash", "--progress", "100"))
+        self.assertEqual(self.sx.calls[-1], ("systemctl", "--no-block", "reboot"))
+
+    def test_splash_on_failure(self):
+        self.ready()
+        self.make_btrfs()
+        self.sx.fail.add("apt-install")
+        self.ag.offline_install()
+        messages = [c for c in self.sx.calls if c[:2] == ("portals-splash", "--message")]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Undoing changes", messages[0][2])
+
     def test_not_our_link(self):
         os.symlink("/var/lib/packagekit/prepared-update", self.paths.system_update)
         self.assertEqual(self.ag.offline_install(), 0)

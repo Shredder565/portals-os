@@ -1,7 +1,12 @@
-"""Portals Settings: Appearance, Windows apps, Updates, Default apps, About.
+"""Portals Settings, modelled on Windows 11 Settings: a left navigation of
+categories (System, Bluetooth & devices, Network & internet, Personalization,
+Apps, Accounts, Time & language, Portals Update); categories open sub-pages
+with a breadcrumb ("System  ›  Display").
 
-Modelled on Windows 11 Settings (left navigation, one page per topic).
-All behaviour goes through portals.core.
+The pages that replace KDE System Settings live in portals.settings_pages and
+work through command-line backends (kscreen-doctor, wpctl, nmcli,
+bluetoothctl, powerprofilesctl, timedatectl, kwriteconfig6, busctl) behind an
+injectable runner; Portals' own pages go through portals.core.
 """
 import configparser
 import os
@@ -17,6 +22,10 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFormLayout, 
                                QVBoxLayout, QWidget)
 
 from . import core, ui
+from .settings_pages import (AccountsPage, BluetoothPage, DisplayPage, MousePage,
+                             NetworkPage, PowerPage, SoundPage, SystemPage,
+                             TimeLanguagePage)
+from .settings_pages.common import Page
 from .updates import client
 
 VERSION = "0.2"
@@ -108,32 +117,6 @@ def page_scroll(widget):
     return sa
 
 
-class Page(QWidget):
-    """Heading + vertical stack of cards, with comfortable margins."""
-
-    def __init__(self, title, subtitle=""):
-        super().__init__()
-        self.lay = QVBoxLayout(self)
-        self.lay.setContentsMargins(32, 24, 32, 24)
-        self.lay.setSpacing(12)
-        self.lay.addWidget(ui.heading(title))
-        if subtitle:
-            sub = ui.muted_label(subtitle)
-            self.lay.addWidget(sub)
-        self.lay.addSpacing(6)
-
-    def card(self):
-        c = ui.Card()
-        v = QVBoxLayout(c)
-        v.setContentsMargins(18, 14, 18, 14)
-        v.setSpacing(10)
-        self.lay.addWidget(c)
-        return c, v
-
-    def finish(self):
-        self.lay.addStretch(1)
-
-
 # ------------------------------------------------------------ Appearance ---
 
 class AppearancePage(Page):
@@ -142,7 +125,7 @@ class AppearancePage(Page):
              ("auto", "Automatic (time of day)", "Light during the day, dark in the evening.")]
 
     def __init__(self):
-        super().__init__("Appearance", "Choose how Portals and your programs look.")
+        super().__init__("Personalization", "Choose how Portals and your programs look.")
         card, v = self.card()
         v.addWidget(ui.heading("Color mode", 1.1))
         self.group = QButtonGroup(self)
@@ -231,7 +214,8 @@ class AppearancePage(Page):
 
 class WindowsAppsPage(Page):
     def __init__(self):
-        super().__init__("Windows apps")
+        super().__init__("Apps")
+        self.section("Windows apps")
         card, v = self.card()
         v.addWidget(ui.muted_label(
             "Each Windows program runs in its own capsule, separate from the rest of "
@@ -245,6 +229,10 @@ class WindowsAppsPage(Page):
         self.open_btn.clicked.connect(self.open_apps)
         row.addWidget(self.open_btn)
         v.addLayout(row)
+        g = self.group()
+        self.link(g, "Default apps", "Choose which program opens each kind of file or link",
+                  lambda: self.navigate("defaults"),
+                  icon=("preferences-desktop-default-applications", "applications-all"))
         self.finish()
         self.load()
 
@@ -330,8 +318,8 @@ def update_items(state):
 
 class UpdatesPage(Page):
     def __init__(self):
-        super().__init__("Updates", "Updates download by themselves and are installed when "
-                                    "you restart.")
+        super().__init__("Portals Update", "Updates download by themselves and are "
+                                           "installed when you restart.")
         # Status card: icon, headline, detail, main button.
         card, v = self.card()
         top = QHBoxLayout()
@@ -703,13 +691,47 @@ class AboutPage(Page):
 
 # ---------------------------------------------------------------- window ---
 
-PAGES = [("appearance", "Appearance", "preferences-desktop-theme", "preferences-desktop",
-          AppearancePage),
-         ("apps", "Windows apps", "portals-apps", "applications-other", WindowsAppsPage),
-         ("updates", "Updates", "system-software-update", "view-refresh", UpdatesPage),
-         ("defaults", "Default apps", "preferences-desktop-default-applications",
-          "applications-all", DefaultAppsPage),
-         ("about", "About", "help-about", "dialog-information", AboutPage)]
+# (key, navigation label, icon, fallback icon, page factory, parent key)
+# Pages without a parent are the categories in the navigation.
+PAGES = [
+    ("system", "System", "preferences-system", "computer",
+     lambda: SystemPage(os_pretty_name()), None),
+    ("display", "Display", "video-display", "computer", DisplayPage, "system"),
+    ("sound", "Sound", "audio-speakers", "audio-card", SoundPage, "system"),
+    ("power", "Power & battery", "battery-good", "preferences-system-power", PowerPage,
+     "system"),
+    ("about", "About", "help-about", "dialog-information", AboutPage, "system"),
+    ("bluetooth", "Bluetooth & devices", "preferences-system-bluetooth", "bluetooth",
+     BluetoothPage, None),
+    ("mouse", "Mouse & keyboard", "input-mouse", "preferences-desktop-mouse", MousePage,
+     "bluetooth"),
+    ("network", "Network & internet", "preferences-system-network", "network-wireless",
+     NetworkPage, None),
+    ("appearance", "Personalization", "preferences-desktop-theme", "preferences-desktop",
+     AppearancePage, None),
+    ("apps", "Apps", "portals-apps", "applications-other", WindowsAppsPage, None),
+    ("defaults", "Default apps", "preferences-desktop-default-applications",
+     "applications-all", DefaultAppsPage, "apps"),
+    ("accounts", "Accounts", "system-users", "user-identity", AccountsPage, None),
+    ("time", "Time & language", "preferences-system-time", "clock", TimeLanguagePage, None),
+    ("updates", "Portals Update", "system-software-update", "view-refresh", UpdatesPage, None),
+]
+# Other names accepted on the command line (portals settings wifi, ...)
+ALIASES = {"wifi": "network", "wi-fi": "network", "internet": "network",
+           "ethernet": "network", "airplane": "network", "keyboard": "mouse",
+           "devices": "bluetooth", "nightlight": "display", "night-light": "display",
+           "screen": "display", "volume": "sound", "audio": "sound", "battery": "power",
+           "sleep": "power", "personalization": "appearance", "colors": "appearance",
+           "users": "accounts", "account": "accounts", "date": "time", "datetime": "time",
+           "language": "time", "region": "time", "update": "updates",
+           "default-apps": "defaults", "installed-apps": "apps"}
+
+
+def page_key(arg):
+    """The page key for a command-line word, or None."""
+    a = (arg or "").strip().lower()
+    a = ALIASES.get(a, a)
+    return a if a in [p[0] for p in PAGES] else None
 
 
 class SettingsWindow(QMainWindow):
@@ -726,7 +748,7 @@ class SettingsWindow(QMainWindow):
         h.setSpacing(0)
 
         side = QWidget()
-        side.setFixedWidth(230)
+        side.setFixedWidth(240)
         sv = QVBoxLayout(side)
         sv.setContentsMargins(12, 20, 8, 12)
         sv.setSpacing(12)
@@ -745,19 +767,26 @@ class SettingsWindow(QMainWindow):
         self.stack = QStackedWidget()
         h.addWidget(self.stack, 1)
 
-        self.keys = []
+        self.keys = []          # every page, in stack order
+        self.nav_keys = []      # the categories, in navigation order
         self.pages = {}
         self._classes = {}
-        for key, label, icon, fb, cls in PAGES:
-            item = QListWidgetItem(ui.themed_icon(icon, fb), label, self.nav)
-            item.setSizeHint(QSize(0, 36))
+        self._labels = {}
+        self._parents = {}
+        for key, label, icon, fb, cls, parent in PAGES:
+            if parent is None:
+                item = QListWidgetItem(ui.themed_icon(icon, fb), label, self.nav)
+                item.setSizeHint(QSize(0, 36))
+                self.nav_keys.append(key)
             self.keys.append(key)
             self._classes[key] = cls
+            self._labels[key] = label
+            self._parents[key] = parent
             holder = QWidget()
             QVBoxLayout(holder).setContentsMargins(0, 0, 0, 0)
             self.stack.addWidget(holder)
         self.nav.currentRowChanged.connect(self._show_row)
-        self.show_page(page if page in self.keys else "appearance")
+        self.show_page(page_key(page) or "system")
 
     def page(self, key):
         """The page widget for key, built on first use."""
@@ -765,25 +794,43 @@ class SettingsWindow(QMainWindow):
             idx = self.keys.index(key)
             w = self._classes[key]()
             self.pages[key] = w
+            if isinstance(w, Page):
+                w.navigate = self.show_page
+                parent = self._parents.get(key)
+                if parent:
+                    w.set_crumb(parent, self._labels[parent], self.show_page)
             self.stack.widget(idx).layout().addWidget(page_scroll(w))
         return self.pages[key]
 
     def _show_row(self, row):
-        if row < 0:
+        if row < 0 or row >= len(self.nav_keys):
             return
-        self.page(self.keys[row])
-        self.stack.setCurrentIndex(row)
+        self.show_page(self.nav_keys[row])
 
     def show_page(self, key):
-        self.nav.setCurrentRow(self.keys.index(key))
-        return self.page(key)
+        key = page_key(key) or key
+        w = self.page(key)
+        self.stack.setCurrentIndex(self.keys.index(key))
+        cat = self._parents.get(key) or key
+        row = self.nav_keys.index(cat)
+        if self.nav.currentRow() != row:
+            self.nav.blockSignals(True)
+            self.nav.setCurrentRow(row)
+            self.nav.blockSignals(False)
+        refresh = getattr(w, "refresh", None)
+        if callable(refresh):
+            refresh()
+        return w
+
+    def current_key(self):
+        return self.keys[self.stack.currentIndex()]
 
 
 def main(argv=None):
     argv = list(argv if argv is not None else sys.argv)
     app = ui.make_app(argv, "Portals Settings", "portals-settings", "portals-settings",
                       "preferences-system")
-    page = next((a for a in argv if a in [p[0] for p in PAGES]), None)
+    page = next((page_key(a) for a in argv[1:] if page_key(a)), None)
     win = SettingsWindow(page)
     win.show()
     return app.exec()

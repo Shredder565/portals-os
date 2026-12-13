@@ -398,14 +398,14 @@ def main():
 
     defaults = config_defaults()
     default_launchers = [u for u in (defaults.get("launchers") or "").split(",") if u]
-    check(default_launchers == ["applications:org.kde.dolphin.desktop", "applications:firefox-esr.desktop",
-                                "applications:org.kde.konsole.desktop", "applications:portals-apps.desktop"],
+    check(default_launchers == ["applications:portals-files.desktop", "applications:firefox-esr.desktop",
+                                "applications:portals-terminal.desktop", "applications:portals-apps.desktop"],
           f"main.xml default launchers ({default_launchers})")
 
     apps = {
-        "org.kde.dolphin": {"name": "Dolphin", "icon": "system-file-manager", "url": default_launchers[0]},
+        "portals-files": {"name": "Files", "icon": "system-file-manager", "url": default_launchers[0]},
         "firefox-esr": {"name": "Firefox ESR", "icon": "firefox-esr", "url": default_launchers[1]},
-        "org.kde.konsole": {"name": "Konsole", "icon": "utilities-terminal", "url": default_launchers[2]},
+        "portals-terminal": {"name": "Terminal", "icon": "utilities-terminal", "url": default_launchers[2]},
         "org.kde.kate": {"name": "Kate", "icon": "accessories-text-editor",
                          "url": "applications:org.kde.kate.desktop"},
         "org.kde.elisa": {"name": "Elisa", "icon": "audio-player", "url": "applications:org.kde.elisa.desktop"},
@@ -415,8 +415,8 @@ def main():
         return dict(wid=wid, app=app_id, title=title, active=active, minimized=minimized, attention=attention)
 
     windows = [
-        win(1, "org.kde.dolphin", "Home — Dolphin", active=True),
-        win(2, "org.kde.dolphin", "Downloads — Dolphin"),
+        win(1, "portals-files", "Home — Files", active=True),
+        win(2, "portals-files", "Downloads — Files"),
         win(3, "org.kde.kate", "notes.md — Kate", attention=True),
         win(4, "org.kde.elisa", "Elisa — Autumn Leaves", minimized=True),
     ]
@@ -480,9 +480,9 @@ def main():
 
     # --- layout
     names = [t.property("mainText") for t in tasks()]
-    check(names == ["Dolphin", "Firefox ESR", "Konsole", "Kate", "Elisa"],
+    check(names == ["Files", "Firefox ESR", "Terminal", "Kate", "Elisa"],
           f"pinned launchers first, then running unpinned apps ({names})")
-    dol = task("Dolphin")
+    dol = task("Files")
     check(dol.property("isGroup") and dol.property("isActive") and dol.property("pinned"),
           "Dolphin is a pinned, active group of 2 windows")
     check(task("Kate").property("demandsAttention") and task("Elisa").property("isMinimized"),
@@ -496,20 +496,20 @@ def main():
     process(300)
 
     # hover tooltip with both window titles
-    QTest.mouseMove(view, center(task("Dolphin")))
+    QTest.mouseMove(view, center(task("Files")))
     process(700)
-    sub = task("Dolphin").property("subText")
-    check(sub == "Home — Dolphin\nDownloads — Dolphin", f"tooltip lists the group's window titles ({sub!r})")
+    sub = task("Files").property("subText")
+    check(sub == "Home — Files\nDownloads — Files", f"tooltip lists the group's window titles ({sub!r})")
     shot("hover.png")
     QTest.mouseMove(view, QPoint(20, 20))
     process(200)
 
     # --- group popup
     model.calls.clear()
-    click(task("Dolphin"))
+    click(task("Files"))
     titles = []
     for i in walk(view.contentItem()):
-        if i.metaObject().className().startswith("Label") and i.isVisible() and "Dolphin" in (i.property("text") or ""):
+        if i.metaObject().className().startswith("Label") and i.isVisible() and "Files" in (i.property("text") or ""):
             titles.append(i)
     check(len(titles) == 2 and bar.property("groupPopupOpen") and not model.calls, f"click group -> popup with 2 windows, no activation ({len(titles)})")
     shot("group.png")
@@ -543,11 +543,11 @@ def main():
 
     # --- middle click -> requestNewInstance
     model.calls.clear()
-    click(task("Konsole"), Qt.MiddleButton)
+    click(task("Terminal"), Qt.MiddleButton)
     check(last_call() and last_call()[:2] == ("requestNewInstance", 2), f"middle-click -> requestNewInstance ({last_call()})")
 
     # --- context menu on Dolphin
-    click(task("Dolphin"), Qt.RightButton)
+    click(task("Files"), Qt.RightButton)
     shot("context.png")
     labels = [i.property("text") for i in popup_items()]
     check(labels == ["New window", "Unpin from taskbar", "Close all windows"], f"menu entries for a pinned group ({labels})")
@@ -556,24 +556,24 @@ def main():
         model.calls.clear()
         click(unpin[0])
         process(300)
-        url = "applications:org.kde.dolphin.desktop"
+        url = "applications:portals-files.desktop"
         check(model.called("requestRemoveLauncher") == [("requestRemoveLauncher", url, -1)],
               f"Unpin -> requestRemoveLauncher ({model.calls})")
         cfg = list(host.property("configLaunchers") or [])
         check(url not in model.launcherList and url not in cfg and len(cfg) == 2,
               f"Unpin updates launcherList and config ({cfg})")
         names = [t.property("mainText") for t in tasks()]
-        check(names[:2] == ["Firefox ESR", "Konsole"] and "Dolphin" in names[2:], f"Dolphin moved after pinned ({names})")
+        check(names[:2] == ["Firefox ESR", "Terminal"] and "Files" in names[2:], f"Dolphin moved after pinned ({names})")
         check(not bar.property("contextMenuOpen"), "context menu closed")
 
     # Pin it back via the menu
-    click(task("Dolphin"), Qt.RightButton)
+    click(task("Files"), Qt.RightButton)
     pin = popup_items("Pin to taskbar")
     check(bool(pin), "unpinned app offers 'Pin to taskbar'")
     if pin:
         click(pin[0])
         process(300)
-        check(list(host.property("configLaunchers"))[-1] == "applications:org.kde.dolphin.desktop",
+        check(list(host.property("configLaunchers"))[-1] == "applications:portals-files.desktop",
               "Pin appends to launchers config")
 
     # --- Close via context menu on Kate
@@ -588,14 +588,14 @@ def main():
         check(task("Kate") is None, "Kate is gone after close")
 
     # launcher menu has no close entry
-    click(task("Konsole"), Qt.RightButton)
+    click(task("Terminal"), Qt.RightButton)
     labels = [i.property("text") for i in popup_items()]
     check(labels == ["New window", "Unpin from taskbar"], f"launcher menu entries ({labels})")
     QTest.keyClick(view, Qt.Key_Escape)
     process(250)
 
     # --- drag Konsole onto Firefox -> reorder pinned launchers + config
-    src, dst = center(task("Konsole")), center(task("Firefox ESR"))
+    src, dst = center(task("Terminal")), center(task("Firefox ESR"))
     model.calls.clear()
     QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, src)
     for k in range(1, 11):
@@ -604,7 +604,7 @@ def main():
     QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, dst)
     process(300)
     cfg = list(host.property("configLaunchers"))
-    check(cfg[:2] == ["applications:org.kde.konsole.desktop", "applications:firefox-esr.desktop"]
+    check(cfg[:2] == ["applications:portals-terminal.desktop", "applications:firefox-esr.desktop"]
           and ("syncLaunchers", -1, -1) in model.calls,
           f"drag reorders pinned launchers and saves them ({cfg})")
     check(not model.called("requestActivate"), "drag does not activate")

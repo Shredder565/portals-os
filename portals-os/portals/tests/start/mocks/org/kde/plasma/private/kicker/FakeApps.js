@@ -7,6 +7,7 @@ var apps = [
     ["org.kde.ark.desktop", "Ark", "ark", "Archiving Tool"],
     ["portals-files.desktop", "Files", "system-file-manager", "File Manager"],
     ["org.kde.dolphin.desktop", "Dolphin", "system-file-manager", "File Manager"],
+    ["portals-terminal.desktop", "Terminal", "utilities-terminal", "Terminal"],
     ["org.kde.discover.desktop", "Discover", "plasmadiscover", "Software Center"],
     ["org.kde.elisa.desktop", "Elisa", "multimedia-audio-player", "Music Player"],
     ["firefox-esr.desktop", "Firefox ESR", "firefox-esr", "Web Browser"],

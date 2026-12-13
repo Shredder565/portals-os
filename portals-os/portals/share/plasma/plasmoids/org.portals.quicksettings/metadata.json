@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Portals OS"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "Network, volume and battery status with a Quick Settings flyout",
+        "EnabledByDefault": true,
+        "Icon": "preferences-system",
+        "Id": "org.portals.quicksettings",
+        "License": "GPL-2.0+",
+        "Name": "Portals Quick Settings",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

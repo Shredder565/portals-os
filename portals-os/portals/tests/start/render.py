@@ -178,8 +178,8 @@ def main():
         print("saved", path, img.width(), "x", img.height())
 
     # --- pinned
-    check(favs.property("count") == len(favorites) == 6,
-          f"pinned grid shows the 6 default favorites from main.xml ({favs.property('count')})")
+    check(favs.property("count") == len(favorites) == 5,
+          f"pinned grid shows the 5 default favorites from main.xml ({favs.property('count')})")
     check(menu.property("page") == "pinned", "starts on the Pinned page")
     check(menu.property("appsModel") is not None, "found KICKER_ALL_MODEL via rootModel.modelForRow()")
     shot("pinned.png")

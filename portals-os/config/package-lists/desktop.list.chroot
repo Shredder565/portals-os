@@ -11,8 +11,10 @@ powerdevil
 kscreen
 bluedevil
 firefox-esr
-systemsettings
+bluez
+power-profiles-daemon
 xdg-desktop-portal-kde
+xdg-desktop-portal-wlr
 xwayland
 fonts-noto-core
 fonts-noto-cjk

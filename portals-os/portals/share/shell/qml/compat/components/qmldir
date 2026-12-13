@@ -1,0 +1,13 @@
+module PortalsComponentsCompat
+AbstractButton 1.0 AbstractButton.qml
+Button 1.0 Button.qml
+Label 1.0 Label.qml
+Menu 1.0 Menu.qml
+MenuItem 1.0 MenuItem.qml
+MenuSeparator 1.0 MenuSeparator.qml
+ScrollBar 1.0 ScrollBar.qml
+Slider 1.0 Slider.qml
+Switch 1.0 Switch.qml
+TextField 1.0 TextField.qml
+ToolButton 1.0 ToolButton.qml
+ToolTip 1.0 ToolTip.qml

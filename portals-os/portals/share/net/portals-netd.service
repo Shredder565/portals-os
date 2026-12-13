@@ -1,0 +1,39 @@
+# Portals network service: links, DHCP, Wi-Fi (through wpa_supplicant), DNS,
+# Airplane mode. Installed disabled while NetworkManager is the default;
+# switch with:  sudo portals net use portals   (back: ... use networkmanager)
+[Unit]
+Description=Portals network service
+Documentation=file:///usr/share/doc/portals/
+Conflicts=NetworkManager.service systemd-networkd.service
+After=network-pre.target systemd-udevd.service dbus.service
+Before=network.target
+Wants=network.target network-pre.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStart=/usr/sbin/portals-netd
+Restart=on-failure
+RestartSec=2s
+# wpa_supplicant runs as our child and stops with us
+KillMode=control-group
+TimeoutStopSec=10s
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=portals-netd
+# Hardening: networking needs root's network capabilities, little else.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_KILL
+NoNewPrivileges=yes
+ProtectSystem=true
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_PACKET AF_INET AF_INET6
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

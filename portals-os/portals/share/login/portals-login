@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -I
+"""portals-login: the Portals sign-in screen.
+
+  portals-login daemon        the service (portals-login.service runs this)
+  portals-login greeter       the sign-in screen (started by the compositor)
+  portals-login worker        internal: PAM + session helper
+  portals-login status        which sign-in program is active
+  portals-login use portals   make portals-login the sign-in program
+  portals-login use sddm      switch back to SDDM
+"""
+import os
+import sys
+
+_here = os.path.dirname(os.path.realpath(__file__))
+_repo_lib = os.path.normpath(os.path.join(_here, "..", "..", "lib"))
+if os.path.isfile(os.path.join(_repo_lib, "portals", "login", "daemon.py")):
+    sys.path.insert(0, _repo_lib)  # running from the source tree
+else:
+    sys.path.insert(0, "/usr/lib/portals")
+
+from portals.login import cli  # noqa: E402
+
+sys.exit(cli.main(sys.argv[1:]))

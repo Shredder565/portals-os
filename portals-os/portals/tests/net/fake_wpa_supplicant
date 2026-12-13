@@ -1,0 +1,23 @@
+#!/usr/bin/python3
+"""Stands in for /usr/sbin/wpa_supplicant in the integration test:
+`fake_wpa_supplicant -i IF -D drivers -c CONF` serves FakeWpa at the
+ctrl_interface folder named in CONF. The network "Home" has the password
+"rightpass"; saved networks are joined automatically (like the real one)."""
+import os
+import signal
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fake_wpa import FakeWpa  # noqa: E402
+
+args = sys.argv[1:]
+iface = args[args.index("-i") + 1]
+with open(args[args.index("-c") + 1]) as f:
+    ctrl = next(ln.split("=", 1)[1].strip() for ln in f if ln.startswith("ctrl_interface="))
+fake = FakeWpa(ctrl, iface, passwords={"Home": "rightpass"}, autoconnect=True)
+stop = []
+signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+while not stop:
+    time.sleep(0.1)
+fake.close()

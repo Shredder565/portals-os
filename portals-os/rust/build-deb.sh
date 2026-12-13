@@ -37,9 +37,9 @@ if [ "${PORTALS_TERM_NO_DOCKER:-0}" != 1 ]; then
 				cargo rustc python3 python3-dev dpkg-dev binutils ca-certificates
 			rustc --version
 			sh rust/build-deb.sh "$1" "$2"
-			chown -R "$HOST_UID:$HOST_GID" rust/term-core/target rust/launch/target "$1"
+			chown -R "$HOST_UID:$HOST_GID" rust/term-core/target rust/launch/target rust/splash/target "$1"
 		' sh /out "$version"
-	ls -l "$out_abs"/portals-term-core_*.deb
+	ls -l "$out_abs"/portals-*_amd64.deb
 	exit 0
 fi
 
@@ -97,3 +97,4 @@ dpkg-deb --root-owner-group --build "$root" "$out/portals-term-core_${version}_a
 dpkg-deb --info "$out/portals-term-core_${version}_amd64.deb" | sed -n '/Package:/,$p'
 dpkg-deb --contents "$out/portals-term-core_${version}_amd64.deb"
 sh "$here/build-launch-deb.sh" "$out" "$version"
+sh "$here/build-splash-deb.sh" "$out" "$version"

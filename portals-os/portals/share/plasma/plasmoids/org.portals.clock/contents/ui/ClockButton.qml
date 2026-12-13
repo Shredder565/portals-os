@@ -18,12 +18,13 @@ MouseArea {
     property bool vertical: false
     property bool showDate: true
     property bool showSeconds: false
+    property string timeFormat: ""
 
     property bool wasExpanded: false
 
     readonly property date now: backend.currentDateTime
     readonly property string timeText: {
-        let fmt = Qt.locale().timeFormat(Locale.ShortFormat);
+        let fmt = timeFormat === "24" ? "HH:mm" : timeFormat === "12" ? "h:mm AP" : Qt.locale().timeFormat(Locale.ShortFormat);
         if (showSeconds && fmt.indexOf("ss") < 0) {
             fmt = fmt.replace("mm", "mm:ss");
         }
