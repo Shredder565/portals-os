@@ -1,0 +1,105 @@
+# Workflow for Portals Core. This is a copy of .github/workflows/build-core.yml at the
+# top of the repository (the core lives in portals-os/core/); keep the two in sync.
+name: Build Portals Core
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'portals-os/core/**'
+      - '.github/workflows/build-core.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-core-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: portals-os
+
+jobs:
+  build-test-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mingw-w64 mtools qemu-system-x86 ovmf xorriso python3
+
+      - name: Allow QEMU to use KVM (faster; test.sh falls back to emulation)
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+
+      - name: Build
+        run: core/build.sh
+
+      - name: Test in QEMU (UEFI; serial and PS/2 input, screenshot, ACPI power off)
+        run: core/test.sh
+
+      - name: Upload build output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: portals-core-${{ github.run_number }}
+          path: |
+            portals-os/core/out/portals-core.img
+            portals-os/core/out/portals-core.iso
+            portals-os/core/out/BOOTX64.EFI
+            portals-os/core/out/serial.log
+            portals-os/core/out/screen.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Publish pre-release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="core-${{ github.run_number }}"
+          cd core/out
+          sha256sum portals-core.img portals-core.iso BOOTX64.EFI > SHA256SUMS
+          cat > notes.md <<EOF
+          WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
+
+          Portals Core milestone 2, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
+          Boots on x86-64 UEFI, leaves the firmware behind (own memory management, interrupts,
+          APIC timer, PS/2 keyboard, framebuffer console, ACPI power off) and runs small
+          64-bit Windows console programs (under 2 MB).
+
+          - portals-core.img: GPT disk image (FAT EFI system partition). Attach it as a disk.
+          - portals-core.iso: UEFI-bootable ISO.
+          - BOOTX64.EFI: the core alone.
+
+          Enable EFI in the virtual machine. See portals-os/core/README.md.
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Portals Core build ${{ github.run_number }}" --notes-file notes.md \
+            --prerelease --latest=false \
+            portals-core.img portals-core.iso BOOTX64.EFI SHA256SUMS
+
+      - name: Keep only the 5 newest core releases
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 500 --json tagName --jq '.[].tagName' \
+            | grep -E '^core-[0-9]+$' | sort -t- -k2 -n -r | tail -n +6 \
+            | while read -r tag; do
+                echo "deleting old release $tag"
+                gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+              done

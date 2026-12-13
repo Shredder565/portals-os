@@ -1,0 +1,4 @@
+# \PORTALS\STARTUP.TXT - commands run at boot, one per line (same as the shell).
+# Lines starting with # are ignored. Program names may omit ".exe".
+ver
+hello

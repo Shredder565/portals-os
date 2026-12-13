@@ -1,0 +1,23 @@
+# Placeholder shell: KDE Plasma 6 on Wayland, laid out like Windows
+# (bottom taskbar, Start menu, system tray). Replaced by the Portals shell later.
+kde-plasma-desktop
+plasma-workspace
+kwin-wayland
+sddm
+sddm-theme-breeze
+plasma-nm
+plasma-pa
+powerdevil
+kscreen
+bluedevil
+firefox-esr
+bluez
+power-profiles-daemon
+xdg-desktop-portal-kde
+xdg-desktop-portal-wlr
+xwayland
+fonts-noto-core
+fonts-noto-cjk
+fonts-liberation2
+fonts-crosextra-carlito
+fonts-crosextra-caladea

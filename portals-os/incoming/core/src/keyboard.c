@@ -1,0 +1,97 @@
+/*
+ * keyboard.c - PS/2 keyboard through the i8042 controller, US layout.
+ *
+ * QEMU and VirtualBox emulate a PS/2 keyboard, and most PCs emulate one
+ * for USB keyboards ("USB legacy support") until an OS takes over USB.
+ * The controller translates keys to "scan code set 1": one byte per key
+ * press, the same byte + 0x80 on release, and 0xE0 before extended keys.
+ *
+ * Interrupts: IRQ 1 through the I/O APIC (VEC_KEYBOARD). If the machine has
+ * no I/O APIC we poll the controller from the timer interrupt instead.
+ */
+#include "core.h"
+
+#define KBD_DATA   0x60
+#define KBD_STATUS 0x64           /* read: status; write: controller command */
+
+int kbd_use_irq;
+static int present, shift_l, shift_r, ctrl, caps, extended;
+
+/* Scan code set 1 -> character, without and with Shift. 0 = no character. */
+static const char normal[0x3A] = {
+    0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8, '\t',
+    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\r', 0, 'a', 's',
+    'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0, '\\', 'z', 'x', 'c', 'v',
+    'b', 'n', 'm', ',', '.', '/', 0, '*', 0, ' ',
+};
+static const char shifted[0x3A] = {
+    0, 27, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 8, '\t',
+    'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\r', 0, 'A', 'S',
+    'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0, '|', 'Z', 'X', 'C', 'V',
+    'B', 'N', 'M', '<', '>', '?', 0, '*', 0, ' ',
+};
+
+static int wait_write(void) { for (int i = 0; i < 100000; i++) if (!(inb(KBD_STATUS) & 2)) return 1; return 0; }
+static int wait_read(void)  { for (int i = 0; i < 100000; i++) if (inb(KBD_STATUS) & 1) return 1; return 0; }
+static void ctl_cmd(u8 c) { if (wait_write()) outb(KBD_STATUS, c); }
+
+static void handle_scancode(u8 sc)
+{
+    if (sc == 0xE0) { extended = 1; return; }
+    int release = sc & 0x80, ext = extended;
+    u8 code = sc & 0x7F;
+    extended = 0;
+    switch (code) {
+    case 0x2A: shift_l = !release; return;
+    case 0x36: shift_r = !release; return;
+    case 0x1D: ctrl = !release; return;                 /* left or right (E0) Ctrl */
+    case 0x3A: if (!release) caps = !caps; return;
+    }
+    if (release) return;
+    if (ext) {
+        if (code == 0x1C) con_input_push('\r');        /* keypad Enter */
+        else if (code == 0x35) con_input_push('/');    /* keypad / */
+        return;                                        /* arrows etc.: not used yet */
+    }
+    if (code >= sizeof normal) return;
+    int shift = shift_l || shift_r;
+    char c = shift ? shifted[code] : normal[code];
+    if (caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
+    if (ctrl && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) c = (char)((c | 0x20) - 'a' + 1);
+    if (c) con_input_push((u8)c);
+}
+
+void kbd_irq(void)
+{
+    for (int i = 0; i < 16 && (inb(KBD_STATUS) & 1); i++) {
+        u8 st = inb(KBD_STATUS);
+        u8 sc = inb(KBD_DATA);
+        if (!(st & 0x20)) handle_scancode(sc);          /* bit 5 set = mouse byte: ignore */
+    }
+}
+
+void kbd_poll(void) { if (present) kbd_irq(); }
+
+void kbd_init(void)
+{
+    if (inb(KBD_STATUS) == 0xFF) { kprintf("[portals] keyboard: no PS/2 controller\n"); return; }
+    ctl_cmd(0xAD);                                     /* disable the keyboard port while we configure */
+    ctl_cmd(0xA7);                                     /* and the mouse port */
+    for (int i = 0; i < 32 && (inb(KBD_STATUS) & 1); i++) inb(KBD_DATA);   /* flush */
+    ctl_cmd(0x20);                                     /* read the configuration byte */
+    u8 cfg = wait_read() ? inb(KBD_DATA) : 0x45;
+    cfg |= 0x01 | 0x40;                                /* IRQ 1 on, translation to set 1 on */
+    cfg &= ~0x02;                                      /* no mouse IRQ 12 */
+    cfg &= ~0x10;                                      /* keyboard clock on */
+    ctl_cmd(0x60);
+    if (wait_write()) outb(KBD_DATA, cfg);
+    ctl_cmd(0xAE);                                     /* enable the keyboard port */
+    if (wait_write()) outb(KBD_DATA, 0xF4);            /* keyboard: enable scanning */
+    if (wait_read()) inb(KBD_DATA);                    /* its 0xFA acknowledgement */
+    present = 1;
+    if (acpi_ioapic_base) {
+        ioapic_route(1, VEC_KEYBOARD);
+        kbd_use_irq = 1;
+    }
+    kprintf("[portals] keyboard: PS/2, US layout, %s\n", kbd_use_irq ? "IRQ 1 via the I/O APIC" : "polled");
+}

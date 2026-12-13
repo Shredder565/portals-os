@@ -1,0 +1,21 @@
+# Test run (used by test.sh): run every test program. Afterwards
+# tools/qemu-test.py types more commands over the serial port and the PS/2
+# keyboard, and finally "shutdown".
+ver
+mem
+dir
+hello
+args one "two words" three
+heap
+math
+strings
+time
+sleep
+crtfmt
+exitcode
+fault
+nullptr
+stackovf
+rocode
+missing
+big
