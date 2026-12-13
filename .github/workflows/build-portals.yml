@@ -70,7 +70,7 @@ jobs:
               qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-templates \
               qml6-module-qtqml-workerscript qml6-module-qtquick-effects qml6-module-qtquick-layouts \
               qml6-module-qtquick-window qml6-module-qtqml-models python3-pyside6.qtdbus \
-              python3-pil python3-pytest fonts-dejavu-core bash coreutils icoutils util-linux >/dev/null
+              python3-pil python3-pytest fonts-dejavu-core bash coreutils icoutils util-linux openssl xz-utils >/dev/null
             export QT_QPA_PLATFORM=offscreen
             python3 portals/tests/test_gui.py
             python3 -m pytest -q -p no:cacheprovider portals/tests/files portals/tests/osinstall
