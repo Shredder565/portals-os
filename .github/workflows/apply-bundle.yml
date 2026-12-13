@@ -40,6 +40,8 @@ jobs:
             tar -xzf "$b" -C portals-os --no-same-owner --no-overwrite-dir
             git rm -q "$b"
           done
+          # anything else left in incoming/ (folders uploaded by hand) is covered by the bundle
+          git rm -r -q --ignore-unmatch portals-os/incoming
           git add -A portals-os
           git status --short | head -200
           git config user.name "github-actions[bot]"
