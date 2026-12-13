@@ -316,7 +316,9 @@ udev_control = {tmp}/no-udev
         n_log = len(server_log(logpath))
         r = call({"cmd": "wifi.connect", "ssid": "Home", "password": "rightpass"})
         check("wifi: connect with the right password", r.get("ok"), r)
-        ok = wait_for(lambda: (cl0_status() or {}).get("state") == "connected", 20)
+        # with IPv6 the link can count as connected (SLAAC) before DHCPv4 is done
+        ok = wait_for(lambda: (cl0_status() or {}).get("state") == "connected"
+                      and "10.77.0.50/24" in (cl0_status() or {}).get("ipv4", []), 20)
         st = cl0_status() or {}
         check("wifi: connected -> DHCP address", ok and "10.77.0.50/24" in st.get("ipv4", [])
               and st["wifi"]["ssid"] == "Home", st)
