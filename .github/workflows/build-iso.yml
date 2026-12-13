@@ -71,6 +71,11 @@ jobs:
           if [ -n "$comp" ]; then
             gh release download "$comp" --pattern 'portals-compositor_*_amd64.deb' --dir config/packages.chroot
           fi
+          # Optional: the Portals sound service (installed switched off; PipeWire stays default).
+          snd=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^audio-' | sort -t- -k2 -n -r | head -n 1)
+          if [ -n "$snd" ]; then
+            gh release download "$snd" --pattern 'portals-audio_*_amd64.deb' --dir config/packages.chroot
+          fi
           # The Portals kernel, when a build exists: auto/config then uses it
           # instead of Debian's.
           kern=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^kernel-' | sort -t- -k2 -n -r | head -n 1)
