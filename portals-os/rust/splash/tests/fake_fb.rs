@@ -139,8 +139,11 @@ fn stops_on_sigterm_and_draws_16_bit() {
         let d = e.snapshot();
         d.len() == 800 * 600 * 2 && u16::from_le_bytes([d[0], d[1]]) == bg565
     }));
-    let st = Command::new("kill").args(["-TERM", &c.id().to_string()]).status().unwrap();
-    assert!(st.success());
+    // libc kill(2): the Debian build container has no `kill` program (procps)
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    assert_eq!(unsafe { kill(c.id() as i32, 15) }, 0, "SIGTERM not sent");
     let st = wait_exit(&mut c, Duration::from_secs(2)).expect("still running after SIGTERM");
     assert!(st.success());
     assert!(!is_running(&e.run));
