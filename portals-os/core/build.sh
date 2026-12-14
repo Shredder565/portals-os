@@ -92,7 +92,7 @@ echo "   $OUT/BOOTX64.EFI: $(stat -c %s "$OUT/BOOTX64.EFI") bytes (portals.dll i
 
 # ---- 3. test programs: ordinary mingw-w64 console programs (msvcrt) -------
 echo "== building test programs"
-for src in tests/apps/*.c tests/apps/*.cpp tests/net/apps/*.c; do
+for src in tests/apps/*.c tests/apps/*.cpp tests/net/apps/*.c tests/win32/*.c; do
     [ -f "$src" ] || continue
     name=$(basename "${src%.*}")
     case "$src" in
@@ -106,6 +106,53 @@ for src in tests/apps/*.c tests/apps/*.cpp tests/net/apps/*.c; do
     echo "   $name.exe: $size bytes"
 done
 
+# ---- 3a. tools that belong to the win32 DLLs (win32/*/apps): e.g. regsvr32 --
+for src in win32/*/apps/*.c; do
+    [ -f "$src" ] || continue
+    name=$(basename "${src%.c}")
+    "$CC" -O2 -s -municode -o "$OUT/apps/$name.exe" "$src"
+    echo "   $name.exe: $(stat -c %s "$OUT/apps/$name.exe") bytes"
+done
+
+# ---- 3b. milestone 4: real DLLs and the NT API (tests/dll) -----------------
+# DLLs built with mingw-w64 like any Windows DLL; the programs find them in
+# their own folder (\PORTALS\APPS) or in C:\PORTALS\SYSTEM.
+echo "== building DLL tests"
+D=tests/dll; DO="$OUT/obj/dll"
+mkdir -p "$DO" "$OUT/system"
+rm -f "$OUT"/apps/*.dll "$OUT"/system/*.dll
+DLLTOOL=${DLLTOOL:-x86_64-w64-mingw32-dlltool}
+"$CXX" -O2 -s -shared -static-libgcc -static-libstdc++ -o "$OUT/apps/tdll.dll" $D/tdll.cpp $D/tdll.def -Wl,--out-implib,"$DO/libtdll.a"
+for r in reloc1 reloc2; do      # the same preferred base: the second one is relocated
+    "$CC" -O2 -s -shared -Wl,--image-base=0x7E0000000 -o "$OUT/apps/$r.dll" $D/reloc.c
+done
+"$CC" -O2 -s -shared -Wl,--image-base=0x7E0000000 -o "$OUT/system/sysdll.dll" $D/reloc.c
+"$CC" -O2 -s -shared -o "$OUT/apps/dly.dll" $D/dly.c
+"$DLLTOOL" -d $D/dly.def -D dly.dll -y "$DO/libdly_delay.a"            # delay-load import library
+"$CC" -O2 -s -shared -o "$OUT/apps/fwd.dll" $D/fwd.c $D/fwd.def "$DO/libdly_delay.a"
+"$CXX" -O2 -s -static -o "$OUT/apps/dllimp.exe" $D/dllimp.cpp "$DO/libtdll.a"
+# The C++ test again, against the real mingw-w64 runtime DLLs (libstdc++-6.dll
+# is over 2 MB: it is read through the file system, not the RAM disk).
+"$CXX" -O2 -s -o "$OUT/apps/cppdll.exe" tests/apps/cppexc.cpp
+for rt in libstdc++-6.dll libgcc_s_seh-1.dll; do
+    x86_64-w64-mingw32-strip -o "$OUT/apps/$rt" "$("$CXX" -print-file-name=$rt)"
+done
+for t in dllload pebwalk ntapi; do
+    "$CC" -O2 -s -o "$OUT/apps/$t.exe" $D/$t.c
+done
+# A program built for the Universal CRT (ucrtbase / api-ms-win-crt-*), like
+# x86_64-w64-mingw32ucrt-gcc or MSVC produce. Ubuntu has no ucrt mingw
+# toolchain package, so without x86_64-w64-mingw32ucrt-gcc the same
+# compiler links against mingw-w64's libucrt.a with the UCRT headers mode.
+UCRTCC=${UCRTCC:-x86_64-w64-mingw32ucrt-gcc}
+if command -v "$UCRTCC" >/dev/null; then
+    "$UCRTCC" -O2 -s -o "$OUT/apps/ucrtapp.exe" $D/ucrtapp.c
+else
+    "$CC" -O2 -s -D_UCRT -D__MSVCRT_VERSION__=0xE00 -nodefaultlibs -o "$OUT/apps/ucrtapp.exe" $D/ucrtapp.c \
+        -lmingw32 -lmingwex -lucrt -lgcc -lucrt -lkernel32
+fi
+for f in "$OUT"/apps/*.dll "$OUT"/system/*.dll; do echo "   $(basename "$f"): $(stat -c %s "$f") bytes"; done
+
 # ---- 4. FAT file system with the core, the programs and STARTUP.TXT --------
 # make_fat IMAGE STARTUP_FILE [EXTRA_APP...]
 make_fat() {
@@ -114,9 +161,11 @@ make_fat() {
     rm -f "$img"
     truncate -s 32M "$img"
     mformat -i "$img" -T 65536 -h 64 -s 32 -v PORTALS ::
-    mmd -i "$img" ::/EFI ::/EFI/BOOT ::/PORTALS ::/PORTALS/APPS
+    mmd -i "$img" ::/EFI ::/EFI/BOOT ::/PORTALS ::/PORTALS/APPS ::/PORTALS/SYSTEM
     mcopy -i "$img" "$OUT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
     mcopy -i "$img" "$OUT"/apps/*.exe ::/PORTALS/APPS/
+    if ls "$OUT"/apps/*.dll >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/apps/*.dll ::/PORTALS/APPS/; fi
+    if ls "$OUT"/system/*.dll >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/system/*.dll ::/PORTALS/SYSTEM/; fi
     mcopy -i "$img" "$startup" ::/PORTALS/STARTUP.TXT
     for extra in "$@"; do mcopy -i "$img" "$extra" ::/PORTALS/APPS/; done
 }
@@ -131,6 +180,13 @@ echo "   $OUT/portals-core.img: $(stat -c %s "$OUT/portals-core.img") bytes"
 head -c $((2560 * 1024)) /dev/zero > "$OUT/big.exe"
 make_fat "$OUT/esp-test.img" tests/STARTUP-TEST.TXT "$OUT/big.exe"
 python3 tools/mkgpt.py "$OUT/portals-core-test.img" "$OUT/esp-test.img"
+# Files variant (test.sh, with a FAT32 data disk as D:): file tests, then shutdown.
+make_fat "$OUT/esp-files.img" tests/STARTUP-FILES.TXT
+python3 tools/mkgpt.py "$OUT/portals-core-files.img" "$OUT/esp-files.img"
+# Registry variant (test.sh boots it twice on the same disk): values written in
+# the first boot must be read back in the second.
+make_fat "$OUT/esp-reg.img" tests/STARTUP-REG.TXT
+python3 tools/mkgpt.py "$OUT/portals-core-reg.img" "$OUT/esp-reg.img"
 
 if command -v xorriso >/dev/null; then
     rm -rf "$OUT/iso" "$OUT/portals-core.iso"
@@ -143,5 +199,5 @@ if command -v xorriso >/dev/null; then
 else
     echo "   (xorriso not installed: skipping the ISO)"
 fi
-rm -f "$OUT/esp.img" "$OUT/esp-test.img" "$OUT/big.exe"
+rm -f "$OUT/esp.img" "$OUT/esp-test.img" "$OUT/esp-files.img" "$OUT/esp-reg.img" "$OUT/big.exe"
 echo "== done"

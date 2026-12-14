@@ -1,0 +1,8 @@
+# Registry run (test.sh boots this image twice on the same disk, no snapshot):
+# regtest writes HKCU\Software\PortalsPersist in the first boot and checks it
+# (then deletes it) in the second; kuser reads KUSER_SHARED_DATA directly.
+regtest
+reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v ProductName
+reg query HKCU\Software\PortalsPersist /s
+kuser
+shutdown

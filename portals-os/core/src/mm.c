@@ -31,6 +31,7 @@ static size_t n_pages, free_count, total_count, hint, hint_any, ident_pages;
 static spinlock_t pg_lock = SPINLOCK_INIT;
 u64 user_min = 4ull << 30;
 static u64 ident_top = 4ull << 30, ram_top;
+#define KUSER_PAGE (0x7FFE0000ull / PAGE_SIZE)  /* KUSER_SHARED_DATA's address as a physical page: see kuser_map_init */
 static int paging_ready;
 
 static int  bit_get(size_t p) { return bitmap[p >> 3] & (1 << (p & 7)); }
@@ -40,7 +41,7 @@ static void bit_clr(size_t p) { bitmap[p >> 3] &= (u8)~(1 << (p & 7)); }
 static void mark_free(u64 addr, u64 pages)
 {
     for (u64 p = addr / PAGE_SIZE; p < addr / PAGE_SIZE + pages && p < n_pages; p++)
-        if (p >= 256 && bit_get(p)) { bit_clr(p); free_count++; }      /* keep the first 1 MB */
+        if (p >= 256 && p != KUSER_PAGE && bit_get(p)) { bit_clr(p); free_count++; }   /* keep the first 1 MB (and KUSER's twin) */
 }
 
 static void mark_used(u64 addr, u64 pages)
@@ -136,6 +137,8 @@ static u64 mmio_next = MMIO_BASE;
 static void invlpg(u64 a) { __asm__ volatile("invlpg (%0)" : : "r"(a) : "memory"); }
 static u64 *tab(u64 e) { return (u64 *)(e & ADDR_MASK); }       /* tables live in the identity map */
 
+static void kuser_pd_mirror(u64 va, u64 pde);
+
 /* The 4 KB page table entry for va in the page tables rooted at pml4.
  * create: allocate missing tables (with the given flags on the upper levels).
  * A 2 MB page on the way is split into 4 KB pages with the same rights. */
@@ -156,6 +159,7 @@ static u64 *walk(u64 *pml4, u64 va, int create, u64 upper)
             for (int i = 0; i < 512; i++) pt[i] = (base + i * PAGE_SIZE) | flags | PTE_P;
             *e = (u64)pt | PTE_P | PTE_W | (*e & PTE_U);
             for (int i = 0; i < 512; i++) invlpg(base + i * PAGE_SIZE);
+            if (pml4 == kernel_pml4) kuser_pd_mirror(va, *e);
         } else if (upper & PTE_U) *e |= PTE_U;
         t = tab(*e);
     }
@@ -257,6 +261,46 @@ static void build_page_tables(void)
     kernel_pml4[(MMIO_BASE >> 39) & 511] = page_alloc(1) | PTE_P | PTE_W;
 }
 
+/* ---- KUSER_SHARED_DATA at 0x7FFE0000 (kuser.c fills it) -------------------------------
+ * The address lies in the kernel's identity map (user space starts at
+ * user_min >= 4 GB), so every process gets its own view of 1..2 GB: one
+ * shared page directory (user_pd1) = the kernel's, except the last 2 MB,
+ * which go through a page table with the identity map and, at 0x7FFE0000,
+ * the KUSER page readable from ring 3. boot.c reserves physical 0x7FFE0000
+ * when it is free RAM: then that page is the KUSER page and the kernel's
+ * identity view of it stays right in every address space. Otherwise (no RAM
+ * there, e.g. 256 MB) another page is used, and physical 0x7FFE0000 is never
+ * handed out (mark_free), so nothing of ours lives behind the alias. */
+u8 *kuser_page;                          /* kernel pointer to the KUSER page */
+static u64 *user_pd1;                    /* page directory for 1..2 GB in every process */
+
+static void kuser_map_init(void)
+{
+    u64 *kpd = tab(kpdpt[1]);
+    u64 frame = boot.kuser_phys ? boot.kuser_phys : page_alloc(1);
+    u64 *pd = (u64 *)page_alloc(1), *pt = (u64 *)page_alloc(1);
+    if (!frame || !pd || !pt) panic("out of memory for KUSER_SHARED_DATA");
+    memset(phys_to_virt(frame), 0, PAGE_SIZE);
+    for (int i = 0; i < 512; i++) pd[i] = kpd[i];
+    u64 e = kpd[511];                    /* 0x7FE00000..0x7FFFFFFF: identity, 4 KB pages */
+    if (e & PTE_PS) {
+        for (int i = 0; i < 512; i++)
+            pt[i] = ((e & 0x000FFFFFFFE00000ull) + (u64)i * PAGE_SIZE) | PTE_P | PTE_W | (e & (PTE_NX | PTE_PCD | PTE_PWT));
+    } else for (int i = 0; i < 512; i++) pt[i] = tab(e)[i];
+    pt[(0x7FFE0000ull >> 12) & 511] = frame | PTE_P | PTE_U | nx_bit;   /* read-only for programs */
+    pd[511] = (u64)pt | PTE_P | PTE_W | PTE_U;
+    kuser_page = phys_to_virt(frame);
+    user_pd1 = pd;
+}
+
+/* walk() split a 2 MB page of the kernel's identity map: the processes' copy
+ * of the 1..2 GB directory follows (guard pages under kernel stacks there). */
+static void kuser_pd_mirror(u64 va, u64 pde)
+{
+    if (user_pd1 && va >= (1ull << 30) && va < (2ull << 30) && ((va >> 21) & 511) != 511)
+        user_pd1[(va >> 21) & 511] = pde;
+}
+
 void mm_init(void)
 {
     /* How far do memory and the regions the kernel must reach go? */
@@ -307,6 +351,7 @@ void mm_init(void)
     paging_ready = 1;
     vm_protect(0, PAGE_SIZE, 0);                          /* NULL pointers fault */
     enable_write_combining();
+    kuser_map_init();
     __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
     kprintf("[portals] memory: %llu MB usable, identity map %llu GB, direct map %llu MB%s\n",
             (u64)total_count * PAGE_SIZE >> 20, ident_top >> 30, ram_top >> 20, nx_bit ? " (no-execute on)" : "");
@@ -340,6 +385,7 @@ u64 *as_create(void)
     if (!pml4 || !pdpt) { if (pml4) page_free((u64)pml4, 1); if (pdpt) page_free((u64)pdpt, 1); return NULL; }
     for (int i = 256; i < 512; i++) pml4[i] = kernel_pml4[i];
     for (u64 g = 0; g < ident_top >> 30; g++) pdpt[g] = kpdpt[g];      /* the identity map, supervisor */
+    if (user_pd1) pdpt[1] = (u64)user_pd1 | PTE_P | PTE_W | PTE_U;    /* KUSER_SHARED_DATA */
     pml4[0] = (u64)pdpt | PTE_P | PTE_W | PTE_U;
     return pml4;
 }

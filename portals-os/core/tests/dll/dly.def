@@ -1,0 +1,3 @@
+LIBRARY dly.dll
+EXPORTS
+  dly_mul

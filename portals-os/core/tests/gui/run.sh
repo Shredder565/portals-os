@@ -25,7 +25,14 @@ mkdir -p "$O/gui/apps"
 echo "== building GUI test programs"
 for src in "$here"/*.c; do
     name=$(basename "$src" .c)
-    "$CC" -O2 -s -mwindows -o "$O/gui/apps/$name.exe" "$src"
+    extra=()
+    if [ -f "$here/$name.rc" ]; then              # resources (gres.rc): windres, icons/bitmaps drawn by mkres.py
+        mkdir -p "$O/gui/res"
+        python3 "$here/mkres.py" "$O/gui/res"
+        ${WINDRES:-x86_64-w64-mingw32-windres} -I "$here" -I "$O/gui/res" "$here/$name.rc" -O coff -o "$O/gui/res/$name.res.o"
+        extra=("$O/gui/res/$name.res.o" -lversion)
+    fi
+    "$CC" -O2 -s -mwindows -I"$here" -o "$O/gui/apps/$name.exe" "$src" "${extra[@]}" -lcomctl32 -lcomdlg32 -lshell32 -lole32 -luuid
     echo "   $name.exe: $(stat -c %s "$O/gui/apps/$name.exe") bytes"
 done
 
@@ -47,6 +54,6 @@ echo "== running the desktop in QEMU"
 start=$(date +%s)
 rc=0
 timeout --kill-after=10 900 python3 "$here/gui-test.py" --img "$O/gui/portals-gui-test.img" --code "$OVMF_CODE" \
-    --vars "$VARS" --log "$O/gui/serial.log" --out "$O/gui" --timeout 840 --extra "${QEMU_EXTRA:-}" || rc=$?
+    --vars "$VARS" --log "$O/gui/serial.log" --out "$O/gui" --timeout 840 --extra "${QEMU_EXTRA:-}" --only "${GUI_ONLY:-}" || rc=$?
 echo "   finished in $(( $(date +%s) - start ))s; screenshots in $O/gui"
 exit $rc

@@ -121,17 +121,30 @@ static int n_bdevs;
 static const filesystem_t *fses[MAX_FS];
 static int n_fses;
 static volume_t volumes[26];
-static u8 bdev_mounted[MAX_BLOCKDEV];
+static u8 bdev_mounted[MAX_BLOCKDEV], bdev_removed[MAX_BLOCKDEV];
 static int automount_done;
 
 int blockdev_register(blockdev_t *bd)
 {
-    if (n_bdevs >= MAX_BLOCKDEV) return -1;
-    bdevs[n_bdevs] = bd;
+    int i = 0;
+    while (i < n_bdevs && !bdev_removed[i]) i++;           /* reuse the slot of a removed device */
+    if (i == n_bdevs && n_bdevs >= MAX_BLOCKDEV) return -1;
+    bdevs[i] = bd; bdev_mounted[i] = 0; bdev_removed[i] = 0;
+    if (i == n_bdevs) n_bdevs++;
     kprintf("[portals] block device %s: %llu sectors of %u bytes\n", bd->name, bd->sectors, bd->sector_size);
-    int i = n_bdevs++;
     if (automount_done) fs_automount();
     return i;
+}
+
+/* Hot-unplug (kapi.h): drop the drive letter; the slot is free again. */
+void blockdev_remove(blockdev_t *bd)
+{
+    for (int l = 0; l < 26; l++)
+        if (volumes[l].fs && volumes[l].bd == bd) {
+            kprintf("[portals] %c: removed (%s is gone)\n", 'A' + l, bd->name);
+            memset(&volumes[l], 0, sizeof volumes[l]);
+        }
+    for (int b = 0; b < n_bdevs; b++) if (bdevs[b] == bd) { bdev_removed[b] = 1; bdev_mounted[b] = 1; }
 }
 int blockdev_count(void) { return n_bdevs; }
 blockdev_t *blockdev_get(int i) { return i >= 0 && i < n_bdevs ? bdevs[i] : NULL; }
@@ -246,4 +259,126 @@ const fb_info_t *fb_get(void)
         fbi.rshift = boot.fb_rshift; fbi.gshift = boot.fb_gshift; fbi.bshift = boot.fb_bshift;
     }
     return &fbi;
+}
+
+/* ---- displays (kapi.h "displays") ------------------------------------------------------- */
+/* The registry of screens. Drivers (core/drivers/gpu/) register theirs; the
+ * firmware's GOP framebuffer is always there as "gop0" (one mode, no
+ * acceleration). When the machine had no linear framebuffer at boot
+ * (virtio-gpu alone: the firmware offers it as "Blt only") the first
+ * display that registers with a mode becomes the text console's screen. */
+#define MAX_DISPLAYS 8
+static display_t *displays[MAX_DISPLAYS];
+static int n_displays;
+static void (*display_listeners[8])(display_t *d, int ev);
+static int n_display_listeners;
+static spinlock_t display_lock = SPINLOCK_INIT;
+static display_t gop_display;
+static display_t *console_display;
+extern void (*con_present_hook)(int y0, int y1);
+
+static int gop_get_modes(display_t *d, display_mode_t *out, int max)
+{
+    if (max < 1 || !d->mode.width) return 0;
+    out[0] = d->mode;
+    out[0].flags = DMODE_CURRENT | DMODE_PREFERRED;
+    return 1;
+}
+static int gop_set_mode(display_t *d, u32 w, u32 h, u32 refresh)
+{
+    (void)refresh;
+    return (w == d->mode.width && h == d->mode.height) ? 0 : -1;   /* the firmware's mode only */
+}
+
+static display_t *gop_get(void)
+{
+    if (gop_display.mode.width) return &gop_display;
+    if (console_display) return NULL;                 /* boot.fb_* now belongs to a driver's display */
+    const fb_info_t *f = fb_get();
+    if (!f) return NULL;
+    display_t *d = &gop_display;
+    strcpy(d->name, "gop0");
+    d->desc = "UEFI GOP framebuffer (firmware mode, no mode changes)";
+    d->connected = 1;
+    d->fb = *f;
+    d->mode.width = (u16)f->width; d->mode.height = (u16)f->height; d->mode.refresh = 60;
+    d->mode.flags = DMODE_CURRENT | DMODE_PREFERRED;
+    d->max_width = f->width; d->max_height = f->height;
+    d->boot_display = 1;
+    d->get_modes = gop_get_modes;
+    d->set_mode = gop_set_mode;
+    kevent_init(&d->frame_done, 0, 0);
+    return d;
+}
+
+static void console_present(int y0, int y1)
+{
+    display_t *d = console_display;
+    if (!d || !d->present || y1 <= y0) return;
+    display_rect_t r = { 0, y0, (int)d->fb.width, y1 - y0 };
+    if (r.y + r.h > (int)d->fb.height) r.h = (int)d->fb.height - r.y;
+    if (r.h > 0) d->present(d, &r, 1);
+}
+
+int display_register(display_t *d)
+{
+    u64 f = spin_lock_irqsave(&display_lock);
+    if (n_displays == MAX_DISPLAYS) { spin_unlock_irqrestore(&display_lock, f); return -1; }
+    int i = n_displays++;
+    displays[i] = d;
+    spin_unlock_irqrestore(&display_lock, f);
+    if (!d->frame_done.type) kevent_init(&d->frame_done, 0, 0);
+    /* no firmware framebuffer: the first display with a mode in RAM below 4 GB becomes the console's */
+    if (!boot.fb_base && !console_display && d->mode.width && d->fb.phys && d->fb.phys < 0x100000000ull &&
+        d->fb.rshift == 16 && d->fb.gshift == 8 && d->fb.bshift == 0) {
+        console_display = d;
+        d->boot_display = 1;
+        boot.fb_base = d->fb.phys;
+        boot.fb_size = (u64)d->fb.stride * d->fb.height * 4;
+        boot.fb_width = d->fb.width; boot.fb_height = d->fb.height; boot.fb_stride = d->fb.stride;
+        boot.fb_rshift = 16; boot.fb_gshift = 8; boot.fb_bshift = 0;
+        if (d->caps & DCAP_PRESENT) con_present_hook = console_present;
+        fb_init();
+        kprintf("[portals] console now on %s (%ux%u)\n", d->name, d->fb.width, d->fb.height);
+    }
+    return i;
+}
+
+int display_count(void) { return n_displays + (gop_get() ? 1 : 0); }
+
+display_t *display_get(int index)
+{
+    if (index >= 0 && index < n_displays) return displays[index];
+    if (index == n_displays) return gop_get();
+    return NULL;
+}
+
+display_t *display_primary(void)
+{
+    for (int i = 0; i < n_displays; i++) if (displays[i]->boot_display) return displays[i];
+    if (n_displays) return displays[0];
+    return gop_get();
+}
+
+int display_set_mode(display_t *d, u32 w, u32 h, u32 refresh)
+{
+    if (!d || !d->set_mode) return -1;
+    int r = d->set_mode(d, w, h, refresh);
+    if (r == 0) display_event(d, DISPLAY_EV_MODE);
+    return r;
+}
+
+void display_event(display_t *d, int ev)
+{
+    if (ev == DISPLAY_EV_FRAME) kevent_set(&d->frame_done);
+    for (int i = 0; i < n_display_listeners; i++) display_listeners[i](d, ev);
+}
+
+int display_listen(void (*fn)(display_t *d, int ev))
+{
+    u64 f = spin_lock_irqsave(&display_lock);
+    int r = -1;
+    if (n_display_listeners < 8) { display_listeners[n_display_listeners++] = fn; r = 0; }
+    spin_unlock_irqrestore(&display_lock, f);
+    return r;
 }

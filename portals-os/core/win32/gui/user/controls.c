@@ -47,6 +47,7 @@ static void *ctl_get(HWND h, size_t size)
     ctls[free_i].h = h; ctls[free_i].p = p;
     return p;
 }
+void *ctl_state(HWND h, size_t size) { return ctl_get(h, size); }   /* for controls2.c and comctl32 */
 void ctl_forget(HWND h)
 {
     for (int i = 0; i < MAXCTL; i++) if (ctls[i].h == h) { proc_free(ctls[i].p); ctls[i].h = NULL; ctls[i].p = NULL; }
@@ -92,7 +93,7 @@ static void btn_paint(HWND h, btn_t *b, wnd_info *wi)
     int push = type == BS_PUSHBUTTON || type == BS_DEFPUSHBUTTON || type == BS_USERBUTTON;
     u32 txt = TH_CTRL_TEXT;
     u32 bg = ctl_bg(h, dc, push ? WM_CTLCOLORBTN : WM_CTLCOLORSTATIC, push ? NULL : &txt);
-    pd_fill(dc, 0, 0, W, H, bg);
+    if (type != BS_GROUPBOX) pd_fill(dc, 0, 0, W, H, bg);   /* a group box leaves its inside alone (the controls in it show), like Windows */
     wchar t[256];
     int len = text_of(h, t, 256);
     const int *fw = pd_widths(dc);
@@ -244,7 +245,20 @@ static LRESULT WINAPI StaticProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             else pd_frame(dc, 0, 0, W, H, TH_CTRL_BORDER);
         } else if (type == 3) {                                   /* SS_ICON */
             pd_fill(dc, 0, 0, W, H, ctl_bg(h, dc, WM_CTLCOLORSTATIC, &txt));
-            pd_icon(dc, 0, 0, 32, ICON_APP, "A");
+            HICON ic = (HICON)SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_ICON, 8);
+            if (!uicon_draw(dc, 0, 0, ic, 0, 0)) pd_icon(dc, 0, 0, 32, ICON_APP, "A");
+        } else if (type == 0xE) {                                 /* SS_BITMAP */
+            pd_fill(dc, 0, 0, W, H, ctl_bg(h, dc, WM_CTLCOLORSTATIC, &txt));
+            HBITMAP bm = (HBITMAP)SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_ICON, 8);
+            BITMAP b;
+            if (bm && GetObjectW(bm, sizeof b, &b)) {
+                HDC mem = (HDC)SYS(NtCreateCompatibleDC, dc);
+                HGDIOBJ old = SelectObject(mem, bm);
+                blt_args a = { dc, 0, 0, b.bmWidth, b.bmHeight, mem, 0, 0, b.bmWidth, b.bmHeight, 0x00CC0020, 0 };
+                SYS(NtBlt, &a);
+                SelectObject(mem, old);
+                SYS(NtDeleteDC, mem);
+            }
         } else {
             pd_fill(dc, 0, 0, W, H, ctl_bg(h, dc, WM_CTLCOLORSTATIC, &txt));
             SetBkMode(dc, 1);
@@ -266,7 +280,21 @@ static LRESULT WINAPI StaticProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ENABLE: inval(h); return 0;
     case WM_LBUTTONDOWN: { wnd_info wi; if (info(h, &wi) && (wi.style & 0x100)) notify(h, 0); return 0; }   /* SS_NOTIFY: STN_CLICKED */
     case WM_LBUTTONDBLCLK: { wnd_info wi; if (info(h, &wi) && (wi.style & 0x100)) notify(h, 1); return 0; }
-    case 0x0170: return SYS(NtSetLong, h, (u64)(s64)GWLP_PORTALS_ICON, wp, 8, 1);            /* STM_SETICON */
+    case 0x0170: case 0x0172: {                                   /* STM_SETICON, STM_SETIMAGE */
+        HANDLE img = msg == 0x0170 ? (HANDLE)wp : (HANDLE)lp;
+        LRESULT old = (LRESULT)SYS(NtSetLong, h, (u64)(s64)GWLP_PORTALS_ICON, img, 8, 1);
+        wnd_info wi;
+        int iw = 32, ih = 32;
+        if (info(h, &wi) && !(wi.style & 0x200)) {                /* sized to the image unless SS_CENTERIMAGE */
+            BITMAP b;
+            if ((wi.style & 0x1F) == 0xE && img && GetObjectW(img, sizeof b, &b)) { iw = b.bmWidth; ih = b.bmHeight; }
+            else uicon_size(img, &iw, &ih);
+            SYS(NtSetWindowPos, h, 0, 0, (u64)(u32)iw | (u64)(u32)ih << 32, 2 | 4 | 0x10);
+        }
+        inval(h);
+        return old;
+    }
+    case 0x0171: case 0x0173: return SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_ICON, 8);       /* STM_GETICON, STM_GETIMAGE */
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -417,8 +445,27 @@ static int ed_pos_from_xy(edit_t *e, wnd_info *wi, int x, int y)
     return best;
 }
 
+/* a multi-line edit with WS_VSCROLL keeps its scroll bar in step (shown disabled when all fits) */
+static void ed_sync_scroll(HWND h, edit_t *e, wnd_info *wi)
+{
+    if (!(wi->style & ES_MULTILINE)) return;
+    int lh = e->cw[95] > 0 ? e->cw[95] : 16, vis = (wi->client_cy - 4) / lh;
+    if (vis < 1) vis = 1;
+    if (wi->style & WS_VSCROLL) {
+        struct { UINT cb, mask; int mn, mx; UINT page; int pos, track; } si = { 28, 1 | 2 | 4 | 8, 0, line_count(e) - 1, (UINT)vis, e->topline, 0 };
+        SetScrollInfo(h, 1, &si, TRUE);
+    }
+    if (wi->style & WS_HSCROLL) {
+        int maxw = 0;
+        for (int p = 0; p < e->len; ) { int le = line_end(e, p), w = text_x(e, wi->style, p, le); if (w > maxw) maxw = w; p = le; while (p < e->len && (e->buf[p] == '\r' || e->buf[p] == '\n')) p++; }
+        struct { UINT cb, mask; int mn, mx; UINT page; int pos, track; } si = { 28, 1 | 2 | 4 | 8, 0, maxw + 8, (UINT)wi->client_cx, e->scrollx, 0 };
+        SetScrollInfo(h, 0, &si, TRUE);
+    }
+}
+
 static void ed_paint(HWND h, edit_t *e, wnd_info *wi)
 {
+    ed_sync_scroll(h, e, wi);
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
     if (!dc) return;
@@ -690,6 +737,38 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_GETDLGCODE: return 0x81 | 0x4 | (multi ? 0x2 : 0);
     case WM_ENABLE: inval(h); return 0;
     case WM_SIZE: ed_update_caret(h, e, &wi); return 0;
+    case WM_VSCROLL: case 0x00B5: case 0x00B6: {          /* scroll bar, EM_SCROLL, EM_LINESCROLL */
+        if (!multi) return 0;
+        int vis = (wi.client_cy - 4) / (e->cw[95] > 0 ? e->cw[95] : 16), t = e->topline;
+        if (vis < 1) vis = 1;
+        if (msg == 0x00B6) t += (int)lp;
+        else switch (wp & 0xFFFF) {
+        case 0: t--; break; case 1: t++; break; case 2: t -= vis; break; case 3: t += vis; break;
+        case 4: case 5: t = (int)(short)(wp >> 16); break; case 6: t = 0; break; case 7: t = line_count(e); break;
+        default: return 0;
+        }
+        if (t > line_count(e) - vis) t = line_count(e) - vis;
+        if (t < 0) t = 0;
+        if (t != e->topline) {
+            e->topline = t;
+            inval(h);
+            int x, y;
+            ed_caret_xy(e, &wi, &x, &y);
+            if (e->focused) SYS(NtCaret, 4, 0, x, y);
+        }
+        return msg == 0x00B5 ? 0x10000 | (u16)1 : (msg == 0x00B6);
+    }
+    case WM_HSCROLL: {
+        int t = e->scrollx, page = wi.client_cx - 8;
+        switch (wp & 0xFFFF) {
+        case 0: t -= 16; break; case 1: t += 16; break; case 2: t -= page; break; case 3: t += page; break;
+        case 4: case 5: t = (int)(short)(wp >> 16); break; case 6: t = 0; break;
+        default: return 0;
+        }
+        if (t < 0) t = 0;
+        if (t != e->scrollx) { e->scrollx = t; inval(h); int x, y; ed_caret_xy(e, &wi, &x, &y); if (e->focused) SYS(NtCaret, 4, 0, x, y); }
+        return 0;
+    }
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -882,4 +961,6 @@ void ctl_register_classes(void)
         wc.hCursor = (HCURSOR)(ULONG_PTR)(CURSOR_TAG | c[i].cursor); wc.lpszClassName = c[i].name;
         SYS(NtRegisterClass, &wc, 1);
     }
+    ctl2_register_classes();                                      /* LISTBOX, COMBOBOX, SCROLLBAR (controls2.c) */
+    if (comctl32_register_classes) comctl32_register_classes();   /* the common controls (win32/comctl32) */
 }

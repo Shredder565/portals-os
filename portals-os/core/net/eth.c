@@ -1,5 +1,6 @@
 /*
- * eth.c - Ethernet framing and ARP (RFC 826).
+ * eth.c - Ethernet framing and ARP (RFC 826). IPv6 frames go to ip6.c;
+ * IPv6 neighbours are resolved by nd6.c.
  *
  * ARP cache: 32 entries, valid 5 minutes. A packet for an address that is
  * not resolved yet waits in its entry (one packet; a newer one replaces it)
@@ -25,7 +26,7 @@ typedef struct {
 static arp_entry arp_cache[ARP_ENTRIES];
 static const u8 bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
-static int eth_send(netif *nif, const u8 dst[6], u16 type, nbuf *nb)
+int eth_send(netif *nif, const u8 dst[6], u16 type, nbuf *nb)
 {
     u8 *h = nb_push(nb, 14);
     memcpy(h, dst, 6);
@@ -165,4 +166,5 @@ void eth_input(netif *nif, const u8 *f, int len)
     if (!(nif->flags & NETIF_NOARP) && !(f[0] & 1) && memcmp(f, nif->mac, 6) != 0) return;  /* not for us */
     if (type == ETH_IP) ip_input(nif, f + 14, len - 14);
     else if (type == ETH_ARP) arp_input(nif, f + 14, len - 14);
+    else if (type == ETH_IP6) ip6_input(nif, f + 14, len - 14);
 }

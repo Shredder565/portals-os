@@ -8,8 +8,15 @@
  * [1] first cluster of the directory holding its entry, [2] index of the
  * short (8.3) entry there, [3] index of its first long-name entry.
  * Directories are addressed by first cluster; FIXED_ROOT means the
- * FAT12/16 root area. All writes go straight to the disk (write-through);
- * only FSInfo's free-cluster count waits for sync.
+ * FAT12/16 root area.
+ *
+ * All I/O goes through the block cache (drivers/storage/bcache.c), which
+ * holds the FAT and the directories in memory and writes them back later
+ * in a safe order: FAT (BC_META) before file data (BC_DATA) before
+ * directory entries (BC_DIR). The few places that need the opposite order
+ * flush first: freeing clusters (delete, truncate) writes the directory
+ * entry that stops using them before the FAT marks them free, and a new
+ * directory cluster is on the disk (BC_SYNC) before anything links it.
  */
 #include "fs.h"
 
@@ -30,8 +37,6 @@ typedef struct {
     int  fsinfo_dirty;
     u32  serial;
     char label[12];
-    u8  *fatwin; u32 fatwin_sec;           /* two cached FAT sectors (FAT12 entries may straddle) */
-    u8  *sec; u64 sec_no;                  /* one cached directory sector */
     u8  *cbuf;                             /* one cluster */
     u32  walk_first, walk_idx, walk_cl;    /* last chain position looked up */
 } fatvol;
@@ -46,47 +51,34 @@ static u16 rd16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
 static u32 rd32(const u8 *p) { return p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24; }
 static void wr32(u8 *p, u32 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24); }
 
-static int rd(fatvol *v, u64 sec, u32 n, void *buf) { return blk_read(v->dev, sec, n, buf) ? VFS_E_IO : 0; }
-static int wr(fatvol *v, u64 sec, u32 n, const void *buf)
-{
-    if (v->sec_no >= sec && v->sec_no < sec + n) v->sec_no = ~0ull;      /* keep the cache honest */
-    if (v->fatwin_sec != ~0u && sec < v->fat_start + v->fat_sectors * v->nfats && sec + n > v->fat_start) v->fatwin_sec = ~0u;
-    return blk_write(v->dev, sec, n, buf) ? VFS_E_IO : 0;
-}
-static u64 cl_sector(fatvol *v, u32 c) { return v->data_start + (u64)(c - 2) * v->spc; }
+/* Byte ranges of the volume, through the block cache. */
+static int rd(fatvol *v, u64 off, void *buf, u32 n) { return bc_read(v->dev, off, buf, n) ? VFS_E_IO : 0; }
+static int wr(fatvol *v, u64 off, const void *buf, u32 n, int flags) { return bc_write(v->dev, off, buf, n, flags) ? VFS_E_IO : 0; }
+static u64 sec_off(fatvol *v, u64 sec) { return sec * v->bps; }
+static u64 cl_off(fatvol *v, u32 c) { return sec_off(v, v->data_start + (u64)(c - 2) * v->spc); }
 
 /* ---- the FAT ---------------------------------------------------------------- */
 static u32 eoc_min(fatvol *v) { return v->type == 12 ? 0xFF8 : v->type == 16 ? 0xFFF8 : 0x0FFFFFF8; }
 static int is_eoc(fatvol *v, u32 x) { return x >= eoc_min(v) || x < 2; }
 
-static int fat_window(fatvol *v, u32 off, u8 **p)
-{
-    u32 s = off / v->bps;
-    if (v->fatwin_sec != s) {
-        u32 n = s + 1 < v->fat_sectors ? 2 : 1;
-        if (rd(v, v->fat_start + s, n, v->fatwin)) { v->fatwin_sec = ~0u; return VFS_E_IO; }
-        v->fatwin_sec = s;
-    }
-    *p = v->fatwin + off % v->bps;
-    return 0;
-}
-
 static u32 fat_off(fatvol *v, u32 c) { return v->type == 12 ? c + c / 2 : v->type == 16 ? c * 2 : c * 4; }
 
+/* The FAT lives in the block cache: an entry is a few bytes of it. */
 static u32 fat_get(fatvol *v, u32 c)
 {
-    u8 *p;
-    if (c >= v->nclusters + 2 || fat_window(v, fat_off(v, c), &p)) return 0x0FFFFFFF;
+    u8 p[4] = { 0, 0, 0, 0 };
+    if (c >= v->nclusters + 2 || rd(v, sec_off(v, v->fat_start) + fat_off(v, c), p, v->type == 32 ? 4 : 2)) return 0x0FFFFFFF;
     if (v->type == 12) { u16 x = rd16(p); return c & 1 ? x >> 4 : x & 0xFFF; }
     if (v->type == 16) return rd16(p);
     return rd32(p) & 0x0FFFFFFF;
 }
 
-static int fat_set(fatvol *v, u32 c, u32 val)
+static int fat_set_cls(fatvol *v, u32 c, u32 val, int cls)
 {
-    u8 *p;
-    u32 off = fat_off(v, c), s = off / v->bps;
-    int e = fat_window(v, off, &p);
+    u8 p[4] = { 0, 0, 0, 0 };
+    u32 w = v->type == 32 ? 4 : 2;
+    u64 off = sec_off(v, v->fat_start) + fat_off(v, c);
+    int e = rd(v, off, p, w);
     if (e) return e;
     if (v->type == 12) {
         u16 x = rd16(p);
@@ -94,26 +86,23 @@ static int fat_set(fatvol *v, u32 c, u32 val)
         p[0] = (u8)x; p[1] = (u8)(x >> 8);
     } else if (v->type == 16) { p[0] = (u8)val; p[1] = (u8)(val >> 8); }
     else wr32(p, (rd32(p) & 0xF0000000) | (val & 0x0FFFFFFF));
-    u32 n = s + 1 < v->fat_sectors ? 2 : 1, keep = v->fatwin_sec;
-    for (u32 f = 0; f < v->nfats; f++)
-        if ((e = blk_write(v->dev, v->fat_start + f * v->fat_sectors + s, n, v->fatwin) ? VFS_E_IO : 0)) break;
-    v->fatwin_sec = keep;
+    for (u32 f = 0; f < v->nfats && !e; f++)                          /* every copy of the FAT */
+        e = wr(v, off + sec_off(v, (u64)f * v->fat_sectors), p, w, cls);
     return e;
 }
+static int fat_set(fatvol *v, u32 c, u32 val) { return fat_set_cls(v, c, val, BC_META); }
 
-/* Allocate one cluster, linked after prev (0 = none); zeroed if asked. */
+/* Allocate one cluster, linked after prev (0 = none). With zero, the
+ * cluster is zeroed on the disk before the FAT links it (directories). */
 static u32 alloc_cluster(fatvol *v, u32 prev, int zero)
 {
     u32 c = v->next_free;
     for (u32 i = 0; i < v->nclusters; i++, c++) {
         if (c < 2 || c >= v->nclusters + 2) c = 2;
         if (fat_get(v, c) != 0) continue;
-        if (fat_set(v, c, 0x0FFFFFFF)) return 0;
+        if (zero && wr(v, cl_off(v, c), NULL, v->csize, BC_DATA | BC_SYNC)) return 0;
+        if (fat_set_cls(v, c, 0x0FFFFFFF, BC_FATNEW)) return 0;     /* on the disk before the link to it */
         if (prev && fat_set(v, prev, c)) return 0;
-        if (zero) {
-            memset(v->cbuf, 0, v->csize);
-            if (wr(v, cl_sector(v, c), v->spc, v->cbuf)) return 0;
-        }
         v->next_free = c + 1;
         if (v->free_count != ~0u) v->free_count--;
         v->fsinfo_dirty = 1;
@@ -156,24 +145,16 @@ static u32 chain_at(fatvol *v, u32 first, u32 idx, int grow)
 /* Read or write the idx-th 32-byte entry of a directory. Returns 1 past the end. */
 static int dir_entry(fatvol *v, u32 dc, u32 idx, u8 *ent, int write)
 {
-    u64 sec;
-    u32 per_sec = v->bps / 32;
+    u64 off;
     if (dc == FIXED_ROOT) {
         if (idx >= v->root_entries) return 1;
-        sec = v->root_start + idx / per_sec;
+        off = sec_off(v, v->root_start) + (u64)idx * 32;
     } else {
         u32 per_cl = v->csize / 32, c = chain_at(v, dc, idx / per_cl, 0);
         if (!c) return 1;
-        sec = cl_sector(v, c) + (idx % per_cl) / per_sec;
+        off = cl_off(v, c) + (u64)(idx % per_cl) * 32;
     }
-    if (v->sec_no != sec) {
-        if (rd(v, sec, 1, v->sec)) { v->sec_no = ~0ull; return VFS_E_IO; }
-        v->sec_no = sec;
-    }
-    u8 *p = v->sec + (idx % per_sec) * 32;
-    if (!write) { memcpy(ent, p, 32); return 0; }
-    memcpy(p, ent, 32);
-    return blk_write(v->dev, sec, 1, v->sec) ? VFS_E_IO : 0;
+    return write ? wr(v, off, ent, 32, BC_DIR) : rd(v, off, ent, 32);
 }
 
 static u8 lfn_checksum(const u8 *name11)
@@ -413,16 +394,17 @@ static int fat_create(void *vol, const fs_node *dir, const char *name, u32 attr,
     stamp(&d, 1);
     u32 dc = (u32)dir->id[0];
     if (attr & VFS_ATTR_DIRECTORY) {
-        u32 c = alloc_cluster(v, 0, 1);
+        u32 c = alloc_cluster(v, 0, 0);
         if (!c) return VFS_E_DISK_FULL;
-        u8 *dots = v->cbuf;                          /* zeroed by alloc_cluster */
+        u8 *dots = v->cbuf;
+        memset(dots, 0, v->csize);
         dirent_t *dot = (dirent_t *)dots, *dotdot = dot + 1;
         *dot = d; memset(dot->name, ' ', 11); dot->name[0] = '.';
         dot->cluster_hi = (u16)(c >> 16); dot->cluster_lo = (u16)c;
         *dotdot = d; memset(dotdot->name, ' ', 11); dotdot->name[0] = dotdot->name[1] = '.';
         u32 parent = dc == v->root_cluster ? 0 : dc;
         dotdot->cluster_hi = (u16)(parent >> 16); dotdot->cluster_lo = (u16)parent;
-        if (wr(v, cl_sector(v, c), 1, dots)) return VFS_E_IO;
+        if (wr(v, cl_off(v, c), dots, v->csize, BC_DIR | BC_SYNC)) { free_chain(v, c); return VFS_E_IO; }   /* before the entry */
         d.cluster_hi = (u16)(c >> 16); d.cluster_lo = (u16)c;
         int e = write_entry(v, dc, name, &d, out);
         if (e) free_chain(v, c);
@@ -449,7 +431,10 @@ static int fat_remove(void *vol, fs_node *n)
     fatvol *v = vol;
     if (n->id[1] == NO_ENTRY) return VFS_E_ACCESS_DENIED;
     int e = erase_entries(v, n);
-    if (!e && n->id[0]) free_chain(v, (u32)n->id[0]);
+    if (!e && n->id[0]) {                        /* the entries leave the disk before the clusters are free */
+        if (bc_flush(v->dev)) return VFS_E_IO;
+        free_chain(v, (u32)n->id[0]);
+    }
     return e;
 }
 
@@ -470,6 +455,9 @@ static int fat_rename(void *vol, fs_node *n, const fs_node *newdir, const char *
     fs_node old = *n;
     u32 dc = (u32)newdir->id[0];
     int e = erase_entries(v, &old);
+    /* The old entries leave the disk first: a power cut in between loses
+     * the name (fsck finds the chain), never makes two entries share it. */
+    if (!e && bc_flush(v->dev)) e = VFS_E_IO;
     u8 ent[32];
     memcpy(ent, saved + (count - 1) * 32, 32);
     if (!e) e = write_entry(v, dc, newname, (dirent_t *)ent, n);
@@ -509,6 +497,26 @@ static int fat_update(void *vol, fs_node *n)
 }
 
 /* ---- file data ----------------------------------------------------------------- */
+/* How many bytes from cluster c on (offset `in` inside it) are contiguous
+ * on the disk, up to len (at most 1 MB per disk request). With grow,
+ * clusters are added at the end of the chain. The chain-walk cache is
+ * moved to the last cluster of the run. */
+static u32 run_length(fatvol *v, u32 first, u32 idx, u32 c, u32 in, u32 len, int grow)
+{
+    u32 k = v->csize - in < len ? v->csize - in : len, last = c, i = idx;
+    while (k < len && k < (1u << 20)) {
+        u32 next = fat_get(v, last);
+        if (is_eoc(v, next)) {
+            if (!grow || !(next = alloc_cluster(v, last, 0))) break;
+        }
+        if (next != last + 1) break;
+        k += len - k < v->csize ? len - k : v->csize;
+        last = next; i++;
+    }
+    v->walk_first = first; v->walk_idx = i; v->walk_cl = last;
+    return k;
+}
+
 static int fat_read(void *vol, fs_node *n, u64 off, void *buf, u32 len, u32 *done)
 {
     fatvol *v = vol;
@@ -516,15 +524,10 @@ static int fat_read(void *vol, fs_node *n, u64 off, void *buf, u32 len, u32 *don
     if (off >= n->size) return 0;
     if (len > n->size - off) len = (u32)(n->size - off);
     while (len) {
-        u32 c = chain_at(v, (u32)n->id[0], (u32)(off / v->csize), 0);
+        u32 first = (u32)n->id[0], idx = (u32)(off / v->csize), c = chain_at(v, first, idx, 0);
         if (!c) return VFS_E_DISK_CORRUPT;
-        u32 in = (u32)(off % v->csize), k = v->csize - in < len ? v->csize - in : len;
-        if (in % v->bps == 0 && k % v->bps == 0) {                    /* whole sectors: straight in */
-            if (rd(v, cl_sector(v, c) + in / v->bps, k / v->bps, buf)) return VFS_E_IO;
-        } else {
-            if (rd(v, cl_sector(v, c), v->spc, v->cbuf)) return VFS_E_IO;
-            memcpy(buf, v->cbuf + in, k);
-        }
+        u32 in = (u32)(off % v->csize), k = run_length(v, first, idx, c, in, len, 0);
+        if (rd(v, cl_off(v, c) + in, buf, k)) return VFS_E_IO;
         buf = (u8 *)buf + k; off += k; len -= k; *done += k;
     }
     return 0;
@@ -540,14 +543,8 @@ static int write_data(fatvol *v, fs_node *n, u64 off, const void *buf, u32 len, 
             n->id[0] = c;
         }
         if (!(c = chain_at(v, (u32)n->id[0], idx, 1))) return VFS_E_DISK_FULL;
-        u32 in = (u32)(off % v->csize), k = v->csize - in < len ? v->csize - in : len;
-        if (in % v->bps == 0 && k % v->bps == 0) {
-            if (wr(v, cl_sector(v, c) + in / v->bps, k / v->bps, buf)) return VFS_E_IO;
-        } else {
-            if (rd(v, cl_sector(v, c), v->spc, v->cbuf)) return VFS_E_IO;
-            if (buf) memcpy(v->cbuf + in, buf, k); else memset(v->cbuf + in, 0, k);
-            if (wr(v, cl_sector(v, c), v->spc, v->cbuf)) return VFS_E_IO;
-        }
+        u32 in = (u32)(off % v->csize), k = run_length(v, (u32)n->id[0], idx, c, in, len, 1);
+        if (wr(v, cl_off(v, c) + in, buf, k, BC_DATA)) return VFS_E_IO;
         if (buf) buf = (const u8 *)buf + k;
         off += k; len -= k; *done += k;
         if (off > n->size) n->size = off;
@@ -560,28 +557,35 @@ static int fat_truncate(void *vol, fs_node *n, u64 size)
     fatvol *v = vol;
     if (size > 0xFFFFFFFFull) return VFS_E_DISK_FULL;
     if (size > n->size) {                                             /* grow: zero-fill */
-        u8 *zero = sg_malloc(v->csize);
+        u32 zl = 65536;
+        u8 *zero = sg_malloc(zl);
         if (!zero) return VFS_E_NO_MEMORY;
         int e = 0;
         while (!e && n->size < size) {
-            u32 k = (u32)(size - n->size < v->csize ? size - n->size : v->csize), got;
+            u32 k = (u32)(size - n->size < zl ? size - n->size : zl), got;
             e = write_data(v, n, n->size, zero, k, &got);
         }
         sg_free(zero);
         if (e) return e;
     } else if (n->id[0]) {                                            /* shrink */
-        u32 keep = (u32)((size + v->csize - 1) / v->csize);
-        if (!keep) { free_chain(v, (u32)n->id[0]); n->id[0] = 0; }
-        else {
-            u32 last = chain_at(v, (u32)n->id[0], keep - 1, 0);
-            if (last) {
-                u32 next = fat_get(v, last);
-                fat_set(v, last, 0x0FFFFFFF);
-                if (!is_eoc(v, next)) free_chain(v, next);
-            }
+        /* The entry with the new size goes to the disk before the FAT cuts the chain. */
+        u32 keep = (u32)((size + v->csize - 1) / v->csize), last = 0, cut = 0;
+        if (!keep) { cut = (u32)n->id[0]; n->id[0] = 0; }
+        else if ((last = chain_at(v, (u32)n->id[0], keep - 1, 0))) {
+            u32 next = fat_get(v, last);
+            if (!is_eoc(v, next)) cut = next;
         }
         n->size = size;
+        n->mtime = sg_now_filetime();
+        n->attr |= VFS_ATTR_ARCHIVE;
+        int e = fat_update(v, n);
+        if (e || !cut) return e;
+        if (bc_flush(v->dev)) return VFS_E_IO;
+        if (last && (e = fat_set(v, last, 0x0FFFFFFF))) return e;
+        free_chain(v, cut);
+        return 0;
     }
+    n->size = size;
     n->mtime = sg_now_filetime();
     n->attr |= VFS_ATTR_ARCHIVE;
     return fat_update(v, n);
@@ -604,16 +608,17 @@ static int fat_write(void *vol, fs_node *n, u64 off, const void *buf, u32 len, u
 static int fat_sync(void *vol)
 {
     fatvol *v = vol;
-    if (v->type != 32 || !v->fsinfo_dirty || !v->fsinfo) return blk_flush(v->dev) ? VFS_E_IO : 0;
-    u8 *s = v->cbuf;
-    if (rd(v, v->fsinfo, 1, s)) return VFS_E_IO;
-    if (rd32(s) == 0x41615252 && rd32(s + 484) == 0x61417272) {
-        wr32(s + 488, v->free_count);
-        wr32(s + 492, v->next_free);
-        if (wr(v, v->fsinfo, 1, s)) return VFS_E_IO;
+    if (v->type == 32 && v->fsinfo_dirty && v->fsinfo) {
+        u8 s[512];
+        if (rd(v, sec_off(v, v->fsinfo), s, 512)) return VFS_E_IO;
+        if (rd32(s) == 0x41615252 && rd32(s + 484) == 0x61417272) {
+            wr32(s + 488, v->free_count);
+            wr32(s + 492, v->next_free);
+            if (wr(v, sec_off(v, v->fsinfo) + 488, s + 488, 8, BC_META)) return VFS_E_IO;
+        }
+        v->fsinfo_dirty = 0;
     }
-    v->fsinfo_dirty = 0;
-    return blk_flush(v->dev) ? VFS_E_IO : 0;
+    return bc_flush(v->dev) ? VFS_E_IO : 0;               /* everything, in order, + device flush */
 }
 
 static void fat_root(void *vol, fs_node *out)
@@ -635,7 +640,19 @@ static void fat_volinfo(void *vol, vfs_volinfo *o)
     o->total_bytes = (u64)v->nclusters * v->csize;
     if (v->free_count == ~0u) {                                       /* count once, lazily */
         u32 f = 0;
-        for (u32 c = 2; c < v->nclusters + 2; c++) if (fat_get(v, c) == 0) f++;
+        if (v->type == 12) { for (u32 c = 2; c < v->nclusters + 2; c++) if (fat_get(v, c) == 0) f++; }
+        else {                                                        /* FAT16/32: a chunk at a time */
+            u32 w = v->type == 32 ? 4 : 2, per = 1024, c = 2;
+            u8 chunk[4096];
+            while (c < v->nclusters + 2) {
+                u32 n = v->nclusters + 2 - c < per ? v->nclusters + 2 - c : per;
+                if (n > 4096 / w) n = 4096 / w;
+                if (rd(v, sec_off(v, v->fat_start) + (u64)c * w, chunk, n * w)) break;
+                for (u32 i = 0; i < n; i++)
+                    if ((w == 4 ? rd32(chunk + i * 4) & 0x0FFFFFFF : rd16(chunk + i * 2)) == 0) f++;
+                c += n;
+            }
+        }
         v->free_count = f;
     }
     o->free_bytes = (u64)v->free_count * v->csize;
@@ -645,7 +662,8 @@ static void fat_unmount(void *vol)
 {
     fatvol *v = vol;
     fat_sync(v);
-    sg_free(v->fatwin); sg_free(v->sec); sg_free(v->cbuf); sg_free(v);
+    bc_drop(v->dev);
+    sg_free(v->cbuf); sg_free(v);
 }
 
 static int fat_mount(blkdev *dev, void **out)
@@ -685,9 +703,8 @@ static int fat_mount(blkdev *dev, void **out)
     }
     if (v->next_free < 2 || v->next_free >= v->nclusters + 2) v->next_free = 2;
     sg_free(b);
-    v->fatwin = sg_malloc(2 * bps); v->sec = sg_malloc(bps); v->cbuf = sg_malloc(v->csize);
-    v->fatwin_sec = ~0u; v->sec_no = ~0ull;
-    if (!v->fatwin || !v->sec || !v->cbuf || v->nclusters < 1 ||
+    v->cbuf = sg_malloc(v->csize);
+    if (!v->cbuf || v->nclusters < 1 ||
         (v->type == 32 && (v->root_cluster < 2 || v->root_cluster >= v->nclusters + 2))) {
         fat_unmount(v);
         return VFS_E_NOT_SUPPORTED;

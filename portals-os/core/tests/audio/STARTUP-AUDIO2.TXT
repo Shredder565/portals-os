@@ -1,0 +1,8 @@
+# tests/audio/run.sh, boot 2: ich9-intel-hda + hda-output (output only), device at 44.1 kHz
+sound rate 44100
+sound test 2000 500
+sndwav C:\PORTALS\APPS\TONE1K.WAV
+sndrec
+sound
+sound dump
+shutdown

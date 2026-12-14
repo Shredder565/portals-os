@@ -34,6 +34,7 @@ void kobj_unref(kobj *o)
     switch (o->type) {
     case OBJ_THREAD: thread_free((thread_t *)o); break;
     case OBJ_PROCESS: process_free((process_t *)o); break;
+    case OBJ_EXT: ((kobj_ext *)o)->destroy((kobj_ext *)o); break;
     default: kfree(o); break;
     }
 }

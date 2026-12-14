@@ -170,6 +170,7 @@ typedef struct { UINT lopnStyle; POINT lopnWidth; COLORREF lopnColor; } LOGPEN;
 #define HTNOWHERE 0
 #define HTCLIENT 1
 #define HTCAPTION 2
+#define HTMENU 5
 #define HTSYSMENU 3
 #define HTMINBUTTON 8
 #define HTMAXBUTTON 9
@@ -274,6 +275,20 @@ static inline COLORREF px2cref(u32 p) { return ((p >> 16) & 0xFF) | (p & 0xFF00)
 
 #define TASKBAR_H 48
 #define CAPTION_H 32
+#define MENUBAR_H 26
+/* NR_MenuBar ops: the kernel draws the bar (item texts) below the caption and
+ * reports clicks on it as WM_NCLBUTTONDOWN(HTMENU); user mode does the rest */
+enum { MB_SET,                  /* (items "File\0Edit\0\0" or NULL to remove) */
+       MB_HILITE,               /* (index or -1) */
+       MB_ITEMRECT,             /* (index) -> 1, RECT in screen coordinates */
+       MB_HIT };                /* (x, y) screen -> index + 1, 0 = none */
+#define WM_NCLBUTTONUP 0x00A2
+#define WM_INITMENU 0x0116
+#define WM_INITMENUPOPUP 0x0117
+#define WM_MENUSELECT 0x011F
+#define WM_ENTERMENULOOP 0x0211
+#define WM_EXITMENULOOP 0x0212
+#define WM_UNINITMENUPOPUP 0x0125
 
 #define IS_INTRES(p) (((ULONG_PTR)(p) >> 16) == 0)
 
@@ -324,6 +339,7 @@ enum {
     NR_MsgInfo,                 /* (op 0 time 1 pos) */
     NR_HitTest,                 /* (hwnd, x, y) screen coordinates -> HT* */
     NR_Log,                     /* (const char *line) a line in the kernel log */
+    NR_MenuBar,                 /* (hwnd, op MB_*, a, b, RECT *out): the menu bar of a top-level window (user/menu.c) */
     NR_USER_LAST,
 
     NR_GDI_FIRST = 0x1080,
@@ -353,7 +369,57 @@ enum {
     NR_GDI_LAST
 };
 
-/* NR_GetMessage flags and results */
+/* Standard scroll bars (WS_VSCROLL / WS_HSCROLL): the kernel keeps their state
+ * and draws them in the non-client area (wm.c); user mode (user/controls2.c)
+ * owns the API (SetScrollInfo...) and the tracking loop. A click on one comes
+ * as WM_NCLBUTTONDOWN(HTVSCROLL/HTHSCROLL) with screen coordinates. */
+#define NR_ScrollBar 0x1023     /* (hwnd, bar 0 SB_HORZ 1 SB_VERT, op SBO_*, int sb[6]) */
+enum { SBO_GET, SBO_SET };
+enum { SBI_MIN, SBI_MAX, SBI_PAGE, SBI_POS, SBI_TRACK, SBI_FLAGS };
+#define SBF_DISABLE_LU 1        /* ESB_DISABLE_LTUP */
+#define SBF_DISABLE_RD 2        /* ESB_DISABLE_RTDN */
+#define SBF_TRACKING   4        /* the thumb is dragged: draw it at SBI_TRACK */
+#define SBF_PRESSED_SHIFT 4     /* bits 4..7: the pressed part (SBP_*) */
+enum { SBP_NONE, SBP_LINEUP, SBP_PAGEUP, SBP_THUMB, SBP_PAGEDOWN, SBP_LINEDOWN };
+#define SB_SIZE 17              /* SM_CXVSCROLL / SM_CYHSCROLL */
+#define HTHSCROLL 6
+#define HTVSCROLL 7
+/* Where the parts of a scroll bar of length len (and thickness thick) are:
+ * arrows [0, *arrow) and [len - *arrow, len), thumb [*t0, *t1) (t1 == t0:
+ * no thumb). Shared by the kernel (drawing) and user32 (hit testing). */
+static inline void sb_layout(int len, int thick, const int *sb, int *arrow, int *t0, int *t1)
+{
+    int a = thick < len / 2 ? thick : len / 2, track = len - 2 * a;
+    *arrow = a; *t0 = *t1 = a;
+    long long range = (long long)sb[SBI_MAX] - sb[SBI_MIN] + 1, page = sb[SBI_PAGE];
+    if (range <= 0 || (sb[SBI_FLAGS] & 3) == 3) return;
+    long long maxpos = sb[SBI_MAX] - (page > 0 ? page - 1 : 0);
+    if (maxpos <= sb[SBI_MIN]) return;
+    int th = page > 0 ? (int)(track * page / range) : thick;
+    if (th < 14) th = 14;
+    if (th >= track) return;
+    int pos = (sb[SBI_FLAGS] & SBF_TRACKING) ? sb[SBI_TRACK] : sb[SBI_POS];
+    if (pos < sb[SBI_MIN]) pos = sb[SBI_MIN];
+    if (pos > maxpos) pos = (int)maxpos;
+    *t0 = a + (int)((long long)(track - th) * (pos - sb[SBI_MIN]) / (maxpos - sb[SBI_MIN]));
+    *t1 = *t0 + th;
+}
+
+/* Display settings (kernel/display.c, user/display.c): ChangeDisplaySettingsEx,
+ * EnumDisplaySettings(Ex), EnumDisplayDevices over the kapi.h displays. */
+#define NR_Display 0x10C0       /* (op DSP_*, device index, arg, void *out) */
+enum { DSP_DEVICE,              /* (i, 0, dsp_device *) -> 1 if it exists */
+       DSP_MODE,                /* (i, mode index, dsp_mode *) -> 1 if it exists */
+       DSP_CURRENT,             /* (i, 0, dsp_mode *) */
+       DSP_REGISTRY,            /* (i, 0, dsp_mode *): the saved mode */
+       DSP_SET };               /* (i, w | h << 16 | hz << 32 | flags << 48 (DSPF_*), 0) -> DISP_CHANGE_* */
+#define DSPF_TEST 1             /* CDS_TEST: only check */
+#define DSPF_SAVE 2             /* CDS_UPDATEREGISTRY: also the saved mode */
+#define DSPF_DEFAULT 4          /* devmode NULL: back to the saved mode */
+typedef struct { wchar name[32]; wchar desc[128]; wchar id[64]; u32 flags; } dsp_device;   /* flags: DISPLAY_DEVICE_* */
+typedef struct { u32 width, height, refresh, bpp, flags; } dsp_mode;                     /* flags: DMODE_* (kapi.h) */
+
+
 #define GMF_REMOVE 1
 #define GMF_WAIT   2           /* block until a message comes (GetMessage) */
 #define GMF_SENT_ONLY 4        /* only requests to deliver now (after ShowWindow etc.) */

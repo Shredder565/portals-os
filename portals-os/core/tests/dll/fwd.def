@@ -1,0 +1,7 @@
+LIBRARY fwd.dll
+EXPORTS
+  fwd_delay
+  fwd_add = tdll.tdll_add
+  fwd_secret = "tdll.#7"
+  fwd_pid = kernel32.GetCurrentProcessId
+  fwd_heap = KERNEL32.HeapAlloc

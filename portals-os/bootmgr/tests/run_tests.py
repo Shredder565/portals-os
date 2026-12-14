@@ -3,9 +3,11 @@
 
 The test ESP is made by the real Linux side (portals.boot.bootmgr sync) from
 a fake installed system (portals/tests/bootmgr/fakesys.py): three Portals
-kernels, two snapshots, GRUB. Every "vmlinuz" is out/fakekernel.efi (plus a
-tag, so the copies differ), which prints its command line and initrd and
-powers off. Each scenario boots its own copy of the disk image.
+kernels, two snapshots, GRUB and Portals Core (package portals-core). Every
+"vmlinuz" (and the fake Portals Core) is out/fakekernel.efi (plus a tag, so
+the copies differ), which prints its command line and initrd and powers off.
+Each scenario boots its own copy of the disk image. real_core boots the real
+Portals Core (core/out, made by core/build.sh) from the menu.
 
 Prints PASS/FAIL per scenario; exit status 1 on any failure.
 """
@@ -33,6 +35,7 @@ PORTALS_OPTS = "quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_def
 BASE_OPTS = f"root=UUID={ROOT_UUID} ro rootflags=subvol=@ {PORTALS_OPTS}"
 UP, DOWN, ENTER = b"\x1b[A", b"\x1b[B", b"\r"
 TIMEOUT = int(os.environ.get("TIMEOUT", "120"))
+CORE_OUT = os.environ.get("REAL_CORE", os.path.join(TOP, "core", "out"))
 
 
 def sh(*argv, **kw):
@@ -94,6 +97,8 @@ def build_esp(work):
                     vmlinuz=fake + b"\0TAG 6.11.5-portals\0", initrd=b"INITRD 6.11.5-portals (snapshot 11)\n")
     # Slow emulated machine: look for held keys longer; short fail countdown.
     fs.write("/etc/portals/bootmgr.conf", "keywait = 1500\nfail_timeout = 3\n")
+    # package portals-core: "Portals Core (preview)" in "Choose an option"
+    fs.add_core(efi=fake + b"\0TAG core\0", apps={"hello.exe": b"MZ hello"})
     system = fs.system()
     plan = bootmgr.sync(system, log=lambda m: None, free=1 << 30)
     install_bootmgr_files(system, fs.esp)
@@ -354,6 +359,80 @@ def t_firmware(s):
     return "restarted into the OVMF setup front page"
 
 
+def t_core(s):
+    """Choose an option -> "Portals Core (preview)": an EFI application, no command line."""
+    s.disk.write("\\EFI\\Portals\\oneshot", "x\n")
+    s.vm.start()
+    s.vm.wait_for("Turn off your PC")
+    t = s.vm.text
+    assert "Portals Core (preview)" in t, "no Portals Core line in the menu"
+    # Continue, Previous, Restore, Safe mode, Portals Core, Other boot menu, Firmware, Turn off
+    order = [t.find(x) for x in ("Safe mode", "Portals Core (preview)", "Other boot menu")]
+    assert order == sorted(order), order
+    time.sleep(1)
+    s.keys(DOWN, DOWN, DOWN, DOWN, ENTER)
+    s.vm.wait_for("FAKEKERNEL shutdown", TIMEOUT)
+    t = s.vm.text
+    assert "FAKEKERNEL cmdline=[]" in t, "an EFI application must get no command line"
+    assert "FAKEKERNEL entry=portals-core" in t
+    assert "FAKEKERNEL initrd=" not in t
+    s.vm.wait_exit(30)
+    assert s.state() is None, "starting Portals Core must not be counted"
+    assert s.disk.read("\\PORTALS\\APPS\\hello.exe") == "MZ hello"
+    return "menu line shown; \\EFI\\PortalsCore\\BOOTX64.EFI started with no command line; not counted"
+
+
+def build_real_core(work):
+    """ESP made by the Linux side with the real Portals Core installed (core/out)."""
+    core = os.path.join(work, "core-pkg")         # /usr/lib/portals/core as the package has it
+    os.makedirs(os.path.join(core, "apps"))
+    os.makedirs(os.path.join(core, "system"))
+    shutil.copy(os.path.join(CORE_OUT, "BOOTX64.EFI"), core)
+    for sub in ("apps", "system"):
+        src = os.path.join(CORE_OUT, sub)
+        for name in sorted(os.listdir(src)) if os.path.isdir(src) else []:
+            if name.lower().endswith((".exe", ".dll")):
+                shutil.copy(os.path.join(src, name), os.path.join(core, sub))
+    shutil.copy(os.path.join(TOP, "core", "tests", "STARTUP.TXT"), os.path.join(core, "STARTUP.TXT"))
+    fs = FakeSystem(os.path.join(work, "corefake"))
+    with open(os.path.join(OUT, "fakekernel.efi"), "rb") as f:
+        fs.add_kernel("6.12.2-portals", vmlinuz=f.read(), initrd=b"INITRD\n")
+    fs.write("/etc/portals/bootmgr.conf", "safe_mode = no\nsnapshots = 0\n")
+    system = fs.system(core_dir=core)
+    plan = bootmgr.sync(system, log=lambda m: None, free=1 << 30)
+    install_bootmgr_files(system, fs.esp)
+    return make_fat_disk(work, fs.esp, "realcore", 64), plan
+
+
+def t_real_core(s):
+    """The real Portals Core from the menu: banner, programs read from the ESP, its shell."""
+    if not os.path.isfile(os.path.join(CORE_OUT, "BOOTX64.EFI")):
+        return None
+    disk, plan = build_real_core(s.vm.workdir)
+    assert "portals-core" in [e.id for e in plan.entries]
+    s.vm.disk, s.plan = disk, plan
+    s.vm.memory = "1G"
+    Disk(disk).write("\\EFI\\Portals\\oneshot", "x\n")
+    s.vm.start()
+    s.vm.wait_for("Turn off your PC")
+    t = s.vm.text
+    assert "Portals Core (preview)" in t
+    time.sleep(1)
+    # Continue, Restore from a snapshot, Portals Core, Other boot menu, Firmware, Turn off
+    s.keys(DOWN, DOWN, ENTER)
+    s.vm.wait_for("Core 0.", TIMEOUT)                         # the banner
+    s.vm.wait_for("[portals] RAM disk:", TIMEOUT)
+    m = re.search(r"\[portals\] RAM disk: (\d+) files", s.vm.text)
+    assert m and int(m.group(1)) > 5, "Core did not read \\PORTALS\\APPS from the ESP"
+    s.vm.wait_for("RESULT hello OK", TIMEOUT)                # \PORTALS\STARTUP.TXT ran hello.exe
+    s.vm.wait_for("portals> ", TIMEOUT)                      # its shell
+    time.sleep(1)
+    s.vm.send(b"shutdown\r")
+    rc = s.vm.wait_exit(60)
+    return (f"Portals Core banner, RAM disk {m.group(1)} files from the ESP, STARTUP.TXT ran hello.exe, "
+            f"shell prompt, shutdown (QEMU exit {rc})")
+
+
 def build_real(work, vmlinuz):
     """ESP with a real Linux kernel (EFI stub) and a one-program initramfs."""
     init = os.path.join(work, "init")
@@ -393,7 +472,7 @@ def t_real_kernel(s):
 
 SCENARIOS = [t_default, t_space_held, t_f8_previous, t_shift_held, t_oneshot_snapshot, t_snapshot_own_kernel,
              t_failed_once, t_failed_twice, t_failed_no_good, t_missing_kernel, t_kernel_returns,
-             t_no_conf, t_firmware, t_real_kernel]
+             t_no_conf, t_firmware, t_core, t_real_core, t_real_kernel]
 
 
 def main():
@@ -417,7 +496,9 @@ def main():
         try:
             detail = fn(s)
             if detail is None:
-                print(f"SKIP {name}: set REAL_KERNEL=/path/to/vmlinuz to run it")
+                print(f"SKIP {name}: " + ("run core/build.sh (or set REAL_CORE=dir with BOOTX64.EFI, apps/)"
+                                          if name == "real_core" else
+                                          "set REAL_KERNEL=/path/to/vmlinuz to run it"))
                 continue
             print(f"PASS {name} ({time.time() - start:.1f}s): {detail}")
         except Exception as e:  # noqa: BLE001

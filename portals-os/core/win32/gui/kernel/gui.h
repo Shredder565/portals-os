@@ -112,6 +112,9 @@ typedef struct wnd {
     int     hot, pressed;          /* caption button under the mouse / pressed */
     int     created;
     int     minw, minh;            /* WM_GETMINMAXINFO, reported by user mode */
+    int     menu_h, menu_hot;      /* menu bar (NR_MenuBar): height (0 = none), highlighted item (-1 = none) */
+    wchar  *menu_items;            /* its items: "File\0Edit\0\0" */
+    int     sb[2][6];              /* standard scroll bars (SB_HORZ, SB_VERT): SBI_* (NR_ScrollBar) */
 } wnd;
 
 #define WND_MAGIC 0x574E4421u
@@ -162,12 +165,20 @@ void wm_window_resized(wnd *w);    /* re-allocate the surface */
 void wm_raise(wnd *w);
 void wm_paint_nc(wnd *w);
 int  wm_hit_test(wnd *top, int sx, int sy);
+int  wm_sb_hit(wnd *w, int sx, int sy);           /* HTVSCROLL / HTHSCROLL if (sx, sy) is on a scroll bar of w, else 0 */
+int  wm_menu_item(wnd *w, int i, rect_t *r);   /* menu bar item i, window coordinates; 0 if none */
 void wm_set_cursor(int kind);
 int  wm_cursor_kind_from_handle(HCURSOR h);
 void wm_caret_create(wnd *w, int width, int height);
 void wm_caret_destroy(void);
 void wm_caret_show(wnd *w, int show);
 void wm_caret_pos(int x, int y);
+/* the display (kapi.h "displays"): resolution changes and benchmarks (lock held) */
+#define GPU_MODES_MAX 48
+int  wm_set_display_mode(int w, int h, int hz);   /* 0 ok, -2 mode not possible, -1 failed */
+void wm_bench(int frames);
+extern int g_desktop_w, g_desktop_h, g_user_mode_set;
+extern int g_cursor_mode;          /* 0 hardware cursor when the display has one, 1 software only */
 void wm_caret_get(int *x, int *y);
 void wm_work_area(rect_t *r);
 void wm_stats(void);

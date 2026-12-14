@@ -1,0 +1,20 @@
+# Files test run (test.sh): the boot disk is C:, a FAT32 data disk is D:.
+# Afterwards test.sh checks both disks with fsck.fat and mtools.
+drives
+files D:\FTEST
+files
+cwdtest
+D:
+dir
+type KEEP.TXT
+copy KEEP.TXT C:\KEEPD.TXT
+C:
+type C:\KEEPD.TXT
+mkdir D:\TOOLS
+copy C:\PORTALS\APPS\exitcode.exe D:\TOOLS\X.EXE
+D:\TOOLS\X.EXE
+cd D:\TOOLS
+x
+cd C:\
+sync
+shutdown

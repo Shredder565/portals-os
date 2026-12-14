@@ -41,6 +41,22 @@ int     blk_read(blkdev *d, u64 lba, u32 count, void *buf);    /* bounds-checked
 int     blk_write(blkdev *d, u64 lba, u32 count, const void *buf);
 int     blk_flush(blkdev *d);
 
+/* bcache.c: the block cache (write-back, LRU, ordered flushing). Byte
+ * offsets and lengths on a blkdev; any alignment. Write flags: a class
+ * (the order bc_flush writes them in) plus BC_SYNC (on the disk now, after
+ * every lower class). buf NULL writes zeros. 0 = ok, -1 = device error. */
+#define BC_FATNEW 0                /* FAT entries of newly allocated clusters (end-of-chain marks) */
+#define BC_META 1                  /* other FAT changes (links to new clusters), FSInfo */
+#define BC_DATA 2                  /* file contents */
+#define BC_DIR  3                  /* directory entries */
+#define BC_SYNC 4
+int  bc_read(blkdev *d, u64 off, void *buf, u32 len);
+int  bc_write(blkdev *d, u64 off, const void *buf, u32 len, int flags);
+int  bc_flush(blkdev *d);          /* all dirty blocks of d (NULL = every device), class by class, + device flush */
+void bc_drop(blkdev *d);           /* flush and forget d's blocks (unmount) */
+u32  bc_dirty_count(void);
+extern u64 bc_hits, bc_misses, bc_writes_out, bc_direct;
+
 /* part.c */
 int  part_scan(blkdev *disk);      /* number of partitions registered */
 u32  blk_crc32(const void *p, u64 n, u32 crc);

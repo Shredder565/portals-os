@@ -47,6 +47,29 @@ static inline const char *sg_strrchr(const char *s, int c)
     return r;
 }
 
+/* A sleeping lock for file system state (the VFS, the block cache): a
+ * thread that waits for it blocks (disk I/O may happen while it is held,
+ * so it cannot be a spinlock). Recursive: the owner may take it again.
+ * Free and uncontended it costs one atomic operation. Zero-initialised
+ * (static) locks are ready to use. On the build machine
+ * (unit tests, one thread) it does nothing. */
+typedef struct {
+#ifndef KG_HOST
+    kevent_t ev;                              /* auto-reset: "the lock was released" */
+#endif
+    volatile u32 state;                       /* 0 = not set up yet, 1 = setting up, 2 = ready */
+    volatile u32 owner;                       /* thread id, 0 = free (taken with one atomic exchange) */
+    volatile u32 waiters;                     /* threads sleeping on ev */
+    int depth;
+} sg_lock_t;
+#ifdef KG_HOST
+static inline void sg_lock(sg_lock_t *l) { l->depth++; }
+static inline void sg_unlock(sg_lock_t *l) { l->depth--; }
+#else
+void sg_lock(sg_lock_t *l);
+void sg_unlock(sg_lock_t *l);
+#endif
+
 /* The partition we booted from (GPT unique partition GUID), if known. */
 int sg_boot_part_guid(u8 guid[16]);           /* 1 if known */
 

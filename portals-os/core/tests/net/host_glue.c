@@ -20,6 +20,7 @@ u32  ng_random(void)
     return rng >> 1;
 }
 
+u32  ng_time2000(void) { return 0x2A2B2C2D; }
 int  ng_thread_start(void (*fn)(void)) { (void)fn; return -1; }   /* no thread: tests drive net_poll */
 void ng_wake(void) { }
 

@@ -16,6 +16,12 @@ u32  ng_random(void)
     return (u32)(x >> 16);
 }
 
+u32 ng_time2000(void)
+{
+    u64 s = filetime_now() / 10000000ull;                /* seconds since 1601 */
+    return s > 12591158400ull ? (u32)(s - 12591158400ull) : 0;
+}
+
 /* ---- recursive lock ------------------------------------------------------ */
 static spinlock_t lock = SPINLOCK_INIT;
 static volatile u32 owner;                               /* thread id + 1 of the holder */

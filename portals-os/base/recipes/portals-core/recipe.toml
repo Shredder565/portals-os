@@ -1,5 +1,8 @@
 # portals-core: Portals Core, our own kernel (a UEFI application) and its test
-# programs, for trying it from the Portals boot menu or in a VM.
+# programs, for trying it from the Portals boot menu or in a VM. Same layout and
+# maintainer scripts as the portals-core .deb (core/build-core.yml): with the
+# Portals Boot Manager installed, `portals boot sync-bootmgr` puts it on the EFI
+# partition as "Portals Core (preview)" in "Choose an option".
 
 [package]
 name = "portals-core"
@@ -18,6 +21,19 @@ needs = ["mingw-w64", "mtools", "python3"]
 steps = [
   "bash core/build.sh >/dev/null",
   'install -D -m 644 core/out/BOOTX64.EFI "$DESTDIR/usr/lib/portals/core/BOOTX64.EFI"',
-  'for f in core/out/apps/*.exe; do install -D -m 644 "$f" "$DESTDIR/usr/lib/portals/core/apps/$(basename "$f")"; done',
+  'for f in core/out/apps/*.exe core/out/apps/*.dll; do install -D -m 644 "$f" "$DESTDIR/usr/lib/portals/core/apps/$(basename "$f")"; done',
+  'for f in core/out/system/*.dll; do install -D -m 644 "$f" "$DESTDIR/usr/lib/portals/core/system/$(basename "$f")"; done',
+  'install -D -m 644 core/tests/STARTUP.TXT "$DESTDIR/usr/lib/portals/core/STARTUP.TXT"',
   'install -D -m 644 core/README.md "$DESTDIR/usr/share/doc/portals-core/README.md"',
 ]
+
+[[actions]]
+type = "hook"
+run = ["/usr/bin/portals", "boot", "sync-bootmgr", "--if-installed", "--quiet"]
+may_fail = true
+
+[[actions]]
+type = "hook"
+on = "remove"
+run = ["/usr/bin/portals", "boot", "sync-bootmgr", "--if-installed", "--no-core", "--quiet"]
+may_fail = true

@@ -21,6 +21,19 @@ struct vfs_file {
 
 struct vfs_dir { mount_t *m; fs_node dir; u64 pos; };
 
+
+/* Every public function takes the VFS lock (recursive, sleeping: file
+ * system work may wait for the disk) and calls its _nl ("no lock") body,
+ * so several threads and CPUs can use files at once. */
+static sg_lock_t vfs_lk;
+static u32 vfs_drives_nl(void);
+static int vfs_volume_info_nl(char letter, vfs_volinfo *out);
+static int vfs_read_nl(vfs_file *f, void *buf, u32 len, u32 *done);
+static int vfs_write_nl(vfs_file *f, const void *buf, u32 len, u32 *done);
+static int vfs_close_nl(vfs_file *f);
+static int vfs_readdir_nl(vfs_dir *d, vfs_info *out);
+static void vfs_closedir_nl(vfs_dir *d);
+static int vfs_sync_nl(void);
 static vfs_file *open_files;
 static const fs_type *fs_types[] = { &fat_fs, &ntfs_fs };
 
@@ -163,13 +176,13 @@ static int open_path(const char *path, path_t *pp, int access, int disp, u32 att
     return existed && (disp == VFS_OPEN_ALWAYS || disp == VFS_CREATE_ALWAYS) ? VFS_E_ALREADY_EXISTS : 0;
 }
 
-int vfs_open(const char *path, int access, int disp, u32 attr, vfs_file **out)
+static int vfs_open_nl(const char *path, int access, int disp, u32 attr, vfs_file **out)
 {
     path_t p;
     return open_path(path, &p, access, disp, attr, out);
 }
 
-int vfs_read(vfs_file *f, void *buf, u32 len, u32 *done)
+static int vfs_read_nl(vfs_file *f, void *buf, u32 len, u32 *done)
 {
     *done = 0;
     if (!f) return VFS_E_INVALID_HANDLE;
@@ -179,7 +192,7 @@ int vfs_read(vfs_file *f, void *buf, u32 len, u32 *done)
     return e;
 }
 
-int vfs_write(vfs_file *f, const void *buf, u32 len, u32 *done)
+static int vfs_write_nl(vfs_file *f, const void *buf, u32 len, u32 *done)
 {
     *done = 0;
     if (!f) return VFS_E_INVALID_HANDLE;
@@ -192,7 +205,7 @@ int vfs_write(vfs_file *f, const void *buf, u32 len, u32 *done)
     return e;
 }
 
-int vfs_seek(vfs_file *f, long long off, int whence, u64 *newpos)
+static int vfs_seek_nl(vfs_file *f, long long off, int whence, u64 *newpos)
 {
     if (!f) return VFS_E_INVALID_HANDLE;
     long long base = whence == VFS_SEEK_SET ? 0 : whence == VFS_SEEK_CUR ? (long long)f->pos :
@@ -204,7 +217,7 @@ int vfs_seek(vfs_file *f, long long off, int whence, u64 *newpos)
     return 0;
 }
 
-int vfs_truncate(vfs_file *f, u64 size)
+static int vfs_truncate_nl(vfs_file *f, u64 size)
 {
     if (!f) return VFS_E_INVALID_HANDLE;
     if (!(f->access & VFS_WRITE)) return VFS_E_ACCESS_DENIED;
@@ -214,7 +227,7 @@ int vfs_truncate(vfs_file *f, u64 size)
     return e;
 }
 
-int vfs_flush(vfs_file *f) { return f ? f->m->fs->sync(f->m->vol) : VFS_E_INVALID_HANDLE; }
+static int vfs_flush_nl(vfs_file *f) { return f ? f->m->fs->sync(f->m->vol) : VFS_E_INVALID_HANDLE; }
 
 static void node_info(const fs_node *n, const char *name, vfs_info *o)
 {
@@ -224,25 +237,24 @@ static void node_info(const fs_node *n, const char *name, vfs_info *o)
     o->ctime = n->ctime; o->atime = n->atime; o->mtime = n->mtime;
 }
 
-int vfs_fstat(vfs_file *f, vfs_info *out)
+static int vfs_fstat_nl(vfs_file *f, vfs_info *out)
 {
     if (!f) return VFS_E_INVALID_HANDLE;
     node_info(&f->node, f->name, out);
     return 0;
 }
 
-int vfs_close(vfs_file *f)
+static int vfs_close_nl(vfs_file *f)
 {
     if (!f) return VFS_E_INVALID_HANDLE;
     for (vfs_file **pp = &open_files; *pp; pp = &(*pp)->next)
         if (*pp == f) { *pp = f->next; break; }
-    int e = (f->access & VFS_WRITE) ? f->m->fs->sync(f->m->vol) : 0;   /* safe: written on close */
-    sg_free(f);
-    return e;
+    sg_free(f);                     /* written back by the cache (flusher thread, FlushFileBuffers, shutdown) */
+    return 0;
 }
 
 /* ---- names --------------------------------------------------------------------- */
-int vfs_stat(const char *path, vfs_info *out)
+static int vfs_stat_nl(const char *path, vfs_info *out)
 {
     path_t p; mount_t *m; fs_node parent, node;
     return resolve(path, &p, &m, &parent, &node, out);
@@ -265,10 +277,10 @@ static int change(const char *path, u32 attr, int set_attr, u64 c, u64 a, u64 mt
     return m->fs->sync(m->vol);
 }
 
-int vfs_set_attr(const char *path, u32 attr) { return change(path, attr, 1, 0, 0, 0); }
-int vfs_set_times(const char *path, u64 c, u64 a, u64 m) { return change(path, 0, 0, c, a, m); }
+static int vfs_set_attr_nl(const char *path, u32 attr) { return change(path, attr, 1, 0, 0, 0); }
+static int vfs_set_times_nl(const char *path, u64 c, u64 a, u64 m) { return change(path, 0, 0, c, a, m); }
 
-int vfs_mkdir(const char *path)
+static int vfs_mkdir_nl(const char *path)
 {
     path_t p; mount_t *m; fs_node parent, node;
     int e = resolve(path, &p, &m, &parent, &node, NULL);
@@ -298,10 +310,10 @@ static int remove_node(const char *path, int dir)
     return m->fs->sync(m->vol);
 }
 
-int vfs_delete(const char *path) { return remove_node(path, 0); }
-int vfs_rmdir(const char *path) { return remove_node(path, 1); }
+static int vfs_delete_nl(const char *path) { return remove_node(path, 0); }
+static int vfs_rmdir_nl(const char *path) { return remove_node(path, 1); }
 
-int vfs_rename(const char *from, const char *to, int replace)
+static int vfs_rename_nl(const char *from, const char *to, int replace)
 {
     path_t ps, pd; mount_t *m, *md; fs_node sparent, snode, dparent, dnode;
     int e = resolve(from, &ps, &m, &sparent, &snode, NULL);
@@ -347,19 +359,19 @@ static int opendir_path(const char *path, path_t *p, vfs_dir **out)
     return 0;
 }
 
-int vfs_opendir(const char *path, vfs_dir **out)
+static int vfs_opendir_nl(const char *path, vfs_dir **out)
 {
     path_t p;
     return opendir_path(path, &p, out);
 }
 
-int vfs_readdir(vfs_dir *d, vfs_info *out)
+static int vfs_readdir_nl(vfs_dir *d, vfs_info *out)
 {
     fs_node n;
     return d->m->fs->readdir(d->m->vol, &d->dir, &d->pos, out, &n);
 }
 
-void vfs_closedir(vfs_dir *d) { sg_free(d); }
+static void vfs_closedir_nl(vfs_dir *d) { sg_free(d); }
 
 /* ---- helpers ------------------------------------------------------------------- */
 int vfs_match(const char *pat, const char *name)
@@ -381,7 +393,7 @@ int vfs_match(const char *pat, const char *name)
     return !*pat;
 }
 
-int vfs_full_path(const char *cwd, const char *path, char *out, u32 size)
+static int vfs_full_path_nl(const char *cwd, const char *path, char *out, u32 size)
 {
     char tmp[VFS_PATH_MAX * 2];
     int drive = ((path[0] | 32) >= 'a' && (path[0] | 32) <= 'z' && path[1] == ':');
@@ -429,20 +441,20 @@ static int has_children(blkdev *d)
 static void log_mount(int l)
 {
     vfs_volinfo vi;
-    vfs_volume_info((char)('A' + l), &vi);
+    vfs_volume_info_nl((char)('A' + l), &vi);
     sg_log("[vfs] %c: = %s (%s, \"%s\", %llu MB, %llu MB free%s)\n", 'A' + l, drive_mount(l)->dev->name, vi.fs_name,
            vi.label, (unsigned long long)(vi.total_bytes >> 20), (unsigned long long)(vi.free_bytes >> 20),
            vi.read_only ? ", read-only" : "");
 }
 
-u32 vfs_drives(void)
+static u32 vfs_drives_nl(void)
 {
     u32 bits = 0;
     for (int i = 0; i < 26; i++) if (drive_mount(i)) bits |= 1u << i;
     return bits;
 }
 
-int vfs_volume_info(char letter, vfs_volinfo *out)
+static int vfs_volume_info_nl(char letter, vfs_volinfo *out)
 {
     mount_t *m = drive_mount((letter | 32) - 'a');
     if (!m) return VFS_E_INVALID_DRIVE;
@@ -452,12 +464,38 @@ int vfs_volume_info(char letter, vfs_volinfo *out)
     return 0;
 }
 
-int vfs_sync(void)
+static int vfs_sync_nl(void)
 {
     int err = 0;
     for (int i = 0; i < 26; i++) { mount_t *m = drive_mount(i); if (m && m->fs->sync(m->vol)) err = VFS_E_IO; }
     return err;
 }
+
+
+/* ---- the locked public functions ------------------------------------------------ */
+#define LOCKED(call) do { sg_lock(&vfs_lk); __typeof__(call) r_ = call; sg_unlock(&vfs_lk); return r_; } while (0)
+int vfs_open(const char *path, int access, int disp, u32 attr, vfs_file **out) { LOCKED(vfs_open_nl(path, access, disp, attr, out)); }
+int vfs_read(vfs_file *f, void *buf, u32 len, u32 *done) { LOCKED(vfs_read_nl(f, buf, len, done)); }
+int vfs_write(vfs_file *f, const void *buf, u32 len, u32 *done) { LOCKED(vfs_write_nl(f, buf, len, done)); }
+int vfs_seek(vfs_file *f, long long off, int whence, u64 *newpos) { LOCKED(vfs_seek_nl(f, off, whence, newpos)); }
+int vfs_truncate(vfs_file *f, u64 size) { LOCKED(vfs_truncate_nl(f, size)); }
+int vfs_flush(vfs_file *f) { LOCKED(vfs_flush_nl(f)); }
+int vfs_fstat(vfs_file *f, vfs_info *out) { LOCKED(vfs_fstat_nl(f, out)); }
+int vfs_close(vfs_file *f) { LOCKED(vfs_close_nl(f)); }
+int vfs_stat(const char *path, vfs_info *out) { LOCKED(vfs_stat_nl(path, out)); }
+int vfs_set_attr(const char *path, u32 attr) { LOCKED(vfs_set_attr_nl(path, attr)); }
+int vfs_set_times(const char *path, u64 c, u64 a, u64 m) { LOCKED(vfs_set_times_nl(path, c, a, m)); }
+int vfs_mkdir(const char *path) { LOCKED(vfs_mkdir_nl(path)); }
+int vfs_rmdir(const char *path) { LOCKED(vfs_rmdir_nl(path)); }
+int vfs_delete(const char *path) { LOCKED(vfs_delete_nl(path)); }
+int vfs_rename(const char *from, const char *to, int replace) { LOCKED(vfs_rename_nl(from, to, replace)); }
+int vfs_opendir(const char *path, vfs_dir **out) { LOCKED(vfs_opendir_nl(path, out)); }
+int vfs_readdir(vfs_dir *d, vfs_info *out) { LOCKED(vfs_readdir_nl(d, out)); }
+void vfs_closedir(vfs_dir *d) { sg_lock(&vfs_lk); vfs_closedir_nl(d); sg_unlock(&vfs_lk); }
+int vfs_full_path(const char *cwd, const char *path, char *out, u32 size) { LOCKED(vfs_full_path_nl(cwd, path, out, size)); }
+u32 vfs_drives(void) { LOCKED(vfs_drives_nl()); }
+int vfs_volume_info(char letter, vfs_volinfo *out) { LOCKED(vfs_volume_info_nl(letter, out)); }
+int vfs_sync(void) { LOCKED(vfs_sync_nl()); }
 
 #ifdef KG_HOST
 /* ---- drive letters without a kernel (unit tests): our own table ---------------- */
@@ -517,7 +555,7 @@ void vfs_init(void)
  * registered as block devices too) and gives each volume its drive
  * letter; the VFS finds volumes by letter with fs_volume(). The kapi
  * callbacks take paths relative to the volume root ("PORTALS\APPS\x.exe"). */
-static int k_mount(blockdev_t *bd, u64 start_lba, void **vol)
+static int k_mount_nl(blockdev_t *bd, u64 start_lba, void **vol)
 {
     blkdev *d = blk_of(bd);
     if (!d || start_lba || has_children(d)) return -1;
@@ -528,7 +566,7 @@ static int k_mount(blockdev_t *bd, u64 start_lba, void **vol)
     return 0;
 }
 
-static int k_open(void *vol, const char *path, int flags, void **file)
+static int k_open_nl(void *vol, const char *path, int flags, void **file)
 {
     path_t p;
     p.m = vol; p.drive = -1;
@@ -547,19 +585,14 @@ static s64 k_rw(void *file, u64 off, void *buf, u64 n, int write)
     f->pos = off;
     while (total < n) {
         u32 k = n - total > 0x40000000 ? 0x40000000 : (u32)(n - total), done;
-        int e = write ? vfs_write(f, (u8 *)buf + total, k, &done) : vfs_read(f, (u8 *)buf + total, k, &done);
+        int e = write ? vfs_write_nl(f, (u8 *)buf + total, k, &done) : vfs_read_nl(f, (u8 *)buf + total, k, &done);
         if (e) return total ? (s64)total : -e;
         if (!done) break;
         total += done;
     }
     return (s64)total;
 }
-static s64 k_read(void *file, u64 off, void *buf, u64 n) { return k_rw(file, off, buf, n, 0); }
-static s64 k_write(void *file, u64 off, const void *buf, u64 n) { return k_rw(file, off, (void *)buf, n, 1); }
-static u64 k_size(void *file) { return ((vfs_file *)file)->node.size; }
-static void k_close(void *file) { vfs_close(file); }
-
-static int k_readdir(void *vol, const char *path, fs_dirent_fn fn, void *ctx)
+static int k_readdir_nl(void *vol, const char *path, fs_dirent_fn fn, void *ctx)
 {
     path_t p;
     p.m = vol; p.drive = -1;
@@ -568,16 +601,24 @@ static int k_readdir(void *vol, const char *path, fs_dirent_fn fn, void *ctx)
     if (e || (e = opendir_path(NULL, &p, &d))) return -e;
     vfs_info info;
     fs_dirent_t de;
-    while (!vfs_readdir(d, &info)) {
+    while (!vfs_readdir_nl(d, &info)) {
         size_t l = strlen(info.name);
         if (l >= sizeof de.name) continue;                     /* does not fit kapi's 256 bytes */
         memcpy(de.name, info.name, l + 1);
         de.size = info.size; de.attributes = info.attr; de.mtime = info.mtime;
         if (fn(&de, ctx)) break;
     }
-    vfs_closedir(d);
+    vfs_closedir_nl(d);
     return 0;
 }
+
+static int k_mount(blockdev_t *bd, u64 start_lba, void **vol) { LOCKED(k_mount_nl(bd, start_lba, vol)); }
+static int k_open(void *vol, const char *path, int flags, void **file) { LOCKED(k_open_nl(vol, path, flags, file)); }
+static s64 k_read(void *file, u64 off, void *buf, u64 n) { LOCKED(k_rw(file, off, buf, n, 0)); }
+static s64 k_write(void *file, u64 off, const void *buf, u64 n) { LOCKED(k_rw(file, off, (void *)buf, n, 1)); }
+static u64 k_size(void *file) { LOCKED(((vfs_file *)file)->node.size); }
+static void k_close(void *file) { vfs_close(file); }
+static int k_readdir(void *vol, const char *path, fs_dirent_fn fn, void *ctx) { LOCKED(k_readdir_nl(vol, path, fn, ctx)); }
 
 static const filesystem_t portals_fs = { "fat/ntfs", k_mount, k_open, k_read, k_write, k_size, k_close, k_readdir };
 
@@ -591,7 +632,21 @@ static mount_t *drive_mount(int l)
 void vfs_init(void) { fs_automount(); for (int k = 2; k < 26; k++) if (drive_mount(k)) log_mount(k); }
 int  vfs_mount(char letter, blkdev *dev) { (void)letter; (void)dev; return VFS_E_NOT_SUPPORTED; }
 
-static int vfs_driver_init(void) { return fs_register(&portals_fs); }
+/* Write-back: the block cache's dirty blocks go to the disk every 2 s. */
+static void flusher(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        sleep_ms(2000);
+        if (bc_dirty_count()) vfs_sync();
+    }
+}
+
+static int vfs_driver_init(void)
+{
+    kthread_create("vfs-flush", flusher, NULL);
+    return fs_register(&portals_fs);
+}
 static driver_t vfs_driver = { "vfs", vfs_driver_init, NULL };
 KAPI_DRIVER(vfs_driver);
 #endif

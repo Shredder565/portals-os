@@ -3,13 +3,26 @@
 once per network card and check the stack end to end. Standard library only.
 
 On the host it runs:
-  - an HTTP server (http.server) with a 4 MB file and its CRC-32,
-  - a DNS server that answers portals-test.example -> 10.0.2.2,
+  - an HTTP server (http.server) with a 4 MB file and its CRC-32 (bound to
+    :: when the host has IPv6, else 127.0.0.1),
+  - a DNS server: portals-test.example -> A 10.0.2.2 + AAAA fd01::2,
+    portals6-test.example -> AAAA fd01::2 only (no A),
   - after the guest says "NETTEST echo ready": a TCP client that sends 4 MB
     through hostfwd to the guest's echo server (port 7) and checks the echo.
 The guest (command "nettest HTTP_PORT DNS_PORT") does DHCP, ping, DNS,
 HTTP GET + CRC, loopback, echo, printing "NETTEST PASS|FAIL ..." lines.
 Guest traffic to 10.0.2.2:port reaches the host's 127.0.0.1:port (slirp).
+
+IPv6 (unless --no-ipv6): slirp runs with ipv6-net=fd00::/64 (router
+advertisements, fd00::2 = the host); a second NIC of the same model is
+wired to ip6peer.py (an IPv6 router, DHCPv6, DNS and HTTP server in user
+space, fd01::/64: needs no IPv6 on the host). The guest's "nettest6"
+checks SLAAC (stable privacy + temporary), DHCPv6, RA MTU, ping6 (global
+and link-local), AAAA over IPv4 and IPv6, RFC 6724 order, ::1 and
+dual-stack sockets, HTTP over IPv6 with CRC, the MSS, path MTU discovery
+and UDP fragmentation; then wsget.exe fetches through Winsock by IPv6
+literal and by a name with only an AAAA record. If the host has IPv6,
+the guest also fetches from the host's HTTP server through slirp.
 
   net-test.py --img IMG [--nic virtio-net-pci,e1000,e1000e,rtl8139] [--log DIR]
               [--prompt TEXT --quit CMD --irqs]   (test harness: --prompt 'net> ' --quit exit --irqs)
@@ -18,7 +31,32 @@ Prints PASS/FAIL lines; exits 1 if anything failed. QEMU is always killed.
 import argparse, functools, http.server, os, random, shutil, socket, struct, subprocess
 import sys, tempfile, threading, time, zlib
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ip6peer  # noqa: E402
+
 TEST_NAME = "portals-test.example"
+NAMES = {                                                    # name -> (A, AAAA)
+    TEST_NAME: (bytes([10, 0, 2, 2]), bytes.fromhex("fd010000000000000000000000000002")),
+    "portals6-test.example": (None, bytes.fromhex("fd010000000000000000000000000002")),
+}
+
+
+def host_has_ipv6():
+    try:
+        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        s.bind(("::1", 0))
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def free_udp_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
 
 
 def free_port():
@@ -34,25 +72,35 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+def dns_answer(q):
+    """A / AAAA answers for NAMES (NODATA for a missing type), NXDOMAIN for the rest."""
+    if len(q) < 12:
+        return None
+    i, labels = 12, []
+    while i < len(q) and q[i]:
+        labels.append(q[i + 1:i + 1 + q[i]].decode("ascii", "replace"))
+        i += 1 + q[i]
+    if i + 5 > len(q):
+        return None
+    qend = i + 5
+    qtype = struct.unpack(">H", q[i + 1:i + 3])[0]
+    name = ".".join(labels).lower()
+    rec = NAMES.get(name)
+    data = None if not rec else rec[0] if qtype == 1 else rec[1] if qtype == 28 else None
+    hdr = q[:2] + struct.pack(">HHHHH", 0x8180 if rec else 0x8183, 1, 1 if data else 0, 0, 0)
+    ans = (b"\xc0\x0c" + struct.pack(">HHIH", qtype, 1, 60, len(data)) + data) if data else b""
+    return hdr + q[12:qend] + ans
+
+
 def dns_server(sock):
-    """Answer A queries for TEST_NAME with 10.0.2.2; NXDOMAIN for the rest."""
     while True:
         try:
             q, addr = sock.recvfrom(512)
         except OSError:
             return
-        if len(q) < 12:
-            continue
-        i, labels = 12, []
-        while i < len(q) and q[i]:
-            labels.append(q[i + 1:i + 1 + q[i]].decode("ascii", "replace"))
-            i += 1 + q[i]
-        qend = i + 5
-        name = ".".join(labels).lower()
-        found = name == TEST_NAME
-        hdr = q[:2] + struct.pack(">HHHHH", 0x8180 if found else 0x8183, 1, 1 if found else 0, 0, 0)
-        ans = (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + bytes([10, 0, 2, 2])) if found else b""
-        sock.sendto(hdr + q[12:qend] + ans, addr)
+        a = dns_answer(q)
+        if a:
+            sock.sendto(a, addr)
 
 
 class Serial:
@@ -130,19 +178,30 @@ def echo_client(port, size):
         len(got), size, "intact" if ok else "DIFFERENT", dt, size / 1024 / max(dt, 0.001))
 
 
-def run_nic(a, nic, www, http_port, dns_port, logdir):
+def run_nic(a, nic, www, http_port, dns_port, logdir, files):
     tmp = tempfile.mkdtemp(prefix="portals-net-")
     ser_path = os.path.join(tmp, "serial.sock")
     echo_port = free_port()
     vars_fd = os.path.join(tmp, "vars.fd")
     shutil.copy(a.vars, vars_fd)
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
-    dev = nic + ",netdev=n" + (",romfile=" if nic != "virtio-net-pci" else "")
+    rom = ",romfile=" if nic != "virtio-net-pci" else ""
+    dev = nic + ",netdev=n" + rom
+    peer, v6 = None, []
+    if a.ipv6:
+        peer = ip6peer.Peer(files, dns_answer)
+        qport = free_udp_port()
+        v6 = ["-netdev", "socket,id=p,udp=127.0.0.1:%d,localaddr=127.0.0.1:%d" % (peer.port(), qport),
+              "-device", nic + ",netdev=p,mac=52:54:00:12:34:57" + rom]
+        peer.start(qport)
+    netdev = "user,id=n,hostfwd=tcp:127.0.0.1:%d-:7" % echo_port
+    if a.ipv6:
+        netdev += ",ipv4=on,ipv6=on,ipv6-net=fd00::/64"
     cmd = ["qemu-system-x86_64", "-machine", "q35", "-m", "512M", *accel,
            "-drive", "if=pflash,format=raw,readonly=on,file=" + a.code,
            "-drive", "if=pflash,format=raw,file=" + vars_fd,
            "-drive", "format=raw,file=" + a.img, "-snapshot",
-           "-netdev", "user,id=n,hostfwd=tcp:127.0.0.1:%d-:7" % echo_port, "-device", dev,
+           "-netdev", netdev, "-device", dev, *v6,
            "-device", "isa-debug-exit,iobase=0xf4,iosize=4",
            "-display", "none", "-no-reboot", "-monitor", "none",
            "-chardev", "socket,id=s0,path=%s,server=on,wait=on" % ser_path, "-serial", "chardev:s0"]
@@ -164,7 +223,8 @@ def run_nic(a, nic, www, http_port, dns_port, logdir):
             results.append((ok, "echo-host", "host client through hostfwd: " + detail))
         p = ser.wait_for("NETTEST DONE", a.timeout, pos)
         results.append((p >= 0, "done", "guest test finished in %.1f s" % (time.time() - t0)))
-        for line in ser.text()[pos:].splitlines():
+        end4 = len(ser.text())
+        for line in ser.text()[pos:end4].splitlines():
             if line.startswith("NETTEST PASS ") or line.startswith("NETTEST FAIL "):
                 _, verdict, what, *rest = line.split(" ", 3)
                 results.append((verdict == "PASS", what, " ".join(rest)))
@@ -174,6 +234,38 @@ def run_nic(a, nic, www, http_port, dns_port, logdir):
             p = ser.wait_for("RESULT wsget", 60, mark)
             line = ser.text()[p:].split("\n")[0].strip() if p >= 0 else "no result"
             results.append((line.startswith("OK"), "wsget", "Winsock program: " + line))
+        if a.ipv6:
+            mark = len(ser.text())
+            t0 = time.time()
+            ser.send("nettest6 %d %d peer%s\r" % (http_port, dns_port, " slirphttp" if a.host_v6 else ""))
+            p = ser.wait_for("NETTEST DONE", a.timeout, mark)
+            results.append((p >= 0, "done6", "guest IPv6 test finished in %.1f s" % (time.time() - t0)))
+            for line in ser.text()[mark:].splitlines():
+                if line.startswith("NETTEST PASS ") or line.startswith("NETTEST FAIL "):
+                    _, verdict, what, *rest = line.split(" ", 3)
+                    results.append((verdict == "PASS", what, " ".join(rest)))
+            if not a.host_v6:
+                results.append((True, "http6-slirp", "SKIPPED: the host has no IPv6 (fetch from fd00::2 through slirp)"))
+            st = peer.stats
+            results.append((st["ns_answered_by_guest"] > 0, "nd-mcast",
+                            "the guest answered %d neighbour solicitation(s) sent to its solicited-node groups"
+                            % st["ns_answered_by_guest"]))
+            kinds = {1: "Solicit", 3: "Request", 5: "Renew", 11: "Information-request"}
+            seen = ", ".join(kinds.get(t, str(t)) for t in sorted(set(st["dhcp"])))
+            results.append((1 in st["dhcp"] and 3 in st["dhcp"], "dhcp6-server", "the peer's DHCPv6 server saw: " + (seen or "nothing")))
+            results.append((st["ptb_sent"] > 0, "ptb", "the peer sent %d packet-too-big, %d TCP retransmits, guest SYN MSS %s"
+                            % (st["ptb_sent"], st["tcp_retransmits"], sorted(set(st["guest_mss"])))))
+            if a.wsget:
+                ser.send("dns fd01::3\r")
+                time.sleep(1)
+                for host, what in (("fd01::2", "wsget6-literal"), ("portals6-test.example", "wsget6-name")):
+                    mark = len(ser.text())
+                    ser.send("wsget %s 80 /test.bin %08x\r" % (host, a.crc))
+                    p = ser.wait_for("RESULT wsget", 90, mark)
+                    line = ser.text()[p:].split("\n")[0].strip() if p >= 0 else "no result"
+                    results.append((line.startswith("OK") and "family=AF_INET6" in line, what, "Winsock program: " + line))
+                ser.send("dns off\r")
+                time.sleep(1)
         if a.irqs:                                           # harness only: were there interrupts?
             ser.send("irqs\r")
             p = ser.wait_for("HARNESS irqs=", 10, pos)
@@ -198,6 +290,8 @@ def run_nic(a, nic, www, http_port, dns_port, logdir):
         if msgs:
             print("   QEMU said: " + " | ".join(msgs[-5:]))
         err.close()
+        if peer:
+            peer.stop()
         shutil.rmtree(tmp, ignore_errors=True)
     return results
 
@@ -214,27 +308,42 @@ def main():
     ap.add_argument("--wsget", action="store_true", help="also run wsget.exe (Winsock program, needs user mode)")
     ap.add_argument("--quit", default="shutdown", help="command that powers the guest off (harness: exit)")
     ap.add_argument("--irqs", action="store_true", help="test harness: check the MSI/MSI-X interrupt count")
+    ap.add_argument("--no-ipv6", dest="ipv6", action="store_false", help="leave out the IPv6 part (nettest6, the peer NIC)")
     a = ap.parse_args()
+    a.host_v6 = host_has_ipv6()
     os.makedirs(a.log, exist_ok=True)
 
     www = tempfile.mkdtemp(prefix="portals-www-")
     blob = random.Random(1234).randbytes(4 << 20)
     open(os.path.join(www, "test.bin"), "wb").write(blob)
     open(os.path.join(www, "test.bin.crc"), "w").write("%08x\n" % zlib.crc32(blob))
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=www))
+    files = {"/test.bin": blob, "/test.bin.crc": b"%08x\n" % zlib.crc32(blob)}
+    if a.host_v6:                                            # dual stack: slirp's fd00::2 reaches ::1
+        class Server6(http.server.ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+            def server_bind(self):
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                super().server_bind()
+        httpd = Server6(("::", 0), functools.partial(QuietHandler, directory=www))
+        dns = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        dns.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        dns.bind(("::", 0))
+    else:
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=www))
+        dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dns.bind(("127.0.0.1", 0))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    dns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    dns.bind(("127.0.0.1", 0))
     threading.Thread(target=dns_server, args=(dns,), daemon=True).start()
     http_port, dns_port = httpd.server_address[1], dns.getsockname()[1]
     a.crc = zlib.crc32(blob)
-    print("== host: HTTP on 127.0.0.1:%d (test.bin 4 MB, crc32 %08x), DNS on 127.0.0.1:%d"
-          % (http_port, zlib.crc32(blob), dns_port))
+    print("== host: HTTP on %s:%d (test.bin 4 MB, crc32 %08x), DNS on port %d; host IPv6: %s"
+          % ("[::]" if a.host_v6 else "127.0.0.1", http_port, zlib.crc32(blob), dns_port, "yes" if a.host_v6 else "no"))
 
     failed = 0
     for nic in a.nic.split(","):
         print("== %s" % nic, flush=True)
-        for ok, what, detail in run_nic(a, nic, www, http_port, dns_port, a.log):
+        for ok, what, detail in run_nic(a, nic, www, http_port, dns_port, a.log, files):
             print("%s %s %s: %s" % ("PASS" if ok else "FAIL", nic, what, detail), flush=True)
             failed += not ok
     httpd.shutdown()

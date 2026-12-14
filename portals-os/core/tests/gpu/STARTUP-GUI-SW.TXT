@@ -1,0 +1,6 @@
+# The GUI test suite (tests/gui/gui-test.py) on a display with a hardware
+# cursor: the suite finds the pointer in screenshots, which show only what is
+# composed, so the pointer is drawn in software for this run.
+ver
+mode cursor sw
+desktop

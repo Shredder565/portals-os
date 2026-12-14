@@ -8,7 +8,7 @@ not use any existing kernel: it is written from scratch in freestanding C. The f
 goal is deliberately small: **boot on a UEFI PC and run small Windows programs**
 (64-bit `.exe` files under 2 MB), implementing the Windows API they call ourselves.
 
-## Milestone 3 (this directory): processes, threads and user mode
+## Milestones 3 and 4 (this directory): processes, threads, user mode, real DLLs
 
 Portals Core starts as a UEFI application (`\EFI\BOOT\BOOTX64.EFI`), because that is
 how every modern PC and VM boots, but it uses the firmware only for a moment
@@ -50,21 +50,41 @@ memory map, `ExitBootServices`). After that the machine is ours.
   (`console.c`), PCI enumeration with ECAM or ports 0xCF8, BAR sizing and MSI
   (`pci.c`), interrupt registration, driver table, block devices, file systems and the
   input event queue (`devices.c`).
+- **Displays** (`drivers/gpu/`, graphics milestone 1): virtio-gpu 2D (damage flush,
+  hardware cursor, EDID, hot-plug), QEMU std VGA / VirtualBox VBoxVGA (Bochs DISPI) and
+  VMware SVGA II drivers with runtime mode changes, behind the kapi.h "displays"
+  interface (registry and GOP fallback in `devices.c`). The desktop presents damage
+  rectangles through it, uses the hardware cursor, and follows mode changes
+  (`ChangeDisplaySettingsExW`, display.exe with the keep/revert dialog, shell `mode`).
+  `tests/gpu/run.sh` (in `test.sh`'s extra tests) tests every adapter in QEMU.
+- **USB** (`drivers/usb/`, milestone 1): xHCI host controllers (`xhci.c`: firmware
+  handoff, command/event rings, MSI-X, USB 2 + USB 3 root ports, hot-plug), the USB core
+  (`usb.c`: enumeration, USB 2 hubs with transaction translators, the `usb` thread and
+  shell command), HID keyboards/mice/tablets (`hid.c`: same input events as PS/2;
+  tablets as absolute positions) and mass storage (`msc.c`: bulk-only SCSI; sticks get
+  the next drive letter and lose it when unplugged). Not yet: EHCI/UHCI/OHCI (old PCs),
+  isochronous transfers (audio, webcams), USB 3 hubs' SuperSpeed half.
+  `tests/usb/run.sh` (part of `test.sh`'s extra tests) boots QEMU without PS/2 and with
+  a USB keyboard, mouse, hub, tablet and two sticks, types, moves the pointer on the
+  desktop, reads/writes files and unplugs/re-plugs devices.
 
 ### portals.dll: the Win32 API in user mode
 
 Every process gets `portals.dll` (built from `src/user/`, embedded in the kernel)
 mapped at `0x7FF000000000`. It is the Portals version of ntdll + kernel32 + msvcrt:
 
-- `ntdll.c`: the user-mode loader (`ldr_start` resolves the program's imports - the
-  names of kernel32, msvcrt, ucrtbase, `api-ms-win-*`, ntdll - sets up static TLS,
-  runs TLS callbacks, calls the entry point), thread start-up, the process heap, the
-  line-buffered console, and **x64 structured exception handling**:
+- `ntdll.c`: process and thread start-up (`ldr_start` hands the program to the DLL
+  loader `ldr.c`, then calls its entry point), the process heap, the line-buffered
+  console, and **x64 structured exception handling**:
   `RtlLookupFunctionEntry`, `RtlVirtualUnwind` (the `.pdata`/`.xdata` unwind codes,
   epilogue detection), `RtlUnwindEx`, `RaiseException`, `RtlCaptureContext` /
   `RtlRestoreContext`, vectored handlers, the unhandled-exception filter and
-  `__C_specific_handler`. GCC's C++ exceptions (libgcc's SEH unwinder) and mingw's
-  `__try1`/`__except1` work on these.
+  `__C_specific_handler`, `NtContinue`/`NtRaiseException`. A CPU exception enters
+  `KiUserExceptionDispatcher` (`sys.S`) with the Windows stack layout (CONTEXT,
+  EXCEPTION_RECORD, machine frame); its own unwind info (`UWOP_PUSH_MACHFRAME`) leads
+  the unwinder back into the faulting function, with no special case. GCC's C++
+  exceptions (libgcc's SEH unwinder) and mingw's `__try1`/`__except1` work on these.
+- `ldr.c`, `ntapi.c`, `k32x.c`, `ucrt.c`: real DLLs and the NT API (milestone 4, below).
 - `kernel32.c`: about 200 functions - threads (`CreateThread`, `ExitThread`,
   `SuspendThread`/`ResumeThread`, priorities), processes (`CreateProcess`,
   `GetExitCodeProcess`), waits, events, mutexes, semaphores; critical sections, SRW
@@ -80,18 +100,153 @@ touching kernel memory, a privileged instruction, stack overflow...) gets the ex
 first; if nothing handles it, only that process ends, with the matching Windows status
 code. The kernel keeps running.
 
+### Real DLLs and the NT API (milestone 4)
+
+- **The loader** (`src/user/ldr.c`, user mode like ntdll's `Ldr*`): DLL files are mapped
+  by the kernel (`SYS_MAP_IMAGE`: the file is read through the VFS - or the RAM disk -
+  and mapped like a program: preferred base or relocated, page rights per section).
+  Then the loader resolves imports recursively, forwarded exports (`DLL.Name`,
+  `DLL.#7`, also to built-ins), API-set names (`api-ms-win-crt-*` -> ucrtbase,
+  `api-ms-win-core-*` -> kernel32, ...), gives DLLs with a TLS directory a TLS index
+  (static TLS for DLLs loaded at start; for `LoadLibrary`'d ones a block in every
+  running thread), runs TLS callbacks and `DllMain` (`PROCESS_ATTACH`/`DETACH`,
+  `THREAD_ATTACH`/`DETACH`, `DisableThreadLibraryCalls`) under a recursive loader
+  lock, with reference counts (`LoadLibrary`/`FreeLibrary`, dependencies, forwarder
+  targets). `RtlLookupFunctionEntry` knows every mapped image, so exceptions unwind
+  through DLL code (C++ exceptions thrown in a DLL are caught in the EXE).
+- **Search order** for a name without a path: built-in DLLs first, then the program's
+  folder, the current directory, `C:\PORTALS\SYSTEM`, `PATH` (and `SetDllDirectory`,
+  `AddDllDirectory`, `LOAD_LIBRARY_SEARCH_*`). A built-in DLL name is only replaced by
+  a file when that file is loaded by path.
+- **The PEB loader lists**: every module - the program, the built-in DLLs, DLL files -
+  has an `LDR_DATA_TABLE_ENTRY` (Windows 10/11 x64 layout) in `InLoadOrder`,
+  `InMemoryOrder` and `InInitializationOrder` (program, `ntdll.dll`, `KERNEL32.DLL`
+  first, like Windows). A built-in DLL gets a small PE image of its own with a real,
+  sorted export directory (just below portals.dll, so the RVAs reach its functions):
+  `GetModuleHandle("kernel32")` is a genuine `HMODULE` and code that parses export
+  tables by hand works.
+- **Win32/NT functions**: `LoadLibrary(Ex)A/W`, `GetProcAddress` (name and ordinal),
+  `FreeLibrary`, `GetModuleHandle(Ex)A/W` (also `FROM_ADDRESS`), `GetModuleFileName`,
+  `__delayLoadHelper2`, `ResolveDelayLoadedAPI`, `LdrLoadDll`, `LdrGetProcedureAddress`,
+  `LdrFindEntryForAddress`...
+- **NT API** (`ntapi.c`): `NtQueryInformationProcess/Thread`, `NtQuerySystemInformation`
+  (basic, processor, performance, time of day...), `NtAllocate/Free/Protect/QueryVirtualMemory`,
+  `NtClose`, `NtWaitForSingleObject/MultipleObjects`, `NtDelayExecution`, events,
+  mutants, semaphores, `Rtl*` strings (`RtlInitUnicodeString`, code page conversions,
+  compare/upcase/hash), heaps (`RtlAllocateHeap`...), `RtlGetVersion`,
+  `RtlVerifyVersionInfo`, `VerSetConditionMask`, `RtlNtStatusToDosError`, SLists,
+  time fields, `RtlCaptureStackBackTrace`, Rtl names of the synchronisation functions;
+  `Nt*` also as `Zw*`. Portals reports **Windows 11 23H2 (10.0.22631)** everywhere
+  (`RtlGetVersion`, `GetVersionEx`, `VerifyVersionInfo`/`IsWindows10OrGreater`, the PEB).
+- **kernel32** (`k32x.c`): `GetSystemInfo`, `GlobalMemoryStatusEx`, time and time zone
+  (UTC), `FormatMessageA/W` (system messages, inserts), `MultiByteToWideChar`/
+  `WideCharToMultiByte` (UTF-8 with error checks, 1252, 437, 850, Latin-1), `GetCPInfo(Ex)`,
+  `IsProcessorFeaturePresent` (CPUID), SLists, FLS with callbacks, locales (en-US:
+  `GetLocaleInfoEx`, `LCMapStringEx`, `CompareStringEx`...), `ExpandEnvironmentStrings`,
+  `OutputDebugString` (to the kernel log / serial port). The ANSI code page
+  (`GetACP`) is UTF-8 (65001), like Windows 11 with the UTF-8 option, because the A
+  file functions, the command line, the environment and the console are UTF-8
+  (`PORTALS_ACP` in `user.h`).
+- **KUSER_SHARED_DATA** (`src/kuser.c`, mapping in `mm.c`): the read-only page every
+  process sees at `0x7FFE0000`, Windows 10/11 x64 layout. The timer updates the tick count,
+  interrupt time and system time on every tick (1 ms); it also has the time zone bias (UTC),
+  version 10.0 build 22631, product type, processor features, number of CPUs and of physical
+  pages, safe boot mode 0, the QPC frequency. User space starts above the identity map
+  (>= 4 GB, more with `-m 6G`), so `0x7FFE0000` is free in every process: each one gets a
+  shared page directory for 1..2 GB that is the kernel's plus one user page. `boot.c` reserves
+  physical `0x7FFE0000` when it is free RAM so the kernel's identity view stays exact; with
+  less RAM (or firmware data there, e.g. ACPI NVS with 2 GB+) another page is used and
+  physical `0x7FFE0000` is never handed out.
+- **The registry** (`src/cm.c`, system calls 0x1A00.. in `src/cm_abi.h`): a configuration
+  manager in the kernel with hives in `C:\PORTALS\CONFIG` (`SYSTEM`, `SOFTWARE`, `DEFAULT`,
+  `NTUSER` for the one user, `User`, profile `C:\Users\User`). Own hive format: header +
+  CRC-32 + depth-first keys; saved atomically (`X.NEW` written and flushed, `X` -> `X.OLD`,
+  `X.NEW` -> `X`, `X.OLD` deleted; loading takes the first good one of the three) by a lazy
+  writer 1 s after a change, by `RegFlushKey` and at shutdown. Volatile keys
+  (`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`, `HKCU\Volatile Environment`) are never written.
+  `\Registry\Machine`, `\Registry\User\<SID>`, and `\Registry\ClassesRoot`, the merged
+  HKEY_CLASSES_ROOT (`HKCU\Software\Classes` over `HKLM\SOFTWARE\Classes`; new keys go to
+  HKLM, so COM registration under `HKCR\CLSID\{...}\InprocServer32` works). Default content
+  on the first start: `Windows NT\CurrentVersion` (ProductName "Portals", CurrentBuild 22631,
+  DisplayVersion 23H2, CurrentMajorVersionNumber 10...), environment, time zone, code pages,
+  fonts list, ProfileList, Shell Folders / User Shell Folders (the folders are created), a
+  MachineGuid. Change notification (event or waiting thread). Shell: `reg query|add|delete|flush`.
+  `ntdll` `Nt*Key` and `advapi32` (`src/user/advapi32.c`): `RegOpenKeyEx`, `RegCreateKeyEx`,
+  `RegQueryValueEx`, `RegSetValueEx`, `RegGetValue`, `RegDeleteKey(Ex)`, `RegDeleteTree`,
+  `RegDeleteValue`, `RegEnumKeyEx`, `RegEnumValue`, `RegQueryInfoKey`, `RegFlushKey`,
+  `RegNotifyChangeKeyValue`, `RegOverridePredefKey`... (A and W; A = UTF-8), plus
+  `GetUserName`, process tokens (`OpenProcessToken`, `GetTokenInformation`: one user, an
+  elevated administrator), SIDs (`LookupAccountSid`, `ConvertSidToStringSid`...), privileges,
+  `CryptGenRandom` / `RtlGenRandom` (ChaCha20 seeded from RDSEED/RDRAND and TSC jitter),
+  `IsTextUnicode`, event log and service manager stubs. The default environment of a process
+  now has `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `SystemRoot`, `ProgramFiles`... too.
+- **Resources** (`src/user/rsrc.c`, `src/user/version.c`, `win32/gui/user/`): `FindResource(Ex)`,
+  `LoadResource`, `LockResource`, `SizeofResource`, `EnumResource*`, `LoadString`; version.dll
+  (`GetFileVersionInfo(Size)`, `VerQueryValue`); icons, cursors and bitmaps (`LoadIcon`,
+  `LoadCursor`, `LoadBitmap`, `LoadImage` from resources or `.ico`/`.cur`/`.bmp` files), menus
+  (menu bars, popup menus, `TrackPopupMenu`, `LoadMenu`, accelerators) and dialog boxes from
+  templates (`DialogBoxParam`, `CreateDialogParam`, `EndDialog`, `DefDlgProc`...): see
+  `win32/gui/README.md`. Other user-mode files can add functions to a built-in DLL with
+  `USER_DLL` under the same name (`msvcrt.c` `dll_tables` merges the tables).
+- **C runtime** (`ucrt.c`, for msvcrt.dll and ucrtbase.dll): what programs built for
+  the Universal CRT use - the `__stdio_common_*` printf/scanf entry points (also wide),
+  onexit tables, `_crt_atexit`, `__dllonexit` for DLLs, `strtod` (x87 extended precision),
+  the `strtol` family with overflow, wide strings, `*_s` functions, time
+  (`gmtime`/`localtime`/`mktime`/`strftime`, UTC), a libm on the x87 unit, `setjmp`/
+  `longjmp`, introsort `qsort`.
+
+### Files
+
+Programs open files on the disks: `fs/vfs.h` (drive letters, Windows paths) over FAT12/16/32
+(read-write) and NTFS (read-only); the boot partition is `C:`, other volumes `D:`, `E:`...
+
+- **Win32 API** (`src/user/files.c`): `CreateFileW/A` (dispositions, share modes,
+  `FILE_FLAG_DELETE_ON_CLOSE`, directories with `FILE_FLAG_BACKUP_SEMANTICS`), `ReadFile`/
+  `WriteFile` (an `OVERLAPPED` offset is honoured, synchronously), `SetFilePointer(Ex)`,
+  `GetFileSize(Ex)`, `SetEndOfFile`, `FlushFileBuffers`, attributes, times,
+  `GetFileInformationByHandle`, `FindFirstFile`/`FindNextFile`, `CreateDirectory`,
+  `RemoveDirectory`, `DeleteFile`, `MoveFile(Ex)`, `CopyFile`, `GetFullPathName`,
+  `Get/SetCurrentDirectory`, `GetLogicalDrives`, `GetDriveType`, `GetVolumeInformation`,
+  `GetDiskFreeSpaceEx`, `GetTempPath` (`C:\TEMP`, made on first use), `GetTempFileName`.
+- **C runtime** (`src/user/crtfile.c`): `fopen`/`fread`/`fwrite`/`fseek`/`ftell`/`ungetc`/
+  `fprintf` streams with text mode (`\r\n`), `_open`/`_read`/`_write`/`_lseek`/`_close`,
+  `_stat`/`_fstat` (all widths), `_findfirst`/`_findnext`, `remove`, `rename`, `_mkdir`,
+  `_chdir`, `_getcwd`, `tmpfile`...
+- **Kernel** (`fs/win32/files_sys.c`, system calls 0x1900-0x19FF, `fs/win32/files_abi.h`):
+  an open file is a kernel object in the process handle table (so `CloseHandle`,
+  `DuplicateHandle`, `WaitForSingleObject` work and files close when the process ends);
+  every user pointer is copied with `copy_from_user`/`copy_to_user`. The current directory
+  is kept per process and inherited by child processes.
+- **Programs** are loaded from the disks: a name is looked up in the current directory,
+  then `C:\PORTALS\APPS`; full paths (`D:\TOOLS\X.EXE`) work too. Without a disk driver
+  for the boot disk the RAM disk filled at boot is used as before.
+- **Block cache** (`drivers/storage/bcache.c`): 4 MB, LRU, write-back with a flusher
+  thread every 2 s, on `FlushFileBuffers` and at shutdown. Dirty sectors carry a class
+  and are written FAT (new chain ends, then links) -> file data -> directory entries,
+  with a device flush between, so a power cut leaves at worst lost clusters (checked by
+  `tests/storage/test_cache.c`, which replays every write prefix through `fsck.fat`).
+  The FAT itself is read and written through the cache. A sleeping lock around the VFS
+  (and one per open file) lets threads on all CPUs use files at once.
+
 ### The shell
 
-`dir`, `<name> [args]`, `run`, **`start <name>`** (background), **`ps`**, **`kill <pid>`**,
-**Ctrl+C** (ends the foreground program, keyboard or serial), `echo`, `ver`, `mem`, `cls`,
-`help`, `reboot`, `shutdown`.
+`dir [path]`, `cd`, `D:`, `type`, `copy`, `del`, `mkdir`, `rmdir`, `drives`,
+`<name> [args]` (also a full path), `run`, **`start <name>`** (background), **`ps`**,
+**`kill <pid>`**, **Ctrl+C** (ends the foreground program, keyboard or serial), `echo`,
+`ver`, `mem`, `cls`, `help`, `reboot`, `shutdown`.
 
 What it does **not** do yet (honestly):
 
-- Programs can only use the built-in DLL functions: `LoadLibrary` of real Windows DLLs
-  comes in milestone 4. GUI programs (subsystem 2) are refused by the loader for now.
-- No file access for programs (`CreateFile` fails); the kernel side of disks and FAT
-  is being written next to this (see `kapi.h`).
+- DLLs: COM is in-process only (no out-of-process servers, no marshalling between
+  apartments, no type libraries; see `win32/ole32/README.md`), no side-by-side
+  manifests; the registry has one user and no
+  security (every program is the administrator), cannot load real Windows `regf` hives,
+  and `RegLoadKey`/`RegSaveKey` are refused;
+  only one process heap (`HeapCreate` returns it). Missing imports of a program from a
+  built-in DLL (or a DLL that is not found at start) become stubs that stop the
+  program when called.
+- Files: no file locking (`LockFile` always succeeds), no overlapped (asynchronous)
+  I/O, no NTFS writing, no pipes or `NUL`/`CON` devices except `CONIN$`/`CONOUT$`.
 - No AVX state (the kernel saves SSE with `fxsave`; XSAVE is not enabled, so programs
   see no AVX). One console shared by all programs (input goes to whoever reads).
 - If the firmware loads Portals above 4 GB (machines with much RAM), user space starts
@@ -139,11 +294,17 @@ implement next.
 | `src/object.c` | Waitable objects, `kwait_multiple`, futex, sleep |
 | `src/process.c` | Processes, handle tables, PE loader, PEB/TEB, process end |
 | `src/syscall.c` | System call table, user-mode CPU exceptions |
+| `src/kuser.c` | KUSER_SHARED_DATA (0x7FFE0000): versions, CPUs, clocks updated by the timer |
+| `src/cm.c`, `src/cm_abi.h` | The registry: keys, values, hive files in `C:\PORTALS\CONFIG`, notifications, `reg` shell command; its system calls |
 | `src/smp.c` | Starting the other CPUs, TLB shootdown |
 | `src/pci.c` | PCI configuration space (ECAM / ports), enumeration, BARs, MSI |
 | `src/devices.c` | IRQ registration, driver table, block devices, file systems, input events, framebuffer |
 | `src/ulib_blob.S` | Embeds portals.dll in the kernel |
-| `src/user/` | portals.dll: `ntdll.c` (loader, heap, SEH), `kernel32.c`, `msvcrt.c`, `sys.S` |
+| `src/user/` | portals.dll: `ntdll.c` (start-up, heap, SEH), `ldr.c` (DLL loader, PEB lists), `ntapi.c` (Nt*/Rtl*), `k32x.c` and `kernel32.c`, `ucrt.c` and `msvcrt.c`, `files.c` (Win32 files), `crtfile.c` (C runtime files), `advapi32.c` (registry, tokens, random numbers; ntdll Nt*Key), `rsrc.c` (resources, LoadString), `version.c` (version.dll), `sys.S` |
+| `fs/` | VFS (`vfs.h`), FAT, NTFS; `fs/win32/`: the kernel half of the Win32 file API, programs from disk, shell file commands |
+| `win32/ole32/`, `win32/shell32/`, `win32/comctl32/`, `win32/comdlg32/` | COM (ole32/combase, oleaut32, regsvr32), shell32 (known folders, ShellExecute, SHFileOperation, IFileDialog), the common controls, the common dialogs: see `win32/ole32/README.md`; tests in `tests/com/` and `tests/gui/` |
+| `drivers/storage/` | virtio-blk, AHCI, NVMe, partitions, the block cache (`bcache.c`) |
+| `drivers/gpu/` | Display drivers: virtio-gpu (2D, cursor, EDID, hot-plug), Bochs/QEMU std VGA + VirtualBox (DISPI), VMware SVGA II; see its README (and the real-GPU plan) |
 | `src/acpi.c` | ACPI tables (FADT, MADT, MCFG, DSDT `\_S5`), ACPI power off and restart |
 | `src/timer.c` | PIC off, local APIC timer, I/O APIC, IPIs, calibration, clocks |
 | `src/keyboard.c` | PS/2 keyboard driver (i8042, scan code set 1, US layout) |
@@ -154,8 +315,11 @@ implement next.
 | `src/libc.c` | memory/string helpers and UTF-8/UTF-16 conversion (core and portals.dll) |
 | `src/arch.S` | Interrupt and SYSCALL entry, context switch, GDT reload, SMP trampoline |
 | `tests/apps/*.c`, `*.cpp` | Test programs, built as normal mingw-w64 console programs (C++ with `-static`) |
+| `tests/win32/*.c` | `kuser` (KUSER_SHARED_DATA read directly), `regtest` (the registry, two phases across a reboot) |
+| `tests/STARTUP-REG.TXT` | Startup commands for the registry run (`test.sh` boots that disk twice, no snapshot) |
 | `tests/STARTUP.TXT` | Startup commands for the released image |
 | `tests/STARTUP-TEST.TXT` | Startup commands for the test image |
+| `tests/STARTUP-FILES.TXT` | Startup commands for the files run (`test.sh`, with a FAT32 data disk as `D:`) |
 | `tools/mkgpt.py` | Wraps the FAT file system into a GPT disk image (standard library only) |
 | `tools/mkfont.py` | The console font drawings; writes `src/font.c` (`--preview F.png` for a sample) |
 | `tools/qemu-test.py` | Drives QEMU for `test.sh`: serial and PS/2 typing, screenshot, power off |
@@ -172,9 +336,16 @@ sudo apt-get install -y mingw-w64 g++-mingw-w64-x86-64 mtools qemu-system-x86 ov
 ./test.sh      # boots out/portals-core-test.img in QEMU and prints PASS/FAIL per check
 ```
 
+`ucrtapp.exe` is built with `x86_64-w64-mingw32ucrt-gcc` when it is installed (MSYS2's
+ucrt64 toolchain, `UCRTCC=...`); Ubuntu has no package for it, so otherwise the normal
+mingw-w64 compiler links it against mingw-w64's `libucrt.a` (imports from
+`api-ms-win-crt-*.dll`, like an MSVC or ucrt64 build). No extra packages are needed.
+
 `test.sh` boots the test image twice (KVM when `/dev/kvm` is usable, plain emulation
 otherwise; about 15 seconds each): once with one CPU, once with four (`-smp 4`;
-`SKIP_SMP=1` skips it). `STARTUP-TEST.TXT` runs every test program - the milestone 2
+`SKIP_SMP=1` skips it), then the registry disk twice without a snapshot (`regtest` writes every
+value type in the first boot and reads it back after the "reboot"; `SKIP_REG=1` skips it).
+`STARTUP-TEST.TXT` runs every test program - the milestone 2
 ones plus `threads` (two threads, events, `WaitForMultipleObjects`, a critical-section
 counter that must be exact, mutex, semaphore, SRW lock + condition variable, two
 CPU-bound threads that must both progress), `tls`, `process` (starts `child`, which
@@ -183,7 +354,17 @@ instructions faults; only it ends; another process's memory is separate), `cppex
 (C++ throw/catch, rethrow, destructors, exceptions in a thread), `seh` (`__try1`/
 `__except1` around a NULL pointer write, vectored handlers), `smp` (threads land on
 different CPUs) and `stress` (many processes, threads and big allocations; `mem` must
-show the same free memory before and after). Then `tools/qemu-test.py` types `input
+show the same free memory before and after). Milestone 4 (`tests/dll/`, built by
+`build.sh`): `dllimp` (imports `tdll.dll`, a mingw C++ DLL: DllMain counts process and
+thread attach/detach, a native TLS variable per thread, C++ exceptions thrown in the
+DLL caught in the EXE, a fault in DLL code caught by `__except1`, ordinal-only and
+data exports), `dllload` (`LoadLibrary`/`FreeLibrary` reference counts, TLS of a DLL
+loaded after a thread started, `reloc1`/`reloc2.dll` with the same preferred base,
+`fwd.dll` with forwarders and a delay-load import of `dly.dll`, `sysdll.dll` found in
+`C:\PORTALS\SYSTEM`), `pebwalk` (finds kernel32 through the PEB and its export table
+by hand), `ucrtapp` (built for ucrtbase / `api-ms-win-crt-*`), `ntapi` (the NT API and
+the new kernel32 functions, versions 10.0.22631) and `cppdll` (the C++ test on the real
+`libstdc++-6.dll` and `libgcc_s_seh-1.dll`). Then `tools/qemu-test.py` types `input
 serial` plus a line over the serial port, `input ps2` plus a line on the emulated PS/2
 keyboard (QEMU monitor `sendkey`), `start spin` (CPU-bound, in the background) while
 `input fair` waits for typing in the foreground (both must progress), `ps`, `kill`,
@@ -234,9 +415,12 @@ or the file `\EFI\BOOT\BOOTX64.EFI`.
    ACPI power off.
 3. **Milestone 3** (done here): user mode, processes and threads, system calls,
    structured exceptions, SMP, the driver interface `kapi.h`.
-4. **DLLs and the NT API**: a loader for real Windows DLLs (`LoadLibrary`, imports of
-   imports, DllMain, forwarders, API sets), the `Nt*`/`Rtl*` surface of ntdll, more of
-   kernel32/msvcrt/ucrt.
+4. **DLLs and the NT API** (done): a loader for real Windows DLLs (`LoadLibrary`, imports
+   of imports, DllMain, TLS, forwarders, API sets, delay loads, the PEB lists), the
+   `Nt*`/`Rtl*` surface of ntdll, more of kernel32/msvcrt/ucrt; then `KUSER_SHARED_DATA`,
+   the registry (own hives, HKCR for COM class registration), resources, menus and dialog
+   templates (done). Next on this path: COM/OLE32 (CoCreateInstance on HKCR\CLSID), shell32,
+   comctl32, reading real `regf` hives, services.
 5. **Own FAT32 driver** (first through the RAM disk, then a real disk), file APIs for
    programs (`CreateFile`, `ReadFile`, `FindFirstFile`...), later a Portals file system.
 6. **GUI**: graphics on the GOP framebuffer and a minimal user32/gdi32, enough for small

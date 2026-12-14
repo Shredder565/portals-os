@@ -1,0 +1,16 @@
+# tests/audio/run.sh, boot 1: intel-hda + hda-duplex, output into a WAV file
+sound
+sound dump
+sound widgets
+start sndwav C:\PORTALS\APPS\TONE1K.WAV
+sndtone
+sndbeep
+snooze 4500
+sound
+sound test 3000 300
+sound vol 50
+sound test 3000 300
+sound vol 100
+sndapi
+sound
+shutdown

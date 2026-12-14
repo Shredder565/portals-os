@@ -1,0 +1,4 @@
+# USB test run (tests/usb/run.sh): no PS/2 controller; tests/usb/usb-test.py
+# types on the USB keyboard, moves the USB mouse/tablet, unplugs devices.
+ver
+usb

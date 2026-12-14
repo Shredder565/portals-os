@@ -1,0 +1,11 @@
+LIBRARY tdll.dll
+EXPORTS
+  tdll_add @1
+  tdll_counts @2
+  tdll_tls_get @3
+  tdll_tls_set @4
+  tdll_throw @5
+  tdll_static_load @6
+  tdll_secret @7 NONAME
+  tdll_data @8 DATA
+  tdll_fault @9

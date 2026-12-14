@@ -6,11 +6,15 @@
 #      default start (command line, initrd=), held keys (Space on the serial
 #      console, F8 and Shift on the PS/2 keyboard), the oneshot flag, snapshots, boot
 #      counting fallback, a missing kernel, a failing kernel, a missing
-#      entries.conf, Turn off and UEFI Firmware Settings.
+#      entries.conf, Turn off and UEFI Firmware Settings, and "Portals Core
+#      (preview)" (kind app: an EFI program started with no command line).
+#      real_core starts the real Portals Core from the menu (core/out from
+#      core/build.sh, else skipped): banner, programs read from the ESP, shell.
 #
 #   bootmgr/test.sh [SCENARIO...]
 #   REAL_KERNEL=/path/to/vmlinuz bootmgr/test.sh   also boots a real Linux EFI stub
 #                                                  (needs gcc + static libc, cpio)
+#   REAL_CORE=/path/to/core/out bootmgr/test.sh    Portals Core from elsewhere
 #
 # Needs: qemu-system-x86_64, OVMF (OVMF_CODE/OVMF_VARS to override), mtools,
 # python3. Builds first when out/ is missing.

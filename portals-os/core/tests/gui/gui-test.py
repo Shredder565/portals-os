@@ -128,6 +128,7 @@ class Desktop:
     def find_pointer(self, ex, ey, r=260):
         """Where the arrow pointer is in a fresh screenshot (None if not an arrow)."""
         w, h, px = self.screenshot("_pointer")
+        best = None                              # the match closest to (ex, ey): a text caret looks like the arrow's edge
         for y in range(max(0, ey - r), min(h - 3, ey + r)):
             for x in range(max(0, ex - r), min(w - 2, ex + r)):
                 i = (y * w + x) * 3
@@ -135,8 +136,13 @@ class Desktop:
                     j = ((y + 1) * w + x) * 3
                     k = ((y + 2) * w + x + 1) * 3
                     if px[j] == 0 and px[j + 1] == 0 and px[k] == 255 and px[k + 1] == 255 and px[k + 2] == 255:
-                        return x, y
-        return None
+                        i0 = ((y - 1) * w + x) * 3 if y > 0 else -1          # the tip: nothing black right above it
+                        if i0 >= 0 and px[i0] == 0 and px[i0 + 1] == 0 and px[i0 + 2] == 0:
+                            continue
+                        d = (x - ex) ** 2 + (y - ey) ** 2
+                        if best is None or d < best[0]:
+                            best = (d, x, y)
+        return (best[1], best[2]) if best else None
 
     def move(self, x, y, steps=1, verify=True):
         """Move to (x, y) in screen pixels; with steps > 1 the button stays as it is
@@ -214,8 +220,262 @@ class Desktop:
         return px[i], px[i + 1], px[i + 2]
 
 
+class SkipRest(Exception):
+    """--only: skip the idle measurement and the older checks at the end."""
+
+
 def near(c, want, tol=40):
     return all(abs(a - b) <= tol for a, b in zip(c, want))
+
+
+def resources_test(d, ser, check, launch):
+    """gres.exe: string table, VERSIONINFO, icon, bitmap, menu bar + popup, dialog template."""
+    pos = len(ser.text())
+    launch("gres")
+    m, _ = ser.wait_re(r"GUITEST res dialog init param=(\d+) window (-?\d+),(-?\d+) size (\d+)x(\d+) client at (-?\d+),(-?\d+)"
+                       r" size (\d+)x(\d+) menu=(\d) items=(\d+)", 90, pos)
+    t = ser.text()[pos:]
+    check("gres: LoadString (W, A, read-only pointer)",
+          "GUITEST res strings 17 [Portals resources] 26 [Hello from a string table!] 12 pointer-ok" in t)
+    check("gres: FindResource / LoadResource / SizeofResource (DLGTEMPLATEEX)", re.search(r"dialog template \d+ bytes, DLGTEMPLATEEX=1", t) is not None)
+    check("gres: VERSIONINFO via GetFileVersionInfo / VerQueryValue (W and A)",
+          "GUITEST res version=1.2.3.4 product=[Portals GUI tests] description=[Portals resource test]" in t)
+    check("gres: LoadIcon (32x32 from the icon group), LoadBitmap, LoadMenu (checked, grayed)",
+          "GUITEST res icon 32x32 bitmap 48x24 menu 2/5 [&Say hello\tCtrl+H] checked=1 grayed=1" in t)
+    if not check("gres: DialogBoxParam from a DIALOGEX template, WM_INITDIALOG with the parameter, menu bar from the template",
+                 m is not None and m.group(1) == "42" and m.group(10) == "1" and m.group(11) == "2", m.group(0) if m else "no dialog"):
+        return
+    wx, wy = int(m.group(2)), int(m.group(3))
+    ctl = {mm.group(1): (int(mm.group(2)), int(mm.group(3))) for mm in re.finditer(r"GUITEST res ctl (\w+) at (-?\d+),(-?\d+)", ser.text()[pos:])}
+    time.sleep(2)
+    d.move(wx - 40 if wx > 60 else wx + int(m.group(4)) + 40, wy + 200)
+    d.screenshot("16-resources-dialog")
+    ix, iy = ctl.get("icon", (0, 0))
+    check("gres: the icon from the resource drawn (SS_ICON: orange disc, white centre, alpha edge)",
+          near(d.pixel(ix, iy), (255, 255, 255), 30) and near(d.pixel(ix + 10, iy), (232, 115, 26), 30),
+          "%s %s" % (d.pixel(ix, iy), d.pixel(ix + 10, iy)))
+    lx, ly = ctl.get("logo", (0, 0))
+    check("gres: the bitmap from the resource drawn (SS_BITMAP, 24-bit stripes)",
+          near(d.pixel(lx - 20, ly), (40, 120, 200), 30) and near(d.pixel(lx - 12, ly), (90, 180, 60), 30),
+          "%s %s" % (d.pixel(lx - 20, ly), d.pixel(lx - 12, ly)))
+    bx = wx + int(m.group(4)) - 30
+    check("gres: menu bar drawn under the caption", near(d.pixel(bx, wy + 32 + 4), (0xFA, 0xF6, 0xF2), 12), str(d.pixel(bx, wy + 32 + 4)))
+    # the menu bar: Options > Say hello
+    p0 = len(ser.text())
+    d.click(wx + 30, wy + 32 + 13)
+    mi, _ = ser.wait_re(r"\[gui\] menu item Sayhello at (\d+),(\d+)", 20, p0)
+    time.sleep(1.5)
+    if check("gres: click on the menu bar opens the popup (WM_INITMENUPOPUP)", mi is not None and "GUITEST res initmenupopup items=5" in ser.text()[p0:]):
+        hx, hy = int(mi.group(1)), int(mi.group(2))
+        d.move(hx, hy)
+        time.sleep(1)
+        d.screenshot("17-menu-open")
+        check("gres: popup menu drawn, item under the pointer highlighted", near(d.pixel(hx - 60, hy), (0xED, 0xE2, 0xD7), 14),
+              str(d.pixel(hx - 60, hy)))
+        d.click(hx, hy)
+        mh, _ = ser.wait_re(r"GUITEST res menu hello 1", 20, p0)
+        check("gres: choosing the item sends WM_COMMAND to the dialog", mh is not None)
+    # fill in the dialog with the keyboard (the edit box kept the focus through the menu loop):
+    # type, Tab to the check box, Space ticks it, Enter = the default button (IsDialogMessage)
+    p0 = len(ser.text())
+    d.move(wx - 40 if wx > 60 else wx + int(m.group(4)) + 40, wy + 200)
+    d.type("Ada")
+    d.key("tab")
+    d.key("spc")
+    time.sleep(1.5)
+    d.screenshot("18-dialog-filled")
+    d.key("ret")
+    mr, _ = ser.wait_re(r"GUITEST res dialog result=(\d+) name=\[(.*)\] remember=(\d) hello=(\d+)", 20, p0)
+    check("gres: typing, Tab, Space, Enter (default button) -> EndDialog(IDOK); edit text and check box read back",
+          mr is not None and mr.groups() == ("1", "Ada", "1", "1"), mr.group(0) if mr else "no result")
+    me, _ = ser.wait_re(r"\[portals\] gres.exe exited with code 0", 20, p0)
+    check("gres: program ends", me is not None)
+
+def controls_test(d, ser, check, launch):
+    """gcontrols.exe: ListBox, ComboBox, ScrollBar, multi-line EDIT scroll bar (user32) and the common
+    controls: progress, trackbar, up-down, tab, list view, tree view, status bar; a dialog template with them."""
+    pos = len(ser.text())
+    launch("gcontrols")
+    m, _ = ser.wait_re(r"GUITEST controls at status (-?\d+),(-?\d+)", 90, pos)
+    if not check("gcontrols: window with list box, combo box, scroll bar, progress bar, trackbar, up-down, tab, list view, tree view, status bar",
+                 m is not None and "GUITEST controls created" in ser.text()[pos:]):
+        return
+    t = ser.text()[pos:]
+    P = {mm.group(1): (int(mm.group(2)), int(mm.group(3))) for mm in re.finditer(r"GUITEST controls at (\w+) (-?\d+),(-?\d+)", t)}
+    mf = re.search(r"GUITEST controls at progress -?\d+,-?\d+ fill (-?\d+),(-?\d+)", t)
+    mw = re.search(r"\[gui\] window \S+ \"Controls\" .* at (-?\d+),(-?\d+) size (\d+)x(\d+)", t)
+    wx, wy, ww, wh = map(int, mw.groups()) if mw else (100, 60, 714, 513)
+    away = (wx + ww + 40, wy + 40) if wx + ww + 60 < 1280 else (max(5, wx - 40), wy + 40)
+
+    def step(name, click_at, pattern, timeout=20, clicks=1, key=None):
+        p0 = len(ser.text())
+        for _ in range(clicks):
+            if click_at:
+                d.click(*click_at)
+        if key:
+            d.key(key)
+        mm, _ = ser.wait_re(pattern, timeout, p0)
+        check(name, mm is not None, mm.group(0) if mm else "no \"%s\"" % pattern)
+        return mm
+
+    time.sleep(2)
+    d.move(*away)
+    d.screenshot("21-controls")
+    if mf:
+        fx, fy = int(mf.group(1)), int(mf.group(2))
+        check("progress bar: accent fill at 60%", near(d.pixel(fx, fy), (0xE8, 0x73, 0x1A), 40), str(d.pixel(fx, fy)))
+    sx, sy = P.get("listbox_down", (0, 0))
+    check("list box: standard vertical scroll bar drawn (light track)", near(d.pixel(sx - 4, sy - 30), (0xF9, 0xF6, 0xF3), 12), str(d.pixel(sx - 4, sy - 30)))
+    step("ListBox: click selects (LBN_SELCHANGE, LB_GETTEXT via SendMessageA)", P.get("listbox_item3"), r"GUITEST controls listbox sel=3 \[Item 4\]")
+    step("ListBox: the scroll bar's down arrow scrolls (WM_NCLBUTTONDOWN HTVSCROLL -> WM_VSCROLL)", P.get("listbox_down"), r"GUITEST controls listbox top=[1-9]")
+    p0 = len(ser.text())
+    d.click(*P.get("combo", (0, 0)))
+    md, _ = ser.wait_re(r"\[gui\] combobox dropped: (\d+) items at (-?\d+),(-?\d+) size (\d+)x(\d+) item height (\d+)", 20, p0)
+    if check("ComboBox: click drops the list (CBN_DROPDOWN, popup ComboLBox)", md is not None and "GUITEST controls combo dropdown" in ser.text()[p0:],
+             md.group(0) if md else "not dropped"):
+        n, lx, ly, lw, lh, ih = map(int, md.groups())
+        time.sleep(1)
+        d.move(lx + 40, ly + 1 + 2 * ih + ih // 2)
+        time.sleep(0.8)
+        d.screenshot("22-combo-open")
+        check("ComboBox: drop-down list drawn with the hot item", near(d.pixel(lx + lw - 30, ly + 1 + 2 * ih + ih // 2), (0xF8, 0xDC, 0xC4), 25),
+              str(d.pixel(lx + lw - 30, ly + 1 + 2 * ih + ih // 2)))
+        step("ComboBox: choosing an item (CBN_SELCHANGE, CB_GETLBTEXT/LEN via SendMessageA)", (lx + 40, ly + 1 + 2 * ih + ih // 2),
+             r"GUITEST controls combo sel=2 \[Cherry\] len=6")
+    step("ScrollBar control: right arrow -> WM_HSCROLL SB_LINERIGHT", P.get("scroll_right"), r"GUITEST controls scroll pos=21")
+    step("ScrollBar control: page area -> SB_PAGERIGHT", P.get("scroll_page"), r"GUITEST controls scroll pos=31")
+    step("trackbar: click right of the thumb pages (TB_PAGEDOWN, TB_ENDTRACK)", P.get("trackbar_right"), r"GUITEST controls trackbar pos=5")
+    step("up-down: up arrow -> UDN_DELTAPOS, buddy text (UDS_SETBUDDYINT)", P.get("updown_up"), r"GUITEST controls updown pos=1 buddy=\[1\]")
+    step("tab control: click a tab (TCN_SELCHANGE)", P.get("tab1"), r"GUITEST controls tab=1")
+    step("list view: click a row (LVN_ITEMCHANGED)", P.get("listview_item2"), r"GUITEST controls listview sel=2 \[notes\.md\] selected=1")
+    step("list view: column header click (LVN_COLUMNCLICK) + LVM_SORTITEMSEX", P.get("listview_header0"),
+         r"GUITEST controls listview column 0 clicked, sorted \[alpha\.bin\] \.\. \[zeta\.doc\]")
+    step("tree view: the chevron expands (TVN_ITEMEXPANDED)", P.get("tree_docs_button"), r"GUITEST controls tree expanded \[Documents\]")
+    step("tree view: click a child (TVN_SELCHANGED, TVM_GETNEXTITEM parent)", P.get("tree_docs_child"), r"GUITEST controls tree sel \[Letters\] parent \[Documents\]")
+    step("multi-line EDIT with WS_VSCROLL: its scroll bar scrolls the text", P.get("edit_down"), r"GUITEST controls edit top=[1-9]", clicks=2)
+    time.sleep(1.5)
+    d.move(*away)
+    d.screenshot("23-controls-used")
+    sx, sy = P.get("status", (0, 0))
+    check("status bar at the bottom of the window", near(d.pixel(sx + 200, sy), (0xF3, 0xEE, 0xE9), 15) and sy > wy + wh - 40, "%s at %d,%d" % (d.pixel(sx + 200, sy), sx + 200, sy))
+    # F2: a dialog template with LISTBOX, COMBOBOX, SCROLLBAR and a common control
+    p0 = len(ser.text())
+    d.click(wx + ww // 2, wy + 20)
+    d.key("f2")
+    mm, _ = ser.wait_re(r"GUITEST controls dialog classes (\S+) (\S+) (\S+) (\S+) listbox=(\d+) \[(\w+)\] combo=(\d+)", 20, p0)
+    check("dialog template: LISTBOX/COMBOBOX/SCROLLBAR atoms and a common control are real controls",
+          mm is not None and mm.groups() == ("ListBox", "ComboBox", "ScrollBar", "msctls_progress32", "3", "Third", "1"), mm.group(0) if mm else "no dialog")
+    time.sleep(1.5)
+    d.move(*away)
+    d.screenshot("24-controls-dialog")
+    step("dialog: Enter = OK (IsDialogMessage), combo box text read back", None, r"GUITEST controls dialog closed 1 combo \[Second\]", key="ret")
+    p0 = len(ser.text())
+    d.click(wx + ww // 2, wy + 16)
+    d.key("alt-f4")
+    me, _ = ser.wait_re(r"\[portals\] gcontrols.exe exited with code 0", 20, p0)
+    check("gcontrols: closed", me is not None)
+
+
+def filedlg_test(d, ser, check, launch):
+    """gfiledlg.exe: GetSaveFileName (navigate to Documents, type a name, save, the file exists), the overwrite
+    prompt, GetOpenFileNameA, TaskDialogIndirect, ChooseColor."""
+    pos = len(ser.text())
+    launch("gfiledlg")
+    m, _ = ser.wait_re(r"\[gui\] file dialog \"Save As\" open \(save\)", 90, pos)
+    mb, _ = ser.wait_re(r"\[gui\] file dialog name box at (\d+),(\d+), ok at (\d+),(\d+)", 10, pos)
+    t = ser.text()[pos:]
+    if not check("GetSaveFileNameW: our Windows 11 style dialog opens (in C:\\ as asked)", m is not None and mb is not None and
+                 re.search(r"\[gui\] file dialog folder C:\\: \d+ items", t) is not None):
+        return
+    nav = {mm.group(1): (int(mm.group(2)), int(mm.group(3))) for mm in re.finditer(r"\[gui\] file dialog nav (\S+) at (\d+),(\d+)", t)}
+    check("file dialog: navigation pane (known folders from the registry, This PC, drives)",
+          all(k in nav for k in ("Desktop", "Documents", "Downloads", "ThisPC", "LocalDisk(C:)")), ", ".join(sorted(nav)))
+    nx, ny = int(mb.group(1)), int(mb.group(2))
+    time.sleep(1.5)
+    d.move(nx, ny + 120)
+    d.screenshot("25-save-dialog")
+    p0 = len(ser.text())
+    d.click(*nav.get("Documents", (0, 0)))
+    mf, _ = ser.wait_re(r"\[gui\] file dialog folder C:\\Users\\User\\Documents: (\d+) items", 20, p0)
+    check("file dialog: click Documents in the navigation pane", mf is not None)
+    d.click(nx, ny)
+    d.type("report")
+    time.sleep(0.5)
+    d.screenshot("26-save-dialog-documents")
+    p0 = len(ser.text())
+    d.key("ret")
+    ms, _ = ser.wait_re(r"GUITEST filedlg saved \[(.*)\] title offset (\d+) ext offset (\d+) exists=(\d)", 20, p0)
+    check("GetSaveFileNameW: typed name + default extension, file written and exists",
+          ms is not None and ms.group(1) == "C:\\Users\\User\\Documents\\report.txt" and ms.group(2) == "24" and ms.group(3) == "31" and ms.group(4) == "1",
+          ms.group(0) if ms else "not saved")
+    # the same name again: overwrite prompt
+    m2, _ = ser.wait_re(r"\[gui\] file dialog \"Save As\" open", 20, p0 + 1)
+    mi, _ = ser.wait_re(r"\[gui\] file dialog item report\.txt at (\d+),(\d+)", 10, p0 + 1)
+    check("file dialog lists the new file in Documents", mi is not None)
+    time.sleep(1.5)
+    p0 = len(ser.text())
+    d.key("ret")
+    mo, _ = ser.wait_re(r"\[gui\] MessageBox \"Confirm Save As\" open: report\.txt already exists", 20, p0)
+    time.sleep(1.5)
+    d.screenshot("27-overwrite-prompt")
+    check("OFN_OVERWRITEPROMPT: \"report.txt already exists. Do you want to replace it?\"", mo is not None)
+    p_open = len(ser.text())
+    d.key("ret")
+    mo, _ = ser.wait_re(r"GUITEST filedlg overwrite yes \[C:\\Users\\User\\Documents\\report\.txt\]", 20, p0)
+    check("overwrite prompt: Yes (Enter) returns the name", mo is not None)
+    # GetOpenFileNameA in Documents: click the file, Enter
+    ma, _ = ser.wait_re(r"\[gui\] file dialog \"Open\" open \(open\)", 20, p_open)
+    mi, _ = ser.wait_re(r"\[gui\] file dialog item report\.txt at (\d+),(\d+)", 20, p_open)
+    if check("GetOpenFileNameA opens in Documents with the file listed", ma is not None and mi is not None):
+        time.sleep(1.5)
+        d.click(int(mi.group(1)), int(mi.group(2)))
+        time.sleep(0.8)
+        d.screenshot("28-open-dialog")
+        p0 = len(ser.text())
+        d.key("ret")
+        mo, _ = ser.wait_re(r"GUITEST filedlg opened 1 \[C:\\Users\\User\\Documents\\report\.txt\] content=\[hello from gfiledlg\]", 20, p0)
+        check("GetOpenFileNameA: click the file + Enter returns its path (ANSI); content read back", mo is not None)
+    mt, _ = ser.wait_re(r"\[gui\] TaskDialog open: The file was saved", 20, pos)
+    if check("TaskDialogIndirect shown", mt is not None):
+        time.sleep(1.5)
+        d.screenshot("29-taskdialog")
+        p0 = len(ser.text())
+        d.key("ret")
+        mo, _ = ser.wait_re(r"GUITEST filedlg taskdialog hr=0x00000000 button=101 verify=0", 20, p0)
+        check("TaskDialogIndirect: Enter = the default custom button", mo is not None)
+    mc, _ = ser.wait_re(r"\[gui\] ChooseColor open", 20, pos)
+    if check("ChooseColor shown", mc is not None):
+        time.sleep(1.5)
+        d.screenshot("30-choosecolor")
+        p0 = len(ser.text())
+        d.key("ret")
+        mo, _ = ser.wait_re(r"GUITEST filedlg color 1 1a73e8", 20, p0)
+        check("ChooseColor: OK keeps CC_RGBINIT's colour", mo is not None)
+    mc, _ = ser.wait_re(r"\[gui\] ChooseFont open", 20, pos)
+    if check("ChooseFont shown", mc is not None):
+        time.sleep(1.5)
+        d.screenshot("31-choosefont")
+        p0 = len(ser.text())
+        d.key("ret")
+        mo, _ = ser.wait_re(r"GUITEST filedlg font 1 \[Consolas\] weight 700 points 12", 20, p0)
+        check("ChooseFont: OK returns the LOGFONT it started from (Consolas, bold, 12 pt)", mo is not None, mo.group(0) if mo else "")
+    mc, _ = ser.wait_re(r"\[gui\] file dialog \"Pick a folder\" open \(folder\)", 20, pos)
+    if check("IFileOpenDialog (CoCreateInstance CLSID_FileOpenDialog) shows the dialog in folder mode", mc is not None):
+        time.sleep(1.5)
+        d.screenshot("32-ifiledialog-folder")
+        p0 = len(ser.text())
+        d.key("ret")
+        mo, _ = ser.wait_re(r"GUITEST filedlg ifiledialog hr=0x00000000 folder \[C:\\Users\\User\\Documents\]", 20, p0)
+        check("IFileDialog::Show + GetResult: IShellItem with the folder (SIGDN_FILESYSPATH)", mo is not None)
+    mc, _ = ser.wait_re(r"\[gui\] file dialog \"Choose a folder\" open \(folder\)", 20, pos)
+    if check("SHBrowseForFolderW shows the folder dialog", mc is not None):
+        time.sleep(1)
+        p0 = len(ser.text())
+        d.key("ret")
+        mo, _ = ser.wait_re(r"GUITEST filedlg browse \[C:\\Users\\User\\Documents\] display \[Documents\]", 20, p0)
+        check("SHBrowseForFolderW: ID list -> SHGetPathFromIDListW, display name", mo is not None)
+    me, _ = ser.wait_re(r"\[portals\] gfiledlg.exe exited with code 0", 30, pos)
+    check("gfiledlg: program ends", me is not None)
 
 
 def main():
@@ -227,6 +487,7 @@ def main():
     ap.add_argument("--out", required=True, help="folder for the screenshots")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--extra", default="")
+    ap.add_argument("--only", default="", help="run only these tests (controls,filedlg), then shut down")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
@@ -298,187 +559,197 @@ def main():
         d.key("esc")
         time.sleep(0.5)
 
-        # ---- 1. hello window: paint, move by dragging the title bar, close button
-        pos = len(ser.text())
-        launch("ghello")
-        m, pos = ser.wait_re(r"GUITEST hello painted client=(\d+)x(\d+)", min(60, left()), pos)
-        check("ghello: window created and painted", m is not None and m.group(1) == "400" and m.group(2) == "220",
-              m.group(0) if m else "no paint")
-        mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Hello\" .* at (-?\d+),(-?\d+) size (\d+)x(\d+), client at (\d+),(\d+)", 5)
-        time.sleep(1.5)
-        d.move(W - 100, 100)
-        d.screenshot("03-hello")
-        if mw:
-            wx, wy, ww, wh, cx, cy = map(int, mw.groups())
-            check("ghello: orange rectangle on screen", near(d.pixel(cx + 100, cy + 100), (232, 115, 26), 25), str(d.pixel(cx + 100, cy + 100)))
-            check("ghello: blue ellipse on screen", near(d.pixel(cx + 310, cy + 100), (90, 140, 200), 25), str(d.pixel(cx + 310, cy + 100)))
-            check("ghello: dark title bar (active)", near(d.pixel(wx + 200, wy + 16), (0x33, 0x23, 0x1A), 20), str(d.pixel(wx + 200, wy + 16)))
-            # drag the title bar by (+150, +60)
+        if not a.only:
+            # ---- 1. hello window: paint, move by dragging the title bar, close button
             pos = len(ser.text())
-            d.drag(wx + 150, wy + 16, wx + 300, wy + 76)
-            m, _ = ser.wait_re(r"GUITEST hello moved to (\d+),(\d+)", 20, pos)
-            last = list(re.finditer(r"GUITEST hello moved to (\d+),(\d+)", ser.text()[pos:]))
-            got = (int(last[-1].group(1)), int(last[-1].group(2))) if last else None
-            check("ghello: dragging the title bar moves the window", got == (cx + 150, cy + 60), "client now at %s" % (got,))
-            wx += 150; wy += 60
+            launch("ghello")
+            m, pos = ser.wait_re(r"GUITEST hello painted client=(\d+)x(\d+)", min(60, left()), pos)
+            check("ghello: window created and painted", m is not None and m.group(1) == "400" and m.group(2) == "220",
+                  m.group(0) if m else "no paint")
+            mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Hello\" .* at (-?\d+),(-?\d+) size (\d+)x(\d+), client at (\d+),(\d+)", 5)
+            time.sleep(1.5)
+            d.move(W - 100, 100)
+            d.screenshot("03-hello")
+            if mw:
+                wx, wy, ww, wh, cx, cy = map(int, mw.groups())
+                check("ghello: orange rectangle on screen", near(d.pixel(cx + 100, cy + 100), (232, 115, 26), 25), str(d.pixel(cx + 100, cy + 100)))
+                check("ghello: blue ellipse on screen", near(d.pixel(cx + 310, cy + 100), (90, 140, 200), 25), str(d.pixel(cx + 310, cy + 100)))
+                check("ghello: dark title bar (active)", near(d.pixel(wx + 200, wy + 16), (0x33, 0x23, 0x1A), 20), str(d.pixel(wx + 200, wy + 16)))
+                # drag the title bar by (+150, +60)
+                pos = len(ser.text())
+                d.drag(wx + 150, wy + 16, wx + 300, wy + 76)
+                m, _ = ser.wait_re(r"GUITEST hello moved to (\d+),(\d+)", 20, pos)
+                last = list(re.finditer(r"GUITEST hello moved to (\d+),(\d+)", ser.text()[pos:]))
+                got = (int(last[-1].group(1)), int(last[-1].group(2))) if last else None
+                check("ghello: dragging the title bar moves the window", got == (cx + 150, cy + 60), "client now at %s" % (got,))
+                wx += 150; wy += 60
+                time.sleep(1)
+                d.screenshot("04-hello-moved")
+                # resize from the bottom-right corner
+                pos = len(ser.text())
+                d.drag(wx + ww - 2, wy + wh - 2, wx + ww + 98, wy + wh + 38)
+                m, _ = ser.wait_re(r"GUITEST hello size 500x260", 20, pos)
+                check("ghello: dragging the corner resizes the window (WM_SIZE 500x260)", m is not None)
+                time.sleep(1.5)
+                d.move(W - 50, 60)
+                d.screenshot("05-hello-resized")
+                ww += 100; wh += 40
+                # close button (top right, 46 px wide)
+                pos = len(ser.text())
+                d.move(wx + ww - 24, wy + 16)
+                time.sleep(0.8)
+                d.screenshot("06-close-hover")
+                check("close button turns red under the pointer", near(d.pixel(wx + ww - 10, wy + 8), (0xC4, 0x2B, 0x1C), 25), str(d.pixel(wx + ww - 10, wy + 8)))
+                d.click(wx + ww - 24, wy + 16)
+                m, _ = ser.wait_re(r"GUITEST hello closed", 20, pos)
+                check("ghello: close button sends WM_CLOSE", m is not None)
+                m, _ = ser.wait_re(r"\[portals\] ghello.exe exited with code 0", 20, pos)
+                check("ghello: program ends after WM_DESTROY / PostQuitMessage", m is not None)
+
+            # ---- 2. button + edit + check box
+            pos = len(ser.text())
+            launch("gbutton")
+            m, _ = ser.wait_re(r"GUITEST button created", min(60, left()), pos)
+            mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Buttons and edit boxes\" .* client at (\d+),(\d+)", 10, pos)
+            time.sleep(2)
+            if check("gbutton: window with controls created", m is not None and mw is not None):
+                cx, cy = int(mw.group(1)), int(mw.group(2))
+                d.click(cx + 200, cy + 33)                       # the edit box
+                d.type("Portals")
+                m, _ = ser.wait_re(r"GUITEST button edit=\[Portals\]", 20, pos)
+                check("gbutton: typing into the EDIT control (PS/2 keyboard)", m is not None)
+                d.click(cx + 130, cy + 72)                       # the check box
+                m, _ = ser.wait_re(r"GUITEST button check=1", 10, pos)
+                check("gbutton: clicking the check box checks it", m is not None)
+                d.move(cx + 405, cy + 33)
+                time.sleep(0.6)
+                d.screenshot("07-buttons")
+                d.click(cx + 405, cy + 33)                       # the button
+                m, _ = ser.wait_re(r"GUITEST button clicked label=\[(.*)\]", 20, pos)
+                check("gbutton: button click -> WM_COMMAND -> label changed", m is not None and m.group(1) == "HELLO, Portals!",
+                      m.group(1) if m else "no click")
+                time.sleep(1.5)
+                d.screenshot("08-buttons-clicked")
+                check("gbutton: label text drawn", any(d.pixel(x, cy + 112)[0] < 90 for x in range(cx + 20, cx + 200)))
+                pos = len(ser.text())
+                d.key("alt-f4")
+                m, _ = ser.wait_re(r"GUITEST button closed", 20, pos)
+                check("gbutton: Alt+F4 closes the window", m is not None)
+
+            # ---- 3. clock: WM_TIMER
+            pos = len(ser.text())
+            launch("gclock")
+            m, _ = ser.wait_re(r"GUITEST clock tick 3", min(60, left()), pos)
+            check("gclock: WM_TIMER ticks once a second", m is not None)
+            mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Clock\" .* at (\d+),(\d+) size (\d+)x(\d+)", 5, pos)
             time.sleep(1)
-            d.screenshot("04-hello-moved")
-            # resize from the bottom-right corner
-            pos = len(ser.text())
-            d.drag(wx + ww - 2, wy + wh - 2, wx + ww + 98, wy + wh + 38)
-            m, _ = ser.wait_re(r"GUITEST hello size 500x260", 20, pos)
-            check("ghello: dragging the corner resizes the window (WM_SIZE 500x260)", m is not None)
-            time.sleep(1.5)
-            d.move(W - 50, 60)
-            d.screenshot("05-hello-resized")
-            ww += 100; wh += 40
-            # close button (top right, 46 px wide)
-            pos = len(ser.text())
-            d.move(wx + ww - 24, wy + 16)
-            time.sleep(0.8)
-            d.screenshot("06-close-hover")
-            check("close button turns red under the pointer", near(d.pixel(wx + ww - 10, wy + 8), (0xC4, 0x2B, 0x1C), 25), str(d.pixel(wx + ww - 10, wy + 8)))
-            d.click(wx + ww - 24, wy + 16)
-            m, _ = ser.wait_re(r"GUITEST hello closed", 20, pos)
-            check("ghello: close button sends WM_CLOSE", m is not None)
-            m, _ = ser.wait_re(r"\[portals\] ghello.exe exited with code 0", 20, pos)
-            check("ghello: program ends after WM_DESTROY / PostQuitMessage", m is not None)
+            d.move(W // 2, 40)
+            d.screenshot("09-clock")
 
-        # ---- 2. button + edit + check box
-        pos = len(ser.text())
-        launch("gbutton")
-        m, _ = ser.wait_re(r"GUITEST button created", min(60, left()), pos)
-        mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Buttons and edit boxes\" .* client at (\d+),(\d+)", 10, pos)
-        time.sleep(2)
-        if check("gbutton: window with controls created", m is not None and mw is not None):
-            cx, cy = int(mw.group(1)), int(mw.group(2))
-            d.click(cx + 200, cy + 33)                       # the edit box
-            d.type("Portals")
-            m, _ = ser.wait_re(r"GUITEST button edit=\[Portals\]", 20, pos)
-            check("gbutton: typing into the EDIT control (PS/2 keyboard)", m is not None)
-            d.click(cx + 130, cy + 72)                       # the check box
-            m, _ = ser.wait_re(r"GUITEST button check=1", 10, pos)
-            check("gbutton: clicking the check box checks it", m is not None)
-            d.move(cx + 405, cy + 33)
-            time.sleep(0.6)
-            d.screenshot("07-buttons")
-            d.click(cx + 405, cy + 33)                       # the button
-            m, _ = ser.wait_re(r"GUITEST button clicked label=\[(.*)\]", 20, pos)
-            check("gbutton: button click -> WM_COMMAND -> label changed", m is not None and m.group(1) == "HELLO, Portals!",
-                  m.group(1) if m else "no click")
-            time.sleep(1.5)
-            d.screenshot("08-buttons-clicked")
-            check("gbutton: label text drawn", any(d.pixel(x, cy + 112)[0] < 90 for x in range(cx + 20, cx + 200)))
+            # ---- 4. paint: DIB section, mouse drawing, wheel; clock stays open behind it
             pos = len(ser.text())
-            d.key("alt-f4")
-            m, _ = ser.wait_re(r"GUITEST button closed", 20, pos)
-            check("gbutton: Alt+F4 closes the window", m is not None)
+            launch("gpaint")
+            m, _ = ser.wait_re(r"GUITEST paint dib ok", min(60, left()), pos)
+            mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Paint \(DIB section\)\" .* client at (\d+),(\d+)", 10, pos)
+            time.sleep(2)
+            if check("gpaint: DIB section created", m is not None and mw is not None):
+                cx, cy = int(mw.group(1)), int(mw.group(2))
+                d.move(cx + 160, cy + 120)                      # the wheel goes to the window under the pointer
+                d.wheel(2)
+                m, _ = ser.wait_re(r"GUITEST paint radius 6", 10, pos)
+                check("gpaint: mouse wheel (IntelliMouse) -> WM_MOUSEWHEEL", m is not None)
+                d.drag(cx + 40, cy + 60, cx + 260, cy + 180, steps=10)
+                m, _ = ser.wait_re(r"GUITEST paint stroke 1 end (\d+),(\d+) pixel=([0-9a-f]+)", 20, pos)
+                check("gpaint: drag paints into the DIB (GetPixel reads it back)", m is not None and m.group(3) == "131a23",
+                      m.group(0) if m else "no stroke")
+                time.sleep(1.5)
+                d.move(W - 30, 30)
+                d.screenshot("10-paint")
+                check("gpaint: gradient visible on screen", d.pixel(cx + 5, cy + 5)[0] > 200)
+                dark = [y for y in range(cy + 100, cy + 145) if near(d.pixel(cx + 150, y), (0x23, 0x1A, 0x13), 30)]
+                check("gpaint: stroke visible on screen", len(dark) >= 6, "%d dark pixels across the line" % len(dark))
+                d.screenshot("11-two-programs")
+                check("two programs at once: clock window still drawn", mw is not None)
 
-        # ---- 3. clock: WM_TIMER
-        pos = len(ser.text())
-        launch("gclock")
-        m, _ = ser.wait_re(r"GUITEST clock tick 3", min(60, left()), pos)
-        check("gclock: WM_TIMER ticks once a second", m is not None)
-        mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Clock\" .* at (\d+),(\d+) size (\d+)x(\d+)", 5, pos)
-        time.sleep(1)
-        d.move(W // 2, 40)
-        d.screenshot("09-clock")
-
-        # ---- 4. paint: DIB section, mouse drawing, wheel; clock stays open behind it
-        pos = len(ser.text())
-        launch("gpaint")
-        m, _ = ser.wait_re(r"GUITEST paint dib ok", min(60, left()), pos)
-        mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Paint \(DIB section\)\" .* client at (\d+),(\d+)", 10, pos)
-        time.sleep(2)
-        if check("gpaint: DIB section created", m is not None and mw is not None):
-            cx, cy = int(mw.group(1)), int(mw.group(2))
-            d.move(cx + 160, cy + 120)                      # the wheel goes to the window under the pointer
-            d.wheel(2)
-            m, _ = ser.wait_re(r"GUITEST paint radius 6", 10, pos)
-            check("gpaint: mouse wheel (IntelliMouse) -> WM_MOUSEWHEEL", m is not None)
-            d.drag(cx + 40, cy + 60, cx + 260, cy + 180, steps=10)
-            m, _ = ser.wait_re(r"GUITEST paint stroke 1 end (\d+),(\d+) pixel=([0-9a-f]+)", 20, pos)
-            check("gpaint: drag paints into the DIB (GetPixel reads it back)", m is not None and m.group(3) == "131a23",
-                  m.group(0) if m else "no stroke")
-            time.sleep(1.5)
+            # ---- 5. MessageBox
+            pos = len(ser.text())
+            launch("gmsgbox")
+            m, _ = ser.wait_re(r"\[gui\] MessageBox \"Portals\" open", min(60, left()), pos)
+            mb, _ = ser.wait_re(r"\[gui\] window \S+ \"Portals\" \(class PortalsMessageBox.* at (\d+),(\d+) size (\d+)x(\d+)", 5, pos)
+            time.sleep(2)
             d.move(W - 30, 30)
-            d.screenshot("10-paint")
-            check("gpaint: gradient visible on screen", d.pixel(cx + 5, cy + 5)[0] > 200)
-            dark = [y for y in range(cy + 100, cy + 145) if near(d.pixel(cx + 150, y), (0x23, 0x1A, 0x13), 30)]
-            check("gpaint: stroke visible on screen", len(dark) >= 6, "%d dark pixels across the line" % len(dark))
-            d.screenshot("11-two-programs")
-            check("two programs at once: clock window still drawn", mw is not None)
-
-        # ---- 5. MessageBox
-        pos = len(ser.text())
-        launch("gmsgbox")
-        m, _ = ser.wait_re(r"\[gui\] MessageBox \"Portals\" open", min(60, left()), pos)
-        mb, _ = ser.wait_re(r"\[gui\] window \S+ \"Portals\" \(class PortalsMessageBox.* at (\d+),(\d+) size (\d+)x(\d+)", 5, pos)
-        time.sleep(2)
-        d.move(W - 30, 30)
-        d.screenshot("12-messagebox")
-        check("MessageBox shown", m is not None and mb is not None)
-        d.key("ret")                                         # default button: Yes
-        m, _ = ser.wait_re(r"GUITEST msgbox answer=(\w+)", 20, pos)
-        check("MessageBox: Enter chooses the default button (Yes)", m is not None and m.group(1) == "yes", m.group(0) if m else "")
-        m, _ = ser.wait_re(r"\[gui\] MessageBox \"Portals\" open: Thank you", 20, pos)
-        mb2 = list(re.finditer(r"\[gui\] window \S+ \"Portals\" \(class PortalsMessageBox.* at (\d+),(\d+) size (\d+)x(\d+)", ser.text()[pos:]))
-        time.sleep(1.5)
-        if mb2:
-            x, y, w, h = map(int, mb2[-1].groups())
-            d.click(x + w - 24 - 50, y + h - 1 - 48 + 16)  # the OK button
-        m, _ = ser.wait_re(r"GUITEST msgbox second=1", 20, pos)
-        check("MessageBox: clicking OK returns IDOK", m is not None)
-
-        # ---- 6. Notepad-like: multi-line EDIT filling the window, maximise, close
-        pos = len(ser.text())
-        launch("gnotepad")
-        m, _ = ser.wait_re(r"GUITEST notepad created", min(60, left()), pos)
-        mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Untitled - Notepad\" .* at (\d+),(\d+) size (\d+)x(\d+), client at (\d+),(\d+)", 10, pos)
-        time.sleep(2)
-        if check("gnotepad: window with a multi-line EDIT", m is not None and mw is not None):
-            wx, wy, ww, wh, cx, cy = map(int, mw.groups())
-            d.click(cx + 300, cy + 200)                      # below the text: caret to the end
-            d.type("Hello"); d.key("ret"); d.type("World")
-            m, _ = ser.wait_re(r"GUITEST notepad lines=3 text=\[Portals Notepad\|/Hello\|/World\]", 20, pos)
-            check("gnotepad: typing with Enter makes three lines", m is not None)
-            time.sleep(1)
-            d.move(wx + ww - 24 - 46, wy + 16)              # maximise button
-            d.click(wx + ww - 24 - 46, wy + 16)
-            time.sleep(2.5)
-            d.move(W // 2, H // 2)
-            d.screenshot("13-notepad-maximized")
-            check("gnotepad: maximise fills the work area (EDIT follows WM_SIZE)",
-                  near(d.pixel(W - 60, H - 120), (255, 255, 255), 10) and near(d.pixel(W - 200, 16), (0x33, 0x23, 0x1A), 20),
-                  "%s %s" % (d.pixel(W - 60, H - 120), d.pixel(W - 200, 16)))
-            pos = len(ser.text())
-            d.click(W - 24, 16)                              # close button of the maximised window
-            m, _ = ser.wait_re(r"GUITEST notepad closing with (\d+) characters", 20, pos)
-            check("gnotepad: close (maximised) reads the text back", m is not None and m.group(1) == "29", m.group(0) if m else "")
-
-        # ---- 7. Minesweeper-like: left click floods, right click flags
-        pos = len(ser.text())
-        launch("gmines")
-        mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Mines\" .* at (\d+),(\d+) size (\d+)x(\d+), client at (\d+),(\d+)", min(60, left()), pos)
-        time.sleep(2)
-        if check("gmines: window created", mw is not None):
-            wx, wy, ww, wh, cx, cy = map(int, mw.groups())
-            d.click(cx + 14, cy + 14)                        # cell 0,0: no mine around -> flood fill
-            m, _ = ser.wait_re(r"GUITEST mines open 0,0 opened=(\d+)", 20, pos)
-            check("gmines: left click opens and floods", m is not None and int(m.group(1)) > 1, m.group(0) if m else "")
-            d.click(cx + 1 * 28 + 14, cy + 3 * 28 + 14, button=2)
-            m, _ = ser.wait_re(r"GUITEST mines flag 1,3=1", 20, pos)
-            check("gmines: right click (WM_RBUTTONDOWN) flags a cell", m is not None)
+            d.screenshot("12-messagebox")
+            check("MessageBox shown", m is not None and mb is not None)
+            d.key("ret")                                         # default button: Yes
+            m, _ = ser.wait_re(r"GUITEST msgbox answer=(\w+)", 20, pos)
+            check("MessageBox: Enter chooses the default button (Yes)", m is not None and m.group(1) == "yes", m.group(0) if m else "")
+            m, _ = ser.wait_re(r"\[gui\] MessageBox \"Portals\" open: Thank you", 20, pos)
+            mb2 = list(re.finditer(r"\[gui\] window \S+ \"Portals\" \(class PortalsMessageBox.* at (\d+),(\d+) size (\d+)x(\d+)", ser.text()[pos:]))
             time.sleep(1.5)
-            d.move(cx + ww + 40, cy)
-            d.screenshot("14-mines")
+            if mb2:
+                x, y, w, h = map(int, mb2[-1].groups())
+                d.click(x + w - 24 - 50, y + h - 1 - 48 + 16)  # the OK button
+            m, _ = ser.wait_re(r"GUITEST msgbox second=1", 20, pos)
+            check("MessageBox: clicking OK returns IDOK", m is not None)
+
+            # ---- 6. Notepad-like: multi-line EDIT filling the window, maximise, close
             pos = len(ser.text())
-            d.click(wx + ww - 24, wy + 16)
-            m, _ = ser.wait_re(r"gmines.exe exited with code 0", 20, pos)
-            check("gmines: closed", m is not None)
+            launch("gnotepad")
+            m, _ = ser.wait_re(r"GUITEST notepad created", min(60, left()), pos)
+            mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Untitled - Notepad\" .* at (\d+),(\d+) size (\d+)x(\d+), client at (\d+),(\d+)", 10, pos)
+            time.sleep(2)
+            if check("gnotepad: window with a multi-line EDIT", m is not None and mw is not None):
+                wx, wy, ww, wh, cx, cy = map(int, mw.groups())
+                d.click(cx + 300, cy + 200)                      # below the text: caret to the end
+                d.type("Hello"); d.key("ret"); d.type("World")
+                m, _ = ser.wait_re(r"GUITEST notepad lines=3 text=\[Portals Notepad\|/Hello\|/World\]", 20, pos)
+                check("gnotepad: typing with Enter makes three lines", m is not None)
+                time.sleep(1)
+                d.move(wx + ww - 24 - 46, wy + 16)              # maximise button
+                d.click(wx + ww - 24 - 46, wy + 16)
+                time.sleep(2.5)
+                d.move(W // 2, H // 2)
+                d.screenshot("13-notepad-maximized")
+                check("gnotepad: maximise fills the work area (EDIT follows WM_SIZE)",
+                      near(d.pixel(W - 60, H - 120), (255, 255, 255), 10) and near(d.pixel(W - 200, 16), (0x33, 0x23, 0x1A), 20),
+                      "%s %s" % (d.pixel(W - 60, H - 120), d.pixel(W - 200, 16)))
+                pos = len(ser.text())
+                d.click(W - 24, 16)                              # close button of the maximised window
+                m, _ = ser.wait_re(r"GUITEST notepad closing with (\d+) characters", 20, pos)
+                check("gnotepad: close (maximised) reads the text back", m is not None and m.group(1) == "29", m.group(0) if m else "")
+
+            # ---- 7. Minesweeper-like: left click floods, right click flags
+            pos = len(ser.text())
+            launch("gmines")
+            mw, _ = ser.wait_re(r"\[gui\] window \S+ \"Mines\" .* at (\d+),(\d+) size (\d+)x(\d+), client at (\d+),(\d+)", min(60, left()), pos)
+            time.sleep(2)
+            if check("gmines: window created", mw is not None):
+                wx, wy, ww, wh, cx, cy = map(int, mw.groups())
+                d.click(cx + 14, cy + 14)                        # cell 0,0: no mine around -> flood fill
+                m, _ = ser.wait_re(r"GUITEST mines open 0,0 opened=(\d+)", 20, pos)
+                check("gmines: left click opens and floods", m is not None and int(m.group(1)) > 1, m.group(0) if m else "")
+                d.click(cx + 1 * 28 + 14, cy + 3 * 28 + 14, button=2)
+                m, _ = ser.wait_re(r"GUITEST mines flag 1,3=1", 20, pos)
+                check("gmines: right click (WM_RBUTTONDOWN) flags a cell", m is not None)
+                time.sleep(1.5)
+                d.move(cx + ww + 40, cy)
+                d.screenshot("14-mines")
+                pos = len(ser.text())
+                d.click(wx + ww - 24, wy + 16)
+                m, _ = ser.wait_re(r"gmines.exe exited with code 0", 20, pos)
+                check("gmines: closed", m is not None)
+
+            # ---- 7b. resources: string table, version info, icon, bitmap, menu, dialog template
+            resources_test(d, ser, check, launch)
+
+        # ---- 7c. the newer controls and the common dialogs (win32/comctl32, comdlg32, user32 controls2.c)
+        for name in (a.only.split(",") if a.only else ["controls", "filedlg"]):
+            {"controls": controls_test, "filedlg": filedlg_test}[name](d, ser, check, launch)
 
         # ---- 8. idle: composition only on change
         time.sleep(2)
+        if a.only:
+            raise SkipRest()
         pos = len(ser.text())
         d.key("ctrl-alt-p")
         m1, _ = ser.wait_re(r"\[gui\] stats: (\d+) frames, (\d+) Kpixels composed, compose (\d+) ms, GUI threads busy (\d+) ms", 10, pos)
@@ -517,6 +788,15 @@ def main():
         try:
             rc = qemu.wait(timeout=min(60, left()))
             check("Start > Shut down powers off", rc == 0)
+        except subprocess.TimeoutExpired:
+            check("Start > Shut down powers off", False)
+    except SkipRest:
+        items = start_menu()
+        if "shutdown" in items:
+            d.move(*items["shutdown"])
+            mon.cmd("mouse_button 1"); time.sleep(0.15); mon.cmd("mouse_button 0")
+        try:
+            check("Start > Shut down powers off", qemu.wait(timeout=60) == 0)
         except subprocess.TimeoutExpired:
             check("Start > Shut down powers off", False)
     except Exception as e:  # noqa: BLE001

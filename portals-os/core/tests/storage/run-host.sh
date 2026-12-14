@@ -15,7 +15,7 @@ fail=0
 
 echo "== building test_host"
 gcc -std=gnu11 -O1 -g -Wall -Wextra -DKG_HOST -I"$CORE/drivers/storage" -o "$W/test_host" test_host.c host_glue.c \
-    "$CORE/drivers/storage/blk.c" "$CORE/drivers/storage/part.c" \
+    "$CORE/drivers/storage/blk.c" "$CORE/drivers/storage/part.c" "$CORE/drivers/storage/bcache.c" \
     "$CORE/fs/vfs.c" "$CORE/fs/fat.c" "$CORE/fs/ntfs.c" "$CORE/fs/fsutil.c" || exit 1
 
 # Test data: a random binary with its crc32, and a long-named text file.
@@ -52,6 +52,21 @@ fat_case fat32 "-F 32 -s 1" 70000
 fat_case fat16 "-F 16" 20000
 fat_case fat12 "-F 12" 3000
 fat_case fat32-4k "-F 32 -s 8" 300000
+
+echo "== block cache: write order and power cuts"
+gcc -std=gnu11 -O1 -g -Wall -Wextra -DKG_HOST -I"$CORE/drivers/storage" -o "$W/test_cache" test_cache.c host_glue.c \
+    "$CORE/drivers/storage/blk.c" "$CORE/drivers/storage/part.c" "$CORE/drivers/storage/bcache.c" \
+    "$CORE/fs/vfs.c" "$CORE/fs/fat.c" "$CORE/fs/ntfs.c" "$CORE/fs/fsutil.c" || exit 1
+for t in "fat16 -F 16 -s 1 8000" "fat32 -F 32 -s 1 40000" "fat12 -F 12 -s 2 3000"; do
+    set -- $t
+    img="$W/cache-$1.img"; rm -f "$img"
+    mkfs.fat -C $2 $3 $4 $5 -n CACHETST "$img" $6 >/dev/null
+    "$W/test_cache" "$img" "$W" | grep -vE "^\[(storage|vfs)\]" | sed "s/^\(PASS\|FAIL\) /\1 cache $1: /; s/^\([^PF]\)/   \1/"
+    [ "${PIPESTATUS[0]}" = 0 ] || fail=1
+    out=$(fsck.fat -n "$img" 2>&1)
+    if [ $? = 0 ] && ! grep -qiE "differ|wrong|invalid|lost|bad|orphan|free cluster summary" <<<"$out"; then echo "PASS cache $1: final image clean"
+    else echo "FAIL cache $1: fsck.fat:"; echo "$out" | sed 's/^/     /'; fail=1; fi
+done
 
 echo "== partitions"
 for i in 1 2 3 4 5; do

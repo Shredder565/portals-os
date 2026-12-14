@@ -51,6 +51,7 @@
     SCSTUB sys_suspend, SYS_SUSPEND
     SCSTUB sys_priority, SYS_PRIORITY
     SCSTUB sys_proc_info, SYS_PROC_INFO
+    SCSTUB sys_map_image, SYS_MAP_IMAGE
 
 /* void RtlCaptureContext(CONTEXT *ctx): the caller's registers, as if this
  * call had just returned (RIP = return address, RSP = caller's RSP). */
@@ -119,11 +120,24 @@ RtlRestoreContext:
     mov rcx, [rcx + 0x80]
     iretq
 
-/* The kernel puts this address as the return address of the exception
- * dispatcher it starts after a CPU exception. It is never executed: the
- * unwinder (ntdll.c) recognises it and continues with the CONTEXT of the
- * faulting instruction, so __except blocks around a fault can be reached. */
-    .globl ki_exception_return
-ki_exception_return:
-    hlt
-    jmp ki_exception_return
+/* KiUserExceptionDispatcher: the kernel continues a thread here after a CPU
+ * exception in user mode, with RSP pointing at the CONTEXT of the faulting
+ * instruction, the EXCEPTION_RECORD at +0x4F0 and a machine frame (RIP, CS,
+ * EFLAGS, RSP, SS of the fault) at +0x590 (EXC_STACK_LAYOUT_ in ntdefs.h).
+ * Its unwind info says exactly that (UWOP_ALLOC_LARGE 0x590, then
+ * UWOP_PUSH_MACHFRAME), so RtlVirtualUnwind steps from here straight back
+ * into the faulting function - no special case in the unwinder. The callee
+ * uses the CONTEXT's P1Home..P4Home as its home space, like on Windows. */
+    .globl KiUserExceptionDispatcher
+    .def KiUserExceptionDispatcher; .scl 2; .type 32; .endef
+    .seh_proc KiUserExceptionDispatcher
+KiUserExceptionDispatcher:
+    .seh_pushframe
+    .seh_stackalloc 0x590
+    .seh_endprologue
+    cld
+    lea rcx, [rsp + 0x4F0]
+    mov rdx, rsp
+    call ki_dispatch_exception
+    int3
+    .seh_endproc

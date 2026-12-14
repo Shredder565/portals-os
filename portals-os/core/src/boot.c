@@ -106,6 +106,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 {
     EFI_BOOT_SERVICES *bs = st->BootServices;
     bs->SetWatchdogTimer(0, 0, 0, NULL);      /* the firmware would reset us after 5 minutes */
+    EFI_PHYSICAL_ADDRESS ku = 0x7FFE0000;     /* KUSER_SHARED_DATA's twin page, if free (mm.c) */
+    if (!EFI_ERROR(bs->AllocatePages(AllocateAddress, EfiLoaderData, 1, &ku))) boot.kuser_phys = ku;
 
     serial_init();
     find_framebuffer(bs);

@@ -6,6 +6,7 @@
  * convention (r10, rdx, r8, r9; at most 4). Results: >= 0, or a negative
  * errno (NET_E* in net.h). Addresses are one u64: ip << 16 | port, host
  * byte order. Socket numbers are small integers (0..63).
+ * The *_SA calls (IPv4 and IPv6) take a pointer to a net_sysaddr instead.
  */
 #ifndef PORTALS_SOCK_SYS_H
 #define PORTALS_SOCK_SYS_H
@@ -13,7 +14,7 @@
 #define NET_SYS_BASE 0x1800   /* proposal: 0x1800..0x18FF for networking (user32/gdi32 use 0x1000..) */
 
 enum {
-    NET_SYS_SOCKET,           /* (type)                      -> socket */
+    NET_SYS_SOCKET,           /* (type, af: 0/2 AF_INET, 23 AF_INET6) -> socket */
     NET_SYS_BIND,             /* (s, addr)                   -> 0 */
     NET_SYS_LISTEN,           /* (s, backlog)                -> 0 */
     NET_SYS_ACCEPT,           /* (s, u64 *addr_out)          -> new socket */
@@ -26,6 +27,13 @@ enum {
     NET_SYS_GETNAME,          /* (s, peer?, u64 *addr_out)   -> 0 */
     NET_SYS_POLL,             /* ({u32 s, u32 events}[n], n, timeout_ms or -1) -> number ready */
     NET_SYS_RESOLVE,          /* (const char *name, u32 *ip_out) -> 0 */
+    NET_SYS_BIND_SA,          /* (s, const net_sysaddr *)    -> 0 */
+    NET_SYS_CONNECT_SA,       /* (s, const net_sysaddr *)    -> 0 */
+    NET_SYS_ACCEPT_SA,        /* (s, net_sysaddr *out or 0)  -> new socket */
+    NET_SYS_SENDTO_SA,        /* (s, buf, len, const net_sysaddr * or 0) -> bytes */
+    NET_SYS_RECVFROM_SA,      /* (s, buf, len, net_sysaddr *out or 0) -> bytes */
+    NET_SYS_GETNAME_SA,       /* (s, peer?, net_sysaddr *out) -> 0 */
+    NET_SYS_LOOKUP,           /* (const char *name, u8 (*out)[16], max, family 0/4/6) -> count (RFC 6724 order) */
     NET_SYS_COUNT
 };
 
@@ -35,8 +43,19 @@ enum {
     NET_OPT_RCVTIMEO,         /* value: ms, 0 = forever */
     NET_OPT_SNDTIMEO,
     NET_OPT_ERROR,            /* -> pending error as a positive errno, 0 if none */
-    NET_OPT_TYPE              /* -> 1 stream, 2 datagram */
+    NET_OPT_TYPE,             /* -> 1 stream, 2 datagram */
+    NET_OPT_V6ONLY,           /* value 0/1 (before bind/connect) */
+    NET_OPT_GET_V6ONLY,       /* -> 0/1 */
+    NET_OPT_FAMILY            /* -> 2 or 23 */
 };
+
+/* An address as the *_SA calls pass it (host byte order; IPv4 as ::ffff:a.b.c.d). */
+typedef struct {
+    unsigned short family;    /* 2 AF_INET, 23 AF_INET6 */
+    unsigned short port;
+    unsigned int scope;       /* sin6_scope_id */
+    unsigned char addr[16];
+} net_sysaddr;
 
 unsigned long long net_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
                                unsigned long long a3, unsigned long long a4);

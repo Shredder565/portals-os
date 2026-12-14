@@ -2,12 +2,17 @@
 import dataclasses
 import json
 import subprocess
+from typing import List, Optional
 
 from .plan import MIN_DISK_BYTES
 
-LSBLK_CMD = ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,MODEL,TYPE,RM,TRAN,MOUNTPOINT"]
+LSBLK_CMD = ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,MODEL,TYPE,RM,TRAN,MOUNTPOINT,ROTA,FSTYPE"]
 LIVE_MOUNTS = ("/run/live",)
 SKIP_PREFIXES = ("loop", "zram", "ram", "sr", "fd")
+# What a file system on the disk suggests is installed there (shown on the disk card).
+FS_SYSTEMS = {"ntfs": "Windows", "bitlocker": "Windows", "ext4": "Linux", "ext3": "Linux",
+              "btrfs": "Linux", "xfs": "Linux", "f2fs": "Linux", "crypto_luks": "Linux",
+              "apfs": "macOS", "hfsplus": "macOS"}
 
 
 @dataclasses.dataclass
@@ -20,6 +25,10 @@ class Disk:
     removable: bool = False
     usable: bool = True
     reason: str = ""    # why it cannot be used (when usable is False)
+    rotational: Optional[bool] = None   # True: spinning hard drive; None: unknown
+    parts: int = 0      # partitions on it now
+    used: int = 0       # bytes taken by those partitions
+    systems: List[str] = dataclasses.field(default_factory=list)  # e.g. ["Windows"]
 
     @property
     def label(self):
@@ -83,6 +92,14 @@ def parse_lsblk(text, live_devices=(), min_size=MIN_DISK_BYTES):
         d = Disk(name=name, path=node.get("path") or f"/dev/{name}",
                  size=_int(node.get("size")), model=(node.get("model") or "").strip(),
                  tran=(node.get("tran") or "").strip(), removable=_bool(node.get("rm")))
+        d.rotational = None if node.get("rota") is None else _bool(node.get("rota"))
+        parts = [n for n in nodes[1:] if n.get("type") == "part"]
+        d.parts = len(parts)
+        d.used = min(d.size, sum(_int(n.get("size")) for n in parts))
+        for n in nodes[1:]:
+            sysname = FS_SYSTEMS.get((n.get("fstype") or "").lower())
+            if sysname and sysname not in d.systems:
+                d.systems.append(sysname)
         busy = [m for m in mounts if m != "[SWAP]"]
         if d.size < min_size:
             d.usable, d.reason = False, f"too small (needs at least {min_size // 1024 ** 3} GB)"

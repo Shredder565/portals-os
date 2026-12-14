@@ -238,6 +238,12 @@ typedef struct blockdev {
     void *priv;                     /* driver data */
 } blockdev_t;
 int         blockdev_register(blockdev_t *bd);    /* returns its index */
+/* KAPI v1.1 (hot-plug, drivers/usb): the device behind bd is gone (USB stick
+ * pulled out). Its drive letter (if mounted) is removed at once and the
+ * index is reused by a later blockdev_register. The driver keeps bd
+ * allocated and fails its read/write from now on. Thread context. */
+#define KAPI_BLOCKDEV_REMOVE 1
+void        blockdev_remove(blockdev_t *bd);
 int         blockdev_count(void);
 blockdev_t *blockdev_get(int index);
 blockdev_t *blockdev_find(const char *name);
@@ -299,16 +305,26 @@ void con_release_screen(int release);
 #define KMOD_CAPS  8
 typedef struct input_event {
     u8  type;                       /* INPUT_KEY or INPUT_MOUSE */
-    u8  pressed;                    /* key: 1 down, 0 up */
+    u8  pressed;                    /* key: 1 down, 0 up; mouse: flags (INPUT_MOUSE_ABSOLUTE) */
     u8  buttons;                    /* mouse: bit 0 left, 1 right, 2 middle (current state) */
     u8  mods;                       /* KMOD_* at the time of the event */
     u16 vk;                         /* key: Windows virtual-key code (VK_RETURN = 0x0D, 'A' = 0x41 ...) */
     u16 scancode;                   /* key: set 1 make code, 0xE0xx for extended keys */
     u32 ch;                         /* key: Unicode character it types, 0 if none */
-    s32 dx, dy, dz;                 /* mouse: movement (dy > 0 = down), wheel */
+    s32 dx, dy, dz;                 /* mouse: movement (dy > 0 = down), wheel (> 0 = away from the user) */
     u64 time_ms;                    /* tick_ms() when it happened */
 } input_event_t;
+/* KAPI v1.1: absolute pointers (USB tablet, VM integration): a mouse event
+ * with pressed & INPUT_MOUSE_ABSOLUTE carries the pointer position in dx, dy
+ * as 0..65535 across the whole screen (like Windows MOUSEEVENTF_ABSOLUTE);
+ * the consumer scales it to its screen size. buttons and dz as usual. */
+#define INPUT_MOUSE_ABSOLUTE 1
 void input_push(const input_event_t *ev);
+/* KAPI v1.1 (keyboard drivers other than PS/2, e.g. USB): a typed character
+ * for the text console (also from interrupt handlers; 3 = Ctrl+C), and
+ * whether a GUI owns the screen (then keys go only to input_push). */
+void con_input_push(u8 c);
+int  con_screen_released(void);
 int  input_poll(input_event_t *ev);                   /* 1 if an event was taken, 0 if none */
 int  input_wait(input_event_t *ev, u64 timeout_ms);   /* blocks; 1 = got one, 0 = timeout */
 
@@ -326,9 +342,94 @@ u32  kapi_process_start(const char *cmdline);
 /* Power off (shutdown = 1) or restart; returns only if both failed. */
 void kapi_power(int shutdown);
 
+/* ---- displays (proposed for KAPI v1.2; drivers in core/drivers/gpu/) ----- */
+/* A display driver (virtio-gpu, Bochs/QEMU std VGA, VMware SVGA II, ...)
+ * fills a display_t (never freed) and registers it. The kernel always has
+ * at least the firmware's GOP framebuffer as display "gop0" (no mode
+ * changes). display_primary() is the screen the desktop uses: the adapter
+ * that scans out the firmware's framebuffer if a driver owns it, else the
+ * first registered driver, else gop0. Only one client drives a display at
+ * a time (the GUI while the desktop is on, the text console otherwise); the
+ * operations run in thread context, may poll the device but never block on
+ * another thread, so they can be called under a spinlock.
+ *  - get_modes: the modes the adapter + monitor can show (EDID modes are
+ *    flagged; DMODE_PREFERRED = the monitor's preferred mode).
+ *  - set_mode: change resolution (refresh 0 = any). On success d->mode and
+ *    d->fb describe the new framebuffer (pitch = fb.stride pixels, format =
+ *    the shifts; 32 bits per pixel). The old framebuffer is gone.
+ *  - present: the rectangles of fb that changed ("damage"). NULL when the
+ *    adapter scans fb out directly (DCAP_PRESENT not set).
+ *  - cursor_image / cursor_move: hardware cursor plane (DCAP_CURSOR): a
+ *    straight (not premultiplied) ARGB image up to 64x64; argb NULL hides it.
+ *  - read_edid: the monitor's EDID (DCAP_EDID).
+ * The text console draws into fb_get() (the firmware's mode, or the first
+ * driver's mode if there was no firmware framebuffer): before giving the
+ * screen back (con_release_screen(0)) a client that changed the mode of a
+ * boot_display sets fb_get()'s width x height again.
+ * Events (display_event, from drivers; listeners run in thread context):
+ * DISPLAY_EV_HOTPLUG (connected/modes changed), DISPLAY_EV_FRAME (a present
+ * reached the screen: frame_done is set too; with DCAP_VSYNC it is the
+ * device's own completion, otherwise it is signalled when present returns). */
+#define KAPI_DISPLAY 1
+typedef struct display_mode { u16 width, height, refresh, flags; } display_mode_t;   /* refresh in Hz */
+#define DMODE_PREFERRED 1
+#define DMODE_EDID      2
+#define DMODE_CURRENT   4
+typedef struct display_rect { int x, y, w, h; } display_rect_t;
+#define DCAP_MODESET 0x01           /* set_mode can change the resolution */
+#define DCAP_PRESENT 0x02           /* present() must be called after drawing */
+#define DCAP_CURSOR  0x04           /* hardware cursor */
+#define DCAP_VSYNC   0x08           /* frame-done comes from the device */
+#define DCAP_HOTPLUG 0x10           /* outputs can come and go (DISPLAY_EV_HOTPLUG) */
+#define DCAP_EDID    0x20           /* read_edid works */
+#define DCAP_FB_RAM  0x40           /* fb is ordinary cached RAM (reading it is fast) */
+#define DISPLAY_EV_HOTPLUG 1
+#define DISPLAY_EV_FRAME   2
+#define DISPLAY_EV_MODE    3        /* the mode changed (sent by the registry after set_mode via display_set_mode) */
+typedef struct display {
+    char name[16];                  /* "virtio-gpu0", "bochs0", "vmsvga0", "gop0" */
+    const char *desc;               /* "QEMU virtio-gpu (2D)" */
+    u32  caps;                      /* DCAP_* */
+    int  connected;                 /* a monitor is attached to the output */
+    display_mode_t mode;            /* current mode (width 0: not set yet) */
+    fb_info_t fb;                   /* current framebuffer */
+    u32  max_width, max_height;     /* largest mode */
+    u64  vram_size;                 /* bytes usable for framebuffers (0 = system RAM) */
+    int  boot_display;              /* it shows the firmware's framebuffer (the console's) */
+    kevent_t frame_done;            /* auto-reset, set after each present that reached the screen */
+    u64  frames, present_pixels;    /* statistics: presents and pixels sent */
+    int  (*get_modes)(struct display *d, display_mode_t *out, int max);
+    int  (*set_mode)(struct display *d, u32 width, u32 height, u32 refresh);
+    void (*present)(struct display *d, const display_rect_t *r, int n);
+    int  (*cursor_image)(struct display *d, const u32 *argb, int w, int h, int hotx, int hoty);
+    void (*cursor_move)(struct display *d, int x, int y);
+    int  (*read_edid)(struct display *d, u8 *buf, int len);
+    void *priv;                     /* driver data */
+    /* KAPI v1.2 addition (KAPI_DISPLAY_BACKLIGHT): optional, NULL if the
+     * output has no backlight control (desktop monitors, VMs). Laptop panel
+     * brightness: level 0..100 sets it (0 = dimmest, never fully dark), a
+     * negative level only asks; returns the level now (0..100) or -1. Thread
+     * context; polls registers only. Shell command: brightness [N]. */
+    int  (*set_backlight)(struct display *d, int level);
+} display_t;
+#define KAPI_DISPLAY_BACKLIGHT 1
+int        display_register(display_t *d);           /* returns its index */
+int        display_count(void);
+display_t *display_get(int index);
+display_t *display_primary(void);                    /* NULL only without any screen */
+int        display_set_mode(display_t *d, u32 w, u32 h, u32 refresh);   /* set_mode + DISPLAY_EV_MODE */
+void       display_event(display_t *d, int ev);      /* drivers: tell the listeners */
+int        display_listen(void (*fn)(display_t *d, int ev));            /* up to 8 listeners */
+
 /* ---- system call extension (stable) -------------------------------------- */
 /* Kernel halves of user-mode DLLs (win32k-style: user32/gdi32) add system
- * calls with numbers 0x1000..0x1FFF (0..0xFFF belong to the core). The
+ * calls with numbers 0x1000..0x1FFF (0..0xFFF belong to the core). Ranges
+ * in use: 0x1000.. user32/gdi32 (win32/gui), 0x1800..0x18FF sockets
+ * (net/sock_sys.h), 0x1900..0x19FF the Win32 file API (fs/win32/files_abi.h:
+ * CreateFile, ReadFile, FindFirstFile, current directory, drives ...),
+ * 0x1A00..0x1A3F the registry (src/cm_abi.h: Nt*Key for ntdll/advapi32),
+ * 0x1C00..0x1CFF sound (win32/winmm/wave_abi.h: waveOut/waveIn streams,
+ * Beep, MessageBeep, master volume; drivers/audio). The
  * handler gets up to 6 arguments (the user stub uses the Windows convention:
  * mov r10, rcx; mov eax, NR; syscall) and its return value goes to RAX.
  * It runs in the calling thread with interrupts on, may block, and must

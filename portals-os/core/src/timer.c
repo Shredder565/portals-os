@@ -159,6 +159,7 @@ void timer_tick(void)
 {
     if (this_cpu()->id != 0) return;          /* the clock counts on the boot CPU */
     g_ticks++;
+    kuser_tick();
     serial_poll();
     if (!kbd_use_irq) kbd_poll();
 }

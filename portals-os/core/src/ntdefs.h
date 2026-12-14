@@ -36,13 +36,14 @@
 #define SYS_FUTEX_WAIT     24   /* (addr, expected value, size, timeout ms) -> 1 woken, 0 timeout */
 #define SYS_FUTEX_WAKE     25   /* (addr, all) */
 #define SYS_FATAL          26   /* (EXCEPTION_RECORD *, CONTEXT *): unhandled exception, ends the process */
-#define SYS_SET_ENTRIES    27   /* (thread start, exception dispatcher, its return marker) */
+#define SYS_SET_ENTRIES    27   /* (thread start, KiUserExceptionDispatcher, unused) */
 #define SYS_DEBUG          28   /* (string) */
 #define SYS_GET_ID         29   /* (h) -> pid or tid of the object */
 #define SYS_SUSPEND        30   /* (h, resume) -> previous suspend count */
 #define SYS_PRIORITY       31   /* (h, set, prio) -> priority */
-#define SYS_PROC_INFO      32   /* (op) 0 number of CPUs, 1 current CPU */
-#define SYS_COUNT          33
+#define SYS_PROC_INFO      32   /* (op) 0 number of CPUs, 1 current CPU, 2 RAM pages, 3 free pages */
+#define SYS_MAP_IMAGE      33   /* (path utf-8, u64 out[2] = base, size) -> 0 or Win32 error: map a DLL/EXE file */
+#define SYS_COUNT          34
 
 #ifndef __ASSEMBLER__
 /* ---- exceptions --------------------------------------------------------------- */
@@ -102,10 +103,27 @@ typedef struct __attribute__((aligned(16))) CONTEXT_ {
 #define CONTEXT_AMD64_FULL 0x10000B
 #define CONTEXT_AMD64_ALL  0x10001F
 
+/* What the kernel puts on the user stack for KiUserExceptionDispatcher
+ * (the Windows x64 layout): RSP points at the CONTEXT; the machine frame
+ * lets the unwinder step from the dispatcher back to the faulting code
+ * (UWOP_PUSH_MACHFRAME in its unwind info). */
+typedef struct {
+    CONTEXT_ context;                       /* 0x000 */
+    u8  context_ex[0x20];                   /* 0x4D0 */
+    EXCEPTION_RECORD_ rec;                  /* 0x4F0 */
+    u64 align;                              /* 0x588 */
+    u64 mf_rip, mf_cs, mf_eflags, mf_rsp, mf_ss;   /* 0x590: machine frame */
+    u64 align2;                             /* 0x5B8 */
+} EXC_STACK_LAYOUT_;
+#define EXC_STACK_SIZE 0x5C0
+
 _Static_assert(sizeof(EXCEPTION_RECORD_) == 152, "EXCEPTION_RECORD size");
 _Static_assert(sizeof(CONTEXT_) == 1232, "CONTEXT size");
 _Static_assert(__builtin_offsetof(CONTEXT_, Rip) == 0xF8, "CONTEXT.Rip");
 _Static_assert(__builtin_offsetof(CONTEXT_, FltSave) == 0x100, "CONTEXT.FltSave");
+_Static_assert(sizeof(EXC_STACK_LAYOUT_) == EXC_STACK_SIZE, "exception stack layout");
+_Static_assert(__builtin_offsetof(EXC_STACK_LAYOUT_, rec) == 0x4F0, "layout.rec");
+_Static_assert(__builtin_offsetof(EXC_STACK_LAYOUT_, mf_rip) == 0x590, "layout.machine frame");
 
 #endif /* __ASSEMBLER__ */
 #endif

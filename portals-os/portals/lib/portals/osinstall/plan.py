@@ -91,6 +91,7 @@ class Plan:
     password: str = dataclasses.field(default="", repr=False)
     no_password: bool = False       # "No password (test machines only)"
     autologin: bool = False
+    picture: bytes = dataclasses.field(default=b"", repr=False)  # account picture (PNG)
     source: str = LIVE_SQUASHFS     # squashfs file, or a directory (mounted squashfs)
     target: str = TARGET
     log_path: str = LOG_PATH

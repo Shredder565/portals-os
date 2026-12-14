@@ -65,3 +65,41 @@ int sg_boot_part_guid(u8 guid[16])
     if (storage_boot_guid_valid) memcpy(guid, storage_boot_guid, 16);
     return storage_boot_guid_valid;
 }
+
+/* ---- sg_lock: a recursive sleeping lock (kglue.h) ------------------------------ */
+static void sg_lock_setup(sg_lock_t *l)
+{
+    u32 z = 0;
+    if (__atomic_compare_exchange_n(&l->state, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        kevent_init(&l->ev, 0, 0);                       /* auto-reset, not signalled */
+        __atomic_store_n(&l->state, 2, __ATOMIC_RELEASE);
+    } else while (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 2) cpu_relax();
+}
+
+void sg_lock(sg_lock_t *l)
+{
+    if (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 2) sg_lock_setup(l);
+    u32 me = current_tid();
+    if (!me) me = 0xFFFFFFFFu;                           /* no thread yet (boot) */
+    if (l->owner == me) { l->depth++; return; }
+    for (;;) {
+        u32 z = 0;
+        if (__atomic_compare_exchange_n(&l->owner, &z, me, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+        /* Sleep until a release (the 10 ms timeout covers a wake-up that
+         * raced with us). A thread being terminated is not put to sleep
+         * (kevent_wait returns -1 at once): it yields instead, since it may
+         * be closing its files. */
+        __atomic_add_fetch(&l->waiters, 1, __ATOMIC_SEQ_CST);
+        int r = __atomic_load_n(&l->owner, __ATOMIC_SEQ_CST) ? kevent_wait(&l->ev, 10) : 0;
+        __atomic_sub_fetch(&l->waiters, 1, __ATOMIC_SEQ_CST);
+        if (r < 0) kthread_yield();
+    }
+    l->depth = 1;
+}
+
+void sg_unlock(sg_lock_t *l)
+{
+    if (--l->depth > 0) return;
+    __atomic_store_n(&l->owner, 0, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&l->waiters, __ATOMIC_SEQ_CST)) kevent_set(&l->ev);
+}

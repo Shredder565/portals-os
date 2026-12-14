@@ -39,6 +39,7 @@ int vfs_sync(void) __attribute__((weak));        /* core/fs: write everything ou
 void sys_reset(int shutdown)
 {
     kprintf("[portals] %s...\n", shutdown ? "shutting down" : "restarting");
+    cm_shutdown();                               /* the registry's changes first */
     if (vfs_sync) vfs_sync();
     if (shutdown) acpi_poweroff(); else acpi_reboot();
     kprintf("[portals] ACPI %s did not work; asking the UEFI firmware\n", shutdown ? "power off" : "restart");
@@ -72,7 +73,13 @@ void kapi_power(int shutdown) { sys_reset(shutdown); }
 static void cmd_help(void)
 {
     con_puts("Commands:\n"
-             "  dir                 list programs in \\PORTALS\\APPS\n"
+             "  dir [path]          list a folder (the current one; without disks: \\PORTALS\\APPS)\n"
+             "  cd [path]           show or change the current folder (also \"D:\")\n"
+             "  type <file>         show a text file\n"
+             "  copy <from> <to>    copy a file\n"
+             "  del <file>          delete a file\n"
+             "  mkdir / rmdir <dir> make or remove a folder\n"
+             "  drives              list the drives (C: is the boot partition)\n"
              "  <name> [args]       run a program, e.g. \"hello\" or \"args.exe a b\"\n"
              "  run <name> [args]   same as above\n"
              "  start <name> [args] run a program in the background\n"
@@ -90,6 +97,7 @@ static void cmd_help(void)
 
 static void run_program(const char *cmdline, int background);
 int net_shell(const char *cmd, const char *args) __attribute__((weak));   /* drivers/net */
+int winfile_shell(const char *cmd, const char *args) __attribute__((weak));   /* fs/win32: dir, cd, type, copy... */
 
 /* Run one shell command line. */
 static void shell_exec(char *line)
@@ -106,6 +114,7 @@ static void shell_exec(char *line)
     const char *rest = line + i;
     while (*rest == ' ') rest++;
 
+    if (winfile_shell && winfile_shell(cmd, rest)) return;     /* files on the disks (it leaves "dir" to us without one) */
     if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) cmd_help();
     else if (!strcmp(cmd, "ver")) {
         kprintf("Portals Core %s (milestone %d), booted from UEFI firmware: %s rev 0x%x, up %llu s\n",
@@ -195,6 +204,7 @@ static void shell_thread(void *arg)
     /* drivers may wait for their devices' interrupts: they start in thread context */
     drivers_init();
     fs_automount();
+    cm_boot();                      /* the registry: hives from C:\PORTALS\CONFIG */
     kprintf("[portals] screen: %ux%u framebuffer console; %llu MB free memory; %d CPU(s)\n",
             boot.fb_width, boot.fb_height, (u64)mm_free_pages() * PAGE_SIZE >> 20, n_cpus);
     run_startup();
@@ -221,6 +231,7 @@ void kmain(void)
     sched_init();
     sti();
     smp_init();
+    kuser_init();                   /* KUSER_SHARED_DATA: versions, CPUs, clocks */
     pci_init();
     kbd_init();
     kthread_create("shell", shell_thread, NULL);

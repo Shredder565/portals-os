@@ -9,6 +9,9 @@ touching a disk:
   steps.py    the install steps, each turning the Plan into actions
   runner.py   runs the steps (logging, progress, clear errors)
   cli.py      `portals os-install` and `portals os-install --plan`
+  choices.py  languages, keyboard layouts, time zones, disk descriptions (no Qt)
+  gui.py      the Install Portals window: Installer, the object the QML
+              (share/osinstall/qml) talks to, and the worker thread
 
 v1 erases one whole disk; dual boot and manual partitioning are not supported.
 """

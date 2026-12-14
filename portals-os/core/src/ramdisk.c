@@ -4,8 +4,11 @@
  * Portals has no disk driver of its own yet (that is a later milestone).
  * Before ExitBootServices, boot.c asks us to copy every file in
  * \PORTALS\APPS and \PORTALS\STARTUP.TXT from the boot volume through the
- * firmware's file system protocol. Files over the 2 MB program limit are
- * listed (so "dir" and the size check still work) but not copied.
+ * firmware's file system protocol (if the boot volume cannot be read or has
+ * no \PORTALS\APPS, as when GRUB starts us from a live ISO: from a FAT
+ * volume on the same device, else any volume, that has it - find_volume).
+ * Files over the 2 MB program limit are listed (so "dir" and the size check
+ * still work) but not copied.
  * After boot the files are read-only memory: fs_find() returns them.
  */
 #include "core.h"
@@ -73,15 +76,81 @@ static void load_dir(const CHAR16 *wpath, const char *path)
     d->Close(d);
 }
 
+static EFI_FILE_PROTOCOL *open_volume(EFI_HANDLE h)
+{
+    EFI_GUID fs_guid = SIMPLE_FS_GUID;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs;
+    EFI_FILE_PROTOCOL *r;
+    if (!h || EFI_ERROR(bs->HandleProtocol(h, &fs_guid, (void **)&sfs))) return NULL;
+    if (EFI_ERROR(sfs->OpenVolume(sfs, &r))) return NULL;
+    return r;
+}
+
+static int has_apps(EFI_FILE_PROTOCOL *r)
+{
+    EFI_FILE_PROTOCOL *d;
+    if (EFI_ERROR(r->Open(r, &d, (CHAR16 *)u"\\PORTALS\\APPS", EFI_FILE_MODE_READ, 0))) return 0;
+    d->Close(d);
+    return 1;
+}
+
+/* Bytes of a device path without its end node. */
+static size_t dp_size(const u8 *dp)
+{
+    size_t n = 0;
+    for (int guard = 0; guard < 64 && dp[n] != 0x7F; guard++) {
+        u16 len = (u16)(dp[n + 2] | dp[n + 3] << 8);
+        if (len < 4) break;
+        n += len;
+    }
+    return n;
+}
+
+/* Started from a volume the firmware cannot read, or one without \PORTALS\APPS:
+ * GRUB on the live ISO chainloads us from the ISO 9660 file system (the CD as
+ * a whole). Take a FAT volume on the same device that has \PORTALS\APPS (the
+ * ISO's EFI boot image), else any volume that has it. */
+static EFI_FILE_PROTOCOL *find_volume(EFI_HANDLE boot_dev)
+{
+    EFI_GUID fs_guid = SIMPLE_FS_GUID, dp_guid = DEVICE_PATH_GUID;
+    EFI_HANDLE *hs;
+    UINTN n;
+    u8 *bdp = NULL;
+    size_t blen = 0;
+    if (EFI_ERROR(bs->LocateHandleBuffer(ByProtocol, &fs_guid, NULL, &n, &hs))) return NULL;
+    if (boot_dev && !EFI_ERROR(bs->HandleProtocol(boot_dev, &dp_guid, (void **)&bdp))) blen = dp_size(bdp);
+    EFI_FILE_PROTOCOL *found = NULL;
+    for (int pass = blen ? 0 : 1; pass < 2 && !found; pass++) {
+        for (UINTN i = 0; i < n && !found; i++) {
+            u8 *dp;
+            if (hs[i] == boot_dev) continue;
+            if (pass == 0 && (EFI_ERROR(bs->HandleProtocol(hs[i], &dp_guid, (void **)&dp)) ||
+                              dp_size(dp) < blen || memcmp(dp, bdp, blen) != 0)) continue;
+            EFI_FILE_PROTOCOL *r = open_volume(hs[i]);
+            if (r && has_apps(r)) found = r;
+            else if (r) r->Close(r);
+        }
+    }
+    bs->FreePool(hs);
+    return found;
+}
+
 int ramdisk_load(EFI_HANDLE image, EFI_BOOT_SERVICES *boot_services)
 {
-    EFI_GUID li_guid = LOADED_IMAGE_GUID, fs_guid = SIMPLE_FS_GUID;
+    EFI_GUID li_guid = LOADED_IMAGE_GUID;
     EFI_LOADED_IMAGE_PROTOCOL *li;
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs;
     bs = boot_services;
     if (EFI_ERROR(bs->HandleProtocol(image, &li_guid, (void **)&li))) return -1;
-    if (EFI_ERROR(bs->HandleProtocol(li->DeviceHandle, &fs_guid, (void **)&sfs))) return -1;
-    if (EFI_ERROR(sfs->OpenVolume(sfs, &root))) return -1;
+    root = open_volume(li->DeviceHandle);
+    if (!root || !has_apps(root)) {
+        EFI_FILE_PROTOCOL *other = find_volume(li->DeviceHandle);
+        if (other) {
+            if (root) root->Close(root);
+            root = other;
+            kprintf("[portals] programs from another volume with \\PORTALS\\APPS (the boot volume has none)\n");
+        }
+    }
+    if (!root) return -1;
 
     load_dir((const CHAR16 *)u"\\PORTALS\\APPS", "\\PORTALS\\APPS");
     EFI_FILE_PROTOCOL *f = open_path((const CHAR16 *)u"\\PORTALS\\STARTUP.TXT");

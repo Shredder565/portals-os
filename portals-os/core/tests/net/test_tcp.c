@@ -6,6 +6,8 @@
  * Each scenario: B listens, A connects; A sends 1 MB and B sends 256 KB at
  * the same time; both must arrive intact and in order; then both close and
  * the connections must end (TIME_WAIT -> CLOSED, memory freed).
+ * The same over IPv6 (2001:db8::1 -> 2001:db8::2, neighbour discovery on
+ * the same lossy link, a dual-stack listener), and TCP over ::1.
  */
 #include "../../net/net.h"
 
@@ -62,23 +64,26 @@ static void step(void) { host_now++; net_poll(); }
 /* ---- one scenario ------------------------------------------------------------ */
 static u8 pattern(u32 i, u32 salt) { return (u8)((i * 2654435761u + salt) >> 13); }
 
-static void scenario(const char *name, int loss, int reorder, int dup)
+static void scenario6(const char *name, int loss, int reorder, int dup, const ip6_addr *dst)
 {
     loss_pct = loss; reorder_pct = reorder; dup_pct = dup;
     sent_frames = lost_frames = 0;
     const u32 AB = 1 << 20, BA = 256 << 10;
     tcp_pcb *l = tcp_new();
-    tcp_bind(l, 0, 7000);
+    l->fam = NET_FAM_V4 | NET_FAM_V6;                    /* dual stack: takes both kinds of SYN */
+    tcp_bind6(l, NULL, 7000);
     tcp_listen(l, 4);
     tcp_pcb *a = tcp_new(), *b = NULL;
-    int r = tcp_connect(a, IP4(10, 0, 0, 2), 7000);
+    int r = tcp_connect6(a, dst, 7000, 0);
+    u16 mss_expect = ip6_is_v4(dst) ? 1460 : 1440;
+    int mss_ok = 1;
     u32 a_sent = 0, b_sent = 0, a_got = 0, b_got = 0;
     int bad = 0, a_eof = 0, b_eof = 0, a_closed = 0, b_closed = 0;
     u8 buf[4096];
     u64 start = host_now;
     while (host_now - start < 600000 && !(a_eof && b_eof)) {
         step();
-        if (!b) b = tcp_accept(l);
+        if (!b && (b = tcp_accept(l)) != NULL) mss_ok = a->mss == mss_expect && b->mss == mss_expect && ip6_is_v4(&b->rip) == ip6_is_v4(dst);
         if (a->state >= TCP_ESTABLISHED) {
             while (a_sent < AB) {
                 u32 n = AB - a_sent < sizeof buf ? AB - a_sent : sizeof buf;
@@ -113,7 +118,7 @@ static void scenario(const char *name, int loss, int reorder, int dup)
         }
     }
     u64 took = host_now - start;
-    CHECK(r == 0 && b && a_got == BA && b_got == AB && !bad && a_eof && b_eof,
+    CHECK(r == 0 && b && a_got == BA && b_got == AB && !bad && a_eof && b_eof && mss_ok,
           "%-28s data intact both ways (1 MB + 256 KB in %llu ms simulated, %ld frames, %ld lost)",
           name, (unsigned long long)took, sent_frames, lost_frames);
     tcp_close(a);
@@ -122,6 +127,12 @@ static void scenario(const char *name, int loss, int reorder, int dup)
     for (int i = 0; i < 300000 && tcp_pcbs; i++) step();             /* FIN handshake + TIME_WAIT */
     CHECK(!tcp_pcbs, "%-28s both sides closed and freed", name);
     while (tcp_pcbs) tcp_abort(tcp_pcbs);
+}
+
+static void scenario(const char *name, int loss, int reorder, int dup)
+{
+    ip6_addr b = ip6_from_v4(IP4(10, 0, 0, 2));
+    scenario6(name, loss, reorder, dup, &b);
 }
 
 int main(void)
@@ -140,6 +151,33 @@ int main(void)
     scenario("10% duplicates", 0, 0, 10);
     scenario("5% loss + 10% reorder + dup", 5, 10, 5);
     scenario("15% loss", 15, 0, 0);
+
+    /* IPv6: global addresses on both, the prefix on-link; DAD first */
+    ip6_addr a6, b6, pfx;
+    ip6_parse("2001:db8::1", &a6); ip6_parse("2001:db8::2", &b6); ip6_parse("2001:db8::", &pfx);
+    ip6_add_addr(&A, &a6, 64, A6F_STATIC, IP6_FOREVER, IP6_FOREVER);
+    ip6_add_addr(&B, &b6, 64, A6F_STATIC, IP6_FOREVER, IP6_FOREVER);
+    A.ip6.prefix[0].prefix = B.ip6.prefix[0].prefix = pfx;
+    A.ip6.prefix[0].plen = B.ip6.prefix[0].plen = 64;
+    A.ip6.prefix[0].until = B.ip6.prefix[0].until = IP6_FOREVER;
+    for (int i = 0; i < 3000; i++) step();
+    CHECK(ip6_is_local(&a6) && ip6_is_local(&b6), "IPv6: 2001:db8::1 and ::2 past DAD");
+    scenario6("IPv6 clean link", 0, 0, 0, &b6);
+    scenario6("IPv6 5% loss", 5, 0, 0, &b6);
+    scenario6("IPv6 20% reordering", 0, 20, 0, &b6);
+    scenario6("IPv6 loss + reorder + dup", 5, 10, 5, &b6);
+    scenario6("IPv6 15% loss", 15, 0, 0, &b6);
+    ip6_addr bll;
+    ip6_linklocal(&B, &bll);
+    loss_pct = reorder_pct = dup_pct = 0;
+    tcp_pcb *ll_l = tcp_new(), *ll_c = tcp_new(), *ll_s = NULL;
+    ll_l->fam = NET_FAM_V6;
+    tcp_bind6(ll_l, NULL, 7005); tcp_listen(ll_l, 1);
+    int llr = tcp_connect6(ll_c, &bll, 7005, (u32)A.ifindex);
+    for (int i = 0; i < 3000 && !ll_s; i++) { step(); ll_s = tcp_accept(ll_l); }
+    CHECK(llr == 0 && ll_s && ll_c->state == TCP_ESTABLISHED && ip6_is_ll(&ll_c->lip) && ll_s->scope == (u32)B.ifindex,
+          "TCP to a link-local address with a scope id");
+    tcp_abort(ll_c); if (ll_s) tcp_abort(ll_s); tcp_close(ll_l);
 
     /* connection refused: nobody listens on port 7001 */
     loss_pct = reorder_pct = dup_pct = 0;
@@ -207,6 +245,25 @@ int main(void)
     for (int i = 0; i < 100; i++) step();
     int n = s ? tcp_read(s, got, sizeof got) : -1;
     CHECK(n == 13 && !memcmp(got, "over loopback", 13), "TCP over loopback (127.0.0.1)");
+    if (s) tcp_close(s);
+    tcp_close(c); tcp_close(l);
+
+    /* loopback: ::1, and a v6-only listener refusing IPv4 */
+    l = tcp_new(); l->fam = NET_FAM_V6; tcp_bind6(l, NULL, 7006); tcp_listen(l, 1);
+    c = tcp_new();
+    tcp_connect6(c, &ip6_loopback, 7006, 0);
+    s = NULL;
+    for (int i = 0; i < 100 && !s; i++) { step(); s = tcp_accept(l); }
+    tcp_write(c, "over ::1", 8);
+    for (int i = 0; i < 100; i++) step();
+    memset(got, 0, sizeof got);
+    n = s ? tcp_read(s, got, sizeof got) : -1;
+    CHECK(n == 8 && !memcmp(got, "over ::1", 8) && ip6_is_loopback(&s->rip), "TCP over loopback (::1)");
+    tcp_pcb *c4 = tcp_new();
+    tcp_connect(c4, IP4(127, 0, 0, 1), 7006);
+    for (int i = 0; i < 100; i++) step();
+    CHECK(c4->state == TCP_CLOSED && c4->err == NET_ECONNREFUSED, "an IPv6-only listener does not take IPv4 (connection refused)");
+    tcp_close(c4);
     if (s) tcp_close(s);
     tcp_close(c); tcp_close(l);
 

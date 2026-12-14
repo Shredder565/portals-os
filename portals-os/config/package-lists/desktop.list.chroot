@@ -17,6 +17,7 @@ xdg-desktop-portal-kde
 xdg-desktop-portal-wlr
 xwayland
 fonts-noto-core
+fonts-inter
 fonts-noto-cjk
 fonts-liberation2
 fonts-crosextra-carlito

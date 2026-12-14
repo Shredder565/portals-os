@@ -1,0 +1,5 @@
+# GPU test run (tests/gpu/run.sh): list the displays and modes, then wait at
+# the shell; tests/gpu/gpu-test.py types the rest over the serial port.
+ver
+displays
+mode

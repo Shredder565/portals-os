@@ -1,6 +1,9 @@
 /*
  * rtl8139.c - Realtek RTL8139 (QEMU -device rtl8139; old PCs). Polled.
  *
+ * Multicast: the stack's groups go into the 64-bit hash filter MAR0-7
+ * (bit = top 6 bits of the big-endian Ethernet CRC of the address).
+ *
  * Receives into one 8 KB ring (+1.5 KB slack: with WRAP set the card may
  * write a frame past the end); sends through its 4 fixed send slots.
  * The card takes 32-bit DMA addresses only: kapi's page_alloc gives memory
@@ -51,6 +54,27 @@ static int rtl_tx(netif *nif, const void *frame, int len)
     return 0;
 }
 
+static u32 ether_crc(const u8 *p, int len)              /* as Linux ether_crc */
+{
+    u32 crc = 0xFFFFFFFF;
+    while (len--) {
+        u8 b = *p++;
+        for (int k = 0; k < 8; k++, b >>= 1) crc = (crc << 1) ^ (((crc >> 31) ^ (b & 1)) ? 0x04C11DB7u : 0);
+    }
+    return crc;
+}
+
+static void rtl_set_rx_filter(netif *nif)
+{
+    rtl *r = nif->drv;
+    u8 mar[8] = { 0 };
+    for (int i = 0; i < nif->mcast_count; i++) {
+        u32 bit = ether_crc(nif->mcast[i], 6) >> 26;
+        mar[bit >> 3] |= (u8)(1 << (bit & 7));
+    }
+    for (int i = 0; i < 8; i++) outb((u16)(r->io + 0x08 + i), nif->allmulti ? 0xFF : mar[i]);
+}
+
 static void rtl_irq(int vector, void *ctx)
 {
     rtl *r = ((netif *)ctx)->drv;
@@ -76,7 +100,8 @@ int rtl8139_start(pci_dev_t *pci)
     for (int i = 0; i < 100000 && (inb(r->io + 0x37) & 0x10); i++) udelay(1);
     outl(r->io + 0x30, (u32)r->rx_phys);
     outw(r->io + 0x3C, 0);                                         /* interrupts: off until registered */
-    outl(r->io + 0x44, 0x0E | (1u << 7));                          /* broadcast, multicast, our MAC; WRAP */
+    outl(r->io + 0x44, 0x0E | (1u << 7));                          /* broadcast, multicast (MAR filter), our MAC; WRAP */
+    for (int i = 0; i < 8; i++) outb((u16)(r->io + 0x08 + i), 0);   /* no multicast group until the stack says */
     outl(r->io + 0x40, 0x03000700);                                /* TCR: standard IFG, max DMA burst */
     outb(r->io + 0x37, 0x0C);                                      /* receiver + transmitter on */
 
@@ -85,6 +110,7 @@ int rtl8139_start(pci_dev_t *pci)
     for (int i = 0; i < 6; i++) nif->mac[i] = inb(r->io + i);
     nif->tx = rtl_tx;
     nif->poll = rtl_poll;
+    nif->set_rx_filter = rtl_set_rx_filter;
     if (ng_irq_pci(pci, rtl_irq, nif, 0)) {
         nif->flags |= NETIF_IRQ;
         outw(r->io + 0x3C, 0x0001 | 0x0010);                       /* receive OK, receive overflow */

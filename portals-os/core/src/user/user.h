@@ -27,10 +27,17 @@ typedef __builtin_va_list  va_list;
 #define va_start(v, l) __builtin_va_start(v, l)
 #define va_end(v)      __builtin_va_end(v)
 #define va_arg(v, t)   __builtin_va_arg(v, t)
+#define va_copy(d, s)  __builtin_va_copy(d, s)
 #define NULL ((void *)0)
 #define WINAPI __attribute__((ms_abi))
 #define PORTALS_VERSION "0.3.0"
 #define PAGE_SIZE 4096ull
+/* The ANSI and OEM code pages: UTF-8, like Windows 11 with "Use Unicode
+ * UTF-8 for worldwide language support" - the A functions (files.c), the
+ * command line, the environment and the console all use UTF-8. Code
+ * pages 1252 and 437 are available by number. */
+#define PORTALS_ACP   65001
+#define PORTALS_OEMCP 65001
 
 #include "../ntdefs.h"
 
@@ -70,6 +77,7 @@ u64 sys_get_id(u64 h);
 u64 sys_suspend(u64 h, u64 resume);
 u64 sys_priority(u64 h, u64 set, s64 prio);
 u64 sys_proc_info(u64 op);
+u64 sys_map_image(const char *path, u64 *out2);
 
 /* Other user-mode DLLs declare their own stubs: USER_SYSCALL(NtUserFoo, 0x1001)
  * then call  u64 NtUserFoo(a1, a2, ...) . */
@@ -171,11 +179,18 @@ extern const export_t msvcrt_exports[];
 extern const export_t ntdll_exports[];
 const dll_t *find_dll(const char *name);
 const char *ws2_32_ordinal_name(u16 ordinal) __attribute__((weak));   /* core/net/ws2_32.c */
+#ifndef BUILTIN_ORDINALS_IMPL           /* a weak declaration must not reach the definition (mingw ld) */
+const char *builtin_ordinal_name(const char *dll, u16 ordinal) __attribute__((weak));   /* win32/ole32 (oleaut32 ordinals) */
+#endif
 void *find_export(const dll_t *dll, const char *name);
 /* register another user-mode DLL: USER_DLL(user32, "user32.dll", user32_exports); */
 #define USER_DLL(id, dllname, table) \
     static const dll_t id##_dll_ = { dllname, table }; \
     __attribute__((used, section(".udll$m"))) static const dll_t *const id##_dll_ptr = &id##_dll_
+
+/* ---- resources (rsrc.c): the .rsrc section of a module (NULL = the program) ---- */
+const void *rsrc_find(void *module, const wchar *type, const wchar *name, u16 lang, u32 *size);
+int rsrc_load_string(void *module, u32 id, wchar *buf, int n);   /* LoadStringW */
 
 /* ---- exceptions (ntdll.c) ---- */
 void WINAPI RtlCaptureContext(CONTEXT_ *ctx);

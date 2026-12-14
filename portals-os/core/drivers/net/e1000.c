@@ -7,6 +7,10 @@
  * receive-address registers (loaded from the EEPROM at reset; we read the
  * EEPROM ourselves only if they are empty).
  *
+ * Multicast: the stack's groups (IPv6 all-nodes, solicited-node) go into the
+ * 4096-bit multicast table array (MTA; hash = bits 47:36 of the address,
+ * RCTL.MO = 0); "all multicast" sets RCTL.MPE.
+ *
  * Interrupts: MSI on the 82574L; the 82540EM has only legacy INTx (shared,
  * level-triggered: reading ICR acknowledges it and says whether it was us).
  *
@@ -103,6 +107,19 @@ static int e1000_tx(netif *nif, const void *frame, int len)
     return 0;
 }
 
+static void e1000_set_rx_filter(netif *nif)
+{
+    e1000 *e = nif->drv;
+    u32 mta[128] = { 0 };
+    for (int i = 0; i < nif->mcast_count; i++) {
+        u32 h = ((u32)nif->mcast[i][5] << 4 | nif->mcast[i][4] >> 4) & 0xFFF;
+        mta[h >> 5] |= 1u << (h & 31);
+    }
+    for (int i = 0; i < 128; i++) wr(e, MTA + 4 * i, mta[i]);
+    u32 rctl = rd(e, RCTL);
+    wr(e, RCTL, nif->allmulti ? rctl | (1u << 4) : rctl & ~(1u << 4));      /* MPE: multicast promiscuous */
+}
+
 static void e1000_irq(int vector, void *ctx)
 {
     e1000 *e = ((netif *)ctx)->drv;
@@ -161,6 +178,7 @@ int e1000_start(pci_dev_t *pci)
 
     nif->tx = e1000_tx;
     nif->poll = e1000_poll;
+    nif->set_rx_filter = e1000_set_rx_filter;
     if (ng_irq_pci(pci, e1000_irq, nif, 0)) {                               /* MSI or INTx; never MSI-X here */
         nif->flags |= NETIF_IRQ;
         wr(e, IMS, (1u << 7) | (1u << 4) | (1u << 6) | (1u << 2));          /* RX timer, RX min threshold, overrun, link */

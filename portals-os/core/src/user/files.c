@@ -1,0 +1,698 @@
+/*
+ * files.c - the Win32 file API of portals.dll (kernel32's CreateFileW,
+ * ReadFile, FindFirstFileW, GetFullPathNameW, ...), on the kernel's file
+ * system calls 0x1900..0x19FF (fs/win32/files_abi.h; kernel half in
+ * fs/win32/files_sys.c).
+ *
+ * Strings: W functions convert UTF-16 <-> UTF-8 here; A functions pass
+ * their strings straight through (the ANSI code page of Portals is UTF-8,
+ * GetACP() = 65001). File handles are kernel handles (CloseHandle,
+ * DuplicateHandle and WaitForSingleObject in kernel32.c work on them); the
+ * console handles from GetStdHandle (0x100, 0x104, 0x108) are not, and
+ * ReadFile/WriteFile send them to the console as before. The current
+ * directory is kept by the kernel per process and inherited by children.
+ */
+#include "files.h"
+#include "../../fs/win32/files_abi.h"
+
+typedef int BOOL;
+typedef u32 DWORD;
+typedef void *HANDLE;
+#define TRUE 1
+#define FALSE 0
+#define INVALID_HANDLE F_INVALID_HANDLE
+#define H_STDIN  ((HANDLE)0x100)
+#define H_STDOUT ((HANDLE)0x104)
+#define H_STDERR ((HANDLE)0x108)
+
+#define ERROR_FILE_NOT_FOUND      2
+#define ERROR_PATH_NOT_FOUND      3
+#define ERROR_ACCESS_DENIED       5
+#define ERROR_INVALID_HANDLE      6
+#define ERROR_NOT_ENOUGH_MEMORY   8
+#define ERROR_INVALID_DRIVE       15
+#define ERROR_NO_MORE_FILES       18
+#define ERROR_HANDLE_EOF          38
+#define ERROR_FILE_EXISTS         80
+#define ERROR_INVALID_PARAMETER   87
+#define ERROR_INSUFFICIENT_BUFFER 122
+#define ERROR_INVALID_NAME        123
+#define ERROR_ALREADY_EXISTS      183
+#define ERROR_FILENAME_EXCED_RANGE 206
+#define INVALID_FILE_ATTRIBUTES   0xFFFFFFFFu
+#define INVALID_SET_FILE_POINTER  0xFFFFFFFFu
+
+/* the system calls (numbers: files_abi.h) */
+USER_SYSCALL(wf_open, 0x1900);
+USER_SYSCALL(wf_read, 0x1901);
+USER_SYSCALL(wf_write, 0x1902);
+USER_SYSCALL(wf_seek, 0x1903);
+USER_SYSCALL(wf_set_eof, 0x1904);
+USER_SYSCALL(wf_flush, 0x1905);
+USER_SYSCALL(wf_fstat, 0x1906);
+USER_SYSCALL(wf_stat, 0x1907);
+USER_SYSCALL(wf_set_attr, 0x1908);
+USER_SYSCALL(wf_set_times, 0x1909);
+USER_SYSCALL(wf_find_first, 0x190A);
+USER_SYSCALL(wf_find_next, 0x190B);
+USER_SYSCALL(wf_mkdir, 0x190C);
+USER_SYSCALL(wf_rmdir, 0x190D);
+USER_SYSCALL(wf_delete, 0x190E);
+USER_SYSCALL(wf_rename, 0x190F);
+USER_SYSCALL(wf_copy, 0x1910);
+USER_SYSCALL(wf_full_path, 0x1911);
+USER_SYSCALL(wf_get_cwd, 0x1912);
+USER_SYSCALL(wf_set_cwd, 0x1913);
+USER_SYSCALL(wf_drives, 0x1914);
+USER_SYSCALL(wf_volume, 0x1915);
+USER_SYSCALL(wf_handle_kind, 0x1916);
+USER_SYSCALL(wf_get_path, 0x1917);
+
+_Static_assert(sizeof(f_info) == sizeof(wf_info), "f_info = wf_info");
+
+void f_set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
+static BOOL fail(u32 e) { f_set_err(e); return FALSE; }
+static BOOL result(u64 e) { if (e) return fail((u32)e); return TRUE; }
+#define U(x) ((u64)(x))
+
+int f_is_console(HANDLE h) { return h == H_STDIN || h == H_STDOUT || h == H_STDERR; }
+
+/* UTF-16 -> UTF-8 path (out: WF_PATH_MAX bytes). */
+static u32 to8(const wchar *w, char *out)
+{
+    if (!w) return ERROR_INVALID_PARAMETER;
+    size_t n = wcslen(w);
+    if (utf16_to_utf8(w, n, NULL, 0) >= WF_PATH_MAX) return ERROR_FILENAME_EXCED_RANGE;
+    size_t k = utf16_to_utf8(w, n, out, WF_PATH_MAX - 1);
+    out[k] = 0;
+    return 0;
+}
+/* UTF-8 -> UTF-16 into a buffer of `size` units: the length, or (size too
+ * small) the size needed including the 0, like GetCurrentDirectoryW. */
+static u32 to16(const char *s, wchar *out, u32 size)
+{
+    size_t n = strlen(s), need = utf8_to_utf16(s, n, NULL, 0);
+    if (!out || need + 1 > size) return (u32)need + 1;
+    utf8_to_utf16(s, n, out, size);
+    out[need] = 0;
+    return (u32)need;
+}
+static u32 to8_out(const char *s, char *out, u32 size)
+{
+    u32 n = (u32)strlen(s);
+    if (!out || n + 1 > size) return n + 1;
+    memcpy(out, s, n + 1);
+    return n;
+}
+
+u32 f_stat(const char *path, f_info *out) { return (u32)wf_stat(U(path), U(out)); }
+u32 f_fstat(HANDLE h, f_info *out) { return (u32)wf_fstat(U(h), U(out)); }
+u32 f_find_first(const char *pattern, f_info *out, HANDLE *h) { return (u32)wf_find_first(U(pattern), U(out), U(h)); }
+u32 f_find_next(HANDLE h, f_info *out) { return (u32)wf_find_next(U(h), U(out)); }
+
+static void put64(void *p, u64 v) { memcpy(p, &v, 8); }
+
+/* ==== CreateFile =========================================================== */
+#define GENERIC_READ    0x80000000u
+#define GENERIC_WRITE   0x40000000u
+#define GENERIC_EXECUTE 0x20000000u
+#define GENERIC_ALL     0x10000000u
+#define MAXIMUM_ALLOWED 0x02000000u
+#define DELETE_         0x00010000u
+
+static u32 map_access(u32 a)
+{
+    u32 r = 0;
+    if (a & (GENERIC_READ | GENERIC_EXECUTE | 0x1 | 0x20)) r |= WF_A_READ;          /* FILE_READ_DATA, FILE_EXECUTE */
+    if (a & (GENERIC_WRITE | 0x2)) r |= WF_A_WRITE;                                  /* FILE_WRITE_DATA */
+    if (a & 0x4) r |= WF_A_APPEND;                                                   /* FILE_APPEND_DATA */
+    if (a & (GENERIC_ALL | MAXIMUM_ALLOWED)) r |= WF_A_READ | WF_A_WRITE;
+    if (a & (GENERIC_ALL | DELETE_)) r |= WF_A_DELETE;
+    return r;
+}
+
+HANDLE WINAPI k32f_CreateFileA(const char *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags, HANDLE tmpl)
+{
+    (void)sa; (void)tmpl;
+    if (!name) { fail(ERROR_INVALID_PARAMETER); return INVALID_HANDLE; }
+    if (!stricmp_(name, "CONOUT$")) return H_STDOUT;
+    if (!stricmp_(name, "CONIN$")) return H_STDIN;
+    if (disp < 1 || disp > 5) { fail(ERROR_INVALID_PARAMETER); return INVALID_HANDLE; }
+    u64 h = 0;
+    u64 e = wf_open(U(name), U(map_access(access)), U(share & 7), U(disp), U(flags), U(&h));
+    if (e && e != ERROR_ALREADY_EXISTS) { fail((u32)e); return INVALID_HANDLE; }
+    f_set_err((u32)e);                                       /* 0, or 183 for an existing file (OPEN/CREATE_ALWAYS) */
+    return (HANDLE)h;
+}
+
+HANDLE WINAPI k32f_CreateFileW(const wchar *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags, HANDLE tmpl)
+{
+    char p[WF_PATH_MAX];
+    u32 e = to8(name, p);
+    if (e) { fail(e); return INVALID_HANDLE; }
+    return k32f_CreateFileA(p, access, share, sa, disp, flags, tmpl);
+}
+
+/* ==== reading and writing ================================================== */
+typedef struct { u64 Internal, InternalHigh; u32 Offset, OffsetHigh; HANDLE hEvent; } OVERLAPPED;
+
+static void ovl_done(OVERLAPPED *o, u32 status, u32 n)
+{
+    if (!o) return;
+    o->Internal = status; o->InternalHigh = n;
+    if (o->hEvent) sys_event_op(U(o->hEvent), 0);          /* SetEvent */
+}
+
+BOOL WINAPI k32f_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, void *ovl)
+{
+    OVERLAPPED *o = ovl;
+    if (got) *got = 0;
+    if (h == H_STDIN) {
+        int k = k32_read_stdin(buf, (int)n);
+        if (got) *got = (DWORD)k;
+        ovl_done(o, 0, (u32)k);
+        return TRUE;
+    }
+    if (f_is_console(h)) return fail(ERROR_ACCESS_DENIED);
+    u32 done = 0;
+    u64 off = o ? ((u64)o->OffsetHigh << 32 | o->Offset) : ~0ull;
+    u64 e = wf_read(U(h), U(buf), U(n), U(&done), off);
+    if (got) *got = done;
+    if (e) return fail((u32)e);
+    if (o && !done && n) { ovl_done(o, 0xC0000011u, 0); return fail(ERROR_HANDLE_EOF); }   /* STATUS_END_OF_FILE */
+    ovl_done(o, 0, done);
+    return TRUE;
+}
+
+BOOL WINAPI k32f_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, void *ovl)
+{
+    OVERLAPPED *o = ovl;
+    if (written) *written = 0;
+    if (h == H_STDOUT || h == H_STDERR) {
+        proc_write(h == H_STDOUT ? 1 : 2, buf, n);
+        if (written) *written = n;
+        ovl_done(o, 0, n);
+        return TRUE;
+    }
+    if (h == H_STDIN) return fail(ERROR_ACCESS_DENIED);
+    u32 done = 0;
+    u64 off = o ? ((u64)o->OffsetHigh << 32 | o->Offset) : ~0ull;
+    u64 e = wf_write(U(h), U(buf), U(n), U(&done), off);
+    if (written) *written = done;
+    if (e) return fail((u32)e);
+    ovl_done(o, 0, done);
+    return TRUE;
+}
+
+BOOL WINAPI k32f_SetFilePointerEx(HANDLE h, s64 dist, s64 *newpos, DWORD method)
+{
+    u64 pos = 0;
+    if (f_is_console(h)) return fail(ERROR_INVALID_HANDLE);
+    u64 e = wf_seek(U(h), U(dist), U(method), U(&pos));
+    if (e) return fail((u32)e);
+    if (newpos) *newpos = (s64)pos;
+    return TRUE;
+}
+
+DWORD WINAPI k32f_SetFilePointer(HANDLE h, s32 lo, s32 *hi, DWORD method)
+{
+    s64 dist = hi ? (s64)((u64)(u32)*hi << 32 | (u32)lo) : (s64)lo, pos;
+    if (!k32f_SetFilePointerEx(h, dist, &pos, method)) return INVALID_SET_FILE_POINTER;
+    if (hi) *hi = (s32)(pos >> 32);
+    else if (pos >> 32) { fail(ERROR_INVALID_PARAMETER); return INVALID_SET_FILE_POINTER; }
+    f_set_err(0);                                            /* 0xFFFFFFFF may be a real position */
+    return (DWORD)pos;
+}
+
+BOOL WINAPI k32f_SetEndOfFile(HANDLE h) { return result(wf_set_eof(U(h))); }
+
+BOOL WINAPI k32f_FlushFileBuffers(HANDLE h)
+{
+    if (f_is_console(h)) { proc_flush_stdout(); return TRUE; }
+    return result(wf_flush(U(h)));
+}
+
+DWORD WINAPI k32f_GetFileType(HANDLE h)
+{
+    if (f_is_console(h)) return 2;                          /* FILE_TYPE_CHAR */
+    u64 k = wf_handle_kind(U(h));
+    if (k == 1 || k == 2) return 1;                         /* FILE_TYPE_DISK */
+    fail(ERROR_INVALID_HANDLE);
+    return 0;                                               /* FILE_TYPE_UNKNOWN */
+}
+
+BOOL WINAPI k32f_GetFileSizeEx(HANDLE h, s64 *size)
+{
+    f_info i;
+    u32 e = f_is_console(h) ? ERROR_INVALID_HANDLE : f_fstat(h, &i);
+    if (e) return fail(e);
+    *size = (s64)i.size;
+    return TRUE;
+}
+
+DWORD WINAPI k32f_GetFileSize(HANDLE h, DWORD *hi)
+{
+    s64 s;
+    if (!k32f_GetFileSizeEx(h, &s)) return 0xFFFFFFFFu;     /* INVALID_FILE_SIZE */
+    if (hi) *hi = (DWORD)((u64)s >> 32);
+    f_set_err(0);
+    return (DWORD)s;
+}
+
+/* ==== information ============================================================ */
+typedef struct {
+    u32 attr; u8 ctime[8], atime[8], mtime[8]; u32 serial, size_hi, size_lo, nlinks, index_hi, index_lo;
+} BY_HANDLE_INFO;
+typedef struct { u32 attr; u8 ctime[8], atime[8], mtime[8]; u32 size_hi, size_lo; } FILE_ATTR_DATA;
+_Static_assert(sizeof(BY_HANDLE_INFO) == 52 && sizeof(FILE_ATTR_DATA) == 36, "Win32 layouts");
+
+BOOL WINAPI k32f_GetFileInformationByHandle(HANDLE h, void *out)
+{
+    f_info i;
+    u32 e = f_is_console(h) ? ERROR_INVALID_HANDLE : f_fstat(h, &i);
+    if (e) return fail(e);
+    BY_HANDLE_INFO *b = out;
+    b->attr = i.attr;
+    put64(b->ctime, i.ctime); put64(b->atime, i.atime); put64(b->mtime, i.mtime);
+    b->serial = i.serial; b->size_hi = (u32)(i.size >> 32); b->size_lo = (u32)i.size;
+    b->nlinks = i.nlinks; b->index_hi = (u32)(i.index >> 32); b->index_lo = (u32)i.index;
+    return TRUE;
+}
+
+BOOL WINAPI k32f_GetFileTime(HANDLE h, u64 *c, u64 *a, u64 *m)
+{
+    f_info i;
+    u32 e = f_is_console(h) ? ERROR_INVALID_HANDLE : f_fstat(h, &i);
+    if (e) return fail(e);
+    if (c) put64(c, i.ctime);
+    if (a) put64(a, i.atime);
+    if (m) put64(m, i.mtime);
+    return TRUE;
+}
+
+BOOL WINAPI k32f_SetFileTime(HANDLE h, const u64 *c, const u64 *a, const u64 *m)
+{
+    u64 t[3] = { 0, 0, 0 };
+    if (c) memcpy(&t[0], c, 8);
+    if (a) memcpy(&t[1], a, 8);
+    if (m) memcpy(&t[2], m, 8);
+    return result(wf_set_times(U(h), U(t)));
+}
+
+DWORD WINAPI k32f_GetFileAttributesA(const char *name)
+{
+    f_info i;
+    u32 e = name ? f_stat(name, &i) : ERROR_INVALID_PARAMETER;
+    if (e) { fail(e); return INVALID_FILE_ATTRIBUTES; }
+    return i.attr;
+}
+DWORD WINAPI k32f_GetFileAttributesW(const wchar *name)
+{
+    char p[WF_PATH_MAX];
+    u32 e = to8(name, p);
+    if (e) { fail(e); return INVALID_FILE_ATTRIBUTES; }
+    return k32f_GetFileAttributesA(p);
+}
+
+BOOL WINAPI k32f_GetFileAttributesExA(const char *name, int level, void *out)
+{
+    if (level != 0) return fail(ERROR_INVALID_PARAMETER);   /* GetFileExInfoStandard */
+    f_info i;
+    u32 e = name ? f_stat(name, &i) : ERROR_INVALID_PARAMETER;
+    if (e) return fail(e);
+    FILE_ATTR_DATA *d = out;
+    d->attr = i.attr;
+    put64(d->ctime, i.ctime); put64(d->atime, i.atime); put64(d->mtime, i.mtime);
+    d->size_hi = (u32)(i.size >> 32); d->size_lo = (u32)i.size;
+    return TRUE;
+}
+BOOL WINAPI k32f_GetFileAttributesExW(const wchar *name, int level, void *out)
+{
+    char p[WF_PATH_MAX];
+    u32 e = to8(name, p);
+    if (e) return fail(e);
+    return k32f_GetFileAttributesExA(p, level, out);
+}
+
+BOOL WINAPI k32f_SetFileAttributesA(const char *name, DWORD attr) { return result(wf_set_attr(U(name), U(attr))); }
+BOOL WINAPI k32f_SetFileAttributesW(const wchar *name, DWORD attr)
+{
+    char p[WF_PATH_MAX];
+    u32 e = to8(name, p);
+    return e ? fail(e) : k32f_SetFileAttributesA(p, attr);
+}
+
+DWORD WINAPI k32f_GetFinalPathNameByHandleW(HANDLE h, wchar *buf, DWORD size, DWORD flags)
+{
+    (void)flags;
+    char p[WF_PATH_MAX + 4] = "\\\\?\\";
+    u64 e = wf_get_path(U(h), U(p + 4));
+    if (e) { fail((u32)e); return 0; }
+    u32 n = to16(p, buf, size);
+    return n;
+}
+
+/* ==== FindFirstFile / FindNextFile ================================================ */
+typedef struct {
+    u32 attr; u8 ctime[8], atime[8], mtime[8]; u32 size_hi, size_lo, res0, res1;
+    wchar name[260]; wchar alt[14];
+} FIND_DATAW;
+typedef struct {
+    u32 attr; u8 ctime[8], atime[8], mtime[8]; u32 size_hi, size_lo, res0, res1;
+    char name[260]; char alt[14];
+} FIND_DATAA;
+_Static_assert(sizeof(FIND_DATAW) == 592 && sizeof(FIND_DATAA) == 320, "WIN32_FIND_DATA layouts");
+
+static void find_fill(const f_info *i, void *out, int wide)
+{
+    FIND_DATAW *w = out;                                    /* same header for A and W */
+    w->attr = i->attr;
+    put64(w->ctime, i->ctime); put64(w->atime, i->atime); put64(w->mtime, i->mtime);
+    w->size_hi = (u32)(i->size >> 32); w->size_lo = (u32)i->size; w->res0 = w->res1 = 0;
+    if (wide) {
+        size_t n = utf8_to_utf16(i->name, strlen(i->name), w->name, 259);
+        w->name[n] = 0;
+        n = utf8_to_utf16(i->short_name, strlen(i->short_name), w->alt, 13);
+        w->alt[n] = 0;
+        if (!strcmp(i->name, i->short_name)) w->alt[0] = 0;  /* Windows leaves it empty when the name is 8.3 */
+    } else {
+        FIND_DATAA *a = out;
+        strncpy(a->name, i->name, 259); a->name[259] = 0;
+        strncpy(a->alt, strcmp(i->name, i->short_name) ? i->short_name : "", 13); a->alt[13] = 0;
+    }
+}
+
+static HANDLE find_first(const char *pattern, void *out, int wide)
+{
+    f_info i;
+    HANDLE h = 0;
+    u32 e = f_find_first(pattern, &i, &h);
+    if (e) { fail(e); return INVALID_HANDLE; }
+    find_fill(&i, out, wide);
+    f_set_err(0);
+    return h;
+}
+HANDLE WINAPI k32f_FindFirstFileA(const char *pattern, void *out)
+{
+    if (!pattern) { fail(ERROR_INVALID_PARAMETER); return INVALID_HANDLE; }
+    return find_first(pattern, out, 0);
+}
+HANDLE WINAPI k32f_FindFirstFileW(const wchar *pattern, void *out)
+{
+    char p[WF_PATH_MAX];
+    u32 e = to8(pattern, p);
+    if (e) { fail(e); return INVALID_HANDLE; }
+    return find_first(p, out, 1);
+}
+HANDLE WINAPI k32f_FindFirstFileExA(const char *pattern, int level, void *out, int op, void *filter, DWORD flags)
+{
+    (void)level; (void)op; (void)filter; (void)flags;       /* FindExInfoStandard/Basic; FindExSearchNameMatch */
+    return k32f_FindFirstFileA(pattern, out);
+}
+HANDLE WINAPI k32f_FindFirstFileExW(const wchar *pattern, int level, void *out, int op, void *filter, DWORD flags)
+{
+    (void)level; (void)op; (void)filter; (void)flags;
+    return k32f_FindFirstFileW(pattern, out);
+}
+static BOOL find_next(HANDLE h, void *out, int wide)
+{
+    f_info i;
+    u32 e = f_find_next(h, &i);
+    if (e) return fail(e);
+    find_fill(&i, out, wide);
+    return TRUE;
+}
+BOOL WINAPI k32f_FindNextFileA(HANDLE h, void *out) { return find_next(h, out, 0); }
+BOOL WINAPI k32f_FindNextFileW(HANDLE h, void *out) { return find_next(h, out, 1); }
+BOOL WINAPI k32f_FindClose(HANDLE h)
+{
+    if (wf_handle_kind(U(h)) != 3) return fail(ERROR_INVALID_HANDLE);
+    return result(sys_close(U(h)) == ~0ull ? ERROR_INVALID_HANDLE : 0);
+}
+
+/* ==== names ============================================================================ */
+#define W1(name, call)                                                       \
+    BOOL WINAPI k32f_##name##W(const wchar *a)                               \
+    {                                                                        \
+        char p[WF_PATH_MAX];                                                 \
+        u32 e = to8(a, p);                                                   \
+        return e ? fail(e) : k32f_##name##A(p);                              \
+    }
+BOOL WINAPI k32f_DeleteFileA(const char *a) { return result(wf_delete(U(a))); }
+BOOL WINAPI k32f_RemoveDirectoryA(const char *a) { return result(wf_rmdir(U(a))); }
+BOOL WINAPI k32f_SetCurrentDirectoryA(const char *a) { return result(wf_set_cwd(U(a))); }
+W1(DeleteFile, wf_delete)
+W1(RemoveDirectory, wf_rmdir)
+W1(SetCurrentDirectory, wf_set_cwd)
+
+BOOL WINAPI k32f_CreateDirectoryA(const char *a, void *sa) { (void)sa; return result(wf_mkdir(U(a))); }
+BOOL WINAPI k32f_CreateDirectoryW(const wchar *a, void *sa)
+{
+    char p[WF_PATH_MAX];
+    u32 e = to8(a, p);
+    return e ? fail(e) : k32f_CreateDirectoryA(p, sa);
+}
+
+#define MOVEFILE_REPLACE_EXISTING 1
+#define MOVEFILE_COPY_ALLOWED     2
+#define MOVEFILE_DELAY_UNTIL_REBOOT 4
+BOOL WINAPI k32f_MoveFileExA(const char *from, const char *to, DWORD flags)
+{
+    if (!from) return fail(ERROR_INVALID_PARAMETER);
+    if (!to) return flags & MOVEFILE_DELAY_UNTIL_REBOOT ? TRUE : fail(ERROR_INVALID_PARAMETER);
+    return result(wf_rename(U(from), U(to), U(flags)));
+}
+BOOL WINAPI k32f_MoveFileA(const char *from, const char *to) { return k32f_MoveFileExA(from, to, MOVEFILE_COPY_ALLOWED); }
+BOOL WINAPI k32f_MoveFileExW(const wchar *from, const wchar *to, DWORD flags)
+{
+    char a[WF_PATH_MAX], b[WF_PATH_MAX];
+    u32 e = to8(from, a);
+    if (!e && to) e = to8(to, b);
+    return e ? fail(e) : k32f_MoveFileExA(a, to ? b : NULL, flags);
+}
+BOOL WINAPI k32f_MoveFileW(const wchar *from, const wchar *to) { return k32f_MoveFileExW(from, to, MOVEFILE_COPY_ALLOWED); }
+
+BOOL WINAPI k32f_CopyFileA(const char *from, const char *to, BOOL fail_if_exists)
+{
+    if (!from || !to) return fail(ERROR_INVALID_PARAMETER);
+    return result(wf_copy(U(from), U(to), U(fail_if_exists != 0)));
+}
+BOOL WINAPI k32f_CopyFileW(const wchar *from, const wchar *to, BOOL fail_if_exists)
+{
+    char a[WF_PATH_MAX], b[WF_PATH_MAX];
+    u32 e = to8(from, a);
+    if (!e) e = to8(to, b);
+    return e ? fail(e) : k32f_CopyFileA(a, b, fail_if_exists);
+}
+
+/* ==== paths and the current directory =================================================== */
+static char *last_part(char *p) { char *b = strrchr(p, '\\'); return b && b[1] ? b + 1 : NULL; }
+
+DWORD WINAPI k32f_GetFullPathNameA(const char *name, DWORD size, char *buf, char **filepart)
+{
+    char p[WF_PATH_MAX];
+    u64 e = name ? wf_full_path(U(name), U(p)) : ERROR_INVALID_PARAMETER;
+    if (e) { fail((u32)e); return 0; }
+    u32 n = to8_out(p, buf, size);
+    if (filepart && n < size) *filepart = last_part(buf);
+    return n;
+}
+DWORD WINAPI k32f_GetFullPathNameW(const wchar *name, DWORD size, wchar *buf, wchar **filepart)
+{
+    char a[WF_PATH_MAX], p[WF_PATH_MAX];
+    u64 e = to8(name, a);
+    if (!e) e = wf_full_path(U(a), U(p));
+    if (e) { fail((u32)e); return 0; }
+    u32 n = to16(p, buf, size);
+    if (filepart && n < size) {
+        *filepart = NULL;
+        for (u32 i = 0; i < n; i++) if (buf[i] == '\\' && buf[i + 1]) *filepart = buf + i + 1;
+    }
+    return n;
+}
+DWORD WINAPI k32f_GetLongPathNameW(const wchar *s, wchar *out, DWORD size)
+{
+    char p[WF_PATH_MAX];
+    f_info i;
+    u32 e = to8(s, p);
+    if (!e) e = f_stat(p, &i);
+    if (e) { fail(e); return 0; }
+    return to16(p, out, size);
+}
+
+DWORD WINAPI k32f_GetCurrentDirectoryA(DWORD size, char *buf)
+{
+    char p[WF_PATH_MAX];
+    if (wf_get_cwd(U(p))) return 0;
+    return to8_out(p, buf, size);
+}
+DWORD WINAPI k32f_GetCurrentDirectoryW(DWORD size, wchar *buf)
+{
+    char p[WF_PATH_MAX];
+    if (wf_get_cwd(U(p))) return 0;
+    return to16(p, buf, size);
+}
+
+/* ==== drives and volumes =============================================================== */
+DWORD WINAPI k32f_GetLogicalDrives(void) { return (DWORD)wf_drives(); }
+DWORD WINAPI k32f_GetLogicalDriveStringsW(DWORD size, wchar *buf)
+{
+    u32 m = (u32)wf_drives(), need = 1, o = 0;
+    for (int i = 0; i < 26; i++) if (m & (1u << i)) need += 4;
+    if (!buf || size < need) return need;
+    for (int i = 0; i < 26; i++)
+        if (m & (1u << i)) { buf[o++] = (wchar)('A' + i); buf[o++] = ':'; buf[o++] = '\\'; buf[o++] = 0; }
+    buf[o] = 0;
+    return need - 1;
+}
+
+/* The drive letter a root path names ("C:\", "c:", NULL = the current drive). */
+static char drive_of(const char *root)
+{
+    char p[WF_PATH_MAX];
+    if (!root || !root[0]) { if (wf_get_cwd(U(p))) return 0; root = p; }
+    char d = root[0];
+    if (d >= 'a' && d <= 'z') d -= 32;
+    if (d < 'A' || d > 'Z' || root[1] != ':') {             /* a relative folder: its drive */
+        if (wf_full_path(U(root), U(p))) return 0;
+        d = p[0];
+    }
+    return d;
+}
+static char drive_ofW(const wchar *root)
+{
+    char p[WF_PATH_MAX];
+    if (!root) return drive_of(NULL);
+    if (to8(root, p)) return 0;
+    return drive_of(p);
+}
+
+DWORD WINAPI k32f_GetDriveTypeA(const char *root)
+{
+    char d = drive_of(root);
+    return d && (wf_drives() & (1u << (d - 'A'))) ? 3 : 1;   /* DRIVE_FIXED : DRIVE_NO_ROOT_DIR */
+}
+DWORD WINAPI k32f_GetDriveTypeW(const wchar *root)
+{
+    char d = drive_ofW(root);
+    return d && (wf_drives() & (1u << (d - 'A'))) ? 3 : 1;
+}
+
+static BOOL volinfo(char d, wf_volinfo *v)
+{
+    if (!d) return fail(ERROR_INVALID_DRIVE);
+    return result(wf_volume(U(d), U(v)));
+}
+
+BOOL WINAPI k32f_GetVolumeInformationA(const char *root, char *label, DWORD lsize, DWORD *serial, DWORD *maxlen,
+                                       DWORD *flags, char *fs, DWORD fsize)
+{
+    wf_volinfo v;
+    if (!volinfo(drive_of(root), &v)) return FALSE;
+    if (label && lsize) { if (to8_out(v.label, label, lsize) >= lsize) return fail(ERROR_INSUFFICIENT_BUFFER); }
+    if (fs && fsize) { if (to8_out(v.fs_name, fs, fsize) >= fsize) return fail(ERROR_INSUFFICIENT_BUFFER); }
+    if (serial) *serial = v.serial;
+    if (maxlen) *maxlen = 255;
+    if (flags) *flags = 0x2 | 0x4 | (v.read_only ? 0x80000 : 0);   /* CASE_PRESERVED, UNICODE_ON_DISK, READ_ONLY_VOLUME */
+    return TRUE;
+}
+BOOL WINAPI k32f_GetVolumeInformationW(const wchar *root, wchar *label, DWORD lsize, DWORD *serial, DWORD *maxlen,
+                                       DWORD *flags, wchar *fs, DWORD fsize)
+{
+    wf_volinfo v;
+    if (!volinfo(drive_ofW(root), &v)) return FALSE;
+    if (label && lsize) { if (to16(v.label, label, lsize) >= lsize) return fail(ERROR_INSUFFICIENT_BUFFER); }
+    if (fs && fsize) { if (to16(v.fs_name, fs, fsize) >= fsize) return fail(ERROR_INSUFFICIENT_BUFFER); }
+    if (serial) *serial = v.serial;
+    if (maxlen) *maxlen = 255;
+    if (flags) *flags = 0x2 | 0x4 | (v.read_only ? 0x80000 : 0);
+    return TRUE;
+}
+
+static BOOL free_space(char d, u64 *avail, u64 *total, u64 *free_)
+{
+    wf_volinfo v;
+    if (!volinfo(d, &v)) return FALSE;
+    if (avail) put64(avail, v.free_bytes);
+    if (total) put64(total, v.total_bytes);
+    if (free_) put64(free_, v.free_bytes);
+    return TRUE;
+}
+BOOL WINAPI k32f_GetDiskFreeSpaceExA(const char *dir, u64 *avail, u64 *total, u64 *free_) { return free_space(drive_of(dir), avail, total, free_); }
+BOOL WINAPI k32f_GetDiskFreeSpaceExW(const wchar *dir, u64 *avail, u64 *total, u64 *free_) { return free_space(drive_ofW(dir), avail, total, free_); }
+static BOOL free_space_old(char d, DWORD *spc, DWORD *bps, DWORD *nfree, DWORD *ntotal)
+{
+    wf_volinfo v;
+    if (!volinfo(d, &v)) return FALSE;
+    u32 cs = v.cluster_size ? v.cluster_size : 4096;
+    u64 f = v.free_bytes / cs, t = v.total_bytes / cs;
+    if (spc) *spc = cs / 512;
+    if (bps) *bps = 512;
+    if (nfree) *nfree = f > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)f;
+    if (ntotal) *ntotal = t > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)t;
+    return TRUE;
+}
+BOOL WINAPI k32f_GetDiskFreeSpaceA(const char *r, DWORD *a, DWORD *b, DWORD *c, DWORD *d) { return free_space_old(drive_of(r), a, b, c, d); }
+BOOL WINAPI k32f_GetDiskFreeSpaceW(const wchar *r, DWORD *a, DWORD *b, DWORD *c, DWORD *d) { return free_space_old(drive_ofW(r), a, b, c, d); }
+
+/* ==== temporary files =================================================================== */
+const char *env_get(const char *name);                       /* kernel32.c */
+
+/* TMP, TEMP, else C:\TEMP (made if missing); always ends with '\'. */
+static void temp_dir(char *out)
+{
+    const char *t = env_get("TMP");
+    if (!t || !*t) t = env_get("TEMP");
+    if (!t || !*t || wf_full_path(U(t), U(out))) {
+        strcpy(out, "C:\\TEMP");
+        f_info i;
+        if (f_stat(out, &i)) wf_mkdir(U(out));
+    }
+    size_t n = strlen(out);
+    if (n && out[n - 1] != '\\' && n + 1 < WF_PATH_MAX) { out[n] = '\\'; out[n + 1] = 0; }
+}
+DWORD WINAPI k32f_GetTempPathA(DWORD size, char *buf) { char p[WF_PATH_MAX]; temp_dir(p); return to8_out(p, buf, size); }
+DWORD WINAPI k32f_GetTempPathW(DWORD size, wchar *buf) { char p[WF_PATH_MAX]; temp_dir(p); return to16(p, buf, size); }
+
+/* "<path>\<pre><hex>.TMP"; unique 0 = find a free number and create the file. */
+DWORD WINAPI k32f_GetTempFileNameA(const char *path, const char *prefix, u32 unique, char *out)
+{
+    if (!path || !out) { fail(ERROR_INVALID_PARAMETER); return 0; }
+    char pre[4] = { 0, 0, 0, 0 };
+    for (int i = 0; prefix && prefix[i] && i < 3; i++) pre[i] = prefix[i];
+    size_t pl = strlen(path);
+    const char *sep = pl && path[pl - 1] != '\\' && path[pl - 1] != '/' ? "\\" : "";
+    u32 start = unique ? unique & 0xFFFF : ((u32)tick_ms() ^ (u32)rdtsc_()) & 0xFFFF;
+    if (!start) start = 1;
+    for (u32 k = 0; k < 0x10000; k++) {
+        u32 n = unique ? start : ((start + k - 1) & 0xFFFF) + 1;
+        if (n > 0xFFFF) n = 1;
+        char tmp[WF_PATH_MAX];
+        fmt_snprintf(tmp, sizeof tmp, "%s%s%s%X.TMP", path, sep, pre, n);
+        if (strlen(tmp) >= 260) { fail(ERROR_FILENAME_EXCED_RANGE); return 0; }
+        if (unique) { strcpy(out, tmp); return n; }
+        HANDLE h = k32f_CreateFileA(tmp, GENERIC_WRITE, 0, NULL, 1 /* CREATE_NEW */, 0x80, NULL);
+        if (h != INVALID_HANDLE) { sys_close(U(h)); strcpy(out, tmp); return n; }
+        u32 e = TEB_LAST_ERROR(teb());
+        if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS && e != 5) return 0;
+    }
+    return 0;
+}
+DWORD WINAPI k32f_GetTempFileNameW(const wchar *path, const wchar *prefix, u32 unique, wchar *out)
+{
+    char p[WF_PATH_MAX], pre[16] = { 0 }, res[WF_PATH_MAX];
+    u32 e = to8(path, p);
+    if (e) { fail(e); return 0; }
+    if (prefix) { size_t k = utf16_to_utf8(prefix, wcslen(prefix) < 3 ? wcslen(prefix) : 3, pre, 15); pre[k] = 0; }
+    u32 n = k32f_GetTempFileNameA(p, pre, unique, res);
+    if (n) to16(res, out, 260);
+    return n;
+}
+
+/* ==== odds and ends ========================================================================= */
+BOOL WINAPI k32f_AreFileApisANSI(void) { return TRUE; }
+void WINAPI k32f_SetFileApisToANSI(void) { }
+/* One process at a time uses a file region in practice: locks always succeed. */
+BOOL WINAPI k32f_LockFile(HANDLE h, DWORD a, DWORD b, DWORD c, DWORD d) { (void)a; (void)b; (void)c; (void)d; return wf_handle_kind(U(h)) ? TRUE : fail(ERROR_INVALID_HANDLE); }
+BOOL WINAPI k32f_LockFileEx(HANDLE h, DWORD f, DWORD r, DWORD a, DWORD b, void *o) { (void)f; (void)r; (void)a; (void)b; (void)o; return k32f_LockFile(h, 0, 0, 0, 0); }
+BOOL WINAPI k32f_UnlockFileEx(HANDLE h, DWORD r, DWORD a, DWORD b, void *o) { (void)r; (void)a; (void)b; (void)o; return k32f_LockFile(h, 0, 0, 0, 0); }

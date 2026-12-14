@@ -25,7 +25,7 @@ int copy_to_user(void *udst, const void *src, size_t n);
 /* the socket, if it exists and belongs to the calling process */
 static int own(u64 s) { return s < SOCK_MAX && sock_valid((int)s) && sock_owner((int)s) == OWNER ? (int)s : NET_EINVAL; }
 
-static u64 sys_socket(u64 type, u64 b, u64 c, u64 d) { (void)b; (void)c; (void)d; return (u64)(s64)sock_socket((int)type, OWNER); }
+static u64 sys_socket(u64 type, u64 af, u64 c, u64 d) { (void)c; (void)d; return (u64)(s64)sock_socket_af(af ? (int)af : NET_AF_INET, (int)type, OWNER); }
 static u64 sys_bind(u64 s, u64 addr, u64 c, u64 d) { (void)c; (void)d; return (u64)(s64)sock_bind(own(s), (u32)(addr >> 16), (u16)addr); }
 static u64 sys_listen(u64 s, u64 backlog, u64 c, u64 d) { (void)c; (void)d; return (u64)(s64)sock_listen(own(s), (int)backlog); }
 static u64 sys_connect(u64 s, u64 addr, u64 c, u64 d) { (void)c; (void)d; return (u64)(s64)sock_connect(own(s), (u32)(addr >> 16), (u16)addr); }
@@ -82,6 +82,102 @@ static u64 sys_recvfrom(u64 s, u64 ubuf, u64 len, u64 uaddr)
     return (u64)(s64)n;
 }
 
+/* ---- the *_SA calls: addresses of either family ---------------------------------- */
+_Static_assert(sizeof(net_sysaddr) == sizeof(net_sockaddr), "net_sysaddr layout");
+
+static int addr_in(u64 uaddr, net_sockaddr *a)
+{
+    net_sysaddr x;
+    if (!uaddr || copy_from_user(&x, (void *)uaddr, sizeof x)) return NET_EINVAL;
+    a->family = x.family; a->port = x.port; a->scope = x.scope;
+    memcpy(a->addr.b, x.addr, 16);
+    return 0;
+}
+
+static int addr_out(u64 uaddr, const net_sockaddr *a)
+{
+    net_sysaddr x;
+    x.family = a->family; x.port = a->port; x.scope = a->scope;
+    memcpy(x.addr, a->addr.b, 16);
+    return uaddr && copy_to_user((void *)uaddr, &x, sizeof x) ? NET_EINVAL : 0;
+}
+
+static u64 sys_bind_sa(u64 s, u64 uaddr, u64 c, u64 d)
+{
+    (void)c; (void)d;
+    net_sockaddr a;
+    int r = addr_in(uaddr, &a);
+    return (u64)(s64)(r ? r : sock_bind_sa(own(s), &a));
+}
+
+static u64 sys_connect_sa(u64 s, u64 uaddr, u64 c, u64 d)
+{
+    (void)c; (void)d;
+    net_sockaddr a;
+    int r = addr_in(uaddr, &a);
+    return (u64)(s64)(r ? r : sock_connect_sa(own(s), &a));
+}
+
+static u64 sys_accept_sa(u64 s, u64 uaddr, u64 c, u64 d)
+{
+    (void)c; (void)d;
+    net_sockaddr a;
+    int n = sock_accept_sa(own(s), &a);
+    if (n >= 0 && addr_out(uaddr, &a)) { sock_close(n); return (u64)(s64)NET_EINVAL; }
+    return (u64)(s64)n;
+}
+
+static u64 sys_sendto_sa(u64 s, u64 ubuf, u64 len, u64 uaddr)
+{
+    int k = own(s);
+    if (k < 0) return (u64)(s64)k;
+    if (sock_type(k) != SOCK_DGRAM || !uaddr) return sys_sendto(s, ubuf, len, 0);
+    net_sockaddr a;
+    if (addr_in(uaddr, &a)) return (u64)(s64)NET_EINVAL;
+    if (len > CHUNK) return (u64)(s64)NET_EMSGSIZE;
+    u8 *bounce = kmalloc(CHUNK);
+    if (!bounce) return (u64)(s64)NET_ENOMEM;
+    s64 r = copy_from_user(bounce, (void *)ubuf, len) ? NET_EINVAL : sock_sendto_sa(k, bounce, (int)len, &a);
+    kfree(bounce);
+    return (u64)r;
+}
+
+static u64 sys_recvfrom_sa(u64 s, u64 ubuf, u64 len, u64 uaddr)
+{
+    net_sockaddr a;
+    u8 *bounce = kmalloc(CHUNK);
+    if (!bounce) return (u64)(s64)NET_ENOMEM;
+    memset(&a, 0, sizeof a);
+    int n = sock_recvfrom_sa(own(s), bounce, (int)(len < CHUNK ? len : CHUNK), &a);
+    if (n >= 0 && (copy_to_user((void *)ubuf, bounce, (size_t)n) || (uaddr && addr_out(uaddr, &a)))) n = NET_EINVAL;
+    kfree(bounce);
+    return (u64)(s64)n;
+}
+
+static u64 sys_getname_sa(u64 s, u64 peer, u64 uaddr, u64 d)
+{
+    (void)d;
+    net_sockaddr a;
+    int r = sock_getname_sa(own(s), (int)peer, &a);
+    if (!r) r = addr_out(uaddr, &a);
+    return (u64)(s64)r;
+}
+
+/* lookup: a name to up to max addresses (16 bytes each, IPv4 v4-mapped), sorted */
+static u64 sys_lookup(u64 uname, u64 uout, u64 max, u64 family)
+{
+    char name[256];
+    ip6_addr res[16];
+    int i = 0;
+    for (; i < 255; i++) { if (copy_from_user(&name[i], (char *)uname + i, 1)) return (u64)(s64)NET_EINVAL; if (!name[i]) break; }
+    name[i] = 0;
+    if (max > 16) max = 16;
+    if (!max) return (u64)(s64)NET_EINVAL;
+    int n = dns_lookup(name, (int)family, res, (int)max, 5000);
+    if (n > 0 && copy_to_user((void *)uout, res, (size_t)n * 16)) n = NET_EINVAL;
+    return (u64)(s64)n;
+}
+
 /* options: FIONBIO, FIONREAD, timeouts, SO_ERROR, SO_TYPE */
 static u64 sys_option(u64 s, u64 opt, u64 value, u64 d)
 {
@@ -95,6 +191,9 @@ static u64 sys_option(u64 s, u64 opt, u64 value, u64 d)
     case NET_OPT_SNDTIMEO: return (u64)(s64)sock_set_timeout(k, -1, (int)value);
     case NET_OPT_ERROR:    return (u64)(s64)-sock_error(k);           /* as a positive errno */
     case NET_OPT_TYPE:     return (u64)(s64)sock_type(k);
+    case NET_OPT_V6ONLY:   return (u64)(s64)sock_set_v6only(k, (int)value);
+    case NET_OPT_GET_V6ONLY: return (u64)(s64)sock_get_v6only(k);
+    case NET_OPT_FAMILY:   return (u64)(s64)sock_family(k);
     }
     return (u64)(s64)NET_EINVAL;
 }
@@ -143,7 +242,9 @@ static const sys_fn table[NET_SYS_COUNT] = {
     [NET_SYS_ACCEPT] = sys_accept, [NET_SYS_CONNECT] = sys_connect, [NET_SYS_SENDTO] = sys_sendto,
     [NET_SYS_RECVFROM] = sys_recvfrom, [NET_SYS_SHUTDOWN] = sys_shutdown, [NET_SYS_CLOSE] = sys_close,
     [NET_SYS_OPTION] = sys_option, [NET_SYS_GETNAME] = sys_getname, [NET_SYS_POLL] = sys_poll,
-    [NET_SYS_RESOLVE] = sys_resolve,
+    [NET_SYS_RESOLVE] = sys_resolve, [NET_SYS_BIND_SA] = sys_bind_sa, [NET_SYS_CONNECT_SA] = sys_connect_sa,
+    [NET_SYS_ACCEPT_SA] = sys_accept_sa, [NET_SYS_SENDTO_SA] = sys_sendto_sa, [NET_SYS_RECVFROM_SA] = sys_recvfrom_sa,
+    [NET_SYS_GETNAME_SA] = sys_getname_sa, [NET_SYS_LOOKUP] = sys_lookup,
 };
 
 unsigned long long net_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
@@ -160,8 +261,10 @@ void net_process_exit(u32 pid) { sock_close_owner((void *)(u64)(pid + 1)); }
 /* One kernel entry point per number (the kernel passes up to 6 arguments). */
 #define ENTRY(n) static u64 entry_##n(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) { (void)e; (void)f; return net_syscall(n, a, b, c, d); }
 ENTRY(0) ENTRY(1) ENTRY(2) ENTRY(3) ENTRY(4) ENTRY(5) ENTRY(6) ENTRY(7) ENTRY(8) ENTRY(9) ENTRY(10) ENTRY(11) ENTRY(12)
+ENTRY(13) ENTRY(14) ENTRY(15) ENTRY(16) ENTRY(17) ENTRY(18) ENTRY(19)
 static const ksyscall_fn entries[NET_SYS_COUNT] = { entry_0, entry_1, entry_2, entry_3, entry_4, entry_5, entry_6,
-                                                     entry_7, entry_8, entry_9, entry_10, entry_11, entry_12 };
+                                                     entry_7, entry_8, entry_9, entry_10, entry_11, entry_12,
+                                                     entry_13, entry_14, entry_15, entry_16, entry_17, entry_18, entry_19 };
 
 void net_syscalls_register(void)
 {

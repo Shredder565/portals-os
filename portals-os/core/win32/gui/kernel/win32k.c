@@ -479,7 +479,7 @@ static u64 k_EndPaint(HWND h, const PAINTSTRUCT *ups)
     wnd *w = wnd_get(h);
     if (ps.hdc) gdi_release_window_dc(ps.hdc);
     if (w) for (wnd *c = w->child; c; c = c->next)
-        if ((c->created & 2) && c->ncl) { c->created &= ~2; wm_paint_nc(c); }
+        if ((c->created & 2) && (c->ncl || c->ncr || c->ncb)) { c->created &= ~2; wm_paint_nc(c); }
     W32_UNLOCK();
     return 1;
 }
@@ -525,6 +525,7 @@ static u64 k_CreateWindow(const cw_args *ua)
     w->id = (ULONG_PTR)a.menu; w->inst = a.inst;
     if (c->wnd_extra > 0) { w->cbextra = c->wnd_extra; w->extra = kg_zalloc((size_t)c->wnd_extra + 8); }
     nc_metrics(w->style, a.ex, parent != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
+    w->sb[0][SBI_MAX] = w->sb[1][SBI_MAX] = 100;      /* standard scroll bars: range 0..100 like Windows */
     w->text = wdup(title);
     kg_free(title);
     int x = a.x, y = a.y, cx = a.cx, cy = a.cy;
@@ -587,6 +588,7 @@ static void free_window(wnd *w)
     for (prop **pp = &props; *pp; ) { if ((*pp)->h == w->hwnd) { prop *p = *pp; *pp = p->next; kg_free(p); } else pp = &(*pp)->next; }
     kg_free(w->text);
     kg_free(w->extra);
+    kg_free(w->menu_items);
     w->magic = 0;
     wtab[i] = NULL;
     kg_free(w);
@@ -783,6 +785,7 @@ static u64 k_SetWindowPos(HWND h, HWND after, u64 xy, u64 cxcy, UINT flags)
     if (!w) { W32_UNLOCK(); return 0; }
     if (flags & SWP_FRAMECHANGED) {
         nc_metrics(w->style, w->exstyle, w->parent != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
+        if (w->menu_h) w->nct += w->menu_h;
         wm_paint_nc(w); wnd_invalidate(w, NULL, 1);
     }
     wnd_set_pos(w, x, y, cx, cy, !(flags & SWP_NOMOVE), !(flags & SWP_NOSIZE));
@@ -1034,6 +1037,64 @@ static u64 k_HitTest(HWND h, int x, int y)
     return r;
 }
 
+/* the menu bar of a top-level window: user32 (user/menu.c) owns the menus and
+ * tracks them; the kernel draws the bar's items in the non-client area */
+static u64 k_MenuBar(HWND h, int op, u64 a, u64 b, RECT *out)
+{
+    wchar *items = NULL;
+    if (op == MB_SET && a) {
+        items = kg_zalloc(2048 * 2);
+        if (!items) return 0;
+        const wchar *u = (const wchar *)a;
+        int n = 0;
+        for (; n < 2046; n++) {
+            if (n == 0 || ((u64)(u + n) & 0xFFF) == 0) if (!user_ok(u + n, 2, 0)) { kg_free(items); return 0; }
+            items[n] = u[n];
+            if (!items[n] && (n == 0 || !items[n - 1])) break;
+        }
+        items[n] = 0; items[n + 1] = 0;
+        if (!items[0]) { kg_free(items); items = NULL; }
+    }
+    RECT rc = { 0, 0, 0, 0 };
+    u64 r = 0;
+    W32_LOCK();
+    wnd *w = wnd_get(h);
+    if (w && !w->parent) {
+        rect_t ir;
+        switch (op) {
+        case MB_SET: {
+            kg_free(w->menu_items);
+            w->menu_items = items;
+            items = NULL;
+            int nh = (w->menu_items && (w->style & WS_CAPTION) == WS_CAPTION) ? MENUBAR_H : 0;
+            w->menu_hot = -1;
+            if (nh != w->menu_h) {
+                w->menu_h = nh;
+                nc_metrics(w->style, w->exstyle, 0, &w->ncl, &w->nct, &w->ncr, &w->ncb);
+                w->nct += w->menu_h;
+                send_size(w);
+                wnd_invalidate(w, NULL, 1);
+            }
+            wm_paint_nc(w);
+            r = 1;
+            break;
+        }
+        case MB_HILITE: if (w->menu_hot != (int)a) { w->menu_hot = (int)a; wm_paint_nc(w); } r = 1; break;
+        case MB_ITEMRECT:
+            if (wm_menu_item(w, (int)a, &ir)) { rc.left = w->x + ir.l; rc.top = w->y + ir.t; rc.right = w->x + ir.r; rc.bottom = w->y + ir.b; r = 1; }
+            break;
+        case MB_HIT:
+            for (int i = 0; wm_menu_item(w, i, &ir); i++)
+                if (r_has(&ir, (int)a - w->x, (int)b - w->y)) { r = (u64)i + 1; break; }
+            break;
+        }
+    }
+    W32_UNLOCK();
+    kg_free(items);
+    if (op == MB_ITEMRECT && r) { if (!UOK(out, sizeof rc, 1)) return 0; memcpy(out, &rc, sizeof rc); }
+    return r;
+}
+
 static u64 k_SetMinTrack(HWND h, int minw, int minh)
 {
     W32_LOCK();
@@ -1136,6 +1197,8 @@ static u64 k_SetLong(HWND h, int i, LONG_PTR v, int size, int unicode)
         UINT vis = w->style & WS_VISIBLE;
         w->style = ((UINT)v & ~WS_VISIBLE) | vis;
         nc_metrics(w->style, w->exstyle, w->parent != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
+        if ((w->style & WS_CAPTION) != WS_CAPTION) w->menu_h = 0;
+        if (w->menu_h) w->nct += w->menu_h;
         if (((UINT)v & WS_VISIBLE) && !vis) wnd_show(w, SW_SHOWNA);
         wm_paint_nc(w);
         wnd_invalidate(w, NULL, 1);
@@ -1462,6 +1525,26 @@ void win32k_thread_exit(u32 tid, u32 pid, int last)
 void gdi_syscalls_register(void);
 void wm_init(void);
 
+/* the standard scroll bars' state (user/controls2.c keeps it consistent and
+ * clamps it; the kernel draws it in the non-client area) */
+static u64 k_ScrollBar(HWND h, int bar, int op, int *u)
+{
+    int v[6];
+    if (bar < 0 || bar > 1 || !UOK(u, sizeof v, op == SBO_GET)) return 0;
+    if (op == SBO_SET) memcpy(v, u, sizeof v);
+    W32_LOCK();
+    wnd *w = wnd_get(h);
+    if (!w) { W32_UNLOCK(); return 0; }
+    if (op == SBO_GET) memcpy(v, w->sb[bar], sizeof v);
+    else if (memcmp(w->sb[bar], v, sizeof v)) {
+        memcpy(w->sb[bar], v, sizeof v);
+        if (w->style & (bar ? WS_VSCROLL : WS_HSCROLL)) wm_paint_nc(w);
+    }
+    W32_UNLOCK();
+    if (op == SBO_GET) memcpy(u, v, sizeof v);
+    return 1;
+}
+
 static int win32k_init(void)
 {
     static const struct { u32 nr; void *fn; } t[] = {
@@ -1474,7 +1557,8 @@ static int win32k_init(void)
         { NR_PostMessage, k_PostMessage }, { NR_Translate, k_Translate }, { NR_Timer, k_Timer }, { NR_KeyState, k_KeyState },
         { NR_Cursor, k_Cursor }, { NR_Caret, k_Caret }, { NR_Metrics, k_Metrics }, { NR_Prop, k_Prop },
         { NR_FindWindow, k_FindWindow }, { NR_ListWindows, k_ListWindows }, { NR_SetMinTrack, k_SetMinTrack },
-        { NR_MsgInfo, k_MsgInfo }, { NR_HitTest, k_HitTest }, { NR_Log, k_Log },
+        { NR_MsgInfo, k_MsgInfo }, { NR_HitTest, k_HitTest }, { NR_Log, k_Log }, { NR_MenuBar, k_MenuBar },
+        { NR_ScrollBar, k_ScrollBar },
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (ksyscall_register(t[i].nr, (ksyscall_fn)t[i].fn) < 0) bad++;

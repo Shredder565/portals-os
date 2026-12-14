@@ -16,6 +16,17 @@
  * framebuffer, and only when something changed: an idle desktop costs no
  * CPU: both threads sleep until an input event or a change wakes them.
  *
+ * Display (core/drivers/gpu via kapi.h "displays"): the desktop runs on
+ * display_primary(). After composing, the dirty rectangles are copied to the
+ * driver's framebuffer and handed to its present() (damage: virtio-gpu and
+ * VMware SVGA send just those rectangles to the host). When the framebuffer
+ * is ordinary RAM in our pixel format (virtio-gpu) the screen is composed
+ * right into it (no copy). With a hardware cursor plane the pointer is not
+ * composed at all: moving it is one cursor_move() call, nothing is redrawn.
+ * Mode changes (ChangeDisplaySettingsEx, the shell command "mode") rebuild
+ * the screen buffers and wallpaper, re-lay out the taskbar, maximised and
+ * off-screen windows, and post WM_DISPLAYCHANGE (wm_set_display_mode).
+ *
  * Input. Mouse and keyboard messages go to the window under the pointer /
  * with the focus; the window manager itself handles what Windows handles in
  * its own code: dragging title bars, resizing from the borders, the
@@ -29,6 +40,18 @@ wnd *g_ztop;
 
 static fb_info_t fb;
 static int fb_native, threads_started;
+/* display (drivers/gpu) */
+static display_t *dpy;
+static int zero_copy;               /* back.px is the display's own framebuffer (RAM, XRGB) */
+static int hw_cursor;               /* the pointer is the display's cursor plane */
+static int hw_cursor_kind = -1, hw_cursor_x = -1, hw_cursor_y = -1;
+static int gfx_ready;
+static u32 *back_mem;               /* our own back buffer when not zero_copy */
+int g_cursor_mode;                  /* 0 auto (hardware when the display has it), 1 software only */
+static volatile int display_changed; /* hot-plug / mode event from the display layer */
+static u64 st_cursor_moves;
+int g_desktop_w, g_desktop_h;       /* the mode the user chose (the desktop comes back in it) */
+int g_user_mode_set;                /* set by ChangeDisplaySettings / "mode": hot-plug no longer follows the monitor */
 static kevent_t wm_ev, desktop_done;
 static surf_t back;                 /* the composed screen */
 static u32 *wall;                   /* wallpaper, W*H */
@@ -93,6 +116,8 @@ static void gui_leave_locked(void);
 static __attribute__((unused)) void desktop_cmd(const char *args);
 static void set_hover(wnd *w);
 static void caret_dirty(void);
+static void display_check(void);
+static void hw_cursor_setup(void);
 
 /* ---- dirty rectangles ------------------------------------------------- */
 void wm_dirty(rect_t r)
@@ -142,12 +167,76 @@ void nc_metrics(UINT style, UINT exstyle, int child, int *l, int *t, int *r, int
         int bw = (style & WS_BORDER) ? 1 : 0;
         if (e) bw = 1;
         *l = *r = *t = *b = bw;
-        return;
+    } else {
+        if ((style & WS_CAPTION) == WS_CAPTION) { *l = *r = *b = 1; *t = CAPTION_H; }
+        else if (style & (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME)) { *l = *r = *t = *b = 1; }
+        else { *l = *r = *t = *b = 0; }
+        *l += e; *r += e; *t += e; *b += e;
     }
-    if ((style & WS_CAPTION) == WS_CAPTION) { *l = *r = *b = 1; *t = CAPTION_H; }
-    else if (style & (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME)) { *l = *r = *t = *b = 1; }
-    else { *l = *r = *t = *b = 0; }
-    *l += e; *r += e; *t += e; *b += e;
+    if (style & WS_VSCROLL) *r += SB_SIZE;      /* standard scroll bars: inside the border */
+    if (style & WS_HSCROLL) *b += SB_SIZE;
+}
+
+/* the standard scroll bars of w, in window coordinates (0 = none) */
+static int sb_rect(wnd *w, int bar, rect_t *r)
+{
+    if (bar == 1 && (w->style & WS_VSCROLL)) {
+        int l = w->w - w->ncr;
+        *r = mkrect(l, w->nct, l + SB_SIZE, w->h - w->ncb);
+        return !r_empty(r);
+    }
+    if (bar == 0 && (w->style & WS_HSCROLL)) {
+        int t = w->h - w->ncb;
+        *r = mkrect(w->ncl, t, w->w - w->ncr, t + SB_SIZE);
+        return !r_empty(r);
+    }
+    return 0;
+}
+
+int wm_sb_hit(wnd *w, int sx, int sy)
+{
+    if (!(w->style & (WS_VSCROLL | WS_HSCROLL))) return 0;
+    int ox, oy;
+    wnd_window_screen(w, &ox, &oy);
+    rect_t r;
+    if (sb_rect(w, 1, &r) && r_has(&r, sx - ox, sy - oy)) return HTVSCROLL;
+    if (sb_rect(w, 0, &r) && r_has(&r, sx - ox, sy - oy)) return HTHSCROLL;
+    return 0;
+}
+
+/* Windows 11 look: a light track, small arrow glyphs, a rounded thumb */
+static void sb_draw(surf_t *s, rect_t clip, wnd *w, int ox, int oy)
+{
+    for (int bar = 0; bar < 2; bar++) {
+        rect_t r;
+        if (!sb_rect(w, bar, &r)) continue;
+        r = r_off(r, ox, oy);
+        const int *sb = w->sb[bar];
+        int vert = bar == 1, len = vert ? r.b - r.t : r.r - r.l, arrow, t0, t1;
+        sb_layout(len, SB_SIZE, sb, &arrow, &t0, &t1);
+        int pressed = (sb[SBI_FLAGS] >> SBF_PRESSED_SHIFT) & 0xF;
+        g_fill(s, clip, r, 0xF9F6F3);
+        for (int k = 0; k < 2; k++) {                       /* arrows: small filled triangles */
+            int dis = sb[SBI_FLAGS] & (k ? SBF_DISABLE_RD : SBF_DISABLE_LU) || t1 == t0;
+            u32 c = dis ? 0xCFC5BB : (pressed == (k ? SBP_LINEDOWN : SBP_LINEUP)) ? 0x4E3A2C : 0x8F8277;
+            float cx, cy;
+            if (vert) { cx = r.l + SB_SIZE / 2.0f; cy = k ? r.b - arrow / 2.0f : r.t + arrow / 2.0f; }
+            else { cy = r.t + SB_SIZE / 2.0f; cx = k ? r.r - arrow / 2.0f : r.l + arrow / 2.0f; }
+            for (int i = 0; i < 4; i++) {                       /* row i of the triangle: tip first */
+                if (vert) { int y = k ? (int)cy + 2 - i : (int)cy - 2 + i; g_fill(s, clip, mkrect((int)cx - i, y, (int)cx + i + 1, y + 1), c); }
+                else { int x = k ? (int)cx + 2 - i : (int)cx - 2 + i; g_fill(s, clip, mkrect(x, (int)cy - i, x + 1, (int)cy + i + 1), c); }
+            }
+        }
+        if (t1 > t0) {
+            u32 c = pressed == SBP_THUMB ? 0x6B5D52 : 0xA89C90;
+            rect_t tr = vert ? mkrect(r.l + 4, r.t + t0 + 1, r.r - 4, r.t + t1 - 1) : mkrect(r.l + t0 + 1, r.t + 4, r.l + t1 - 1, r.b - 4);
+            g_fill_round(s, clip, tr, 4, c);
+        }
+    }
+    if ((w->style & WS_VSCROLL) && (w->style & WS_HSCROLL)) {       /* the corner between them */
+        int l = w->w - w->ncr, t = w->h - w->ncb;
+        g_fill(s, clip, mkrect(ox + l, oy + t, ox + l + SB_SIZE, oy + t + SB_SIZE), 0xF9F6F3);
+    }
 }
 
 /* caption buttons: 0 close, 1 maximise/restore, 2 minimise */
@@ -170,14 +259,17 @@ void wm_paint_nc(wnd *w)
     wnd *top = wnd_top(w);
     if (!top->surf.px) return;
     surf_t *s = &top->surf;
-    if (w->parent) {                          /* a child with a border */
-        if (!w->ncl) return;
+    if (w->parent) {                          /* a child with a border and/or scroll bars */
+        if (!w->ncl && !w->ncr && !w->ncb) return;
         int x, y;
         wnd_origin_in_top(w, &x, &y);
         rect_t clip = mkrect(0, 0, s->w, s->h);
-        u32 c = (w == g_focus && (w->exstyle & WS_EX_CLIENTEDGE)) ? TH_ACCENT : TH_CTRL_BORDER;
-        g_frame(s, clip, mkrect(x, y, x + w->w, y + w->h), c);
-        if (w->ncl > 1) g_frame(s, clip, mkrect(x + 1, y + 1, x + w->w - 1, y + w->h - 1), TH_WINDOW);
+        if (w->ncl) {
+            u32 c = (w == g_focus && (w->exstyle & WS_EX_CLIENTEDGE)) ? TH_ACCENT : TH_CTRL_BORDER;
+            g_frame(s, clip, mkrect(x, y, x + w->w, y + w->h), c);
+            if (w->ncl > 1) g_frame(s, clip, mkrect(x + 1, y + 1, x + w->w - 1, y + w->h - 1), TH_WINDOW);
+        }
+        if (w->style & (WS_VSCROLL | WS_HSCROLL)) sb_draw(s, r_and(clip, wnd_client_clip_in_top(w->parent)), w, x, y);
         wm_dirty_surface(top, mkrect(x, y, x + w->w, y + w->h));
         return;
     }
@@ -198,6 +290,17 @@ void wm_paint_nc(wnd *w)
         for (int i = 0; i < 3; i++) if (cap_has(w, i)) right = cap_btn(w, i).l;
         rect_t tclip = r_and(clip, mkrect(0, 0, right - 4, w->nct));
         if (w->text) g_text(s, tclip, tx, (CAPTION_H - 16) / 2, w->text, wstrlen(w->text), &g_font_title, text);
+        if (w->menu_h) {                      /* the menu bar under the caption (items from user32 SetMenu) */
+            rect_t mb = mkrect(1, CAPTION_H, w->w - 1, CAPTION_H + w->menu_h);
+            g_fill(s, clip, mb, 0xFAF6F2);
+            g_fill(s, clip, mkrect(1, mb.b - 1, w->w - 1, mb.b), 0xEAE2DA);
+            rect_t ir;
+            const wchar *it = w->menu_items;
+            for (int i = 0; it && *it && wm_menu_item(w, i, &ir); i++, it += wstrlen(it) + 1) {
+                if (i == w->menu_hot) g_fill_round(s, clip, mkrect(ir.l, ir.t + 2, ir.r, ir.b - 3), 4, 0xE9DDD1);
+                g_text(s, r_and(clip, mb), ir.l + 10, ir.t + (w->menu_h - 16) / 2 - 1, it, wstrlen(it), &g_font_ui, TH_CTRL_TEXT);
+            }
+        }
         for (int i = 0; i < 3; i++) {
             if (!cap_has(w, i)) continue;
             rect_t b = cap_btn(w, i);
@@ -230,13 +333,32 @@ void wm_paint_nc(wnd *w)
     }
     if (w->ncl > 1) {                         /* WS_EX_CLIENTEDGE on a top-level window */
         rect_t in = mkrect(w->ncl - 2, w->nct - 2, w->w - w->ncr + 2, w->h - w->ncb + 2);
+        if (w->style & WS_VSCROLL) in.r += SB_SIZE;
+        if (w->style & WS_HSCROLL) in.b += SB_SIZE;
         g_frame(s, clip, in, TH_CTRL_BORDER);
         g_frame(s, clip, mkrect(in.l + 1, in.t + 1, in.r - 1, in.b - 1), TH_WINDOW);
+    }
+    if (w->style & (WS_VSCROLL | WS_HSCROLL)) {
+        sb_draw(s, clip, w, 0, 0);
+        wm_dirty_surface(w, mkrect(0, 0, w->w, w->h));
     }
     wm_dirty_surface(w, mkrect(0, 0, w->w, w->nct));
     wm_dirty_surface(w, mkrect(0, 0, 1, w->h));
     wm_dirty_surface(w, mkrect(w->w - 1, 0, w->w, w->h));
     wm_dirty_surface(w, mkrect(0, w->h - 1, w->w, w->h));
+}
+
+int wm_menu_item(wnd *w, int i, rect_t *r)
+{
+    const wchar *it = w->menu_items;
+    if (!w->menu_h || !it || i < 0) return 0;
+    int x = 6;
+    for (int k = 0; *it; k++, it += wstrlen(it) + 1) {
+        int iw = g_text_w(&g_font_ui, it, wstrlen(it)) + 20;
+        if (k == i) { *r = mkrect(x, CAPTION_H, x + iw, CAPTION_H + w->menu_h); return x + iw <= w->w - 2; }
+        x += iw;
+    }
+    return 0;
 }
 
 int wm_hit_test(wnd *w, int sx, int sy)
@@ -259,6 +381,7 @@ int wm_hit_test(wnd *w, int sx, int sy)
         if (t) return HTTOP;
         if (b) return HTBOTTOM;
     }
+    if (w->menu_h && y >= CAPTION_H && y < CAPTION_H + w->menu_h && x >= w->ncl && x < w->w - w->ncr) return HTMENU;
     if (y < w->nct && (w->style & WS_CAPTION) == WS_CAPTION) {
         for (int i = 0; i < 3; i++) {
             if (!cap_has(w, i)) continue;
@@ -269,6 +392,8 @@ int wm_hit_test(wnd *w, int sx, int sy)
         return HTCAPTION;
     }
     if (x >= w->ncl && x < w->w - w->ncr && y >= w->nct && y < w->h - w->ncb) return HTCLIENT;
+    int sbh = wm_sb_hit(w, sx, sy);
+    if (sbh) return sbh;
     return HTBORDER;
 }
 
@@ -350,8 +475,17 @@ surf_t *wm_screen_surface(void) { return g_gui_active ? &back : NULL; }
 void wm_work_area(rect_t *r) { *r = mkrect(0, 0, g_scr_w ? g_scr_w : 1024, (g_scr_h ? g_scr_h : 768) - TASKBAR_H); }
 
 /* ---- mouse pointer and caret ------------------------------------------ */
+static void hw_cursor_load(void);
 static void cursor_dirty(void)
 {
+    if (hw_cursor) {                          /* the cursor plane moves; nothing to compose */
+        if (g_mouse_x != hw_cursor_x || g_mouse_y != hw_cursor_y) {
+            hw_cursor_x = g_mouse_x; hw_cursor_y = g_mouse_y;
+            dpy->cursor_move(dpy, g_mouse_x, g_mouse_y);
+            st_cursor_moves++;
+        }
+        return;
+    }
     rect_t r;
     g_cursor_rect(cursor_kind, g_mouse_x, g_mouse_y, &r);
     wm_dirty(mkrect(r.l - 2, r.t - 2, r.r + 2, r.b + 2));
@@ -362,6 +496,7 @@ void wm_set_cursor(int kind)
     if (kind == cursor_kind) return;
     cursor_dirty();
     cursor_kind = kind;
+    if (hw_cursor) hw_cursor_load();
     cursor_dirty();
 }
 
@@ -702,6 +837,7 @@ static void blit_rounded(const surf_t *src, rect_t wr, rect_t d, int rounded, u3
 
 static void flush_rect(rect_t r)
 {
+    if (zero_copy) return;                    /* composed in place */
     for (int y = r.t; y < r.b; y++) {
         u32 *src = &SPX(&back, r.l, y);
         u32 *dst = (u32 *)fb.base + (long long)y * fb.stride + r.l;
@@ -749,7 +885,7 @@ static void compose_rect(rect_t d)
         cr = r_and(cr, r_off(vis, top->x, top->y));
         for (int y = cr.t; y < cr.b; y++) for (int x = cr.l; x < cr.r; x++) SPX(&back, x, y) ^= 0xFFFFFF;
     }
-    g_cursor(&back, d, g_mouse_x, g_mouse_y, cursor_kind);
+    if (!hw_cursor) g_cursor(&back, d, g_mouse_x, g_mouse_y, cursor_kind);
 }
 
 static void wm_compose(void)
@@ -758,13 +894,17 @@ static void wm_compose(void)
     u64 t0 = kg_tsc();
     int n = ndirty;
     rect_t list[MAXDIRTY];
+    display_rect_t dr[MAXDIRTY];
     memcpy(list, dirty, sizeof(rect_t) * n);
     ndirty = 0;
     for (int i = 0; i < n; i++) {
         compose_rect(list[i]);
         flush_rect(list[i]);
         st_pixels += (u64)(list[i].r - list[i].l) * (list[i].b - list[i].t);
+        dr[i].x = list[i].l; dr[i].y = list[i].t; dr[i].w = list[i].r - list[i].l; dr[i].h = list[i].b - list[i].t;
     }
+    if (dpy && dpy->present) dpy->present(dpy, dr, n);
+    else if (dpy) kevent_set(&dpy->frame_done);
     st_frames++;
     last_compose_ms = kg_ms();
     st_compose_tsc += kg_tsc() - t0;
@@ -774,9 +914,11 @@ void wm_stats(void)
 {
     u64 total = kg_tsc() - st_start_tsc, hz = tsc_hz ? tsc_hz : 1;
     u64 work = st_work_tsc + st_compose_tsc;
-    kg_log("[gui] stats: %llu frames, %llu Kpixels composed, compose %llu ms, GUI threads busy %llu ms = %llu.%llu%% of %llu s, %llu input events\n",
+    kg_log("[gui] stats: %llu frames, %llu Kpixels composed, compose %llu ms, GUI threads busy %llu ms = %llu.%llu%% of %llu s, %llu input events; "
+           "%llu pixels flushed, %llu cursor moves, %s cursor, display %s %ux%u\n",
            st_frames, st_pixels / 1000, st_compose_tsc * 1000 / hz, work * 1000 / hz, total ? work * 100 / total : 0,
-           total ? work * 1000 / total % 10 : 0, total / hz, st_events);
+           total ? work * 1000 / total % 10 : 0, total / hz, st_events, st_pixels, st_cursor_moves, hw_cursor ? "hardware" : "software",
+           dpy ? dpy->name : "-", g_scr_w, g_scr_h);
 }
 
 /* ---- input: mouse ------------------------------------------------------ */
@@ -881,6 +1023,7 @@ static void mouse_event(const input_event_t *e)
 {
     int ox = g_mouse_x, oy = g_mouse_y, ob = g_mouse_buttons;
     int nx = ox + e->dx, ny = oy + e->dy;
+    if (e->pressed & INPUT_MOUSE_ABSOLUTE) { nx = (int)((s64)e->dx * g_scr_w >> 16); ny = (int)((s64)e->dy * g_scr_h >> 16); }   /* USB tablet */
     if (nx < 0) nx = 0;
     if (ny < 0) ny = 0;
     if (nx >= g_scr_w) nx = g_scr_w - 1;
@@ -999,6 +1142,14 @@ static void mouse_event(const input_event_t *e)
         int hot = ht == HTCLOSE ? 1 : ht == HTMAXBUTTON ? 2 : ht == HTMINBUTTON ? 3 : 0;
         set_hot(top, hot);
         wm_set_cursor(cursor_for_ht(ht));
+        if (ldown && (ht == HTVSCROLL || ht == HTHSCROLL)) {   /* user32 tracks the scroll bar (user/controls2.c) */
+            queue_post(top->tid, top->hwnd, WM_NCLBUTTONDOWN, (WPARAM)ht, (LPARAM)(((u32)(u16)y << 16) | (u16)x), 0);
+            return;
+        }
+        if (ldown && ht == HTMENU) {              /* user32 tracks the menu (user/menu.c) */
+            queue_post(top->tid, top->hwnd, WM_NCLBUTTONDOWN, HTMENU, (LPARAM)(((u32)(u16)y << 16) | (u16)x), 0);
+            return;
+        }
         if (ldown) {
             u64 now = kg_ms();
             int dbl = (ht == HTCAPTION && last_click_hwnd == top->hwnd && last_click_btn == -1 && now - last_click_ms < 500);
@@ -1021,6 +1172,10 @@ static void mouse_event(const input_event_t *e)
     set_hot(NULL, 0);
     wnd *w = child_at(top, x, y);
     set_hover(w);
+    if (ldown && w != top && !(w->style & WS_DISABLED)) {    /* a child's standard scroll bar */
+        int sbh = wm_sb_hit(w, x, y);
+        if (sbh) { queue_post(w->tid, w->hwnd, WM_NCLBUTTONDOWN, (WPARAM)sbh, (LPARAM)(((u32)(u16)y << 16) | (u16)x), 0); return; }
+    }
     if (w->style & WS_DISABLED) { wm_set_cursor(CUR_ARROW); return; }
     int ck = w->cls ? wm_cursor_kind_from_handle(w->cls->cursor) : CUR_ARROW;
     if (ck >= 0) wm_set_cursor(ck);
@@ -1153,6 +1308,8 @@ static void compose_thread(void *arg)
             int Y, M, D, hh, mm;
             civil(kg_filetime(), &Y, &M, &D, &hh, &mm);
             if (hh * 60 + mm != clock_minute) taskbar_draw();
+            if (display_changed) display_check();
+            hw_cursor_setup();                        /* "mode cursor sw|hw" */
             extern int user_paint_pending(void);
             if (ndirty) {
                 u64 since = now - last_compose_ms;
@@ -1189,28 +1346,232 @@ void wm_init(void)
 #endif
 }
 
+/* ---- the display (kapi.h "displays", core/drivers/gpu) ------------------------- */
+/* The buffers that depend on the screen size: back buffer (unless we compose
+ * into the display's own RAM framebuffer), wallpaper, taskbar. */
+static int screen_setup(void)
+{
+    int W = (int)fb.width, H = (int)fb.height;
+    int zc = dpy && (dpy->caps & DCAP_FB_RAM) && fb.rshift == 16 && fb.gshift == 8 && fb.bshift == 0;
+    u32 *nw = kg_alloc((size_t)W * H * 4), *nt = kg_alloc((size_t)W * TASKBAR_H * 4), *nb = NULL;
+    if (!zc) nb = kg_alloc((size_t)W * H * 4);
+    if (!nw || !nt || (!zc && !nb)) { kg_free(nw); kg_free(nt); kg_free(nb); return -1; }
+    kg_free(wall); kg_free(taskbar.px); kg_free(back_mem);
+    wall = nw; taskbar.px = nt; back_mem = nb;
+    zero_copy = zc;
+    if (zc) { back.px = (u32 *)fb.base; back.stride = (int)fb.stride; }
+    else { back.px = back_mem; back.stride = W; }
+    back.w = W; back.h = H;
+    taskbar.w = W; taskbar.h = TASKBAR_H; taskbar.stride = W;
+    g_scr_w = W; g_scr_h = H;
+    fb_native = fb.rshift == 16 && fb.gshift == 8 && fb.bshift == 0;
+    make_wallpaper();
+    if (g_mouse_x >= W) g_mouse_x = W - 1;
+    if (g_mouse_y >= H) g_mouse_y = H - 1;
+    return 0;
+}
+
+/* The pointer image as straight ARGB: drawn once on black and once on white;
+ * the difference gives the coverage (alpha) of anti-aliased edges. */
+static void hw_cursor_load(void)
+{
+    if (!hw_cursor || hw_cursor_kind == cursor_kind) return;
+    static u32 blk[32 * 32], wht[32 * 32], argb[32 * 32];
+    rect_t r;
+    g_cursor_rect(cursor_kind, 0, 0, &r);
+    int hx = -r.l + 2, hy = -r.t + 2;                 /* hot spot inside a 32x32 image (2 px margin) */
+    if (cursor_kind == CUR_WAIT) { hx = 12; hy = 12; }
+    surf_t sb = { blk, 32, 32, 32 }, sw = { wht, 32, 32, 32 };
+    for (int i = 0; i < 32 * 32; i++) { blk[i] = 0x000000; wht[i] = 0xFFFFFF; }
+    g_cursor(&sb, mkrect(0, 0, 32, 32), hx, hy, cursor_kind);
+    g_cursor(&sw, mkrect(0, 0, 32, 32), hx, hy, cursor_kind);
+    for (int i = 0; i < 32 * 32; i++) {
+        int a = 255 - (int)((wht[i] & 0xFF) - (blk[i] & 0xFF));      /* white - black = 255 - alpha */
+        if (a <= 0) { argb[i] = 0; continue; }
+        u32 c = 0;
+        for (int sh = 0; sh < 24; sh += 8) {
+            int v = (int)((blk[i] >> sh) & 0xFF) * 255 / a;
+            c |= (u32)(v > 255 ? 255 : v) << sh;
+        }
+        argb[i] = (u32)a << 24 | c;
+    }
+    if (dpy->cursor_image(dpy, argb, 32, 32, hx, hy) == 0) {
+        hw_cursor_kind = cursor_kind;
+        hw_cursor_x = -1;                              /* send the position again */
+    } else {
+        kg_log("[gui] hardware cursor refused by %s: software pointer\n", dpy->name);
+        hw_cursor = 0;
+        cursor_dirty();
+    }
+}
+
+static void hw_cursor_setup(void)
+{
+    int want = dpy && (dpy->caps & DCAP_CURSOR) && dpy->cursor_image && dpy->cursor_move && !g_cursor_mode;
+    if (want == hw_cursor && (!want || hw_cursor_kind == cursor_kind)) return;
+    if (!want && hw_cursor) { dpy->cursor_image(dpy, NULL, 0, 0, 0, 0); hw_cursor = 0; hw_cursor_kind = -1; cursor_dirty(); return; }
+    if (want) {
+        cursor_dirty();                                /* the software pointer goes away */
+        hw_cursor = 1; hw_cursor_kind = -1;
+        hw_cursor_load();
+        cursor_dirty();
+    }
+}
+
+/* the new screen size: re-lay out what depends on it (lock held) */
+static void relayout(int oldw, int oldh)
+{
+    int W = g_scr_w, H = g_scr_h;
+    rect_t wa;
+    wm_work_area(&wa);
+    start_open = 0; start_hot = -1;
+    drag = DRAG_NONE;
+    toast[0] = 0;
+    for (wnd *w = g_ztop; w; w = w->znext) {
+        if (w->maximized) {
+            wnd_set_pos(w, wa.l, wa.t, wa.r - wa.l, wa.b - wa.t, 1, 1);
+        } else {
+            int x = w->x, y = w->y;
+            if (x + w->w > W) x = W - w->w;
+            if (x < 0) x = 0;
+            if (y + CAPTION_H > wa.b) y = wa.b - w->h;
+            if (y < 0) y = 0;
+            if (x != w->x || y != w->y) wnd_set_pos(w, x, y, 0, 0, 1, 0);
+            /* a restored size bigger than the screen is kept (like Windows), the title bar stays reachable */
+        }
+        if (w->maximized && (w->restore.r > W || w->restore.b > wa.b)) {     /* "Restore" must land on the screen */
+            int rw = rmin(w->restore.r - w->restore.l, W), rh = rmin(w->restore.b - w->restore.t, wa.b - wa.t);
+            int rx = rmax(0, rmin(w->restore.l, W - rw)), ry = rmax(0, rmin(w->restore.t, wa.b - rh));
+            w->restore = mkrect(rx, ry, rx + rw, ry + rh);
+        }
+        queue_post(w->tid, w->hwnd, 0x007E /* WM_DISPLAYCHANGE */, 32, (LPARAM)(((u32)(u16)H << 16) | (u16)W), 0);
+    }
+    kg_log("[gui] desktop re-laid out: %dx%d -> %dx%d, work area %dx%d\n", oldw, oldh, W, H, wa.r - wa.l, wa.b - wa.t);
+}
+
+/* Change the resolution (lock held). Returns 0, -2 the display cannot show
+ * that mode, -1 failed (the old mode stays). */
+int wm_set_display_mode(int w, int h, int hz)
+{
+    display_t *d = dpy ? dpy : display_primary();
+    if (!d) return -1;
+    if (!g_gui_active) {                               /* the console keeps its mode; the desktop starts in this one */
+        if (!(d->caps & DCAP_MODESET) && (w != d->mode.width || h != d->mode.height)) return -2;
+        display_mode_t m[GPU_MODES_MAX];
+        int n = d->get_modes ? d->get_modes(d, m, GPU_MODES_MAX) : 0, ok = 0;
+        for (int i = 0; i < n; i++) if (m[i].width == w && m[i].height == h) ok = 1;
+        if (!ok) return -2;
+        g_desktop_w = w; g_desktop_h = h;
+        return 0;
+    }
+    if (w == g_scr_w && h == g_scr_h && (!hz || hz == d->mode.refresh)) return 0;
+    if (w < 640 || h < 480) return -2;
+    u64 t0 = kg_ms();
+    int oldw = g_scr_w, oldh = g_scr_h;
+    int r = display_set_mode(d, (u32)w, (u32)h, (u32)hz);
+    if (r != 0) {
+        kg_log("[gui] display %s: mode %dx%d refused\n", d->name, w, h);
+        fb = d->fb;
+        if ((int)fb.width != g_scr_w || (int)fb.height != g_scr_h) { screen_setup(); relayout(oldw, oldh); }
+        else if (zero_copy) back.px = (u32 *)fb.base;
+        wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));
+        return -2;
+    }
+    fb = d->fb;
+    if (screen_setup() != 0) {                         /* no memory: go back */
+        kg_log("[gui] not enough memory for %dx%d\n", w, h);
+        display_set_mode(d, (u32)oldw, (u32)oldh, 0);
+        fb = d->fb;
+        screen_setup();
+        wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));
+        return -1;
+    }
+    relayout(oldw, oldh);
+    hw_cursor_x = -1; hw_cursor_kind = -1;
+    if (hw_cursor) hw_cursor_load();
+    cursor_dirty();
+    taskbar_draw();
+    ndirty = 0;
+    wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));
+    kevent_set(&wm_ev);
+    g_desktop_w = g_scr_w; g_desktop_h = g_scr_h;
+    kg_log("[gui] display mode %dx%d@%d on %s (%s, stride %u) in %llu ms\n", g_scr_w, g_scr_h, d->mode.refresh, d->name,
+           zero_copy ? "composed in place" : "copied", fb.stride, kg_ms() - t0);
+    return 0;
+}
+
+static void display_listener(display_t *d, int ev)
+{
+    if (ev == DISPLAY_EV_HOTPLUG && d == dpy) { display_changed = 1; wm_kick(); }
+}
+
+/* hot-plug: the monitor changed; follow its preferred mode unless the user chose one */
+static void display_check(void)
+{
+    display_changed = 0;
+    if (!g_gui_active || !dpy || g_user_mode_set || !dpy->get_modes) return;
+    display_mode_t m[GPU_MODES_MAX];
+    int n = dpy->get_modes(dpy, m, GPU_MODES_MAX);
+    for (int i = 0; i < n; i++)
+        if (m[i].flags & DMODE_PREFERRED) {
+            kg_log("[gui] display %s changed: preferred mode now %ux%u\n", dpy->name, m[i].width, m[i].height);
+            wm_set_display_mode(m[i].width, m[i].height, 0);
+            return;
+        }
+}
+
+/* Benchmarks for the shell command "gfxbench" (lock held): full-screen
+ * compose + present, present only, and a clock-sized update. */
+void wm_bench(int frames)
+{
+    if (!g_gui_active) { kg_log("gfxbench: the desktop is not on\n"); return; }
+    if (frames < 1) frames = 1;
+    /* wall-clock time (the APIC timer), not the TSC: under emulation the TSC rate is only an estimate */
+    u64 t0 = kg_ms();
+    for (int i = 0; i < frames; i++) { wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h)); wm_compose(); }
+    u64 t1 = kg_ms();
+    display_rect_t full = { 0, 0, g_scr_w, g_scr_h };
+    for (int i = 0; i < frames; i++) { if (dpy && dpy->present) dpy->present(dpy, &full, 1); else flush_rect(mkrect(0, 0, g_scr_w, g_scr_h)); }
+    u64 t2 = kg_ms();
+    rect_t clk = mkrect(g_scr_w - 120, g_scr_h - TASKBAR_H, g_scr_w, g_scr_h);
+    for (int i = 0; i < frames; i++) { taskbar_draw(); ndirty = 0; wm_dirty(clk); wm_compose(); }
+    u64 t3 = kg_ms();
+    /* microseconds per frame */
+    u64 a = (t1 - t0) * 1000 / frames, b = (t2 - t1) * 1000 / frames, c = (t3 - t2) * 1000 / frames;
+    char fa[16], fb2[16], fc[16];
+    fmt_snprintf(fa, sizeof fa, a ? "%llu" : ">%d", a ? 1000000 / a : 1000 * frames);
+    fmt_snprintf(fb2, sizeof fb2, b ? "%llu" : ">%d", b ? 1000000 / b : 1000 * frames);
+    fmt_snprintf(fc, sizeof fc, c ? "%llu" : ">%d", c ? 1000000 / c : 1000 * frames);
+    kg_log("[gui] gfxbench %s %dx%d %s: full-screen redraw %llu.%llu ms/frame = %s fps; present only %llu.%llu ms = %s fps; "
+           "clock update (taskbar redraw + %dx%d compose) %llu.%llu ms = %s fps\n",
+           dpy ? dpy->name : "-", g_scr_w, g_scr_h, zero_copy ? "in place" : "copy", a / 1000, a / 100 % 10, fa,
+           b / 1000, b / 100 % 10, fb2, clk.r - clk.l, clk.b - clk.t, c / 1000, c / 100 % 10, fc);
+}
+
 /* ---- entering and leaving the desktop (w32_lock held) -------------------------- */
 int gui_enter(void)
 {
     if (g_gui_active) return 1;
-    const fb_info_t *f = fb_get();
-    if (!f || f->width < 640 || f->height < 480) { kg_log("[gui] no usable framebuffer: windows stay invisible\n"); return 0; }
-    fb = *f;
-    int W = (int)fb.width, H = (int)fb.height;
-    if (!back.px) {
-        back.px = kg_alloc((size_t)W * H * 4);
-        wall = kg_alloc((size_t)W * H * 4);
-        taskbar.px = kg_alloc((size_t)W * TASKBAR_H * 4);
-        if (!back.px || !wall || !taskbar.px) {
-            kg_free(back.px); kg_free(wall); kg_free(taskbar.px);
-            back.px = wall = taskbar.px = NULL;
-            kg_log("[gui] not enough memory for the desktop\n");
-            return 0;
+    dpy = display_primary();
+    if (!dpy || !dpy->mode.width) {
+        if (dpy && dpy->set_mode && dpy->get_modes) {           /* a display nobody has set up yet: its preferred mode */
+            display_mode_t m[GPU_MODES_MAX];
+            int n = dpy->get_modes(dpy, m, GPU_MODES_MAX);
+            for (int i = 0; i < n; i++) if ((m[i].flags & DMODE_PREFERRED) && display_set_mode(dpy, m[i].width, m[i].height, 0) == 0) break;
         }
-        back.w = W; back.h = H; back.stride = W;
-        taskbar.w = W; taskbar.h = TASKBAR_H; taskbar.stride = W;
-        g_scr_w = W; g_scr_h = H;
-        fb_native = fb.rshift == 16 && fb.gshift == 8 && fb.bshift == 0;
+        if (!dpy || !dpy->mode.width) { kg_log("[gui] no usable framebuffer: windows stay invisible\n"); return 0; }
+    }
+    if (g_desktop_w && (g_desktop_w != dpy->mode.width || g_desktop_h != dpy->mode.height))
+        if (display_set_mode(dpy, (u32)g_desktop_w, (u32)g_desktop_h, 0) != 0) kg_log("[gui] mode %dx%d refused\n", g_desktop_w, g_desktop_h);
+    fb = dpy->fb;
+    if (fb.width < 640 || fb.height < 480) { kg_log("[gui] no usable framebuffer: windows stay invisible\n"); return 0; }
+    int W = (int)fb.width, H = (int)fb.height;
+    if (!gfx_ready || W != g_scr_w || H != g_scr_h || (zero_copy && back.px != fb.base) || !zero_copy != !((dpy->caps & DCAP_FB_RAM) && fb.rshift == 16 && fb.bshift == 0)) {
+        if (!gfx_ready) { g_mouse_x = W / 2; g_mouse_y = H / 2; }
+        if (screen_setup() != 0) { kg_log("[gui] not enough memory for the desktop\n"); return 0; }
+    }
+    if (!gfx_ready) {
+        gfx_ready = 1;
         gfx_init();
         for (int i = 0; i < R; i++)
             for (int j = 0; j < R; j++) {
@@ -1226,18 +1587,19 @@ int gui_enter(void)
                 float v = d >= 1 ? 0 : (1 - d) * (1 - d);
                 sh_tab[i][j] = (u8)(v * 70);
             }
-        make_wallpaper();
         /* TSC speed, for the statistics */
         u64 t0 = kg_tsc(), m0 = kg_ms();
         while (kg_ms() - m0 < 20) cpu_relax();
         tsc_hz = (kg_tsc() - t0) * 50;
-        g_mouse_x = W / 2; g_mouse_y = H / 2;
+        display_listen(display_listener);
     }
     g_gui_active = 1;
     con_release_screen(1);
     cursor_kind = CUR_ARROW;
+    hw_cursor = 0; hw_cursor_kind = -1; hw_cursor_x = -1;
+    hw_cursor_setup();
     ndirty = 0;
-    st_start_tsc = kg_tsc(); st_work_tsc = st_frames = st_pixels = st_compose_tsc = st_events = 0;
+    st_start_tsc = kg_tsc(); st_work_tsc = st_frames = st_pixels = st_compose_tsc = st_events = st_cursor_moves = 0;
     taskbar_draw();
     wm_dirty(mkrect(0, 0, W, H));
     if (!threads_started) {
@@ -1246,6 +1608,9 @@ int gui_enter(void)
         kthread_create("gui-compose", compose_thread, NULL);
     }
     kevent_set(&wm_ev);
+    kg_log("[gui] display %s: %s, mode %ux%u@%u, %s, %s cursor\n", dpy->name, dpy->desc ? dpy->desc : "", dpy->mode.width,
+           dpy->mode.height, dpy->mode.refresh, zero_copy ? "composed in place, damage flushed" : (dpy->caps & DCAP_PRESENT) ? "copied, damage flushed" : "copied to the scanned-out framebuffer",
+           hw_cursor ? "hardware" : "software");
     kg_log("[gui] desktop on: %dx%d, framebuffer %s\n", W, H, fb_native ? "XRGB (direct copy)" : "converted");
     return 1;
 }
@@ -1257,6 +1622,12 @@ static void gui_leave_locked(void)
     start_open = 0;
     drag = DRAG_NONE;
     g_gui_active = 0;
+    if (hw_cursor) { dpy->cursor_image(dpy, NULL, 0, 0, 0, 0); hw_cursor = 0; }
+    /* the text console draws into the firmware's mode (fb_get) */
+    const fb_info_t *con = fb_get();
+    if (dpy && dpy->boot_display && con && (dpy->mode.width != con->width || dpy->mode.height != con->height)) {
+        if (display_set_mode(dpy, con->width, con->height, 0) == 0) kg_log("[gui] display %s back to the console's %ux%u\n", dpy->name, con->width, con->height);
+    }
     con_release_screen(0);
     kg_log("[gui] desktop off, back to the console\n");
 }

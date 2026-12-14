@@ -17,7 +17,6 @@
  */
 #include "user.h"
 
-extern u8 ki_exception_return[];                    /* sys.S */
 static process cur_proc;
 process *cur = &cur_proc;
 u64 g_tsc_hz;
@@ -191,7 +190,7 @@ void *proc_realloc(void *p, size_t size)
 }
 
 /* ---- leaving -------------------------------------------------------------------- */
-static void call_tls_callbacks(u32 reason);
+void ldr_process_detach(void);
 static ulock_t exit_lock;
 
 void proc_exit(int code)
@@ -200,7 +199,7 @@ void proc_exit(int code)
     if (!cur->exiting) {
         cur->exiting = 1;
         while (cur->n_onexit > 0) cur->onexit[--cur->n_onexit]();   /* atexit, newest first */
-        call_tls_callbacks(0);                                     /* DLL_PROCESS_DETACH */
+        ldr_process_detach();                                      /* TLS callbacks, DllMain(DLL_PROCESS_DETACH) */
     }
     proc_flush_stdout();
     sys_exit_process((u64)(u32)code);
@@ -218,147 +217,28 @@ static data_dir *dir_of(u8 *base, int i)
 }
 static u32 image_size_of(u8 *base) { return *(u32 *)(nt_of(base) + 0x50); }
 
-extern u8 __ImageBase[];                                   /* portals.dll itself (linker symbol) */
-
-/* ---- missing imports -------------------------------------------------------------- */
-static void WINAPI missing_api_called(const char *dll, const char *name)
-{
-    proc_flush_stdout();
-    if ((uintptr_t)name < 0x10000)
-        kprintf("\n[portals] %s called %s ordinal %u, which Portals does not implement yet\n",
-                cur->name, dll, (unsigned)(uintptr_t)name);
-    else
-        kprintf("\n[portals] %s called %s!%s, which Portals does not implement yet\n", cur->name, dll, name);
-    cur->exiting = 1;                                      /* no atexit handlers: state is unknown */
-    sys_exit_process(0xC0000139);                          /* STATUS_ENTRYPOINT_NOT_FOUND */
-}
-
-static u8 *stub_page;
-static size_t stub_used, stub_max;
-
-/* mov rcx, dll ; mov rdx, name ; mov rax, missing_api_called ; jmp rax */
-static void *make_stub(const char *dll, const char *name)
-{
-    if (!stub_page) {
-        stub_max = 4 * 4096 / 32;
-        stub_page = (u8 *)sys_vm_alloc(0, 4 * 4096, 0x3000, 0x04);
-        if (!stub_page) return NULL;
-    }
-    if (stub_used >= stub_max) return NULL;
-    u8 *c = stub_page + stub_used++ * 32;
-    c[0] = 0x48; c[1] = 0xB9; *(u64 *)(c + 2) = (u64)dll;
-    c[10] = 0x48; c[11] = 0xBA; *(u64 *)(c + 12) = (u64)name;
-    c[20] = 0x48; c[21] = 0xB8; *(u64 *)(c + 22) = (u64)missing_api_called;
-    c[30] = 0xFF; c[31] = 0xE0;
-    return c;
-}
-
-/* Fill the import address tables of an image from the built-in DLLs. */
-static int resolve_imports(u8 *base)
-{
-    data_dir *id = dir_of(base, 1);
-    if (!id) return 0;
-    int missing = 0;
-    const char *first_dll = NULL, *first = NULL;
-    for (u32 *d = (u32 *)(base + id->VirtualAddress); d[3]; d += 5) {   /* OriginalFirstThunk, TimeDate, Fwd, Name, FirstThunk */
-        const char *dllname = (const char *)(base + d[3]);
-        const dll_t *dll = find_dll(dllname);
-        u64 *lookup = (u64 *)(base + (d[0] ? d[0] : d[4]));
-        u64 *iat = (u64 *)(base + d[4]);
-        u32 old;
-        size_t n = 0;
-        while (lookup[n]) n++;
-        sys_vm_protect((u64)iat, (n + 1) * 8, 0x04, &old);
-        for (size_t i = 0; i < n; i++) {
-            const char *fname;
-            void *addr = NULL;
-            if (lookup[i] >> 63) {
-                fname = (const char *)(uintptr_t)(lookup[i] & 0xFFFF);
-                const char *byname = dll && ws2_32_ordinal_name && (!strcmp(dll->name, "ws2_32.dll") ||
-                                     !strcmp(dll->name, "wsock32.dll")) ? ws2_32_ordinal_name((u16)lookup[i]) : NULL;
-                if (byname) addr = find_export(dll, byname);
-            }
-            else {
-                fname = (const char *)(base + (u32)lookup[i] + 2);
-                if (dll) addr = find_export(dll, fname);
-            }
-            if (!addr) {
-                if (!missing) { first_dll = dllname; first = fname; }
-                missing++;
-                addr = make_stub(dllname, fname);
-                if (!addr) { kprintf("[portals] %s: too many missing imports\n", cur->name); return -1; }
-            }
-            iat[i] = (u64)addr;
-        }
-        if (old != 0x04 && old) sys_vm_protect((u64)iat, (n + 1) * 8, old, &old);
-    }
-    if (stub_page) { u32 o; sys_vm_protect((u64)stub_page, 4 * 4096, 0x20, &o); }
-    if (missing) {
-        if ((uintptr_t)first < 0x10000)
-            kprintf("[portals] note: %d imported function(s) not implemented yet (first: %s ordinal %u); the program stops if it calls one\n",
-                    missing, first_dll, (unsigned)(uintptr_t)first);
-        else
-            kprintf("[portals] note: %d imported function(s) not implemented yet (first: %s!%s); the program stops if it calls one\n",
-                    missing, first_dll, first);
-    }
-    return 0;
-}
-
-/* ---- TLS ---------------------------------------------------------------------------- */
-typedef struct { u64 StartData, EndData, AddressOfIndex, AddressOfCallBacks; u32 SizeOfZeroFill, Characteristics; } tls_dir;
-
-/* Give the current thread its copy of the program's static TLS data. */
-static void tls_thread_init(void)
-{
-    data_dir *td = dir_of(cur->image, 9);
-    if (!td) return;
-    tls_dir *t = (tls_dir *)(cur->image + td->VirtualAddress);
-    size_t dsize = t->EndData - t->StartData;
-    u8 *blk = proc_alloc(dsize + t->SizeOfZeroFill + 16);
-    if (!blk) return;
-    memcpy(blk, (void *)t->StartData, dsize);
-    memset(blk + dsize, 0, t->SizeOfZeroFill + 16);
-    u64 *arr = (u64 *)(teb() + TEB_TLS_ARRAY);
-    u32 idx = t->AddressOfIndex ? *(u32 *)t->AddressOfIndex : 0;
-    if (idx < 16) arr[idx] = (u64)blk;
-}
-
-static void tls_thread_free(void)
-{
-    data_dir *td = dir_of(cur->image, 9);
-    if (!td) return;
-    tls_dir *t = (tls_dir *)(cur->image + td->VirtualAddress);
-    u64 *arr = (u64 *)(teb() + TEB_TLS_ARRAY);
-    u32 idx = t->AddressOfIndex ? *(u32 *)t->AddressOfIndex : 0;
-    if (idx < 16 && arr[idx]) { proc_free((void *)arr[idx]); arr[idx] = 0; }
-}
-
-static void call_tls_callbacks(u32 reason)
-{
-    data_dir *td = dir_of(cur->image, 9);
-    if (!td) return;
-    tls_dir *t = (tls_dir *)(cur->image + td->VirtualAddress);
-    if (!t->AddressOfCallBacks) return;
-    typedef void (WINAPI *tls_cb)(void *, u32, void *);
-    for (u64 *cb = (u64 *)t->AddressOfCallBacks; *cb; cb++) ((tls_cb)*cb)(cur->image, reason, NULL);
-}
+/* the loader (ldr.c) */
+u32  ldr_process_init(u8 *image, u8 *peb);
+void ldr_thread_attach(void);
+void ldr_thread_detach(void);
+void ldr_process_detach(void);
+u64  ldr_image_of(u64 pc);
 
 /* ---- threads -------------------------------------------------------------------------- */
 typedef u32 (WINAPI *thread_fn)(void *);
 
 void WINAPI thread_exit_current(u32 code)
 {
-    call_tls_callbacks(3);                                 /* DLL_THREAD_DETACH */
     proc_flush_stdout();
-    tls_thread_free();
+    ldr_thread_detach();                                   /* DLL_THREAD_DETACH, TLS blocks freed */
+    proc_flush_stdout();
     sys_exit_thread(code);
 }
 
 /* Every thread but the first starts here (the kernel jumps to it). */
 static void WINAPI thread_start(thread_fn fn, void *param)
 {
-    tls_thread_init();
-    call_tls_callbacks(2);                                 /* DLL_THREAD_ATTACH */
+    ldr_thread_attach();                                   /* TLS blocks, DLL_THREAD_ATTACH */
     thread_exit_current(fn(param));
 }
 
@@ -391,7 +271,7 @@ static void split_args(process *p)
     p->wargv[p->argc] = NULL;
 }
 
-static void exc_dispatcher(EXCEPTION_RECORD_ *rec, CONTEXT_ *ctx);
+void KiUserExceptionDispatcher(void);                     /* sys.S */
 void k32_init(void);
 void crt_init(void);
 void WINAPI ExitProcess(u32 code);
@@ -399,7 +279,7 @@ void WINAPI ExitProcess(u32 code);
 /* The first code of every process (ring 3). rcx = program image, rdx = PEB. */
 void WINAPI ldr_start(u8 *image, u8 *peb)
 {
-    sys_set_entries((u64)thread_start, (u64)exc_dispatcher, (u64)ki_exception_return);
+    sys_set_entries((u64)thread_start, (u64)KiUserExceptionDispatcher, 0);
     g_tsc_hz = sys_time(2);
     cur->image = image;
     cur->image_size = image_size_of(image);
@@ -425,9 +305,13 @@ void WINAPI ldr_start(u8 *image, u8 *peb)
     k32_init();
     crt_init();
 
-    if (resolve_imports(image) < 0) ExitProcess(0xC0000139);
-    tls_thread_init();
-    call_tls_callbacks(1);                                 /* DLL_PROCESS_ATTACH */
+    u32 st = ldr_process_init(image, peb);                 /* DLLs, TLS, DllMain, TLS callbacks */
+    if (st) {
+        kprintf("[portals] %s: the program could not start (status 0x%X)\n", cur->name, st);
+        cur->exiting = 1;
+        proc_flush_stdout();
+        sys_exit_process(st);
+    }
     typedef int (WINAPI *entry_fn)(void *);
     u32 ep = *(u32 *)(nt_of(image) + 0x28);
     int r = ((entry_fn)(image + ep))(peb);
@@ -462,13 +346,9 @@ typedef long (WINAPI *vectored_fn)(EXCEPTION_POINTERS_ *);
 /* dynamic function tables (RtlAddFunctionTable) */
 static struct { RUNTIME_FUNCTION *table; u32 count; u64 base; } dyn_tables[16];
 
-/* Which image contains pc? Returns its base, 0 if none. */
-static u64 image_of(u64 pc)
-{
-    if (pc >= (u64)cur->image && pc < (u64)cur->image + cur->image_size) return (u64)cur->image;
-    if (pc >= (u64)__ImageBase && pc < (u64)__ImageBase + image_size_of(__ImageBase)) return (u64)__ImageBase;
-    return 0;
-}
+/* Which image contains pc? Returns its base, 0 if none: the program,
+ * portals.dll, or any DLL the loader mapped (ldr.c). */
+static u64 image_of(u64 pc) { return ldr_image_of(pc); }
 
 RUNTIME_FUNCTION *WINAPI RtlLookupFunctionEntry(u64 pc, u64 *base, void *history)
 {
@@ -649,15 +529,8 @@ void *WINAPI RtlVirtualUnwind(u32 type, u64 base, u64 pc, RUNTIME_FUNCTION *f, C
 /* One frame up: fills the dispatcher context (Wine's virtual_unwind). */
 static void unwind_frame(u32 type, DISPATCHER_CONTEXT *d, CONTEXT_ *c)
 {
-    if (c->Rip == (u64)ki_exception_return) {
-        /* out of the exception dispatcher: back to the faulting instruction
-         * (the kernel left its CONTEXT above the return address) */
-        d->ImageBase = 0; d->ScopeIndex = 0; d->FunctionEntry = NULL; d->LanguageHandler = NULL;
-        d->ControlPc = c->Rip;
-        d->EstablisherFrame = c->Rsp;
-        *c = *(CONTEXT_ *)(c->Rsp + 0xC0);
-        return;
-    }
+    /* KiUserExceptionDispatcher (sys.S) needs no special case: its unwind
+     * info (UWOP_PUSH_MACHFRAME) leads back to the faulting instruction. */
     d->ImageBase = 0;
     d->ScopeIndex = 0;
     d->ControlPc = c->Rip;
@@ -765,12 +638,22 @@ static void unhandled(EXCEPTION_RECORD_ *rec, CONTEXT_ *ctx)
     sys_fatal(rec, ctx);                                    /* prints the report, ends the process */
 }
 
-/* The kernel continues a thread here after a CPU exception (rcx, rdx). */
-static void exc_dispatcher(EXCEPTION_RECORD_ *rec, CONTEXT_ *ctx)
+/* KiUserExceptionDispatcher (sys.S) calls this after a CPU exception: the
+ * kernel left the CONTEXT and EXCEPTION_RECORD on the user stack. */
+void ki_dispatch_exception(EXCEPTION_RECORD_ *rec, CONTEXT_ *ctx)
 {
-    if (dispatch_exception(rec, ctx)) RtlRestoreContext(ctx, rec);
+    if (dispatch_exception(rec, ctx)) RtlRestoreContext(ctx, rec);   /* NtContinue */
     unhandled(rec, ctx);
 }
+
+/* NtRaiseException: dispatch rec from the given context (first chance). */
+u32 WINAPI NtRaiseException(EXCEPTION_RECORD_ *rec, CONTEXT_ *ctx, u8 first)
+{
+    if (first && dispatch_exception(rec, ctx)) RtlRestoreContext(ctx, rec);
+    unhandled(rec, ctx);
+    return 0;
+}
+u32 WINAPI NtContinue(CONTEXT_ *ctx, u8 alert) { (void)alert; RtlRestoreContext(ctx, NULL); }
 
 void WINAPI RtlRaiseException(EXCEPTION_RECORD_ *rec)
 {
@@ -916,17 +799,13 @@ int WINAPI __C_specific_handler(EXCEPTION_RECORD_ *rec, u64 frame, CONTEXT_ *ctx
     return ExceptionContinueSearch;
 }
 
-void *WINAPI RtlPcToFileHeader(void *pc, void **base)
-{
-    *base = (void *)image_of((u64)pc);
-    return *base;
-}
 
 /* ---- ntdll export table ---------------------------------------------------------------- */
 #define E(f) { #f, (void *)f }
 const export_t ntdll_exports[] = {
     E(RtlCaptureContext), E(RtlLookupFunctionEntry), E(RtlVirtualUnwind), E(RtlUnwindEx), E(RtlUnwind),
-    E(RtlRestoreContext), E(RtlRaiseException), E(RtlPcToFileHeader), E(RtlAddFunctionTable),
+    E(RtlRestoreContext), E(RtlRaiseException), E(RtlAddFunctionTable), E(NtContinue), E(NtRaiseException),
+    E(KiUserExceptionDispatcher),
     E(RtlDeleteFunctionTable), E(__C_specific_handler), E(AddVectoredExceptionHandler),
     E(RemoveVectoredExceptionHandler), { "RtlAddVectoredExceptionHandler", (void *)AddVectoredExceptionHandler },
     { "RtlRemoveVectoredExceptionHandler", (void *)RemoveVectoredExceptionHandler },

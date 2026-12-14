@@ -1,0 +1,10 @@
+# COM / shell test run (tests/com/run.sh): register the test server with
+# regsvr32, use it, the shell functions, unregister it, check it is gone.
+ver
+regsvr32 C:\PORTALS\APPS\comsrv.dll
+comtest
+shtest
+regsvr32 /u C:\PORTALS\APPS\comsrv.dll
+comtest unreg
+regsvr32 C:\PORTALS\APPS\nosuch.dll
+shutdown

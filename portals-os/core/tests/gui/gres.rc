@@ -1,0 +1,76 @@
+/* gres.rc - resources of the GUI resource test (built with windres by run.sh;
+ * gres.ico and gres.bmp are drawn by mkres.py) */
+#include <windows.h>
+#include "gres.h"
+
+IDI_APP ICON "gres.ico"
+IDB_LOGO BITMAP "gres.bmp"
+
+IDR_MENU MENU
+BEGIN
+    POPUP "&Options"
+    BEGIN
+        MENUITEM "&Say hello\tCtrl+H", IDM_HELLO
+        MENUITEM "&Checked item", IDM_CHECK, CHECKED
+        MENUITEM SEPARATOR
+        POPUP "&More"
+        BEGIN
+            MENUITEM "&Deep item", IDM_DEEP
+        END
+        MENUITEM "Disabled item", IDM_DISABLED, GRAYED
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&About", IDM_ABOUT
+    END
+END
+
+IDD_MAIN DIALOGEX 0, 0, 240, 132
+STYLE DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Resource test"
+MENU IDR_MENU
+FONT 9, "Segoe UI"
+BEGIN
+    ICON            IDI_APP, IDC_APPICON, 8, 8, 0, 0
+    LTEXT           "", IDC_GREETING, 36, 12, 150, 10
+    CONTROL         IDB_LOGO, IDC_LOGO, "Static", SS_BITMAP, 196, 8, 0, 0
+    LTEXT           "Your name:", -1, 8, 40, 50, 10
+    EDITTEXT        IDC_NAME, 62, 37, 170, 14, ES_AUTOHSCROLL
+    AUTOCHECKBOX    "Remember me", IDC_REMEMBER, 8, 60, 100, 12
+    LTEXT           "", IDC_STATUS, 8, 80, 224, 10
+    DEFPUSHBUTTON   "OK", IDOK, 126, 108, 50, 16
+    PUSHBUTTON      "Cancel", IDCANCEL, 182, 108, 50, 16
+END
+
+STRINGTABLE
+BEGIN
+    IDS_GREETING "Hello from a string table!"
+    IDS_TITLE    "Portals resources"
+    IDS_HELLO    "Hello, menu!"
+END
+
+1 VERSIONINFO
+FILEVERSION 1,2,3,4
+PRODUCTVERSION 1,2,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Portals"
+            VALUE "FileDescription", "Portals resource test"
+            VALUE "FileVersion", "1.2.3.4"
+            VALUE "ProductName", "Portals GUI tests"
+            VALUE "ProductVersion", "1.2"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

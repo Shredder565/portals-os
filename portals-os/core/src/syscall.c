@@ -277,7 +277,29 @@ static u64 sys_sleep(u64 ms, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 static u64 sys_proc_info(u64 op, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    return op == 0 ? (u64)n_cpus : this_cpu()->id;
+    switch (op) {
+    case 0: return (u64)n_cpus;
+    case 1: return this_cpu()->id;
+    case 2: return mm_total_pages();
+    case 3: return mm_free_pages();
+    }
+    return ERR;
+}
+
+/* Map a PE file (a DLL) into the calling process: process.c reads it
+ * through the VFS (or the RAM disk) and maps it like a program. */
+int process_map_image(process_t *p, const char *path, u64 *base, u64 *size);
+static u64 sys_map_image(u64 upath, u64 uout, u64 a3, u64 a4, u64 a5, u64 a6)
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    char path[520];
+    if (strncpy_from_user(path, (const char *)upath, sizeof path) < 0) return 87;
+    path[sizeof path - 1] = 0;
+    u64 out[2] = { 0, 0 };
+    int r = process_map_image(P(), path, &out[0], &out[1]);
+    if (r) return (u64)r;
+    if (copy_to_user((void *)uout, out, sizeof out) < 0) { uvm_free(P(), out[0], 0, MEM_RELEASE); return 998; }
+    return 0;
 }
 
 /* ---- synchronization objects ------------------------------------------------------------- */
@@ -467,12 +489,15 @@ void exception_from_user(intr_frame *f, u64 cr2, u8 *fx)
     rec.ExceptionCode = code;
     rec.ExceptionAddress = f->rip;
 
-    /* Build the CONTEXT and hand everything to portals.dll's dispatcher. */
-    CONTEXT_ *ctx = kzalloc(sizeof *ctx);
-    u64 sp = (f->rsp - 128 - sizeof(CONTEXT_)) & ~63ull;
-    u64 ctx_addr = sp, rec_addr = ctx_addr - 160, new_rsp = rec_addr - 0x28;
-    int ok = ctx && p->user_exc_dispatch;
+    /* Build the CONTEXT and hand everything to portals.dll's
+     * KiUserExceptionDispatcher, Windows style: RSP = the CONTEXT, followed by
+     * the EXCEPTION_RECORD and a machine frame (RIP/RSP of the fault) that
+     * the dispatcher's unwind info (UWOP_PUSH_MACHFRAME) points the unwinder at. */
+    EXC_STACK_LAYOUT_ *lay = kzalloc(sizeof *lay);
+    u64 new_rsp = (f->rsp - 128 - sizeof(EXC_STACK_LAYOUT_)) & ~63ull;
+    int ok = lay && p->user_exc_dispatch;
     if (ok) {
+        CONTEXT_ *ctx = &lay->context;
         ctx->ContextFlags = CONTEXT_AMD64_ALL;
         ctx->SegCs = USER_CS; ctx->SegSs = USER_SS; ctx->SegDs = ctx->SegEs = USER_SS; ctx->SegGs = USER_SS;
         ctx->EFlags = (u32)f->rflags;
@@ -482,12 +507,12 @@ void exception_from_user(intr_frame *f, u64 cr2, u8 *fx)
         ctx->R12 = f->r12; ctx->R13 = f->r13; ctx->R14 = f->r14; ctx->R15 = f->r15;
         ctx->Rip = f->rip;
         if (fx) { memcpy(ctx->FltSave, fx, 512); ctx->MxCsr = *(u32 *)(fx + 24); }
-        u64 ret = p->user_exc_return;                       /* lets the unwinder step back to the fault */
-        ok = copy_to_user((void *)ctx_addr, ctx, sizeof *ctx) == 0 &&
-             copy_to_user((void *)rec_addr, &rec, sizeof rec) == 0 &&
-             copy_to_user((void *)new_rsp, &ret, 8) == 0;
+        lay->rec = rec;
+        lay->mf_rip = f->rip; lay->mf_cs = USER_CS; lay->mf_eflags = f->rflags;
+        lay->mf_rsp = f->rsp; lay->mf_ss = USER_SS;
+        ok = copy_to_user((void *)new_rsp, lay, sizeof *lay) == 0;
     }
-    kfree(ctx);
+    kfree(lay);
     if (!ok) {                                              /* no stack left (or no dispatcher yet) */
         crash_report(t, code, f->rip);
         process_terminate(p, code);
@@ -495,8 +520,8 @@ void exception_from_user(intr_frame *f, u64 cr2, u8 *fx)
     }
     f->rip = p->user_exc_dispatch;
     f->rsp = new_rsp;
-    f->rcx = rec_addr;
-    f->rdx = ctx_addr;
+    f->rcx = new_rsp + __builtin_offsetof(EXC_STACK_LAYOUT_, rec);
+    f->rdx = new_rsp;
     f->rflags &= ~0x100ull;                                 /* no single-step in the dispatcher */
 }
 
@@ -513,6 +538,7 @@ static const sys_fn table[SYS_COUNT] = {
     [SYS_FUTEX_WAIT] = sys_futex_wait, [SYS_FUTEX_WAKE] = sys_futex_wake, [SYS_FATAL] = sys_fatal,
     [SYS_SET_ENTRIES] = sys_set_entries, [SYS_DEBUG] = sys_debug, [SYS_GET_ID] = sys_get_id,
     [SYS_SUSPEND] = sys_suspend, [SYS_PRIORITY] = sys_priority, [SYS_PROC_INFO] = sys_proc_info,
+    [SYS_MAP_IMAGE] = sys_map_image,
 };
 
 void syscall_dispatch(intr_frame *f)

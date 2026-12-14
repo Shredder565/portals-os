@@ -50,8 +50,10 @@ GUI_SYSCALL(NtSetMinTrack, 0x101E);
 GUI_SYSCALL(NtMsgInfo, 0x101F);
 GUI_SYSCALL(NtHitTest, 0x1020);
 GUI_SYSCALL(NtLog, 0x1021);
+GUI_SYSCALL(NtMenuBar, 0x1022);
+GUI_SYSCALL(NtScrollBar, 0x1023);
 /* the numbers above must match enum NR_* in ../shared/w32.h */
-_Static_assert(NR_Log == 0x1021, "user32 system call numbers");
+_Static_assert(NR_MenuBar == 0x1022 && NR_ScrollBar == 0x1023, "user32 system call numbers");
 
 /* ==== helpers ============================================================ */
 int wlen(const wchar *s) { int n = 0; if (s) while (s[n]) n++; return n; }
@@ -178,8 +180,8 @@ void deliver_sent(void)
 }
 
 /* ==== window classes ===================================================== */
-static ATOM_ WINAPI RegisterClassExW(const WNDCLASSEX_ *wc) { return (ATOM_)SYS(NtRegisterClass, wc, 1); }
-static ATOM_ WINAPI RegisterClassExA(const WNDCLASSEX_ *wc) { return (ATOM_)SYS(NtRegisterClass, wc, 0); }
+static ATOM_ WINAPI RegisterClassExW(const WNDCLASSEX_ *wc) { menu_class_registered(wc, 1); return (ATOM_)SYS(NtRegisterClass, wc, 1); }
+static ATOM_ WINAPI RegisterClassExA(const WNDCLASSEX_ *wc) { menu_class_registered(wc, 0); return (ATOM_)SYS(NtRegisterClass, wc, 0); }
 typedef struct { UINT style; WNDPROC lpfnWndProc; int cbClsExtra, cbWndExtra; HINSTANCE hInstance;
                  HICON hIcon; HCURSOR hCursor; HBRUSH hbrBackground; const void *lpszMenuName, *lpszClassName; } WNDCLASS_;
 static ATOM_ reg_plain(const WNDCLASS_ *c, int u)
@@ -190,6 +192,7 @@ static ATOM_ reg_plain(const WNDCLASS_ *c, int u)
     wc.cbSize = sizeof wc; wc.style = c->style; wc.lpfnWndProc = c->lpfnWndProc; wc.cbClsExtra = c->cbClsExtra;
     wc.cbWndExtra = c->cbWndExtra; wc.hInstance = c->hInstance; wc.hIcon = c->hIcon; wc.hCursor = c->hCursor;
     wc.hbrBackground = c->hbrBackground; wc.lpszMenuName = c->lpszMenuName; wc.lpszClassName = c->lpszClassName;
+    menu_class_registered(&wc, u);
     return (ATOM_)SYS(NtRegisterClass, &wc, u);
 }
 static ATOM_ WINAPI RegisterClassW(const WNDCLASS_ *c) { return reg_plain(c, 1); }
@@ -257,6 +260,7 @@ HWND WINAPI CreateWindowExW(DWORD ex, const wchar *cls, const wchar *title, DWOR
     if (!h) return NULL;
     wnd_info i;
     if (!winfo(h, &i)) return NULL;
+    if (!(style & WS_CHILD)) menu_window_created(h, menu, cls);     /* hMenu or the class menu (menu.c) */
     if (!(style & WS_CHILD)) {
         MINMAXINFO mmi;
         memset(&mmi, 0, sizeof mmi);
@@ -331,6 +335,7 @@ BOOL WINAPI DestroyWindow(HWND h)
     send_destroy(h);
     if (!IsWindow(h)) return TRUE;
     send_ncdestroy(h);
+    if (!i.parent) menu_window_destroyed(h);
     SYS(NtDestroyWindow, h);
     deliver_sent();
     return TRUE;
@@ -450,20 +455,24 @@ static int WINAPI MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
 void nc_metrics(UINT style, UINT exstyle, int child, int *l, int *t, int *r, int *b)
 {
     int e = (exstyle & WS_EX_CLIENTEDGE) ? 2 : 0;
-    if (child) { int bw = ((style & WS_BORDER) || e) ? 1 : 0; *l = *r = *t = *b = bw; return; }
-    if ((style & WS_CAPTION) == WS_CAPTION) { *l = *r = *b = 1; *t = CAPTION_H; }
-    else if (style & (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME)) { *l = *r = *t = *b = 1; }
-    else { *l = *r = *t = *b = 0; }
-    *l += e; *r += e; *t += e; *b += e;
+    if (child) { int bw = ((style & WS_BORDER) || e) ? 1 : 0; *l = *r = *t = *b = bw; }
+    else {
+        if ((style & WS_CAPTION) == WS_CAPTION) { *l = *r = *b = 1; *t = CAPTION_H; }
+        else if (style & (WS_BORDER | WS_THICKFRAME | WS_DLGFRAME)) { *l = *r = *t = *b = 1; }
+        else { *l = *r = *t = *b = 0; }
+        *l += e; *r += e; *t += e; *b += e;
+    }
+    if (style & WS_VSCROLL) *r += SB_SIZE;           /* standard scroll bars (as kernel/wm.c) */
+    if (style & WS_HSCROLL) *b += SB_SIZE;
 }
 
 static BOOL WINAPI AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD ex)
 {
-    (void)menu;
     int l, t, rr, b;
     if (!r) return FALSE;
     if (!(style & (WS_CHILD | WS_POPUP))) style |= WS_CAPTION;
     nc_metrics(style, ex, (style & WS_CHILD) != 0, &l, &t, &rr, &b);
+    if (menu && (style & WS_CAPTION) == WS_CAPTION) t += MENUBAR_H;
     r->left -= l; r->top -= t; r->right += rr; r->bottom += b;
     return TRUE;
 }
@@ -700,6 +709,8 @@ static void WINAPI PostQuitMessage(int code) { SYS(NtPostMessage, 0, WM_QUIT, (u
 LRESULT WINAPI SendMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp) { return send_msg(h, msg, wp, lp); }
 static LRESULT WINAPI SendMessageA(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    LRESULT lr;
+    if (ctl_ansi_message(h, msg, wp, lp, &lr)) return lr;      /* LB_ / CB_ strings (controls2.c) */
     if (msg == WM_SETTEXT || msg == EM_REPLACESEL) {
         wchar *t = a2w_dup(lp ? (const char *)lp : "");
         LRESULT r = send_msg(h, msg, wp, (LPARAM)t);
@@ -775,6 +786,10 @@ LRESULT WINAPI DefWindowProcW(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 1;
     }
     case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_NCLBUTTONDOWN:
+        if (wp == HTMENU) menu_nc_click(h, lp);
+        else if (wp == HTVSCROLL || wp == HTHSCROLL) sb_nc_click(h, (int)wp, lp);    /* controls2.c */
+        return 0;
     case WM_SYSCOMMAND:
         switch (wp & 0xFFF0) {
         case SC_CLOSE: send_msg(h, WM_CLOSE, 0, 0); return 0;
@@ -944,7 +959,9 @@ static BOOL WINAPI GetCursorPos(POINT *p) { return p && (BOOL)SYS(NtCursor, 1, 0
 static BOOL WINAPI SetCursorPos(int x, int y) { (void)x; (void)y; return TRUE; }        /* the pointer is the user's */
 static int WINAPI ShowCursor(BOOL show) { return (int)SYS(NtCursor, 2, show != 0); }
 static UINT WINAPI GetDoubleClickTime(void) { return 500; }
-static BOOL WINAPI MessageBeep(UINT t) { (void)t; return TRUE; }
+/* MessageBeep: a short generated tone per kind (core/win32/winmm, system call 0x1C07, asynchronous) */
+GUI_SYSCALL(NtPortalsMessageBeep, 0x1C07);
+static BOOL WINAPI MessageBeep(UINT t) { SYS(NtPortalsMessageBeep, t, 0, 3); return TRUE; }
 static UINT WINAPI MapVirtualKeyW(UINT code, UINT type) { (void)type; return code; }
 static short WINAPI VkKeyScanW(wchar c)
 {
@@ -954,28 +971,7 @@ static short WINAPI VkKeyScanW(wchar c)
     return c == ' ' ? 0x20 : -1;
 }
 
-static HCURSOR WINAPI LoadCursorW(HINSTANCE inst, const wchar *name)
-{
-    if (inst || !IS_INTRES(name)) return (HCURSOR)(ULONG_PTR)(CURSOR_TAG | 32512);
-    return (HCURSOR)(ULONG_PTR)(CURSOR_TAG | ((ULONG_PTR)name & 0xFFFF));
-}
-static HCURSOR WINAPI LoadCursorA(HINSTANCE inst, const char *name) { return LoadCursorW(inst, (const wchar *)name); }
-static HICON WINAPI LoadIconW(HINSTANCE inst, const wchar *name)
-{
-    if (inst || !IS_INTRES(name)) return (HICON)(ULONG_PTR)(ICON_TAG | 32512);   /* the program's own icon: generic */
-    return (HICON)(ULONG_PTR)(ICON_TAG | ((ULONG_PTR)name & 0xFFFF));
-}
-static HICON WINAPI LoadIconA(HINSTANCE inst, const char *name) { return LoadIconW(inst, (const wchar *)name); }
-static HANDLE WINAPI LoadImageW(HINSTANCE inst, const wchar *name, UINT type, int cx, int cy, UINT fl)
-{
-    (void)cx; (void)cy; (void)fl;
-    if (type == 1) return LoadIconW(inst, name);
-    if (type == 2) return LoadCursorW(inst, name);
-    return NULL;                                     /* bitmaps from resources: not yet */
-}
-static HANDLE WINAPI LoadImageA(HINSTANCE inst, const char *name, UINT type, int cx, int cy, UINT fl) { return LoadImageW(inst, (const wchar *)name, type, cx, cy, fl); }
-static BOOL WINAPI DestroyIcon(HICON i) { (void)i; return TRUE; }
-static BOOL WINAPI DestroyCursor(HCURSOR c) { (void)c; return TRUE; }
+/* LoadCursor, LoadIcon, LoadImage, DestroyIcon/Cursor: image.c (icons and cursors from resources) */
 static HCURSOR cur_cursor = (HCURSOR)(ULONG_PTR)(CURSOR_TAG | 32512);
 static HCURSOR WINAPI SetCursor(HCURSOR c)
 {
@@ -1094,21 +1090,9 @@ static BOOL WINAPI IsCharAlphaW(wchar c) { return (c | 32) >= 'a' && (c | 32) <=
 static BOOL WINAPI IsCharAlphaNumericW(wchar c) { return IsCharAlphaW(c) || (c >= '0' && c <= '9'); }
 static BOOL WINAPI IsCharUpperW(wchar c) { return c >= 'A' && c <= 'Z'; }
 static BOOL WINAPI IsCharLowerW(wchar c) { return c >= 'a' && c <= 'z'; }
-static int WINAPI LoadStringW(HINSTANCE i, UINT id, wchar *b, int n) { (void)i; (void)id; if (b && n > 0) b[0] = 0; return 0; }
-static int WINAPI LoadStringA(HINSTANCE i, UINT id, char *b, int n) { (void)i; (void)id; if (b && n > 0) b[0] = 0; return 0; }
+/* LoadString: src/user/rsrc.c */
 
-/* menus are not drawn yet: programs get NULL / success so they keep running */
-static HMENU WINAPI CreateMenu(void) { return NULL; }
-static HMENU WINAPI CreatePopupMenu(void) { return NULL; }
-static BOOL WINAPI DestroyMenu(HMENU m) { (void)m; return TRUE; }
-static BOOL WINAPI AppendMenuW(HMENU m, UINT f, UINT_PTR id, const wchar *s) { (void)m; (void)f; (void)id; (void)s; return TRUE; }
-static BOOL WINAPI AppendMenuA(HMENU m, UINT f, UINT_PTR id, const char *s) { (void)m; (void)f; (void)id; (void)s; return TRUE; }
-static HMENU WINAPI GetMenu(HWND h) { (void)h; return NULL; }
-static BOOL WINAPI SetMenu(HWND h, HMENU m) { (void)h; (void)m; return TRUE; }
-static BOOL WINAPI DrawMenuBar(HWND h) { (void)h; return TRUE; }
-static HMENU WINAPI GetSystemMenu(HWND h, BOOL r) { (void)h; (void)r; return NULL; }
-static DWORD WINAPI CheckMenuItem(HMENU m, UINT id, UINT f) { (void)m; (void)id; (void)f; return 0; }
-static BOOL WINAPI EnableMenuItem(HMENU m, UINT id, UINT f) { (void)m; (void)id; (void)f; return TRUE; }
+/* menus: menu.c; dialogs from templates: dialog.c */
 
 static BOOL WINAPI SetProcessDPIAware(void) { return TRUE; }
 static BOOL WINAPI SetProcessDpiAwarenessContext(HANDLE c) { (void)c; return TRUE; }
@@ -1153,17 +1137,28 @@ extern int WINAPI MessageBoxExA(HWND, const char *, const char *, UINT, WORD);
 extern int WINAPI MessageBoxIndirectW(const void *);
 extern int WINAPI FillRect(HDC, const RECT *, HBRUSH);
 
+/* display.c */
+BOOL WINAPI EnumDisplaySettingsW(const wchar *dev, DWORD mode, void *dm);
+BOOL WINAPI EnumDisplaySettingsA(const char *dev, DWORD mode, void *dm);
+BOOL WINAPI EnumDisplaySettingsExW(const wchar *dev, DWORD mode, void *dm, DWORD flags);
+BOOL WINAPI EnumDisplaySettingsExA(const char *dev, DWORD mode, void *dm, DWORD flags);
+LONG WINAPI ChangeDisplaySettingsExW(const wchar *dev, const void *dm, HWND hwnd, DWORD flags, void *lparam);
+LONG WINAPI ChangeDisplaySettingsExA(const char *dev, const void *dm, HWND hwnd, DWORD flags, void *lparam);
+LONG WINAPI ChangeDisplaySettingsW(const void *dm, DWORD flags);
+LONG WINAPI ChangeDisplaySettingsA(const void *dm, DWORD flags);
+BOOL WINAPI EnumDisplayDevicesW(const wchar *dev, DWORD i, void *dd, DWORD flags);
+BOOL WINAPI EnumDisplayDevicesA(const char *dev, DWORD i, void *dd, DWORD flags);
 #define E(n) { #n, (void *)n }
 static const export_t user32_exports[] = {
-    E(AdjustWindowRect), E(AdjustWindowRectEx), E(AdjustWindowRectExForDpi), E(AppendMenuA), E(AppendMenuW),
+    E(AdjustWindowRect), E(AdjustWindowRectEx), E(AdjustWindowRectExForDpi), 
     E(BeginPaint), E(BringWindowToTop), { "CallWindowProcA", (void *)CallWindowProcW }, E(CallWindowProcW),
     E(CharLowerA), E(CharLowerW), E(CharNextA), E(CharNextW), E(CharPrevA), E(CharPrevW), E(CharUpperA), E(CharUpperW),
-    E(CheckDlgButton), E(CheckMenuItem), E(CheckRadioButton), E(ChildWindowFromPoint), E(ClientToScreen),
-    E(CloseClipboard), E(CloseWindow), E(CopyRect), E(CreateCaret), E(CreateMenu), E(CreatePopupMenu),
-    E(CreateWindowExA), E(CreateWindowExW), { "DefDlgProcW", (void *)DefWindowProcW }, E(DefWindowProcA),
-    E(DefWindowProcW), E(DestroyCaret), E(DestroyCursor), E(DestroyIcon), E(DestroyMenu), E(DestroyWindow),
+    E(CheckDlgButton), E(CheckRadioButton), E(ChildWindowFromPoint), E(ClientToScreen),
+    E(CloseClipboard), E(CloseWindow), E(CopyRect), E(CreateCaret), 
+    E(CreateWindowExA), E(CreateWindowExW), E(DefWindowProcA),
+    E(DefWindowProcW), E(DestroyCaret), E(DestroyWindow),
     E(DispatchMessageA), E(DispatchMessageW), E(DrawEdge), E(DrawFocusRect), E(DrawIcon), E(DrawIconEx),
-    E(DrawMenuBar), E(DrawTextA), E(DrawTextExW), E(DrawTextW), E(EnableMenuItem), E(EnableWindow), E(EndPaint),
+    E(DrawTextA), E(DrawTextExW), E(DrawTextW), E(EnableWindow), E(EndPaint),
     E(EnumChildWindows), E(EnumThreadWindows), E(EnumWindows), E(EqualRect), E(FillRect), E(FindWindowA),
     E(FindWindowW), E(FlashWindow), E(FrameRect), E(GetActiveWindow), E(GetAncestor), E(GetAsyncKeyState),
     E(GetCapture), E(GetCaretBlinkTime), E(GetCaretPos), E(GetClassInfoExA), E(GetClassInfoExW), E(GetClassInfoW),
@@ -1171,10 +1166,10 @@ static const export_t user32_exports[] = {
     E(GetClassNameA), E(GetClassNameW), E(GetClientRect), E(GetCursor), E(GetCursorPos), E(GetDC), E(GetDCEx),
     E(GetDesktopWindow), E(GetDlgCtrlID), E(GetDlgItem), E(GetDlgItemInt), E(GetDlgItemTextA), E(GetDlgItemTextW),
     E(GetDoubleClickTime), E(GetDpiForSystem), E(GetDpiForWindow), E(GetFocus), E(GetForegroundWindow),
-    E(GetInputState), E(GetKeyState), E(GetKeyboardState), E(GetMenu), E(GetMessageA), E(GetMessagePos),
+    E(GetInputState), E(GetKeyState), E(GetKeyboardState), E(GetMessageA), E(GetMessagePos),
     E(GetMessageTime), E(GetMessageW), { "GetMonitorInfoA", (void *)GetMonitorInfoW }, E(GetMonitorInfoW),
     E(GetParent), E(GetPropA), E(GetPropW), E(GetQueueStatus), E(GetShellWindow), E(GetSysColor),
-    E(GetSysColorBrush), E(GetSystemMenu), E(GetSystemMetrics), E(GetSystemMetricsForDpi), E(GetTopWindow),
+    E(GetSysColorBrush), E(GetSystemMetrics), E(GetSystemMetricsForDpi), E(GetTopWindow),
     E(GetUpdateRect), E(GetWindow), E(GetWindowDC), { "GetWindowLongA", (void *)GetWindowLongW },
     { "GetWindowLongPtrA", (void *)GetWindowLongPtrW }, E(GetWindowLongPtrW), E(GetWindowLongW), E(GetWindowRect),
     E(GetWindowTextA), { "GetWindowTextLengthA", (void *)GetWindowTextLengthW }, E(GetWindowTextLengthW),
@@ -1183,8 +1178,8 @@ static const export_t user32_exports[] = {
     E(IsCharAlphaW), E(IsCharLowerW), E(IsCharUpperW), E(IsChild), E(IsClipboardFormatAvailable),
     { "IsDialogMessage", (void *)IsDialogMessageW }, { "IsDialogMessageA", (void *)IsDialogMessageW }, E(IsDialogMessageW),
     E(IsDlgButtonChecked), E(IsIconic), E(IsRectEmpty), E(IsWindow), E(IsWindowEnabled), E(IsWindowVisible),
-    E(IsZoomed), E(KillTimer), E(LoadCursorA), E(LoadCursorW), E(LoadIconA), E(LoadIconW), E(LoadImageA),
-    E(LoadImageW), E(LoadStringA), E(LoadStringW), E(MapVirtualKeyW), { "MapVirtualKeyA", (void *)MapVirtualKeyW },
+    E(IsZoomed), E(KillTimer), 
+    E(MapVirtualKeyW), { "MapVirtualKeyA", (void *)MapVirtualKeyW },
     E(MapWindowPoints), E(MessageBeep), E(MessageBoxA), E(MessageBoxExA), E(MessageBoxExW), E(MessageBoxIndirectW),
     E(MessageBoxW), E(MonitorFromPoint), E(MonitorFromWindow), E(MoveWindow), E(MsgWaitForMultipleObjects),
     E(MsgWaitForMultipleObjectsEx), E(OffsetRect), E(OpenClipboard), E(OpenIcon), E(PeekMessageA), E(PeekMessageW),
@@ -1196,13 +1191,17 @@ static const export_t user32_exports[] = {
     E(SendMessageTimeoutW), E(SendMessageW), { "SendNotifyMessageA", (void *)SendNotifyMessageW }, E(SendNotifyMessageW),
     E(SetActiveWindow), E(SetCapture), E(SetCaretPos), E(SetClassLongPtrW), { "SetClassLongW", (void *)SetClassLongPtrW },
     E(SetCursor), E(SetCursorPos), E(SetDlgItemInt), E(SetDlgItemTextA), E(SetDlgItemTextW), E(SetFocus),
-    E(SetForegroundWindow), E(SetMenu), E(SetProcessDPIAware), E(SetProcessDpiAwarenessContext), E(SetPropA),
+    E(SetForegroundWindow), E(SetProcessDPIAware), E(SetProcessDpiAwarenessContext), E(SetPropA),
     E(SetPropW), E(SetRect), E(SetRectEmpty), E(SetTimer), E(SetWindowLongA), E(SetWindowLongPtrA),
     E(SetWindowLongPtrW), E(SetWindowLongW), E(SetWindowPos), E(SetWindowTextA), E(SetWindowTextW), E(ShowCaret),
     E(ShowCursor), E(ShowWindow), E(ShowWindowAsync), E(SubtractRect), { "SystemParametersInfoA", (void *)SystemParametersInfoW },
     E(SystemParametersInfoW), E(TrackMouseEvent), E(TranslateMessage), E(UnionRect), E(UnregisterClassA),
     E(UnregisterClassW), E(UpdateWindow), E(ValidateRect), E(ValidateRgn), E(VkKeyScanW), E(WaitMessage),
     E(WindowFromPoint), E(wsprintfA), E(wsprintfW), E(wvsprintfA), E(wvsprintfW),
+    /* display settings (display.c) */
+    E(ChangeDisplaySettingsA), E(ChangeDisplaySettingsExA), E(ChangeDisplaySettingsExW), E(ChangeDisplaySettingsW),
+    E(EnumDisplayDevicesA), E(EnumDisplayDevicesW), E(EnumDisplaySettingsA), E(EnumDisplaySettingsExA),
+    E(EnumDisplaySettingsExW), E(EnumDisplaySettingsW),
     { NULL, NULL }
 };
 USER_DLL(user32, "user32.dll", user32_exports);

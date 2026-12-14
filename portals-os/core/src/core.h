@@ -32,6 +32,7 @@ typedef struct {
     u32    fw_revision;
     u64    boot_filetime;              /* wall clock at boot, 100 ns units since 1601 */
     u64    image_base, image_size;     /* where the firmware loaded us */
+    u64    kuser_phys;                 /* physical 0x7FFE0000 reserved for KUSER_SHARED_DATA (0 = not free) */
 } bootinfo_t;
 extern bootinfo_t boot;
 
@@ -103,6 +104,11 @@ u64   page_alloc_any(size_t pages);          /* anywhere in RAM (use phys_to_vir
 #define VM_DEFAULT (VM_PRESENT | VM_WRITE | VM_EXEC)
 void  vm_protect(u64 addr, size_t size, int flags);   /* kernel identity map rights */
 size_t mm_free_pages(void);
+extern u8 *kuser_page;                       /* KUSER_SHARED_DATA (user 0x7FFE0000, read-only there) */
+void  kuser_init(void);                      /* kuser.c: fill it (after SMP start) */
+void  kuser_tick(void);                      /* kuser.c: the clocks, every timer tick on CPU 0 */
+void  cm_boot(void);                         /* cm.c: load the registry hives (disks mounted) */
+void  cm_shutdown(void);                     /* cm.c: write changed hives (before the disks sync) */
 size_t mm_total_pages(void);
 extern u64 *kernel_pml4;
 extern u64 user_min;                         /* lowest user address (above the identity map) */
@@ -228,6 +234,7 @@ extern char ap_trampoline_start[], ap_trampoline_end[];
 #define OBJ_SEMAPHORE 3
 #define OBJ_PROCESS   4
 #define OBJ_THREAD    5
+#define OBJ_EXT       6                      /* objects of other kernel parts (files...): see kobj_ext */
 typedef struct kwaiter {
     struct kwaiter *next, **pprev;
     struct thread *thread;
@@ -239,6 +246,10 @@ typedef struct kobj {
     int signaled;
 } kobj;
 typedef struct kmutex { kobj h; struct thread *owner; u32 count; int abandoned; } kmutex;
+/* An object another part of the kernel puts into handle tables (fs/win32:
+ * open files). obj_init(&o->h, OBJ_EXT) and set destroy, which runs (in
+ * thread context, may block) when the last reference goes. */
+typedef struct kobj_ext { kobj h; void (*destroy)(struct kobj_ext *o); } kobj_ext;
 typedef struct ksem   { kobj h; s32 count, max; } ksem;
 
 typedef struct thread {
@@ -311,7 +322,7 @@ typedef struct process {
     kobj   h;                                /* waitable: signalled when it ends */
     u32    pid;
     char   name[64];
-    char   path[128];
+    char   path[260];                        /* full path of the .exe, e.g. C:\PORTALS\APPS\hello.exe */
     u64   *pml4;
     vad_t *vads;
     u64    image_base, image_size, entry;
@@ -328,6 +339,7 @@ typedef struct process {
     u64    start_ms;
     int    foreground;
     spinlock_t lock;
+    char   cwd[260];                         /* current directory (fs/win32), inherited by children */
 } process_t;
 extern process_t *all_procs;
 process_t *current_process(void);

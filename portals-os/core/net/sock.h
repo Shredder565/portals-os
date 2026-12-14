@@ -1,10 +1,15 @@
 /*
  * sock.h - the kernel's socket API: what a ws2_32 (Winsock) layer, or any
- * other kernel code, uses. BSD-like, IPv4 only, small integer descriptors.
+ * other kernel code, uses. BSD-like, IPv4 and IPv6, small integer descriptors.
  *
  * Conventions
  *   - Addresses and ports are in HOST byte order here. ws2_32 converts from
- *     and to the network order of struct sockaddr_in (htons/htonl).
+ *     and to the network order of struct sockaddr_in / sockaddr_in6.
+ *   - Families: an AF_INET socket takes AF_INET addresses (net_sockaddr
+ *     family 2; the u32 calls below are shortcuts for it). An AF_INET6
+ *     socket takes AF_INET6 addresses (family 23); with IPV6_V6ONLY off
+ *     (Windows' default is on) also v4-mapped ones (::ffff:a.b.c.d), which
+ *     then go over IPv4, and IPv4 peers show up v4-mapped.
  *   - Every call returns >= 0 on success or a negative NET_E* code
  *     (net.h; the numbers are Linux errno values). sock_wsa_error() maps
  *     them to WSAE* codes for WSAGetLastError().
@@ -22,7 +27,7 @@
  *
  * Winsock function -> kernel call:
  *   WSAStartup/WSACleanup      nothing to do in the kernel (bookkeeping only)
- *   socket(AF_INET, t, p)      sock_socket(SOCK_STREAM | SOCK_DGRAM)
+ *   socket(AF_INET[6], t, p)   sock_socket_af(af, SOCK_STREAM | SOCK_DGRAM)
  *   bind / listen / accept     sock_bind / sock_listen / sock_accept
  *   connect                    sock_connect
  *   send / recv                sock_send / sock_recv (flags: MSG_PEEK unsupported)
@@ -34,9 +39,10 @@
  *     SO_SNDTIMEO              sock_set_timeout; SO_REUSEADDR, TCP_NODELAY,
  *                              SO_KEEPALIVE, SO_*BUF: accepted, no effect
  *   getsockopt SO_ERROR        sock_error;  SO_TYPE: sock_type
+ *   IPV6_V6ONLY                sock_set_v6only / sock_get_v6only
  *   getsockname / getpeername  sock_getname
  *   gethostbyname,
- *   getaddrinfo                dns_resolve (net.h) + numeric parse
+ *   getaddrinfo                dns_lookup (net.h, A + AAAA, RFC 6724 order) + numeric parse
  *   gethostname                "portals"
  */
 #ifndef PORTALS_SOCK_H
@@ -52,7 +58,26 @@
 #define SOCK_POLL_WRITE  2          /* connected and room to send */
 #define SOCK_POLL_EXCEPT 4          /* a non-blocking connect failed */
 
-int  sock_socket(int type, void *owner);
+#define NET_AF_INET  2
+#define NET_AF_INET6 23
+typedef struct {
+    u16 family;                     /* NET_AF_INET or NET_AF_INET6 */
+    u16 port;                       /* host byte order */
+    u32 scope;                      /* IPv6 scope id (interface index) */
+    ip6_addr addr;                  /* NET_AF_INET: ::ffff:a.b.c.d */
+} net_sockaddr;
+
+int  sock_socket(int type, void *owner);                 /* AF_INET */
+int  sock_socket_af(int af, int type, void *owner);
+int  sock_bind_sa(int s, const net_sockaddr *a);
+int  sock_connect_sa(int s, const net_sockaddr *a);
+int  sock_accept_sa(int s, net_sockaddr *a);
+int  sock_sendto_sa(int s, const void *buf, int len, const net_sockaddr *a);   /* a NULL: connected */
+int  sock_recvfrom_sa(int s, void *buf, int len, net_sockaddr *a);
+int  sock_getname_sa(int s, int peer, net_sockaddr *a);
+int  sock_set_v6only(int s, int on);
+int  sock_get_v6only(int s);
+int  sock_family(int s);
 int  sock_bind(int s, u32 ip, u16 port);
 int  sock_listen(int s, int backlog);
 int  sock_accept(int s, u32 *ip, u16 *port);             /* new descriptor */

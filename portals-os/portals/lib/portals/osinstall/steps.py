@@ -426,6 +426,8 @@ def _user(plan, probe):
     else:
         acts.append(chroot(plan.target, "chpasswd", input=f"{plan.username}:{plan.password}\n",
                            input_shown=f"{plan.username}:<password>"))
+    if plan.picture:
+        acts += picture_actions(plan)
     if plan.autologin:
         acts.append(WriteFile(plan.t("/etc/sddm.conf.d/50-portals-autologin.conf"),
                               "# Install Portals: sign in automatically.\n"
@@ -439,6 +441,27 @@ def _user(plan, probe):
                  chroot(plan.target, "chown", "-R", f"{plan.username}:{plan.username}",
                         f"{home}/.config")]
     return acts
+
+
+ACCOUNTS_DIR = "/var/lib/AccountsService"
+
+
+def picture_actions(plan):
+    """The account picture chosen in the installer, where AccountsService (and
+    so the sign-in screen and Plasma) looks for it."""
+    icon = plan.t(f"{ACCOUNTS_DIR}/icons/{plan.username}")
+    data = bytes(plan.picture)
+
+    def write():
+        os.makedirs(os.path.dirname(icon), exist_ok=True)
+        with open(icon, "wb") as f:
+            f.write(data)
+        os.chmod(icon, 0o644)
+
+    return [Func(f"write the account picture ({len(data)} bytes) to "
+                 f"{ACCOUNTS_DIR}/icons/{plan.username}", write),
+            WriteFile(plan.t(f"{ACCOUNTS_DIR}/users/{plan.username}"),
+                      f"[User]\nIcon={ACCOUNTS_DIR}/icons/{plan.username}\n", 0o600)]
 
 
 def _bootloader(plan, probe):

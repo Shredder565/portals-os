@@ -83,6 +83,7 @@ class FakeSystem:
         self.snapdir = os.path.join(base, "snapshots")
         self.bin = os.path.join(base, "bin")
         self.efi_binary = os.path.join(base, "portalsboot.efi")
+        self.core_dir = os.path.join(base, "core")     # package portals-core (absent at first)
         self.state = os.path.join(base, "efi-state.json")
         self.calls_log = os.path.join(base, "calls.log")
         for d in (self.root, self.esp, self.snapdir, self.bin):
@@ -163,7 +164,28 @@ class FakeSystem:
         if kernel:
             self.add_kernel(kernel, vmlinuz, initrd, where=os.path.join(d, "snapshot", "boot"))
 
+    def add_core(self, efi=b"MZ fake Portals Core", apps=None, system=None, startup=b"ver\n"):
+        """Install a fake package portals-core (/usr/lib/portals/core)."""
+        d = self.core_dir
+        os.makedirs(os.path.join(d, "apps"), exist_ok=True)
+        os.makedirs(os.path.join(d, "system"), exist_ok=True)
+        with open(os.path.join(d, "BOOTX64.EFI"), "wb") as f:
+            f.write(efi)
+        for sub, files in (("apps", apps if apps is not None else {"hello.exe": b"MZ hello"}),
+                           ("system", system if system is not None else {"sysdll.dll": b"MZ sysdll"})):
+            for name, data in files.items():
+                with open(os.path.join(d, sub, name), "wb") as f:
+                    f.write(data)
+        if startup is not None:
+            with open(os.path.join(d, "STARTUP.TXT"), "wb") as f:
+                f.write(startup)
+
+    def remove_core_package(self):
+        import shutil
+        shutil.rmtree(self.core_dir, ignore_errors=True)
+
     def system(self, **kw):
+        kw.setdefault("core_dir", self.core_dir)
         return bootmgr.System(root=self.root, esp=self.esp, efi_binary=self.efi_binary,
                               snapdir=self.snapdir, **kw)
 

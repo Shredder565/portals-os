@@ -11,6 +11,7 @@
  * missing resource, rather than crashing.
  */
 #include "user.h"
+#include "files.h"                              /* the file API lives in files.c */
 
 typedef int BOOL;
 typedef u32 DWORD;
@@ -52,6 +53,16 @@ static u64 WINAPI GetTickCount64(void) { return tick_ms(); }
 static void WINAPI Sleep(DWORD ms) { proc_flush_stdout(); sys_sleep(ms); }
 static BOOL WINAPI SwitchToThread(void) { sys_sleep(0); return TRUE; }
 static DWORD WINAPI SleepEx(DWORD ms, BOOL alertable) { (void)alertable; Sleep(ms); return 0; }
+/* Beep: a tone through the kernel mixer (core/win32/winmm/wave_abi.h, system
+ * call 0x1C07); returns when it has been played. Without sound it just waits. */
+USER_SYSCALL(NtPortalsBeep, 0x1C07);
+static BOOL WINAPI Beep(DWORD freq, DWORD ms)
+{
+    proc_flush_stdout();
+    if (freq < 37 || freq > 32767) { set_err(87); return FALSE; }
+    if (NtPortalsBeep((u64)freq, (u64)ms, 0) != 0) sys_sleep(ms);
+    return TRUE;
+}
 static void WINAPI GetSystemTimeAsFileTime(u64 *ft) { *ft = filetime_now(); }
 
 typedef struct { u16 wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; } SYSTEMTIME;
@@ -192,7 +203,6 @@ static BOOL WINAPI GetConsoleScreenBufferInfo(HANDLE h, CSBI *b)
     b->left = 0; b->top = 0; b->right = (short)(c - 1); b->bottom = (short)(r - 1);
     return TRUE;
 }
-static BOOL WINAPI FlushFileBuffers(HANDLE h) { if (out_fd(h)) proc_flush_stdout(); return TRUE; }
 static BOOL WINAPI CloseHandle(HANDLE h)
 {
     if (h == H_STDIN || h == H_STDOUT || h == H_STDERR || h == H_HEAP || h == (HANDLE)~0ull || h == (HANDLE)~1ull) return TRUE;
@@ -200,23 +210,7 @@ static BOOL WINAPI CloseHandle(HANDLE h)
     return TRUE;
 }
 
-static HANDLE WINAPI CreateFileA(const char *n, DWORD a, DWORD s, void *sa, DWORD c, DWORD f, HANDLE t)
-{
-    (void)n; (void)a; (void)s; (void)sa; (void)c; (void)f; (void)t;
-    set_err(ERROR_FILE_NOT_FOUND);              /* no file access for programs yet */
-    return INVALID_HANDLE;
-}
-static HANDLE WINAPI CreateFileW(const wchar *n, DWORD a, DWORD s, void *sa, DWORD c, DWORD f, HANDLE t)
-{
-    return CreateFileA((const char *)n, a, s, sa, c, f, t);
-}
-static DWORD WINAPI SetFilePointer(HANDLE h, long d, long *hi, DWORD m)
-{
-    (void)h; (void)d; (void)hi; (void)m; set_err(ERROR_INVALID_HANDLE); return 0xFFFFFFFF;
-}
 
-static void WINAPI OutputDebugStringA(const char *s) { proc_flush_stdout(); kprintf("[debug] %s", s); }
-static void WINAPI OutputDebugStringW(const wchar *s) { proc_flush_stdout(); kprintf("[debug] %ls", s); }
 
 /* ==== process, startup, errors ========================================== */
 void WINAPI ExitProcess(u32 code) { proc_exit((int)code); }
@@ -237,7 +231,6 @@ static HANDLE WINAPI GetCurrentThread(void) { return (HANDLE)~1ull; }
 static DWORD  WINAPI GetCurrentProcessId(void) { return (DWORD)*(u64 *)(teb() + 0x40); }
 static DWORD  WINAPI GetCurrentThreadId(void) { return (DWORD)*(u64 *)(teb() + 0x48); }
 static BOOL   WINAPI IsDebuggerPresent(void) { return FALSE; }
-static BOOL   WINAPI IsProcessorFeaturePresent(DWORD f) { return f == 6 || f == 7 || f == 10; } /* SSE, SSE2 */
 static void  *WINAPI EncodePointer(void *p) { return p; }
 static void  *WINAPI DecodePointer(void *p) { return p; }
 
@@ -252,33 +245,7 @@ typedef struct {
 static void WINAPI GetStartupInfoA(STARTUPINFO *si) { memset(si, 0, sizeof *si); si->cb = sizeof *si; }
 static void WINAPI GetStartupInfoW(STARTUPINFO *si) { GetStartupInfoA(si); }
 
-typedef struct {
-    u16 arch, reserved; u32 page_size; void *min_addr, *max_addr; u64 cpu_mask;
-    u32 n_cpus, cpu_type, alloc_gran; u16 level, revision;
-} SYSTEM_INFO;
-static void WINAPI GetSystemInfo(SYSTEM_INFO *si)
-{
-    memset(si, 0, sizeof *si);
-    si->arch = 9;                                 /* PROCESSOR_ARCHITECTURE_AMD64 */
-    si->page_size = 4096;
-    si->min_addr = (void *)0x10000;
-    si->max_addr = (void *)0x7FFFFFFEFFFFull;
-    si->n_cpus = (u32)sys_proc_info(0);
-    si->cpu_mask = (si->n_cpus >= 64) ? ~0ull : (1ull << si->n_cpus) - 1;
-    si->cpu_type = 8664; si->alloc_gran = 65536;
-    si->level = 6;
-}
-
-/* Portals reports itself as Windows 10 to programs that check. */
-static DWORD WINAPI GetVersion(void) { return (19045u << 16) | 10; }
-typedef struct { u32 size, major, minor, build, platform; } OSVER;
-static BOOL WINAPI GetVersionExA(OSVER *v)
-{
-    u32 size = v->size;
-    memset((u8 *)v + 4, 0, size > 4 ? size - 4 : 0);
-    v->major = 10; v->minor = 0; v->build = 19045; v->platform = 2;
-    return TRUE;
-}
+/* GetSystemInfo, GetVersion(Ex), VerifyVersionInfo: k32x.c (Windows 11, 10.0.22631) */
 
 /* ==== memory ============================================================= */
 static HANDLE WINAPI GetProcessHeap(void) { return H_HEAP; }
@@ -345,90 +312,9 @@ static size_t WINAPI VirtualQuery(const void *addr, MBI *m, size_t len)
     return sizeof *m;
 }
 
-/* ==== modules ============================================================ */
-static const char *base_name(const char *s)
-{
-    const char *b = s;
-    for (; *s; s++) if (*s == '\\' || *s == '/' || *s == ':') b = s + 1;
-    return b;
-}
-
-static void *WINAPI GetModuleHandleA(const char *name)
-{
-    if (!name) return cur->image;
-    const char *b = base_name(name);
-    if (stricmp_(b, cur->name) == 0) return cur->image;
-    const dll_t *d = find_dll(b);
-    if (!d) set_err(ERROR_MOD_NOT_FOUND);
-    return (void *)d;
-}
-
-static void w2a(const wchar *w, char *out, int max)
-{
-    int i = 0;
-    for (; w && w[i] && i < max - 1; i++) out[i] = (char)(w[i] < 128 ? w[i] : '?');
-    out[i] = 0;
-}
-
-static void *WINAPI GetModuleHandleW(const wchar *name)
-{
-    if (!name) return cur->image;
-    char tmp[128]; w2a(name, tmp, sizeof tmp);
-    return GetModuleHandleA(tmp);
-}
-
-static BOOL WINAPI GetModuleHandleExW(DWORD flags, const wchar *name, void **mod)
-{
-    if (flags & 4) { *mod = cur->image; return TRUE; }   /* FROM_ADDRESS: assume the program */
-    *mod = GetModuleHandleW(name);
-    return *mod != NULL;
-}
-
-static void *WINAPI LoadLibraryA(const char *name)
-{
-    const dll_t *d = find_dll(base_name(name));
-    if (!d) set_err(ERROR_MOD_NOT_FOUND);       /* only built-in DLLs exist for now */
-    return (void *)d;
-}
-static void *WINAPI LoadLibraryW(const wchar *name) { char tmp[128]; w2a(name, tmp, sizeof tmp); return LoadLibraryA(tmp); }
-static void *WINAPI LoadLibraryExA(const char *n, HANDLE f, DWORD fl) { (void)f; (void)fl; return LoadLibraryA(n); }
-static void *WINAPI LoadLibraryExW(const wchar *n, HANDLE f, DWORD fl) { (void)f; (void)fl; return LoadLibraryW(n); }
-static BOOL  WINAPI FreeLibrary(void *h) { (void)h; return TRUE; }
-
-static void *WINAPI GetProcAddress(void *h, const char *name)
-{
-    void *r = NULL;
-    if ((uintptr_t)name >= 0x10000 && h && h != cur->image) {
-        /* a built-in DLL handle is a pointer to its dll_t */
-        r = find_export((const dll_t *)h, name);
-    }
-    if (!r) set_err(ERROR_PROC_NOT_FOUND);
-    return r;
-}
-
-static DWORD WINAPI GetModuleFileNameA(void *h, char *buf, DWORD size)
-{
-    char path[160];
-    if (h && h != cur->image) fmt_snprintf(path, sizeof path, "C:\\Windows\\System32\\%s", ((const dll_t *)h)->name);
-    else fmt_snprintf(path, sizeof path, "%s", cur->path);
-    DWORD n = (DWORD)strlen(path);
-    if (!size) return 0;
-    if (n >= size) { memcpy(buf, path, size - 1); buf[size - 1] = 0; set_err(ERROR_INSUFFICIENT_BUFFER); return size; }
-    memcpy(buf, path, n + 1);
-    return n;
-}
-
-static DWORD WINAPI GetModuleFileNameW(void *h, wchar *buf, DWORD size)
-{
-    char tmp[160];
-    DWORD n = GetModuleFileNameA(h, tmp, sizeof tmp);
-    if (!size) return 0;
-    DWORD k = n < size ? n : size - 1;
-    for (DWORD i = 0; i < k; i++) buf[i] = (u8)tmp[i];
-    buf[k] = 0;
-    if (n >= size) { set_err(ERROR_INSUFFICIENT_BUFFER); return size; }
-    return n;
-}
+/* ==== modules ============================================================
+ * LoadLibrary*, GetProcAddress, FreeLibrary, GetModuleHandle*,
+ * GetModuleFileName* ... live in ldr.c (the DLL loader). */
 
 /* ==== thread-local storage =============================================== */
 static u64 tls_used;                       /* bitmap of the 64 TLS slots (per process) */
@@ -447,7 +333,6 @@ static DWORD WINAPI TlsAlloc(void)
 static void *WINAPI TlsGetValue(DWORD i) { if (i >= 64) { set_err(ERROR_INVALID_PARAMETER); return NULL; } set_err(0); return (void *)tls_slots()[i]; }
 static BOOL  WINAPI TlsSetValue(DWORD i, void *v) { if (i >= 64) { set_err(ERROR_INVALID_PARAMETER); return FALSE; } tls_slots()[i] = (u64)v; return TRUE; }
 static BOOL  WINAPI TlsFree(DWORD i) { if (i >= 64) return FALSE; ulock(&tls_lock); tls_used &= ~(1ull << i); uunlock(&tls_lock); return TRUE; }
-static DWORD WINAPI FlsAlloc(void *cb) { (void)cb; return TlsAlloc(); }
 
 /* ==== critical sections, SRW locks, condition variables, InitOnce ========
  * All in user mode on the kernel's futex (WaitOnAddress); the kernel is only
@@ -572,8 +457,6 @@ static BOOL WINAPI InitOnceExecuteOnce(INIT_ONCE *o, init_once_fn fn, void *para
     }
 }
 
-static void WINAPI InitializeSListHead(void *h) { memset(h, 0, 16); }
-static void *WINAPI InterlockedFlushSList(void *h) { return __atomic_exchange_n((void **)h, NULL, __ATOMIC_SEQ_CST); }
 
 /* ==== threads ============================================================= */
 void WINAPI thread_exit_current(u32 code);
@@ -739,49 +622,8 @@ static BOOL WINAPI GetExitCodeProcess(HANDLE h, DWORD *code)
     if (sys_exit_code((u64)h, code) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
-/* ==== text conversion ==================================================== */
-static int WINAPI MultiByteToWideChar(u32 cp, DWORD fl, const char *s, int n, wchar *out, int outn)
-{
-    (void)fl;
-    if (!s) { set_err(ERROR_INVALID_PARAMETER); return 0; }
-    size_t len = n < 0 ? strlen(s) + 1 : (size_t)n;
-    size_t need;
-    if (cp == 65001) need = utf8_to_utf16(s, len, NULL, 0);
-    else need = len;                                    /* ANSI: Latin-1 one-to-one */
-    if (outn == 0) return (int)need;
-    if ((int)need > outn) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (cp == 65001) utf8_to_utf16(s, len, out, outn);
-    else for (size_t i = 0; i < len; i++) out[i] = (u8)s[i];
-    return (int)need;
-}
-
-static int WINAPI WideCharToMultiByte(u32 cp, DWORD fl, const wchar *s, int n, char *out, int outn,
-                                      const char *defc, BOOL *used)
-{
-    (void)fl;
-    if (!s) { set_err(ERROR_INVALID_PARAMETER); return 0; }
-    size_t len = n < 0 ? wcslen(s) + 1 : (size_t)n;
-    if (used) *used = FALSE;
-    if (cp == 65001) {
-        size_t need = utf16_to_utf8(s, len, NULL, 0);
-        if (outn == 0) return (int)need;
-        if ((int)need > outn) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        return (int)utf16_to_utf8(s, len, out, outn);
-    }
-    if (outn == 0) return (int)len;
-    if ((int)len > outn) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    for (size_t i = 0; i < len; i++) {
-        if (s[i] < 256) out[i] = (char)s[i];
-        else { out[i] = defc ? *defc : '?'; if (used) *used = TRUE; }
-    }
-    return (int)len;
-}
-
-static u32 WINAPI GetACP(void) { return 65001; }
-static u32 WINAPI GetOEMCP(void) { return 65001; }
-static BOOL WINAPI IsValidCodePage(u32 cp) { return cp == 65001 || cp == 1252 || cp == 437 || cp == 20127; }
-typedef struct { u32 MaxCharSize; u8 DefaultChar[2]; u8 LeadByte[12]; } CPINFO;
-static BOOL WINAPI GetCPInfo(u32 cp, CPINFO *ci) { memset(ci, 0, sizeof *ci); ci->MaxCharSize = cp == 65001 ? 4 : 1; ci->DefaultChar[0] = '?'; return TRUE; }
+/* ==== text conversion ====================================================
+ * MultiByteToWideChar, WideCharToMultiByte, GetACP, GetCPInfo ... are in k32x.c. */
 static BOOL WINAPI IsDBCSLeadByteEx(u32 cp, u8 c) { (void)cp; (void)c; return FALSE; }
 static BOOL WINAPI IsDBCSLeadByte(u8 c) { (void)c; return FALSE; }
 
@@ -919,43 +761,43 @@ int   WINAPI RtlAddFunctionTable(void *t, u32 count, u64 base);
 int   WINAPI RtlDeleteFunctionTable(void *t);
 
 const export_t kernel32_exports[] = {
+    FILES_EXPORTS                                /* files.c: CreateFileW, ReadFile, FindFirstFileW ... */
     E(AcquireSRWLockExclusive), { "AcquireSRWLockShared", (void *)AcquireSRWLockExclusive }, E(AddVectoredExceptionHandler),
-    E(CloseHandle), E(CreateEventA), E(CreateEventExW), E(CreateEventW), E(CreateFileA), E(CreateFileW),
+    E(Beep),
+    E(CloseHandle), E(CreateEventA), E(CreateEventExW), E(CreateEventW),
     E(CreateMutexA), E(CreateMutexW), E(CreateProcessA), E(CreateProcessW), E(CreateSemaphoreA), E(CreateSemaphoreW),
     E(CreateThread), E(DecodePointer), E(DeleteCriticalSection), E(DuplicateHandle), E(EncodePointer),
-    E(EnterCriticalSection), E(ExitProcess), E(ExitThread), E(FlushFileBuffers),
-    { "FlsAlloc", (void *)FlsAlloc }, { "FlsFree", (void *)TlsFree }, { "FlsGetValue", (void *)TlsGetValue },
-    { "FlsSetValue", (void *)TlsSetValue },
+    E(EnterCriticalSection), E(ExitProcess), E(ExitThread),
     { "FreeEnvironmentStringsA", (void *)FreeEnvironmentStrings }, { "FreeEnvironmentStringsW", (void *)FreeEnvironmentStrings },
-    E(FreeLibrary), E(GetACP), E(GetCPInfo), E(GetCommandLineA), E(GetCommandLineW), E(GetConsoleCP),
+    E(GetCommandLineA), E(GetCommandLineW), E(GetConsoleCP),
     E(GetConsoleMode), E(GetConsoleScreenBufferInfo), { "GetConsoleOutputCP", (void *)GetConsoleCP }, E(GetCurrentProcess),
     E(GetCurrentProcessId), E(GetCurrentProcessorNumber), E(GetCurrentThread), E(GetCurrentThreadId),
     E(GetEnvironmentStringsA), E(GetEnvironmentStringsW), { "GetEnvironmentStrings", (void *)GetEnvironmentStringsA },
     E(GetEnvironmentVariableA), E(GetEnvironmentVariableW), E(GetExitCodeProcess), E(GetExitCodeThread),
-    E(GetFileType), E(GetLastError),
-    { "GetLocalTime", (void *)GetSystemTime }, E(GetModuleFileNameA), E(GetModuleFileNameW),
-    E(GetModuleHandleA), E(GetModuleHandleExW), E(GetModuleHandleW), { "GetNativeSystemInfo", (void *)GetSystemInfo },
-    E(GetOEMCP), E(GetProcAddress), E(GetProcessHeap), E(GetProcessId), E(GetStartupInfoA), E(GetStartupInfoW), E(GetStdHandle),
-    E(GetSystemInfo), E(GetSystemTime), E(GetSystemTimeAsFileTime),
+    E(GetLastError),
+    { "GetLocalTime", (void *)GetSystemTime }, 
+    
+    E(GetProcessHeap), E(GetProcessId), E(GetStartupInfoA), E(GetStartupInfoW), E(GetStdHandle),
+    E(GetSystemTime), E(GetSystemTimeAsFileTime),
     { "GetSystemTimePreciseAsFileTime", (void *)GetSystemTimeAsFileTime }, E(GetThreadId), E(GetThreadPriority),
     E(GetTickCount), E(GetTickCount64),
-    E(GetTimeZoneInformation), E(GetVersion), E(GetVersionExA), { "GetVersionExW", (void *)GetVersionExA },
+    E(GetTimeZoneInformation), 
     E(GlobalAlloc), E(GlobalFree), E(HeapAlloc), E(HeapCreate), E(HeapDestroy), E(HeapFree), E(HeapReAlloc),
     E(HeapSetInformation), E(HeapSize), E(HeapValidate),
     E(InitOnceExecuteOnce), E(InitOnceInitialize), E(InitializeConditionVariable),
     E(InitializeCriticalSection), E(InitializeCriticalSectionAndSpinCount), E(InitializeCriticalSectionEx),
-    E(InitializeSRWLock), E(InitializeSListHead), E(InterlockedFlushSList), E(IsDBCSLeadByte), E(IsDBCSLeadByteEx),
-    E(IsDebuggerPresent), E(IsProcessorFeaturePresent), E(IsValidCodePage), E(LeaveCriticalSection),
-    E(LoadLibraryA), E(LoadLibraryExA), E(LoadLibraryExW), E(LoadLibraryW), E(LocalAlloc), E(LocalFree),
-    E(MultiByteToWideChar), E(OutputDebugStringA), E(OutputDebugStringW), E(PulseEvent),
+    E(InitializeSRWLock), E(IsDBCSLeadByte), E(IsDBCSLeadByteEx),
+    E(IsDebuggerPresent), E(LeaveCriticalSection),
+    E(LocalAlloc), E(LocalFree),
+    E(PulseEvent),
     E(QueryPerformanceCounter), E(QueryPerformanceFrequency), E(RaiseException), E(ReadConsoleA), E(ReadConsoleW),
-    E(ReadFile), E(ReleaseMutex), E(ReleaseSemaphore), E(ReleaseSRWLockExclusive),
+    E(ReleaseMutex), E(ReleaseSemaphore), E(ReleaseSRWLockExclusive),
     { "ReleaseSRWLockShared", (void *)ReleaseSRWLockExclusive }, E(RemoveVectoredExceptionHandler), E(ResetEvent),
     E(ResumeThread), E(RtlAddFunctionTable), E(RtlCaptureContext), E(RtlDeleteFunctionTable), E(RtlLookupFunctionEntry),
     E(RtlPcToFileHeader), E(RtlUnwind), E(RtlUnwindEx), E(RtlVirtualUnwind),
     E(SetConsoleCP), E(SetConsoleCtrlHandler), E(SetConsoleMode), { "SetConsoleOutputCP", (void *)SetConsoleCP },
     E(SetConsoleTextAttribute), E(SetConsoleTitleA), E(SetEnvironmentVariableA), E(SetEnvironmentVariableW), E(SetEvent),
-    E(SetFilePointer), E(SetLastError), E(SetStdHandle), E(SetThreadAffinityMask), E(SetThreadPriority),
+    E(SetLastError), E(SetStdHandle), E(SetThreadAffinityMask), E(SetThreadPriority),
     E(SetUnhandledExceptionFilter), E(Sleep), E(SleepConditionVariableCS), E(SleepConditionVariableSRW), E(SleepEx),
     E(SuspendThread), E(SwitchToThread), E(TerminateProcess), E(TerminateThread), E(TlsAlloc), E(TlsFree), E(TlsGetValue),
     E(TlsSetValue), E(TryAcquireSRWLockExclusive), { "TryAcquireSRWLockShared", (void *)TryAcquireSRWLockExclusive },
@@ -963,7 +805,7 @@ const export_t kernel32_exports[] = {
     E(VirtualAlloc), E(VirtualFree), E(VirtualProtect), E(VirtualQuery),
     E(WaitForMultipleObjects), E(WaitForMultipleObjectsEx), E(WaitForSingleObject), E(WaitForSingleObjectEx),
     E(WaitOnAddress), E(WakeAllConditionVariable), E(WakeByAddressAll), E(WakeByAddressSingle), E(WakeConditionVariable),
-    E(WideCharToMultiByte), E(WriteConsoleA), E(WriteConsoleW), E(WriteFile),
+    E(WriteConsoleA), E(WriteConsoleW),
     { "RtlGetLastWin32Error", (void *)GetLastError }, { "RtlSetLastWin32Error", (void *)SetLastError },
     { NULL, NULL }
 };

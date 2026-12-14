@@ -14,10 +14,12 @@ import io
 import json
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 sys.dont_write_bytecode = True
@@ -262,6 +264,148 @@ class TestSync(Base):
             self.assertEqual(bootmgr.main(["sync-bootmgr", "--if-installed"], self.sys), 0)
         self.assertFalse(os.path.exists(self.sys.esp_path("entries.conf")))
         self.assertIn("started from a snapshot", out.getvalue())
+
+
+class TestCore(Base):
+    """Portals Core (package portals-core) on the ESP: entry kind app."""
+    def setUp(self):
+        super().setUp()
+        self.standard()
+        self.fs.esp_write("EFI/portals/portalsboot.efi", b"MZ fake portalsboot.efi")   # installed
+
+    def esp(self, *parts):
+        return bootmgr.ci_join(self.fs.esp, *parts)
+
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = bootmgr.main(list(argv), self.sys)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_not_installed(self):
+        plan = bootmgr.sync(self.sys, log=self.log, free=GIB)
+        self.assertNotIn("app", [e.kind for e in plan.entries])
+        self.assertFalse(os.path.exists(self.esp("PORTALS")))
+        self.assertFalse(os.path.exists(self.esp("EFI", "PortalsCore")))
+
+    def test_installed(self):
+        self.fs.add_core(apps={"hello.exe": b"MZ hello", "tdll.dll": b"MZ tdll"})
+        plan = bootmgr.sync(self.sys, log=self.log, free=GIB)
+        ids = [e.id for e in plan.entries]
+        self.assertEqual(ids[-2:], ["portals-core", "grub"])          # after the snapshots, before GRUB
+        self.assertEqual(plan.default, "portals-6.12.2-portals")      # never the default
+        g, entries = self.conf()
+        core = next(e for e in entries if e["id"] == "portals-core")
+        self.assertEqual(core, {"id": "portals-core", "kind": "app", "title": "Portals Core (preview)",
+                                "path": "\\EFI\\PortalsCore\\BOOTX64.EFI", "initrd": []})
+        self.assertIn("\nentry portals-core\nkind app\ntitle Portals Core (preview)\n"
+                      "path \\EFI\\PortalsCore\\BOOTX64.EFI\n", plan.conf)
+        want = {("EFI", "PortalsCore", "BOOTX64.EFI"): b"MZ fake Portals Core",
+                ("PORTALS", "APPS", "hello.exe"): b"MZ hello", ("PORTALS", "APPS", "tdll.dll"): b"MZ tdll",
+                ("PORTALS", "SYSTEM", "sysdll.dll"): b"MZ sysdll", ("PORTALS", "STARTUP.TXT"): b"ver\n"}
+        for parts, data in want.items():
+            with open(os.path.join(self.fs.esp, *parts), "rb") as f:
+                self.assertEqual(f.read(), data, parts)
+        manifest = bootmgr.read_manifest(self.sys)
+        self.assertIn("/EFI/PortalsCore/BOOTX64.EFI", manifest)
+        self.assertIn("/PORTALS/APPS/hello.exe", manifest)
+        # nothing to do the second time
+        self.logged.clear()
+        bootmgr.sync(self.sys, log=self.log, free=GIB)
+        self.assertFalse([m for m in self.logged if m.startswith(("copying", "removing"))], self.logged)
+
+    def test_update_and_dropped_app(self):
+        self.fs.add_core(apps={"hello.exe": b"MZ hello", "old.exe": b"MZ old"})
+        bootmgr.sync(self.sys, log=self.log, free=GIB)
+        os.remove(os.path.join(self.fs.core_dir, "apps", "old.exe"))
+        with open(os.path.join(self.fs.core_dir, "BOOTX64.EFI"), "wb") as f:
+            f.write(b"MZ new core")
+        self.logged.clear()
+        bootmgr.sync(self.sys, log=self.log, free=GIB)
+        copied = [m for m in self.logged if m.startswith("copying")]
+        self.assertEqual(len(copied), 1)
+        self.assertIn("\\EFI\\PortalsCore\\BOOTX64.EFI", copied[0])
+        self.assertFalse(os.path.exists(self.esp("PORTALS", "APPS", "old.exe")))
+        self.assertTrue(os.path.exists(self.esp("PORTALS", "APPS", "hello.exe")))
+        self.assertNotIn("/PORTALS/APPS/old.exe", bootmgr.read_manifest(self.sys))
+
+    def test_removed(self):
+        self.fs.add_core()
+        bootmgr.sync(self.sys, log=self.log, free=GIB)
+        self.fs.esp_write("PORTALS/CONFIG/SYSTEM", b"regf")               # written by Core itself
+        self.fs.esp_write("Users/User/Desktop/x.txt", b"x")
+        # prerm of portals-core: the package files are still there
+        rc, out, err = self.run_main("sync-bootmgr", "--if-installed", "--no-core", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("would remove \\EFI\\PortalsCore and \\PORTALS", out)
+        self.assertTrue(os.path.exists(self.esp("EFI", "PortalsCore", "BOOTX64.EFI")))
+        rc, out, err = self.run_main("sync-bootmgr", "--if-installed", "--no-core", "--quiet")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(self.esp("EFI", "PortalsCore")))
+        self.assertFalse(os.path.exists(self.esp("PORTALS")))
+        self.assertFalse(os.path.exists(self.esp("Users")))
+        g, entries = self.conf()
+        self.assertNotIn("portals-core", [e["id"] for e in entries])
+        self.assertFalse([k for k in bootmgr.read_manifest(self.sys) if k.startswith("/")])
+        # installed again, then the package is gone (no prerm ran): the next sync cleans up
+        bootmgr.sync(self.sys, log=self.log, free=GIB)
+        self.assertTrue(os.path.exists(self.esp("PORTALS", "APPS", "hello.exe")))
+        self.fs.remove_core_package()
+        bootmgr.sync(self.sys, log=self.log, free=GIB)
+        self.assertFalse(os.path.exists(self.esp("PORTALS")))
+        self.assertFalse(os.path.exists(self.esp("EFI", "PortalsCore")))
+
+    def test_foreign_portals_folder_kept(self):
+        """A \\PORTALS folder we did not put there (no manifest entries) is left alone."""
+        self.fs.esp_write("PORTALS/APPS/mine.exe", b"MZ mine")
+        self.fs.esp_write("Users/Someone/x", b"x")
+        bootmgr.sync(self.sys, log=self.log, free=GIB, core=False)
+        self.assertTrue(os.path.exists(self.esp("PORTALS", "APPS", "mine.exe")))
+        self.fs.add_core()
+        bootmgr.sync(self.sys, log=self.log, free=GIB)
+        bootmgr.sync(self.sys, log=self.log, free=GIB, core=False)
+        self.assertTrue(os.path.exists(self.esp("Users", "Someone", "x")))   # not only Core's profile
+
+    def test_space(self):
+        self.fs.add_core(apps={"big.exe": b"x" * (2 * 1024 * 1024)})
+        plan = bootmgr.plan_sync(self.sys, free=GIB)
+        kernels = sum(c.size for c in plan.copies if not c.rel.startswith("/"))
+        plan = bootmgr.plan_sync(self.sys, free=bootmgr.MARGIN + kernels + 1024 * 1024)
+        self.assertNotIn("portals-core", [e.id for e in plan.entries])
+        self.assertIn("snapshot-11", [e.id for e in plan.entries])     # kernels come first
+        self.assertTrue(any("Portals Core (preview)" in n for n in plan.notes), plan.notes)
+        self.assertFalse([c for c in plan.copies if c.rel.startswith("/")])
+
+    def test_uninstall_bootmgr_removes_core(self):
+        self.fs.add_core()
+        bootmgr.sync(self.sys, log=self.log, free=GIB)
+        self.sys.run = bootmgr._run
+        with self.fs.path():
+            bootmgr.apply(bootmgr.plan_uninstall(self.sys), self.sys, log=self.log)
+        self.assertFalse(os.path.exists(self.esp("PORTALS")))
+        self.assertFalse(os.path.exists(self.esp("EFI", "PortalsCore")))
+
+    def test_package_scripts(self):
+        """core/build-core.yml packs portals-core with these maintainer scripts."""
+        yml = os.path.join(fakesys.TOP, "..", "core", "build-core.yml")
+        with open(yml) as f:
+            text = f.read()
+        for name in ("postinst", "prerm"):
+            m = re.search(r'cat > "\$root/DEBIAN/%s" <<\'EOF\'\n(.*?)\n\s*EOF\n' % name, text, re.S)
+            self.assertTrue(m, f"no {name} in build-core.yml")
+            script = textwrap.dedent(m.group(1))
+            self.assertTrue(script.startswith("#!/bin/sh"), name)
+            if shutil.which("shellcheck"):
+                with tempfile.NamedTemporaryFile("w", suffix=".sh") as f:
+                    f.write(script)
+                    f.flush()
+                    r = subprocess.run(["shellcheck", "-s", "sh", f.name], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout)
+            if name == "postinst":
+                self.assertIn("python3 -m portals.boot.bootmgr sync-bootmgr --if-installed --quiet", script)
+            else:
+                self.assertIn("sync-bootmgr --if-installed --no-core --quiet", script)
+        self.assertIn("/usr/lib/portals/core", text)
 
 
 class TestState(Base):

@@ -31,11 +31,20 @@
  *   keywait MS           how long to look for a held key (default 300)
  *   color brown|blue     menu colours
  *   entry ID             starts an entry; the lines after it belong to it:
- *     kind portals|previous|safe|snapshot|efi
+ *     kind portals|previous|safe|snapshot|efi|app
  *     title TEXT
  *     kernel \EFI\Portals\...\vmlinuz   (any EFI program for kind efi)
+ *     path \EFI\...\X.EFI               the program of kind app (same as kernel;
+ *                                        boot managers before "app" ignore such entries)
  *     initrd \EFI\Portals\...\initrd.img (repeatable)
  *     options TEXT                       kernel command line without initrd=
+ *
+ * Kinds: portals = the default Linux, previous = older kernels, safe = safe
+ * mode, snapshot = "Restore from a snapshot", efi = "Other boot menu" (GRUB),
+ * app = another EFI application with its own line in "Choose an option"
+ * (Portals Core, our own OS: \EFI\PortalsCore\BOOTX64.EFI). An app is
+ * started with LoadImage + StartImage and no command line, never by default,
+ * and is not counted by boot counting (it does not confirm start-ups).
  *
  * Built freestanding with x86_64-w64-mingw32-gcc (see build.sh), no EFI
  * library: efi.h is a copy of Portals Core's, extended.
@@ -56,7 +65,8 @@
 #define PATH_LEN    192
 #define OPT_LEN     1024
 
-enum { K_PORTALS, K_PREVIOUS, K_SAFE, K_SNAPSHOT, K_EFI };
+enum { K_PORTALS, K_PREVIOUS, K_SAFE, K_SNAPSHOT, K_EFI, K_APP };
+#define MAX_APPS 3       /* kind app entries shown in "Choose an option" */
 
 typedef struct {
     char id[ID_LEN];
@@ -313,6 +323,7 @@ static int kind_of(const char *v)
     if (seq(v, "safe")) return K_SAFE;
     if (seq(v, "snapshot")) return K_SNAPSHOT;
     if (seq(v, "efi")) return K_EFI;
+    if (seq(v, "app")) return K_APP;
     return K_PORTALS;
 }
 
@@ -346,7 +357,7 @@ static void conf_line(char *k, char *v)
     if (cur) {
         if (seq(k, "title")) scopy(cur->title, v, TITLE_LEN);
         else if (seq(k, "kind")) cur->kind = kind_of(v);
-        else if (seq(k, "kernel") || seq(k, "linux") || seq(k, "efi")) scopy(cur->kernel, v, PATH_LEN);
+        else if (seq(k, "kernel") || seq(k, "linux") || seq(k, "efi") || seq(k, "path")) scopy(cur->kernel, v, PATH_LEN);
         else if (seq(k, "initrd") && cur->ninitrd < MAX_INITRD) scopy(cur->initrd[cur->ninitrd++], v, PATH_LEN);
         else if (seq(k, "options")) scopy(cur->options, v, OPT_LEN);
         return;
@@ -400,9 +411,10 @@ static int find_entry(const char *id)
 static int default_entry(void)
 {
     int i = find_entry(conf_default);
-    if (i >= 0) return i;
+    if (i >= 0 && entries[i].kind != K_APP) return i;
     for (i = 0; i < nentries; i++) if (entries[i].kind == K_PORTALS) return i;
-    return nentries ? 0 : -1;
+    for (i = 0; i < nentries; i++) if (entries[i].kind != K_APP) return i;   /* never an app */
+    return -1;
 }
 
 /* ---- state (boot counting) -------------------------------------------- */
@@ -621,6 +633,7 @@ static void start_entry(Entry *e)
         scat(cmd, "initrd=", sizeof cmd);
         scat(cmd, e->initrd[i], sizeof cmd);
     }
+    if (e->kind == K_APP) cmd[0] = 0;          /* an EFI application: no command line */
     UINTN wlen = to16(cmd, wcmd, sizeof wcmd / sizeof wcmd[0]);
 
     EFI_DEVICE_PATH_PROTOCOL *dp = file_device_path(e->kernel);
@@ -642,7 +655,7 @@ static void start_entry(Entry *e)
     /* Boot counting: Linux (portals-bootmgr-ok.service) confirms a start-up
      * that reached the login screen. Snapshots are never confirmed, so they
      * do not count. */
-    if (e->kind != K_SNAPSHOT && e->kind != K_EFI) {
+    if (e->kind != K_SNAPSHOT && e->kind != K_EFI && e->kind != K_APP) {
         state.tries++;
         scopy(state.last, e->id, ID_LEN);
         save_state();
@@ -728,7 +741,7 @@ static void entry_list(const char *title, int kind, const char *info, const char
     start_entry(&entries[map[r]]);   /* returns only on failure; main menu shows errbuf */
 }
 
-enum { A_CONTINUE, A_PREVIOUS, A_SNAPSHOTS, A_SAFE, A_GRUB, A_FIRMWARE, A_OFF };
+enum { A_CONTINUE, A_PREVIOUS, A_SNAPSHOTS, A_SAFE, A_GRUB, A_FIRMWARE, A_OFF, A_APP };  /* A_APP + entry index */
 
 static int has_kind(int kind)
 {
@@ -740,7 +753,7 @@ static int has_kind(int kind)
 static void main_menu(const char *reason, int target, int timeout)
 {
     static char msg[700], cont_desc[TITLE_LEN + 32];
-    Item items[8];
+    Item items[8 + MAX_APPS];
     if (reason) scopy(msg, reason, sizeof msg); else msg[0] = 0;
     int msg_err = reason != 0;
     for (;;) {
@@ -757,6 +770,11 @@ static void main_menu(const char *reason, int target, int timeout)
             items[n++] = (Item){ "Restore from a snapshot", "Start Portals as it was before an update", A_SNAPSHOTS };
         if (has_kind(K_SAFE))
             items[n++] = (Item){ "Safe mode", "Start with a text console to repair problems", A_SAFE };
+        for (int i = 0, apps = 0; i < nentries && apps < MAX_APPS; i++)
+            if (entries[i].kind == K_APP) {
+                items[n++] = (Item){ entries[i].title, "Start a different operating system (UEFI program)", A_APP + i };
+                apps++;
+            }
         if (has_kind(K_EFI))
             items[n++] = (Item){ "Other boot menu", "Start GRUB or another EFI program", A_GRUB };
         items[n++] = (Item){ "UEFI Firmware Settings", "Change settings in your PC's firmware", A_FIRMWARE };
@@ -785,6 +803,9 @@ static void main_menu(const char *reason, int target, int timeout)
         case A_GRUB: entry_list("Other boot menu", K_EFI, "", ""); break;
         case A_FIRMWARE: firmware_settings(); break;
         case A_OFF: turn_off(); break;
+        default:
+            if (items[r].tag >= A_APP) start_entry(&entries[items[r].tag - A_APP]);
+            break;
         }
         if (errbuf[0]) { scopy(msg, errbuf, sizeof msg); msg_err = 1; errbuf[0] = 0; }
         else { msg[0] = 0; msg_err = 0; }
@@ -827,7 +848,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
                   "Start Portals from a USB stick and run: sudo portals boot sync-bootmgr", 0);
         main_menu(errbuf, def, 0);
     }
-    if (state.tries >= 1 && def >= 0 && entries[def].kind != K_EFI) {
+    if (state.tries >= 1 && def >= 0 && entries[def].kind != K_EFI && entries[def].kind != K_APP) {
         static char reason[300];
         int target = def;
         scopy(reason, "Portals didn't start correctly last time.", sizeof reason);
@@ -843,7 +864,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         /* a key held at start: wait for a choice instead of counting down */
         main_menu(reason, target, show ? 0 : (fail_timeout > 0 ? fail_timeout : 30));
     }
-    if (show) main_menu(0, def, menu_timeout);
+    if (show || def < 0) main_menu(0, def, def < 0 ? 0 : menu_timeout);
 
     start_entry(&entries[def]);
     main_menu(errbuf, def, 0);

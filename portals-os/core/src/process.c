@@ -204,6 +204,76 @@ static int load_image(process_t *p, const u8 *file, size_t fsize, const char *na
     return 0;
 }
 
+/* ---- mapping DLL files (SYS_MAP_IMAGE, used by portals.dll's loader) --------------
+ * The file is read through the VFS (core/fs) when it is linked in and has a
+ * C: drive, else from the RAM disk (\PORTALS\APPS...). The image is mapped
+ * like a program: preferred base or relocated, page rights per section. */
+typedef struct vfs_file vfs_file;
+int vfs_open(const char *path, int access, int disposition, u32 attr, vfs_file **out) __attribute__((weak));
+int vfs_read(vfs_file *f, void *buf, u32 len, u32 *done) __attribute__((weak));
+int vfs_seek(vfs_file *f, long long off, int whence, u64 *newpos) __attribute__((weak));
+int vfs_close(vfs_file *f) __attribute__((weak));
+/* The file system side may offer one call that does all of this under its own lock. */
+int kfile_read_all(const char *path, u8 **buf, u64 *size, u64 max) __attribute__((weak));
+#define MAX_DLL_FILE (64u * 1024 * 1024)
+
+static int read_whole_file(const char *path, u8 **out, u64 *osize)
+{
+    *out = NULL;
+    if (kfile_read_all) {
+        int r = kfile_read_all(path, out, osize, MAX_DLL_FILE);
+        if (r == 0 && *out) return 0;
+        if (r != 2 && r != 3) return r;
+    } else if (vfs_open && vfs_read && vfs_seek && vfs_close) {
+        vfs_file *f = NULL;                                    /* (each vfs_* call takes the VFS lock) */
+        int r = vfs_open(path, 1, 3, 0, &f);                  /* VFS_READ, VFS_OPEN_EXISTING */
+        u64 size = 0;
+        if (r == 0 && vfs_seek(f, 0, 2, &size) == 0 && vfs_seek(f, 0, 0, NULL) == 0) {
+            if (size > MAX_DLL_FILE) r = 8;
+            else {
+                u8 *buf = kmalloc(size + 1);
+                u64 got = 0;
+                while (buf && got < size) {
+                    u32 n = 0, want = size - got > 0x100000 ? 0x100000 : (u32)(size - got);
+                    if (vfs_read(f, buf + got, want, &n) || !n) break;
+                    got += n;
+                }
+                if (buf && got == size) { *out = buf; *osize = size; }
+                else { kfree(buf); r = buf ? 30 : 8; }        /* ERROR_READ_FAULT */
+            }
+        }
+        if (f) vfs_close(f);
+        if (*out) return 0;
+        if (r != 2 && r != 3 && r != 15 && r != 0) return r;
+    }
+    /* the RAM disk: "C:\PORTALS\APPS\x.dll" -> "\PORTALS\APPS\x.dll" */
+    const char *rp = path;
+    if (((rp[0] | 0x20) == 'c') && rp[1] == ':') rp += 2;
+    const rd_file *rf = fs_find(rp);
+    if (!rf) return 2;                                         /* ERROR_FILE_NOT_FOUND */
+    if (!rf->data) return 8;                                   /* listed but over the size limit */
+    *out = (u8 *)rf->data;
+    *osize = rf->size;
+    return -1;                                                 /* found, but not ours to free */
+}
+
+int process_map_image(process_t *p, const char *path, u64 *base, u64 *size)
+{
+    u8 *buf;
+    u64 fsize;
+    int r = read_whole_file(path, &buf, &fsize);
+    if (r > 0) return r;
+    const char *name = path;
+    for (const char *q = path; *q; q++) if (*q == '\\' || *q == '/' || *q == ':') name = q + 1;
+    image_info ii;
+    int lr = load_image(p, buf, fsize, name, 0, &ii);
+    if (r == 0) kfree(buf);
+    if (lr < 0) return 193;                                    /* ERROR_BAD_EXE_FORMAT */
+    *base = ii.base;
+    *size = ii.size;
+    return 0;
+}
+
 /* ---- threads of a process ------------------------------------------------------ */
 #define TEB_SIZE 0x2000
 #define TEB_TLS_ARRAY 0x1A00          /* our ThreadLocalStoragePointer array (in the TEB) */
@@ -265,7 +335,13 @@ thread_t *thread_create_user(process_t *p, u64 rip, u64 rcx, u64 rdx, u64 stack_
 /* ---- creating a process ----------------------------------------------------------- */
 static const char default_env[] =
     "OS=Portals\0PATH=C:\\PORTALS\\APPS\0PORTALS_VERSION=" PORTALS_VERSION "\0"
-    "PROCESSOR_ARCHITECTURE=AMD64\0COMSPEC=C:\\PORTALS\\SHELL\0";
+    "PROCESSOR_ARCHITECTURE=AMD64\0COMSPEC=C:\\PORTALS\\SHELL\0"
+    /* the user's folders and the system root (the registry, src/cm.c, has the same) */
+    "SystemRoot=C:\\PORTALS\0windir=C:\\PORTALS\0SystemDrive=C:\0USERNAME=User\0USERDOMAIN=PORTALS\0"
+    "COMPUTERNAME=PORTALS\0USERPROFILE=C:\\Users\\User\0HOMEDRIVE=C:\0HOMEPATH=\\Users\\User\0"
+    "APPDATA=C:\\Users\\User\\AppData\\Roaming\0LOCALAPPDATA=C:\\Users\\User\\AppData\\Local\0"
+    "ProgramFiles=C:\\Program Files\0CommonProgramFiles=C:\\Program Files\\Common Files\0"
+    "ProgramData=C:\\ProgramData\0ALLUSERSPROFILE=C:\\ProgramData\0PUBLIC=C:\\Users\\Public\0";
 
 static size_t wput(wchar *dst, const char *s)
 {
@@ -273,6 +349,10 @@ static size_t wput(wchar *dst, const char *s)
     dst[n] = 0;
     return n;
 }
+
+/* fs/win32 (if linked in): programs from the disks, and current directories. */
+int winfile_find_program(const char *cwd, const char *prog, char *full, u32 fullsize, u8 **data, u64 *size) __attribute__((weak));
+const char *winfile_shell_cwd(void) __attribute__((weak));
 
 process_t *process_create(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err)
 {
@@ -286,33 +366,58 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
     const char *ns = s, *ne;
     if (*s == '"') { ns = ++s; while (*s && *s != '"') s++; ne = s; if (*s) s++; }
     else { while (*s && *s != ' ') s++; ne = s; }
-    for (const char *q = ns; q < ne; q++) if (*q == '\\' || *q == '/' || *q == ':') ns = q + 1;
+    char prog[260];                                    /* as typed, maybe with a folder: "D:\TOOLS\X.EXE" */
+    int pl = 0, has_dir = 0;
+    for (const char *q = ns; q < ne && pl < 255; q++) prog[pl++] = *q;
+    prog[pl] = 0;
+    for (const char *q = ns; q < ne; q++) if (*q == '\\' || *q == '/' || *q == ':') { ns = q + 1; has_dir = 1; }
     for (const char *q = ns; q < ne && n < 50; q++) name[n++] = *q;
     name[n] = 0;
     if (n == 0) return NULL;
     if (n < 4 || stricmp_(name + n - 4, ".exe") != 0) strcat(name, ".exe");
 
-    char path[128];
-    fmt_snprintf(path, sizeof path, "\\PORTALS\\APPS\\%s", name);
-    const rd_file *f = fs_find(path);
-    if (!f || !f->data) {
-        if (f && f->size > MAX_APP_SIZE) { kprintf("[portals] %s is larger than 2 MB; Portals only runs programs under 2 MB for now\n", name); *err = 8; }
-        else kprintf("[portals] %s: not found in \\PORTALS\\APPS\n", name);
-        return NULL;
+    /* The current directory: the parent's (a process, or the shell's). */
+    process_t *parent = current_process();
+    const char *cwd = parent && parent->cwd[0] ? parent->cwd : winfile_shell_cwd ? winfile_shell_cwd() : "C:\\";
+    /* The program: through the file systems (current directory, then
+     * C:\PORTALS\APPS, or the path given), else from the RAM disk boot.c filled. */
+    char path[260];
+    const u8 *data = NULL;
+    u8 *vdata = NULL;
+    u64 dsize = 0;
+    int found = winfile_find_program ? winfile_find_program(cwd, prog, path, sizeof path, &vdata, &dsize) : 2;
+    if (found == 8) { kprintf("[portals] %s is larger than 2 MB; Portals only runs programs under 2 MB for now\n", name); *err = 8; return NULL; }
+    if (found == 0) {                                  /* the process is named like the file on the disk */
+        data = vdata;
+        const char *b = path;
+        for (const char *q = path; *q; q++) if (*q == '\\') b = q + 1;
+        if (strlen(b) < sizeof name) strcpy(name, b);
+    } else {
+        fmt_snprintf(path, sizeof path, "C:\\PORTALS\\APPS\\%s", name);
+        const rd_file *f = has_dir ? NULL : fs_find(path + 2);
+        if (!f || !f->data) {
+            if (f && f->size > MAX_APP_SIZE) { kprintf("[portals] %s is larger than 2 MB; Portals only runs programs under 2 MB for now\n", name); *err = 8; }
+            else kprintf("[portals] %s: not found in \\PORTALS\\APPS\n", has_dir ? prog : name);
+            return NULL;
+        }
+        data = f->data;
+        dsize = f->size;
     }
 
     process_t *p = kzalloc(sizeof *p);
-    if (!p) { *err = 8; return NULL; }
+    if (!p) { kfree(vdata); *err = 8; return NULL; }
     obj_init(&p->h, OBJ_PROCESS);                      /* refs = 1: "alive" */
     kobj_ref(&p->h);                                   /* the caller's reference */
     strcpy(p->name, name);
     strcpy(p->path, path);
+    strncpy(p->cwd, cwd, sizeof p->cwd - 1);
     p->pml4 = as_create();
     *err = 193;                                        /* ERROR_BAD_EXE_FORMAT */
     image_info exe, ulib;
-    if (!p->pml4 || load_image(p, f->data, f->size, name, 1, &exe) < 0 ||
-        load_image(p, ulib_image, (size_t)(ulib_image_end - ulib_image), "portals.dll", 0, &ulib) < 0)
-        goto fail;
+    int bad = !p->pml4 || load_image(p, data, dsize, name, 1, &exe) < 0 ||
+              load_image(p, ulib_image, (size_t)(ulib_image_end - ulib_image), "portals.dll", 0, &ulib) < 0;
+    kfree(vdata);
+    if (bad) goto fail;
     p->image_base = exe.base;
     p->image_size = exe.size;
     p->entry = exe.entry;
@@ -323,7 +428,7 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
     if (env) { while (envlen < 16384 && (env[envlen] || env[envlen + 1])) envlen++; envlen += 2; }
     else envlen = sizeof default_env;
     size_t clen = strlen(cmdline);
-    u64 psize = 0x1000 + 0x400 + (clen + 1) * 2 + 512 + envlen * 2 + 64;
+    u64 psize = 0x1000 + 0x400 + (clen + 1) * 2 + 1100 + envlen * 2 + 64;   /* + current directory and image path */
     psize = (psize + 4095) & ~4095ull;
     u64 peb = uvm_alloc(p, 0, psize, MEM_RESERVE | MEM_COMMIT, 0x04, MEM_PRIVATE);
     u8 *pb = peb ? kzalloc(psize) : NULL;
@@ -334,7 +439,7 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
     *(u32 *)(pb + 0xB8) = (u32)n_cpus;                 /* NumberOfProcessors */
     *(u32 *)(pb + 0x118) = 10;                         /* OSMajorVersion */
     *(u32 *)(pb + 0x11C) = 0;
-    *(u16 *)(pb + 0x120) = 19045;                      /* OSBuildNumber */
+    *(u16 *)(pb + 0x120) = 22631;                      /* OSBuildNumber: Windows 11 23H2 */
     *(u32 *)(pb + 0x124) = 2;                          /* OSPlatformId: VER_PLATFORM_WIN32_NT */
     u8 *pp = pb + 0x1000;
     *(u32 *)(pp + 0x00) = 0x400;
@@ -345,10 +450,11 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
     u64 wva = peb + 0x1400;
 #define USTR(off, str) do { size_t l_ = wput(w, str); *(u16 *)(pp + off) = (u16)(l_ * 2); \
         *(u16 *)(pp + off + 2) = (u16)(l_ * 2 + 2); *(u64 *)(pp + off + 8) = wva; w += l_ + 1; wva += (l_ + 1) * 2; } while (0)
-    USTR(0x38, "C:\\PORTALS\\APPS\\");                 /* CurrentDirectory */
-    char ipath[160];
-    fmt_snprintf(ipath, sizeof ipath, "C:%s", path);
-    USTR(0x60, ipath);                                 /* ImagePathName */
+    char cdir[264];
+    size_t cl = strlen(p->cwd);
+    fmt_snprintf(cdir, sizeof cdir, "%s%s", p->cwd, cl && p->cwd[cl - 1] == '\\' ? "" : "\\");
+    USTR(0x38, cdir);                                  /* CurrentDirectory (with the final \) */
+    USTR(0x60, p->path);                               /* ImagePathName */
     USTR(0x70, cmdline);                               /* CommandLine */
     wva = (wva + 15) & ~15ull;
     w = (wchar *)(pb + (wva - peb));

@@ -20,7 +20,11 @@ unchanged. A PS/2 mouse driver lives in `core/drivers/input/`.
 | `kernel/gdi.c` | DCs, pens, brushes, fonts, bitmaps, DIB sections, regions (rectangles), all drawing, the gdi32 system calls | kernel |
 | `user/user32.c` | user32.dll inside portals.dll: window procedures (ANSI/Unicode), the message loop, DefWindowProc, Create/DestroyWindow message sequence, dialog keys, wsprintf, RECT helpers | ring 3 |
 | `user/gdi32.c` | gdi32.dll (and msimg32 TransparentBlt): packs calls into system calls; DIB section pixels in the program's memory | ring 3 |
-| `user/controls.c` | Built-in classes BUTTON, STATIC, EDIT; MessageBox | ring 3 |
+| `user/controls.c` | Built-in classes BUTTON, STATIC (also SS_ICON / SS_BITMAP from resources), EDIT; MessageBox | ring 3 |
+| `user/controls2.c` | Built-in classes ListBox, ComboBox (+ ComboLBox), ScrollBar; the standard scroll bars' API and tracking loop | ring 3 |
+| `user/image.c` | Icons, cursors and bitmaps from resources and files (LoadIcon/Cursor/Bitmap/Image, CreateIconFromResourceEx, DrawIconEx of them) | ring 3 |
+| `user/menu.c` | Menus: objects, menu bars (drawn by wm.c, NR_MenuBar), popup menus and the menu loop, TrackPopupMenu, LoadMenu (MENU/MENUEX), accelerators | ring 3 |
+| `user/dialog.c` | Dialog boxes from DLGTEMPLATE(EX): DialogBoxParam, CreateDialogParam, EndDialog, DefDlgProc, dialog units | ring 3 |
 | `../../drivers/input/ps2mouse.c` | PS/2 mouse (i8042 aux port, IRQ 12, IntelliMouse wheel + 5 buttons) | kernel |
 | `../../tests/gui/` | Test programs, the QEMU driver (`gui-test.py`), `run.sh`, `hookup.py` | - |
 
@@ -40,6 +44,21 @@ Start menu, a toast, the caret and the pointer - but only the rectangles that
 changed, at most ~60 times a second, and never halfway through a repaint. Then
 it copies just those rectangles to the GOP framebuffer. With nothing changing,
 both GUI threads sleep (kevent waits): no CPU use apart from the timer tick.
+
+**Display drivers** (graphics milestone 1, `core/drivers/gpu/README.md`). The
+screen is `display_primary()` of the kapi.h displays: virtio-gpu, QEMU std
+VGA / VirtualBox (Bochs DISPI), VMware SVGA II, or the firmware's GOP
+framebuffer. The dirty rectangles go to the driver's `present()` (damage
+flush; on virtio-gpu the desktop is composed straight into the device's RAM
+framebuffer), the pointer uses the hardware cursor plane when there is one
+(a mouse move redraws nothing; `mode cursor sw` turns it off), and the
+resolution can change at runtime: `kernel/display.c` (system call
+`NR_Display` behind `ChangeDisplaySettingsExW` / `EnumDisplaySettingsW` /
+`EnumDisplayDevicesW` in `user/display.c`; shell commands `mode` and
+`gfxbench`) calls `wm_set_display_mode()`, which rebuilds the back buffer and
+wallpaper, re-lays out the taskbar, maximised and off-screen windows and
+posts WM_DISPLAYCHANGE. The firmware's mode comes back when the desktop
+gives the screen to the text console.
 
 **Input.** The `gui-input` thread waits on the kernel's input queue (kapi.h):
 keys from the PS/2 keyboard driver, mouse packets from `ps2mouse.c`. It hit-tests
@@ -98,8 +117,24 @@ GDI objects go (kapi_on_thread_exit, plus a 2-second sweep as a safety net).
 * **Controls**: BUTTON (push, default push, check box, 3-state, radio, group box),
   STATIC (text, rectangles, frames, etched lines, icon), EDIT (single and
   multi-line, selection, clipboard within the process, password, read-only,
-  number, case styles, EM_* messages), MessageBox(A/W/Ex/Indirect) with icons
-  and all standard button sets.
+  number, case styles, EM_* messages, WS_VSCROLL/WS_HSCROLL scroll bars,
+  EM_LINESCROLL), MessageBox(A/W/Ex/Indirect) with icons and all standard
+  button sets. **ListBox** (single, multiple and extended selection, sorted,
+  item data, owner-drawn fixed-height items, LB_* messages, LBN_*
+  notifications, keyboard, wheel, its own vertical scroll bar), **ComboBox**
+  (simple, drop-down, drop-down list; CB_* and CBN_*; the drop-down list is a
+  popup ComboLBox run by a small modal loop like menus), **ScrollBar**
+  (SBS_HORZ/VERT, SBM_*). SendMessageA converts list/combo box strings
+  (UTF-8). The common controls are in `../comctl32` (see `../ole32/README.md`).
+* **Scroll bars**: WS_VSCROLL / WS_HSCROLL on any window reserve SB_SIZE (17)
+  pixels inside the border (`nc_metrics`); the kernel keeps their state
+  (`NR_ScrollBar`) and draws them in the non-client area (light track, small
+  arrows, rounded thumb); a click comes as WM_NCLBUTTONDOWN(HTVSCROLL/
+  HTHSCROLL) and DefWindowProc runs the tracking loop (arrows and page areas
+  repeat while held, the thumb sends SB_THUMBTRACK / SB_THUMBPOSITION).
+  SetScrollInfo / GetScrollInfo / SetScrollPos / SetScrollRange /
+  ShowScrollBar / EnableScrollBar / GetScrollBarInfo; a scroll bar that is
+  not needed is hidden (or shown disabled with SIF_DISABLENOSCROLL).
 * **GDI**: DCs on windows, client areas, memory DCs and the screen; stock
   objects, solid/null brushes, pens (solid, width, null), fonts (CreateFont,
   CreateFontIndirect: our bitmap font in four sizes, bold, italic, underline,
@@ -120,9 +155,35 @@ GDI objects go (kapi_on_thread_exit, plus a 2-second sweep as a safety net).
   button per window (click to activate/minimise), clock, Start menu listing the
   GUI programs plus Console / Restart / Shut down, the Windows key, Alt+F4.
 
-Not yet: menus (CreateMenu & co. return NULL/TRUE so programs keep running),
-dialog templates from resources (DialogBox), resources in general (LoadIcon /
-LoadBitmap from the program's .rsrc), the system clipboard, cross-thread
+* **Resources** (with `src/user/rsrc.c`): icons and cursors from RT_GROUP_ICON /
+  RT_GROUP_CURSOR (best size, 1/4/8/24/32-bit with masks or alpha; drawn by
+  DrawIconEx in user mode: read back, blend, write), bitmaps (LoadBitmap,
+  LoadImage, also LR_LOADFROMFILE .bmp/.ico/.cur), string tables (LoadString).
+* **Menus**: CreateMenu/CreatePopupMenu, Append/Insert/Modify/Remove/DeleteMenu,
+  Get/SetMenuItemInfo, Check/EnableMenuItem, CheckMenuRadioItem, LoadMenu(Indirect)
+  for MENU and MENUEX resources, SetMenu/GetMenu/DrawMenuBar (also hMenu of
+  CreateWindowEx and the class's lpszMenuName). The window manager draws the
+  bar under the caption (`NR_MenuBar` gives it the item texts; the client
+  area shrinks by MENUBAR_H) and reports clicks as WM_NCLBUTTONDOWN(HTMENU);
+  menu.c runs the menu loop with the mouse captured: popups (class #32768)
+  with check marks, radio marks, shortcuts after a tab, submenus, separators,
+  grayed items; hover, click, Esc, arrows, Enter; WM_INITMENU,
+  WM_INITMENUPOPUP, WM_MENUSELECT, WM_COMMAND. TrackPopupMenu(Ex) with
+  alignment and TPM_RETURNCMD. Accelerators: LoadAccelerators,
+  CreateAcceleratorTable, TranslateAccelerator.
+* **Dialogs**: DialogBoxParam/Indirect, CreateDialogParam/Indirect (A/W) from
+  DLGTEMPLATE and DLGTEMPLATEEX: dialog units from our font, DS_CENTER,
+  the template's menu and class, controls by atom or class name, SS_ICON and
+  SS_BITMAP images, LISTBOX/COMBOBOX/SCROLLBAR and the common controls by
+  class name, WM_INITDIALOG (focus to the first tab stop unless the
+  procedure sets it), DefDlgProc with DWLP_MSGRESULT/DWLP_DLGPROC, modal loop
+  with IsDialogMessage, EndDialog, MapDialogRect, GetDialogBaseUnits.
+
+Not yet: Alt/F10 keyboard access to menu bars, variable-height owner-drawn
+list items, multi-column list boxes, LB_DIR, hover effects on the standard
+scroll bars, owner-drawn
+menu items, the system menu, PNG icons, resource icons in title bars and the
+taskbar (the window manager draws its own), the system clipboard, cross-thread
 SendMessage that waits for the result, non-rectangular regions, 24-bit DIB
 sections, TrueType text, keyboard layouts other than US, Unicode beyond ASCII
 in the font.
@@ -154,10 +215,14 @@ window manager). It checks pixels and log lines and prints PASS/FAIL.
 | `gmsgbox.c` | MessageBoxW (Yes/No, question icon, Enter = default button) and MessageBoxA (OK, information icon, clicked) |
 | `gnotepad.c` | Notepad-like: multi-line EDIT filling the window (WM_SIZE + MoveWindow), fixed-pitch font, typing with Enter, maximise button, close while maximised |
 | `gmines.c` | Minesweeper-like: GDI-painted grid (raised cells, numbers, Polygon flags, Ellipse mines), left click flood-fill, right click flag, hand cursor |
+| `gres.c` + `gres.rc` | Resources (windres; `mkres.py` draws the icon and bitmap): string table, VERSIONINFO, icon and bitmap controls, the dialog template opened with DialogBoxParam, its menu bar: Options > Say hello -> WM_COMMAND, typing a name, ticking a box, OK -> EndDialog |
+| `gcontrols.c` + `gcontrols.rc` | ListBox (click, its scroll bar), ComboBox drop-down (ANSI strings), ScrollBar control, EDIT with WS_VSCROLL, progress bar, trackbar, up-down with buddy, tab control, list view (click, header sort), tree view (expand, select), status bar, tooltip; F2: a DIALOGEX with LISTBOX/COMBOBOX/SCROLLBAR/progress |
+| `gfiledlg.c` | GetSaveFileNameW (Documents in the navigation pane, a typed name, default extension, file written), the overwrite prompt, GetOpenFileNameA, TaskDialogIndirect, ChooseColor |
 
 At the end the driver measures idle cost (Ctrl+Alt+P prints composition
 statistics), closes the windows and shuts the machine down from the Start menu.
-Result without KVM: 44 checks pass, on 1 and on 4 CPUs (`QEMU_EXTRA="-smp 4"`);
+Result without KVM: 99 checks pass (42 of them for the controls and common dialogs,
+`GUI_ONLY=controls,filedlg tests/gui/run.sh` runs only those; the 44 oldest also on 4 CPUs, `QEMU_EXTRA="-smp 4"`);
 build about 90 s, desktop run about 2 minutes. With only the clock window
 changing, 5 s cost 5 frames, 299 Kpixels and about 9 ms of GUI-thread work;
 with nothing changing, nothing is composed and both GUI threads sleep.
@@ -216,18 +281,19 @@ already builds `drivers/*`, `win32/*/kernel` and `win32/*/user`).
    in `shell_exec` before `run_program`) and `kapi_power` (`sys_reset`).
 6. `src/user/msvcrt.c`: `_ismbblead` and `_ismbbtrail` (return 0) - mingw's
    `WinMainCRTStartup` calls `_ismbblead`, so every `-mwindows` program needs it.
-7. Recommended in `src/user/kernel32.c` for GUI programs (not needed by the
-   tests): `MulDiv`, `lstrlenW`/`lstrlenA`, `lstrcpyW`, `lstrcmpiW`.
+7. `MulDiv`, `lstrlenW`/`lstrlenA`, `lstrcpyW`, `lstrcmpiW` and the other `lstr*`
+   functions GUI programs use are in `win32/shell32/user/lstr.c` (added to
+   kernel32.dll with `USER_DLL`).
 8. `test.sh`: optionally run `tests/gui/run.sh` (about 4 minutes without KVM), e.g.
    `if [ "${GUI_TESTS:-0}" = 1 ]; then tests/gui/run.sh || fail=1; fi` before the summary.
    run.sh works before and after the integration (hookup.py skips changes that are already there).
 
 ## Next
 
-USB HID (xHCI) mouse/keyboard and tablet (absolute pointer), menus and
-resources (dialog templates, icons, bitmaps), comctl32 (list view, tree view,
-toolbar, status bar, progress bar) and common dialogs (open/save, colour,
-font), a system clipboard, scalable TrueType text with anti-aliasing (and
+USB HID (xHCI) mouse/keyboard and tablet (absolute pointer), the rest of
+comctl32 (toolbar, rebar, date picker; the list view, tree view, status bar,
+progress bar... and the open/save, colour and font dialogs are in
+`../comctl32` and `../comdlg32`), a system clipboard, scalable TrueType text with anti-aliasing (and
 Unicode beyond ASCII), cross-thread SendMessage with replies, sharing window
 surfaces with user mode to cut system calls, a GPU path (virtio-gpu, then real
 drivers) for composition.

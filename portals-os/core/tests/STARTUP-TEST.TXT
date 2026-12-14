@@ -26,5 +26,25 @@ cppexc
 seh
 smp
 stress
+files
+cwdtest
+drives
+type C:\KEEP.TXT
+mkdir C:\SHTEST
+copy C:\KEEP.TXT C:\SHTEST
+cd C:\SHTEST
+dir
+del KEEP.TXT
+cd \
+rmdir C:\SHTEST
+del C:\KEEP.TXT
+run C:\PORTALS\APPS\args.exe one "two words" three
+dllimp
+dllload
+pebwalk
+ucrtapp alpha "two words"
+ntapi
+kuser
+cppdll
 big
 mem

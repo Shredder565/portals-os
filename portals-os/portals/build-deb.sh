@@ -86,6 +86,9 @@ fi
 install -d "$root/usr/share/portals/shell"
 cp -R "$share/shell/qml" "$root/usr/share/portals/shell/"
 install -D -m 644 "$share/shell/systemd/portals-shell.service" "$root/usr/lib/systemd/user/portals-shell.service"
+# Install Portals window (portals os-install): its Qt Quick screens
+install -d "$root/usr/share/portals/osinstall"
+cp -R "$share/osinstall/qml" "$root/usr/share/portals/osinstall/"
 # Sign-in screen (portals-login) replaces SDDM; SDDM stays installed as a fallback
 install -D -m 755 "$share/login/portals-login" "$root/usr/sbin/portals-login"
 install -D -m 755 "$share/login/portals-login-greeter" "$root/usr/libexec/portals-login-greeter"
@@ -165,7 +168,7 @@ Version: $version
 Architecture: all
 Maintainer: Portals project <portals@example.invalid>
 Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte, python3-psutil, btrfs-progs, snapper, python3-pyside6.qtqml, python3-pyside6.qtquick, python3-pyside6.qtnetwork, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtqml-workerscript, libpam0g, libpam-systemd, util-linux, openssl, qt6-svg-plugins
-Recommends: vulkan-tools, portals-splash, portals-term-core, portals-launch, wireplumber, network-manager, wpasupplicant, bluez, power-profiles-daemon, accountsservice, portals-bootmgr, kwin-wayland, python3-pyside6.qtdbus, qml6-module-qtquick-effects, liblayershellqtinterface6, qt6-wayland, qml6-module-qtquick-layouts, qml6-module-qtquick-window, qml6-module-qtqml-models, pulseaudio-utils, rfkill, portals-compositor, portals-audio, libasound2-plugins
+Recommends: vulkan-tools, portals-splash, portals-term-core, portals-launch, wireplumber, network-manager, wpasupplicant, bluez, power-profiles-daemon, accountsservice, portals-bootmgr, kwin-wayland, python3-pyside6.qtdbus, qml6-module-qtquick-effects, liblayershellqtinterface6, qt6-wayland, qml6-module-qtquick-layouts, qml6-module-qtquick-window, qml6-module-qtqml-models, fonts-inter, pulseaudio-utils, rfkill, portals-compositor, portals-audio, libasound2-plugins
 Replaces: portals-run (<< 0.2)
 Breaks: portals-run (<< 0.2)
 Provides: portals-run (= $version)

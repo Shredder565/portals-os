@@ -9,6 +9,7 @@
  * the export table at the bottom.
  */
 #include "user.h"
+#include "crtfile.h"                            /* files other than the console: crtfile.c */
 
 #define EOF (-1)
 #define EBADF 9
@@ -92,6 +93,7 @@ void crt_init(void)
     crt_wcmdln = cur->cmdlineW;
     env_arrays();
     ctype_init();
+    crtf_init();
 }
 
 static int *WINAPI crt__errno(void) { return &TEB_ERRNO(teb()); }
@@ -274,6 +276,7 @@ static void sink_out(void *ctx, char c)
 static int stream_vprintf(FILE_ *f, const char *fmt, va_list ap, int exp3)
 {
     int fd = fd_of(f);
+    if (fd < 0 && crtf_is(f)) return crtf_vfprintf(f, fmt, ap, exp3);
     if (fd < 1) { set_errno(EBADF); return -1; }
     outsink o; o.fd = fd; o.n = 0;
     fmt_exp_digits = exp3 ? 3 : 2;
@@ -345,6 +348,7 @@ static int WINAPI crt___stdio_common_vsprintf(u64 opt, char *b, size_t n, const 
 static size_t WINAPI crt_fwrite(const void *p, size_t sz, size_t n, FILE_ *f)
 {
     int fd = fd_of(f);
+    if (fd < 0 && crtf_is(f)) return crtf_fwrite(p, sz, n, f);
     if (fd < 1) { set_errno(EBADF); return 0; }
     proc_write(fd, p, sz * n);
     return n;
@@ -357,23 +361,30 @@ static int WINAPI crt_fputc(int c, FILE_ *f)
 static int WINAPI crt_putchar(int c) { return crt_fputc(c, &iob[1]); }
 static int WINAPI crt_fputs(const char *s, FILE_ *f) { return crt_fwrite(s, 1, strlen(s), f) || !*s ? 0 : EOF; }
 static int WINAPI crt_puts(const char *s) { proc_write(1, s, strlen(s)); proc_write(1, "\n", 1); return 0; }
-static int WINAPI crt_fflush(FILE_ *f) { (void)f; proc_flush_stdout(); return 0; }
-static int WINAPI crt__flushall(void) { proc_flush_stdout(); return 0; }
-static int WINAPI crt__fileno(FILE_ *f) { return fd_of(f); }
+static int WINAPI crt_fflush(FILE_ *f)
+{
+    if (f && fd_of(f) < 0) return crtf_fflush(f);
+    if (!f) crtf_flushall();
+    proc_flush_stdout();
+    return 0;
+}
+static int WINAPI crt__flushall(void) { crtf_flushall(); proc_flush_stdout(); return 0; }
+static int WINAPI crt__fileno(FILE_ *f) { return fd_of(f) >= 0 ? fd_of(f) : crtf_is(f) ? f->file : -1; }
 static int WINAPI crt__isatty(int fd) { return fd >= 0 && fd < 3; }
 static int WINAPI crt__ismbblead(unsigned c) { (void)c; return 0; }      /* single-byte code page: never a lead byte */
 static int WINAPI crt__ismbbtrail(unsigned c) { (void)c; return 0; }
 static int WINAPI crt__setmode(int fd, int m) { (void)fd; (void)m; return 0x4000; }   /* was _O_TEXT */
-static int WINAPI crt_setvbuf(FILE_ *f, char *b, int m, size_t n) { (void)f; (void)b; (void)m; (void)n; return 0; }
-static void WINAPI crt_setbuf(FILE_ *f, char *b) { (void)f; (void)b; }
-static void *WINAPI crt__get_osfhandle(int fd) { return fd >= 0 && fd < 3 ? (void *)(u64)(0x100 + 4 * fd) : (void *)~0ull; }
-static void *WINAPI crt_fopen(const char *n, const char *m) { (void)n; (void)m; set_errno(ENOENT); return NULL; }
-static int WINAPI crt_fclose(FILE_ *f) { (void)f; return EOF; }
-static int WINAPI crt_ferror(FILE_ *f) { (void)f; return 0; }
-static int WINAPI crt_feof(FILE_ *f) { return f == &iob[0] && (f->flag & 0x10); }
+static int WINAPI crt_setvbuf(FILE_ *f, char *b, int m, size_t n) { return fd_of(f) < 0 ? crtf_setvbuf(f, b, m, n) : 0; }
+static void WINAPI crt_setbuf(FILE_ *f, char *b) { if (fd_of(f) < 0) crtf_setvbuf(f, b, b ? 0 : 4, 512); }
+static void *WINAPI crt__get_osfhandle(int fd) { return fd >= 0 && fd < 3 ? (void *)(u64)(0x100 + 4 * fd) : crtf_get_osfhandle(fd); }
+static void *WINAPI crt_fopen(const char *n, const char *m) { return crtf_fopen(n, m); }
+static int WINAPI crt_fclose(FILE_ *f) { return fd_of(f) >= 0 ? 0 : crtf_fclose(f); }
+static int WINAPI crt_ferror(FILE_ *f) { return fd_of(f) < 0 ? crtf_ferror(f) : 0; }
+static int WINAPI crt_feof(FILE_ *f) { return fd_of(f) < 0 ? crtf_feof(f) : f == &iob[0] && (f->flag & 0x10); }
 
 static int WINAPI crt__write(int fd, const void *b, unsigned n)
 {
+    if (fd > 2) return crtf_write(fd, b, n);
     if (fd != 1 && fd != 2) { set_errno(EBADF); return -1; }
     proc_write(fd, b, n);
     return (int)n;
@@ -382,6 +393,7 @@ static int WINAPI crt__write(int fd, const void *b, unsigned n)
 /* stdin, text mode: "\r\n" from the console becomes "\n" */
 static int WINAPI crt_fgetc(FILE_ *f)
 {
+    if (fd_of(f) < 0) return crtf_fgetc(f);
     if (f != &iob[0]) { set_errno(EBADF); return EOF; }
     char c;
     do {
@@ -405,6 +417,7 @@ static char *WINAPI crt_fgets(char *s, int n, FILE_ *f)
 }
 static int WINAPI crt__read(int fd, void *b, unsigned n)
 {
+    if (fd > 2) return crtf_read(fd, b, n);
     if (fd != 0) { set_errno(EBADF); return -1; }
     return k32_read_stdin(b, (int)n);
 }
@@ -636,10 +649,49 @@ static const dll_t dlls[] = {
     { "kernel32.dll", kernel32_exports },
     { "msvcrt.dll",   msvcrt_exports },
     { "ntdll.dll",    ntdll_exports },
+    { "ucrtbase.dll", msvcrt_exports },
 };
+/* More functions of the same DLLs, in other files; searched first. */
+extern const export_t ldr_kernel32_exports[], k32x_exports[], ldr_ntdll_exports[], ntapi_exports[], ucrt_exports[];
+static const export_t *const k32_tables[] = { ldr_kernel32_exports, k32x_exports, kernel32_exports, NULL };
+static const export_t *const crt_tables[] = { ucrt_exports, msvcrt_exports, crtfile_exports, NULL };
+static const export_t *const nt_tables[]  = { ldr_ntdll_exports, ntapi_exports, ntdll_exports, NULL };
+
+/* The export tables of a built-in DLL, in search order (NULL-terminated):
+ * its own, then those of every other USER_DLL with the same name (so a
+ * file can add functions to kernel32.dll, ntdll.dll or user32.dll without
+ * touching their tables: src/user/rsrc.c, advapi32.c, win32/gui/user/dialog.c...). */
+static const dll_t *const *udll_first(void), *const *udll_last(void);
+const export_t *const *dll_tables(const dll_t *d)
+{
+    static struct { const dll_t *d; const export_t *t[16]; } cache[64];
+    static volatile int n_cache;
+    static ulock_t lk;
+    for (int i = 0; i < n_cache; i++) if (cache[i].d == d) return cache[i].t;
+    ulock(&lk);
+    int i = 0;
+    while (i < n_cache && cache[i].d != d) i++;
+    if (i == n_cache && i < 64) {
+        const export_t *const *base = d == &dlls[0] ? k32_tables : (d == &dlls[1] || d == &dlls[3]) ? crt_tables :
+                                      d == &dlls[2] ? nt_tables : NULL;
+        int k = 0;
+        if (base) for (; base[k] && k < 15; k++) cache[i].t[k] = base[k];
+        else cache[i].t[k++] = d->exports;
+        for (const dll_t *const *a = udll_first(); a < udll_last(); a++)
+            if (*a && *a != d && k < 15 && !stricmp_((*a)->name, d->name)) cache[i].t[k++] = (*a)->exports;
+        cache[i].t[k] = NULL;
+        cache[i].d = d;
+        __asm__ volatile("" ::: "memory");
+        n_cache = i + 1;
+    }
+    uunlock(&lk);
+    return i < 64 ? cache[i].t : k32_tables;
+}
 /* other user-mode DLLs (USER_DLL in user.h) are collected by the linker here */
 __attribute__((used, section(".udll$a"))) static const dll_t *const udll_start = NULL;
 __attribute__((used, section(".udll$z"))) static const dll_t *const udll_end = NULL;
+static const dll_t *const *udll_first(void) { const dll_t *const *a = &udll_start + 1; __asm__("" : "+r"(a)); return a; }
+static const dll_t *const *udll_last(void) { const dll_t *const *b = &udll_end; __asm__("" : "+r"(b)); return b; }
 
 static int is_ours(const dll_t *d)
 {
@@ -666,8 +718,8 @@ const dll_t *find_dll(const char *name)
     __asm__("" : "+r"(a), "+r"(b));
     for (; a < b; a++) if (*a && stricmp_((*a)->name, n) == 0) return *a;
     if (strcmp(n, "kernelbase.dll") == 0 || strncmp(n, "api-ms-win-core-", 16) == 0) return &dlls[0];
-    if (strcmp(n, "ucrtbase.dll") == 0 || strncmp(n, "api-ms-win-crt-", 15) == 0 ||
-        strncmp(n, "msvcr", 5) == 0) return &dlls[1];
+    if (strncmp(n, "api-ms-win-crt-", 15) == 0) return &dlls[3];
+    if (strncmp(n, "msvcr", 5) == 0) return &dlls[1];
     return NULL;
 }
 
@@ -677,11 +729,20 @@ static void *lookup(const export_t *e, const char *name)
     return NULL;
 }
 
+static void *lookup_all(const dll_t *d, const char *name)
+{
+    for (const export_t *const *t = dll_tables(d); *t; t++) { void *r = lookup(*t, name); if (r) return r; }
+    return NULL;
+}
+
 void *find_export(const dll_t *dll, const char *name)
 {
     if (!is_ours(dll)) return NULL;                     /* a handle given to GetProcAddress must be one of ours */
-    void *r = lookup(dll->exports, name);
-    /* kernel32 forwards many functions to ntdll (and the other way round) */
-    if (!r && (dll == &dlls[0] || dll == &dlls[2])) r = lookup(dll == &dlls[0] ? dlls[2].exports : dlls[0].exports, name);
+    void *r = lookup_all(dll, name);
+    /* kernel32 forwards many functions to ntdll (and the other way round);
+     * ntdll also has a C library (memcpy, strlen, _wcsicmp ...) */
+    if (!r && dll == &dlls[0]) r = lookup_all(&dlls[2], name);
+    if (!r && dll == &dlls[2]) r = lookup_all(&dlls[0], name);
+    if (!r && dll == &dlls[2]) r = lookup_all(&dlls[1], name);
     return r;
 }

@@ -74,6 +74,8 @@ u64 NtTextMetrics(u64, u64, u64, u64, u64, u64);
 u64 NtDeviceCaps(u64, u64, u64, u64, u64, u64);
 u64 NtScrollWindow(u64, u64, u64, u64, u64, u64);
 u64 NtPortalsDraw(u64, u64, u64, u64, u64, u64);
+u64 NtMenuBar(u64, u64, u64, u64, u64, u64);
+u64 NtScrollBar(u64, u64, u64, u64, u64, u64);
 
 /* ---- user32.c ---- */
 int     wlen(const wchar *s);
@@ -109,7 +111,29 @@ BOOL    WINAPI IsWindow(HWND h);
 int     WINAPI GetWindowTextW(HWND h, wchar *buf, int n);
 void    nc_metrics(UINT style, UINT exstyle, int child, int *l, int *t, int *r, int *b);
 void    ctl_register_classes(void);
+/* controls2.c: LISTBOX, COMBOBOX, SCROLLBAR, the standard scroll bars */
+void    ctl2_register_classes(void);
+void    sb_nc_click(HWND h, int ht, LPARAM screen_pt);   /* DefWindowProc: WM_NCLBUTTONDOWN(HTVSCROLL/HTHSCROLL) */
+int     ctl_ansi_message(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT *r);   /* SendMessageA of LB_/CB_ strings */
+int     WINAPI SetScrollInfo(HWND h, int bar, const void *si, BOOL redraw);
+BOOL    WINAPI GetScrollInfo(HWND h, int bar, void *si);
+/* comctl32 (win32/comctl32): its window classes, registered with the built-in ones when it is there */
+#ifndef COMCTL32_IMPL                    /* (a weak declaration must not reach the definition: mingw ld) */
+void    comctl32_register_classes(void) __attribute__((weak));
+#else
+void    comctl32_register_classes(void);
+#endif
 void    ctl_forget(HWND h);
+
+/* ---- menu.c, image.c (resources) ---- */
+void    menu_nc_click(HWND h, LPARAM lp);                 /* DefWindowProc: WM_NCLBUTTONDOWN(HTMENU) */
+void    menu_class_registered(const void *wcx, int unicode);   /* RegisterClass*: remember lpszMenuName */
+void    menu_window_created(HWND h, HMENU menu, const wchar *cls);
+void    menu_window_destroyed(HWND h);
+int     uicon_is(HICON h);                                /* an icon/cursor object of image.c */
+int     uicon_draw(HDC dc, int x, int y, HICON h, int cx, int cy);   /* 0 if h is not one */
+int     uicon_size(HICON h, int *w, int *hh);
+const u32 *uicon_pixels(HICON h, int *w, int *hh);           /* straight ARGB pixels of an icon, NULL if not one */
 
 /* ---- gdi32.c ---- */
 HGDIOBJ  WINAPI GetStockObject(int i);

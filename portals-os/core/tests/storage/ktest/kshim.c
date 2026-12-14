@@ -282,6 +282,11 @@ int kevent_wait(kevent_t *e, u64 ms)
     return 0;
 }
 
+/* No threads here: the storage code's lock and flusher thread degrade to nothing. */
+u32 current_tid(void) { return 1; }
+void kthread_yield(void) { cpu_relax(); }
+int kthread_create(const char *name, void (*fn)(void *), void *arg) { (void)name; (void)fn; (void)arg; return -1; }
+
 /* ---- drivers: the KAPI_DRIVER table (sections .kdrv$a < .kdrv$m < .kdrv$z) ---- */
 __attribute__((used, section(".kdrv$a"))) static driver_t *const kdrv_start = NULL;
 __attribute__((used, section(".kdrv$z"))) static driver_t *const kdrv_end = NULL;

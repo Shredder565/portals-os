@@ -1,0 +1,7 @@
+# tests/audio/run.sh, boot 3: intel-hda + hda-micro (speaker + microphone),
+# -audiodev none: its input is silence at real time, so capture runs
+sound widgets
+sndrec
+sound
+sound dump
+shutdown

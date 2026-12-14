@@ -61,6 +61,17 @@ static spinlock_t con_lock = SPINLOCK_INIT;
 static u8  attr = 0x07;                      /* Windows default: light grey on black */
 static u32 palette[16];
 static volatile u32 *fb;
+/* A display that needs to be told what changed (virtio-gpu: the console
+ * draws into guest RAM that the device copies on present). devices.c sets
+ * it when such a display becomes the console's screen. */
+void (*con_present_hook)(int y0, int y1);
+static int pres_y0 = 1 << 30, pres_y1;
+static void pres_mark(int y0, int y1) { if (y0 < pres_y0) pres_y0 = y0; if (y1 > pres_y1) pres_y1 = y1; }
+static void pres_flush(void)
+{
+    if (con_present_hook && pres_y1 > pres_y0 && !fb_released) con_present_hook(pres_y0, pres_y1);
+    pres_y0 = 1 << 30; pres_y1 = 0;
+}
 
 /* The 16 Windows console colours, retuned for Portals' autumn theme:
  * "black" is the dark fall-brown background, "light grey" the warm text. */
@@ -92,6 +103,7 @@ static void fill_screen(u32 color)
         volatile u32 *p = fb + (u64)y * boot.fb_stride;
         for (u32 x = 0; x < boot.fb_width; x++) p[x] = color;
     }
+    pres_mark(0, (int)boot.fb_height);
 }
 
 static void draw_cell(int x, int y, u16 cell, int cursor)
@@ -100,6 +112,7 @@ static void draw_cell(int x, int y, u16 cell, int cursor)
     u32 fg = palette[a & 15], bg = palette[a >> 4];
     const u8 *g = (ch >= 32 && ch < 127) ? font8x16[ch - 32] : font8x16['?' - 32];
     volatile u32 *p = fb + (u64)y * 16 * boot.fb_stride + x * 8;
+    pres_mark(y * 16, y * 16 + 16);
     for (int r = 0; r < 16; r++, p += boot.fb_stride) {
         u8 bits = g[r];
         if (cursor && r >= 14) bits = 0xFF;          /* underline cursor */
@@ -177,6 +190,7 @@ void con_write(const char *s, size_t n)
             fb_putc(cp);
         }
         if (dirty && !fb_released) flush_screen();
+        pres_flush();
     }
     if (locked) spin_unlock(&con_lock);
 }
@@ -193,6 +207,7 @@ void con_release_screen(int release)
         fill_screen(palette[attr >> 4]);
         for (int i = 0; i < rows * cols; i++) drawn[i] = (u16)(' ' | (attr >> 4) << 12);
         flush_screen();
+        pres_flush();
     }
     spin_unlock(&con_lock);
 }
@@ -218,7 +233,7 @@ void con_get_size(int *c, int *r, int *x, int *y)
 static void show_cursor(int on)
 {
     spin_lock(&con_lock);
-    if (fb_ok && !fb_released) draw_cell(cx, cy, text[cy * cols + cx], on);
+    if (fb_ok && !fb_released) { draw_cell(cx, cy, text[cy * cols + cx], on); pres_flush(); }
     spin_unlock(&con_lock);
 }
 

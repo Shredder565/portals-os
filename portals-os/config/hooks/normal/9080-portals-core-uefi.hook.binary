@@ -1,0 +1,129 @@
+#!/bin/sh
+# Portals Core on the live ISO: "Portals Core (preview, our own OS)" in the
+# UEFI GRUB menu.
+#
+# Portals Core (core/, package portals-core) is our own OS: a UEFI program,
+# so the entry exists on UEFI only (GRUB hides it elsewhere; BIOS starts the
+# ISO with isolinux, which does not get it). GRUB chainloads
+# /EFI/PortalsCore/BOOTX64.EFI from the ISO 9660 file system. Core reads its
+# programs (\PORTALS\APPS, \PORTALS\SYSTEM, \PORTALS\STARTUP.TXT) through the
+# firmware, which reads FAT only, so those go into the ISO's FAT EFI boot
+# image boot/grub/efi.img (El Torito on a CD/DVD, a partition on a USB stick)
+# too; Core looks for them there when the volume it was started from cannot
+# be read (core/src/ramdisk.c).
+#
+# Where the files come from (the first that has BOOTX64.EFI):
+#   chroot/usr/lib/portals/core   the portals-core package (build-iso.yml puts
+#                                 portals-core_*.deb into config/packages.chroot)
+#   config/portals-core           the same layout, unpacked by hand
+# Neither: nothing changes (the ISO builds as before).
+#
+# Runs after lb binary_grub-efi (efi.img and boot/grub/grub.cfg exist) and
+# before the ISO is written. Run by live-build in binary/ (or in the build
+# folder); PORTALS_BINARY=dir overrides that (tests: scripts/test-core-iso.py).
+set -e
+
+TITLE="Portals Core (preview, our own OS)"
+
+if [ -n "${PORTALS_BINARY:-}" ]; then
+	bin=$PORTALS_BINARY
+	top=${PORTALS_TOP:-$bin/..}
+elif [ -f boot/grub/grub.cfg ]; then
+	bin=.
+	top=..
+elif [ -f binary/boot/grub/grub.cfg ]; then
+	bin=binary
+	top=.
+else
+	echo "portals-core hook: no boot/grub/grub.cfg (no grub-efi?); skipped"
+	exit 0
+fi
+
+core=""
+for d in "$top/chroot/usr/lib/portals/core" "$top/config/portals-core"; do
+	if [ -f "$d/BOOTX64.EFI" ]; then
+		core=$d
+		break
+	fi
+done
+if [ -z "$core" ]; then
+	echo "portals-core hook: Portals Core not found (no portals-core package); skipped"
+	exit 0
+fi
+efiimg=$bin/boot/grub/efi.img
+cfg=$bin/boot/grub/grub.cfg
+if [ ! -f "$efiimg" ]; then
+	echo "portals-core hook: no $efiimg (no UEFI boot); skipped"
+	exit 0
+fi
+
+if ! command -v mcopy >/dev/null || ! command -v mkfs.msdos >/dev/null; then
+	apt-get install -y --no-install-recommends mtools dosfstools >/dev/null
+fi
+
+# 1. The core on the ISO 9660 file system, for GRUB's chainloader (in the
+#    EFI folder live-build made, whatever its case: GRUB's names are exact).
+efidir=EFI
+if [ ! -d "$bin/EFI" ] && [ -d "$bin/efi" ]; then
+	efidir=efi
+fi
+mkdir -p "$bin/$efidir/PortalsCore"
+cp "$core/BOOTX64.EFI" "$bin/$efidir/PortalsCore/BOOTX64.EFI"
+
+# 2. efi.img again, larger, with Core's programs added (\PORTALS; the core
+#    itself is read by GRUB from the ISO 9660 file system).
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/fat"
+mcopy -s -n -m -i "$efiimg" '::*' "$work/fat/"
+rm -rf "$work/fat/PORTALS" "$work/fat/portals"
+mkdir -p "$work/fat/PORTALS/APPS" "$work/fat/PORTALS/SYSTEM"
+for sub in apps:APPS system:SYSTEM; do
+	src=$core/${sub%%:*}
+	[ -d "$src" ] || continue
+	find "$src" -maxdepth 1 -type f -exec cp {} "$work/fat/PORTALS/${sub#*:}/" \;
+done
+if [ -f "$core/STARTUP.TXT" ]; then
+	cp "$core/STARTUP.TXT" "$work/fat/PORTALS/STARTUP.TXT"
+fi
+# size: the files + 10% + 1 MiB for the FAT and directories, in KiB
+kib=$(du -sk "$work/fat" | cut -f1)
+kib=$((kib + kib / 10 + 1024))
+mkfs.msdos -C "$work/efi.img" "$kib" >/dev/null
+for f in "$work"/fat/*; do
+	mcopy -s -m -i "$work/efi.img" "$f" ::/
+done
+before=$(stat -c %s "$efiimg")
+cp "$work/efi.img" "$efiimg"
+echo "portals-core hook: $efiimg $((before / 1024)) KiB -> $(($(stat -c %s "$efiimg") / 1024)) KiB (Portals Core added)"
+
+# 3. The menu entry (UEFI only), after the live system's entries: before the
+#    first submenu (Utilities / Advanced), else at the end.
+if grep -q "Portals Core" "$cfg"; then
+	echo "portals-core hook: $cfg already has Portals Core"
+	exit 0
+fi
+cat > "$work/entry.cfg" <<EOF
+if [ "\${grub_platform}" = "efi" ]; then
+menuentry "$TITLE" --id portals-core {
+	insmod chain
+	echo "Starting Portals Core (preview). It is not Linux: our own OS, in early development."
+	chainloader /$efidir/PortalsCore/BOOTX64.EFI
+}
+fi
+
+EOF
+awk -v entry="$work/entry.cfg" '
+	!done && /^[[:space:]]*submenu[[:space:]]/ {
+		while ((getline line < entry) > 0) print line
+		done = 1
+	}
+	{ print }
+	END {
+		if (!done) {
+			print ""
+			while ((getline line < entry) > 0) print line
+		}
+	}' "$cfg" > "$work/grub.cfg"
+cat "$work/grub.cfg" > "$cfg"
+echo "portals-core hook: added \"$TITLE\" to $cfg"

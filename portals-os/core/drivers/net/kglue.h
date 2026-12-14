@@ -34,6 +34,7 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 u64  ng_now_ms(void);                   /* milliseconds since boot */
 void ng_wait(void);                     /* a blocked caller sleeps a little (about 1 ms) */
 u32  ng_random(void);                   /* not cryptographic: TCP ISNs, DNS ids */
+u32  ng_time2000(void);                 /* wall clock: seconds since 2000-01-01 UTC (0 if unknown) */
 
 /* ---- the stack's lock: recursive, interrupts off while held ------------- */
 u64  ng_lock(void);

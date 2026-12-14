@@ -12,6 +12,19 @@ mounted at /boot/efi):
     \\EFI\\Portals\\oneshot                    "show the menu at the next start"
     \\EFI\\Portals\\manifest.json              checksums of the copied files
 
+Portals Core (our own OS, package portals-core: /usr/lib/portals/core) is put
+on the ESP too when it is installed, as the "Portals Core (preview)" line of
+"Choose an option" (never the default). It reads its programs from the
+volume it was started from, so they go to the top of the ESP:
+
+    \\EFI\\PortalsCore\\BOOTX64.EFI              the core (kernel + portals.dll)
+    \\PORTALS\\APPS\\*, \\PORTALS\\SYSTEM\\*         its programs and DLLs
+    \\PORTALS\\STARTUP.TXT                      commands it runs at start
+(Core writes \\PORTALS\\CONFIG, its registry, and \\Users\\User there: the
+ESP is its C: drive.) These files are in
+manifest.json with an ESP-root path ("/EFI/PortalsCore/BOOTX64.EFI"); when the
+package is removed (sync-bootmgr --no-core, its prerm) they go again.
+
 GRUB stays installed in \\EFI\\portals\\ (FAT ignores case: the same folder) and
 second in the firmware's BootOrder, so it is the fallback; the boot manager
 also offers it as "Other boot menu".
@@ -25,9 +38,11 @@ Commands (`portals boot ...`, or `python3 -m portals.boot.bootmgr ...`):
         (GRUB's entry second). --fallback also makes it \\EFI\\BOOT\\BOOTX64.EFI.
     uninstall-bootmgr [--dry-run]
         switch back to GRUB: remove our firmware entry, files, hooks and units.
-    sync-bootmgr [--dry-run] [--if-installed] [--quiet]
+    sync-bootmgr [--dry-run] [--if-installed] [--quiet] [--no-core]
         copy new kernels/initrds to the ESP, drop old ones, rewrite entries.conf
-        (run by the kernel and initramfs hooks and when snapshots change).
+        (run by the kernel and initramfs hooks and when snapshots change);
+        also installs/updates Portals Core when portals-core is installed
+        (--no-core: remove it from the ESP, used by the package's prerm).
     --menu-next-boot
         show the boot menu once at the next start.
     bootmgr-ok
@@ -66,6 +81,10 @@ MARGIN = 16 * 1024 * 1024          # always leave this much free on the ESP
 PORTALS_OPTIONS = "quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0"
 SAFE_OPTIONS = "single dis_ucode_ldr"   # Debian's recovery-mode options
 PYTHON_CMD = "PYTHONPATH=/usr/lib/portals python3 -m portals.boot.bootmgr"
+CORE_DIR = "/usr/lib/portals/core"         # package portals-core
+CORE_LOADER = "\\EFI\\PortalsCore\\BOOTX64.EFI"
+CORE_ID = "portals-core"
+CORE_TITLE = "Portals Core (preview)"
 
 COMMANDS = ("install-bootmgr", "uninstall-bootmgr", "sync-bootmgr", "bootmgr-ok",
             "bootmgr-status", "--menu-next-boot")
@@ -88,6 +107,7 @@ class System:
     esp: str = ESP
     efi_binary: str = EFI_BINARY
     snapdir: str = snapshots_mod.SNAPSHOT_DIR
+    core_dir: str = CORE_DIR
     run: object = _run
     now: object = None
 
@@ -100,7 +120,10 @@ class System:
         return ci_join(self.esp, "EFI", "Portals")
 
     def esp_path(self, rel):
-        """ESP path for 'kernels/x/vmlinuz' (relative to \\EFI\\Portals)."""
+        """ESP path for 'kernels/x/vmlinuz' (relative to \\EFI\\Portals) or for
+        '/PORTALS/APPS/x.exe' (a leading / : relative to the top of the ESP)."""
+        if rel.startswith("/"):
+            return ci_join(self.esp, *rel.strip("/").split("/"))
         return os.path.join(self.portals_dir, *rel.split("/"))
 
     def efivar(self, name, guid):
@@ -145,7 +168,10 @@ def ci_join(base, *parts):
 
 
 def esp_dos(rel):
-    """'kernels/x/vmlinuz' -> '\\EFI\\Portals\\kernels\\x\\vmlinuz' (entries.conf form)."""
+    """'kernels/x/vmlinuz' -> '\\EFI\\Portals\\kernels\\x\\vmlinuz' (entries.conf form);
+    '/PORTALS/APPS/x.exe' -> '\\PORTALS\\APPS\\x.exe'."""
+    if rel.startswith("/"):
+        return rel.replace("/", "\\")
     return "\\EFI\\Portals\\" + rel.replace("/", "\\")
 
 
@@ -337,15 +363,16 @@ class Copy:
 @dataclasses.dataclass
 class Entry:
     id: str
-    kind: str         # portals, previous, safe, snapshot, efi
+    kind: str         # portals, previous, safe, snapshot, efi, app
     title: str
     kernel: str       # \EFI\... path
     initrd: list
     options: str
 
     def text(self):
+        # kind app: "path" (boot managers older than kind app skip the entry)
         lines = [f"entry {self.id}", f"kind {self.kind}", f"title {self.title}",
-                 f"kernel {self.kernel}"]
+                 f"{'path' if self.kind == 'app' else 'kernel'} {self.kernel}"]
         lines += [f"initrd {i}" for i in self.initrd]
         if self.options:
             lines.append(f"options {self.options}")
@@ -361,6 +388,9 @@ class SyncPlan:
     notes: list             # skipped things, for the user
     settings: Settings
     conf: str = ""
+    remove_files: list = dataclasses.field(default_factory=list)  # ESP-root files (/...)
+    remove_core: bool = False      # Portals Core went away: remove its folders
+
 
     def needed(self, system, manifest):
         return _needed(system, manifest, self.copies)
@@ -412,8 +442,30 @@ def grub_loader(system):
     return ""
 
 
-def plan_sync(system, settings=None, free=None):
-    """What sync-bootmgr would do: entries, files to copy and to remove."""
+def core_copies(system):
+    """Portals Core's files (package portals-core) as copies to the top of the
+    ESP; [] when it is not installed."""
+    efi = os.path.join(system.core_dir, "BOOTX64.EFI")
+    if not os.path.isfile(efi):
+        return []
+    files = [(efi, "/EFI/PortalsCore/BOOTX64.EFI")]
+    for sub, dest in (("apps", "/PORTALS/APPS"), ("system", "/PORTALS/SYSTEM")):
+        top = os.path.join(system.core_dir, sub)
+        for dirpath, dirs, names in os.walk(top):
+            dirs.sort()
+            for name in sorted(names):
+                src = os.path.join(dirpath, name)
+                rel = os.path.relpath(src, top).replace(os.sep, "/")
+                files.append((src, f"{dest}/{rel}"))
+    startup = os.path.join(system.core_dir, "STARTUP.TXT")
+    if os.path.isfile(startup):
+        files.append((startup, "/PORTALS/STARTUP.TXT"))
+    return [Copy(src, rel, sha256(src), os.path.getsize(src)) for src, rel in files]
+
+
+def plan_sync(system, settings=None, free=None, core=True):
+    """What sync-bootmgr would do: entries, files to copy and to remove.
+    core=False leaves Portals Core out (and removes it from the ESP)."""
     settings = settings or read_settings(system)
     info = root_info(system)
     kernels = find_kernels(system.p("/boot"))
@@ -504,13 +556,28 @@ def plan_sync(system, settings=None, free=None):
         used.add(name)
         entries.append(entry)
 
+    # Portals Core (preview): least important, left out when the ESP is full.
+    corefiles = core_copies(system) if core else []
+    if corefiles:
+        cost = sum(c.size for c in _needed(system, manifest, corefiles))
+        if cost > budget:
+            notes.append(f"left out (EFI partition full): {CORE_TITLE} "
+                         f"({cost // 2**20} MiB needed)")
+            corefiles = []
+        else:
+            budget -= cost
+            entries.append(Entry(CORE_ID, "app", CORE_TITLE, CORE_LOADER, [], ""))
+
     loader = grub_loader(system)
     if loader:
         entries.append(Entry("grub", "efi", "GRUB boot menu", loader, [], ""))
 
-    copies = [c for name in sorted(used) for c in folders[name]]
+    copies = [c for name in sorted(used) for c in folders[name]] + corefiles
+    old_core = {k for k in manifest if k.startswith("/")}
     plan = SyncPlan(entries, f"portals-{default.version}", copies,
-                    [f"kernels/{d}" for d in sorted(existing - used)], notes, settings)
+                    [f"kernels/{d}" for d in sorted(existing - used)], notes, settings,
+                    remove_files=sorted(old_core - {c.rel for c in corefiles}),
+                    remove_core=bool(old_core) and not corefiles)
     plan.conf = entries_conf(plan, system)
     return plan
 
@@ -597,9 +664,23 @@ def installed(system):
     return os.path.isfile(system.esp_path("portalsboot.efi"))
 
 
-def sync(system, dry_run=False, log=print, settings=None, free=None):
-    """Bring \\EFI\\Portals\\ up to date. Returns the SyncPlan."""
-    plan = plan_sync(system, settings, free)
+def remove_core(system, log=print):
+    """Remove Portals Core's folders from the ESP: \\EFI\\PortalsCore, \\PORTALS
+    (with \\PORTALS\\CONFIG, its registry) and \\Users\\User, the profile Core
+    makes on its C: drive (only when \\Users holds nothing else)."""
+    dirs = [ci_join(system.esp, "EFI", "PortalsCore"), ci_join(system.esp, "PORTALS")]
+    users = ci_join(system.esp, "Users")
+    if os.path.isdir(users) and [n.lower() for n in os.listdir(users)] == ["user"]:
+        dirs.append(users)
+    for d in dirs:
+        if os.path.isdir(d):
+            log(f"removing {d}")
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def sync(system, dry_run=False, log=print, settings=None, free=None, core=True):
+    """Bring \\EFI\\Portals\\ (and Portals Core) up to date. Returns the SyncPlan."""
+    plan = plan_sync(system, settings, free, core)
     manifest = read_manifest(system)
     needed = plan.needed(system, manifest)
     for n in plan.notes:
@@ -607,8 +688,10 @@ def sync(system, dry_run=False, log=print, settings=None, free=None):
     if dry_run:
         for c in needed:
             log(f"would copy {c.src} -> {esp_dos(c.rel)} ({c.size // 1024} KiB)")
-        for r in plan.remove:
+        for r in plan.remove + plan.remove_files:
             log(f"would remove {esp_dos(r)}")
+        if plan.remove_core:
+            log("would remove \\EFI\\PortalsCore and \\PORTALS (Portals Core)")
         log(f"would write {esp_dos('entries.conf')}:")
         for line in plan.conf.splitlines():
             log(f"    | {line}")
@@ -623,6 +706,14 @@ def sync(system, dry_run=False, log=print, settings=None, free=None):
     for r in plan.remove:
         log(f"removing {esp_dos(r)}")
         shutil.rmtree(system.esp_path(r), ignore_errors=True)
+    for r in plan.remove_files:
+        log(f"removing {esp_dos(r)}")
+        try:
+            os.remove(system.esp_path(r))
+        except FileNotFoundError:
+            pass
+    if plan.remove_core:
+        remove_core(system, log)
     keep = {c.rel for c in plan.copies}
     manifest = {k: v for k, v in manifest.items() if k in keep}
     _write_atomic(system.esp_path("manifest.json"), json.dumps(manifest, indent=1, sort_keys=True) + "\n")
@@ -924,6 +1015,8 @@ def plan_uninstall(system):
             acts.append(Action(f"remove {path}", fn=lambda path=path: os.remove(path)))
 
     def clean():
+        if any(k.startswith("/") for k in read_manifest(system)):
+            remove_core(system, log=lambda m: None)
         for name in ("portalsboot.efi", "entries.conf", "state", "oneshot", "manifest.json"):
             try:
                 os.remove(os.path.join(pdir, name))
@@ -931,7 +1024,7 @@ def plan_uninstall(system):
                 pass
         shutil.rmtree(os.path.join(pdir, "kernels"), ignore_errors=True)
     acts.append(Action("remove portalsboot.efi, entries.conf, state and the kernel copies from "
-                       "\\EFI\\Portals (GRUB's files there stay)", fn=clean))
+                       "\\EFI\\Portals (GRUB's files there stay), and Portals Core's copy", fn=clean))
     return acts
 
 
@@ -993,6 +1086,8 @@ def main(argv=None, system=None):
     elif cmd == "sync-bootmgr":
         p.add_argument("--if-installed", action="store_true", help="do nothing unless installed")
         p.add_argument("--force", action="store_true", help="sync even in a snapshot")
+        p.add_argument("--no-core", action="store_true",
+                       help="leave Portals Core out and remove it from the ESP (portals-core prerm)")
     elif cmd == "bootmgr-status":
         p.add_argument("--json", action="store_true")
     elif cmd not in COMMANDS:
@@ -1030,7 +1125,7 @@ def main(argv=None, system=None):
             if snapshot_boot(system) and not a.force:
                 log("started from a snapshot: the boot manager is not changed")
                 return 0
-            sync(system, dry_run=a.dry_run, log=log)
+            sync(system, dry_run=a.dry_run, log=log, core=not a.no_core)
         elif cmd == "install-bootmgr":
             try:
                 acts = plan_install(system, fallback=a.fallback, force=a.force)

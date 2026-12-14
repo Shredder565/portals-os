@@ -80,10 +80,13 @@ def main(argv=None):
         print(f"usage: {USAGE}", file=sys.stderr)
         return 2
     try:
+        import PySide6.QtQml  # noqa: F401
+        import PySide6.QtQuick  # noqa: F401
         from .. import installer_ui
     except ImportError as e:
-        print("portals os-install: the installer window needs PySide6, which is not installed.\n"
-              f"Install it with:  sudo apt install python3-pyside6.qtwidgets  ({e})",
+        print("portals os-install: the installer window needs PySide6 with Qt Quick, which is "
+              "not installed.\nInstall it with:  sudo apt install python3-pyside6.qtquick "
+              f"python3-pyside6.qtqml qml6-module-qtquick qml6-module-qtquick-window  ({e})",
               file=sys.stderr)
         return 1
     return installer_ui.main([])

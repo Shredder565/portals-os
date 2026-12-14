@@ -1,0 +1,19 @@
+/* gres.h - resource ids of gres.c / gres.rc */
+#define IDI_APP       101
+#define IDR_MENU      102
+#define IDD_MAIN      103
+#define IDB_LOGO      104
+#define IDC_APPICON      201
+#define IDC_GREETING  202
+#define IDC_NAME      203
+#define IDC_REMEMBER  204
+#define IDC_STATUS    205
+#define IDC_LOGO      206
+#define IDM_HELLO     301
+#define IDM_CHECK     302
+#define IDM_DEEP      303
+#define IDM_DISABLED  304
+#define IDM_ABOUT     305
+#define IDS_GREETING  401
+#define IDS_TITLE     402
+#define IDS_HELLO     403

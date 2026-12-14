@@ -1,0 +1,91 @@
+/*
+ * com.h - COM basics shared by ole32/oleaut32/combase (win32/ole32/user) and
+ * the DLLs built on them (shell32, comdlg32): GUIDs, HRESULTs, IUnknown, and
+ * small helpers to call other built-in DLLs' functions by name.
+ */
+#ifndef PORTALS_COM_H
+#define PORTALS_COM_H
+#include "../../src/user/user.h"
+
+#ifndef PORTALS_W32_H                     /* the GUI's w32.h has these too */
+typedef int BOOL;
+typedef int LONG;
+typedef unsigned int UINT, DWORD;
+typedef long long LONG_PTR, LPARAM;
+typedef unsigned long long ULONG_PTR, WPARAM;
+#define TRUE 1
+#define FALSE 0
+#endif
+typedef int HRESULT;
+typedef struct { u32 Data1; u16 Data2, Data3; u8 Data4[8]; } GUID;
+typedef GUID IID, CLSID;
+#define S_OK 0
+#define S_FALSE 1
+#define E_NOTIMPL ((HRESULT)0x80004001)
+#define E_NOINTERFACE ((HRESULT)0x80004002)
+#define E_POINTER ((HRESULT)0x80004003)
+#define E_ABORT ((HRESULT)0x80004004)
+#define E_FAIL ((HRESULT)0x80004005)
+#define E_UNEXPECTED ((HRESULT)0x8000FFFF)
+#define E_OUTOFMEMORY ((HRESULT)0x8007000E)
+#define E_INVALIDARG ((HRESULT)0x80070057)
+#define E_ACCESSDENIED ((HRESULT)0x80070005)
+#define CLASS_E_NOAGGREGATION ((HRESULT)0x80040110)
+#define CLASS_E_CLASSNOTAVAILABLE ((HRESULT)0x80040111)
+#define REGDB_E_CLASSNOTREG ((HRESULT)0x80040154)
+#define REGDB_E_READREGDB ((HRESULT)0x80040150)
+#define CO_E_NOTINITIALIZED ((HRESULT)0x800401F0)
+#define CO_E_CLASSSTRING ((HRESULT)0x800401F3)
+#define CO_E_DLLNOTFOUND ((HRESULT)0x800401F8)
+#define CO_E_ERRORINDLL ((HRESULT)0x800401F9)
+#define CO_E_OBJNOTREG ((HRESULT)0x800401FB)
+#define RPC_E_CHANGED_MODE ((HRESULT)0x80010106)
+#define HRESULT_FROM_WIN32(e) ((HRESULT)((e) ? (0x80070000u | ((e) & 0xFFFF)) : 0))
+#define SUCCEEDED(h) ((HRESULT)(h) >= 0)
+#define FAILED(h) ((HRESULT)(h) < 0)
+
+typedef struct IUnknown IUnknown;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IUnknown *, const IID *, void **);
+    u32 (WINAPI *AddRef)(IUnknown *);
+    u32 (WINAPI *Release)(IUnknown *);
+} IUnknownVtbl;
+struct IUnknown { const IUnknownVtbl *lpVtbl; };
+typedef struct IClassFactory IClassFactory;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IClassFactory *, const IID *, void **);
+    u32 (WINAPI *AddRef)(IClassFactory *);
+    u32 (WINAPI *Release)(IClassFactory *);
+    HRESULT (WINAPI *CreateInstance)(IClassFactory *, IUnknown *, const IID *, void **);
+    HRESULT (WINAPI *LockServer)(IClassFactory *, int);
+} IClassFactoryVtbl;
+struct IClassFactory { const IClassFactoryVtbl *lpVtbl; };
+
+static inline int guid_eq(const GUID *a, const GUID *b) { return !memcmp(a, b, sizeof(GUID)); }
+#define DEFINE_GUID_(name, l, w1, w2, b1, b2, b3, b4, b5, b6, b7, b8) \
+    static const GUID name = { l, w1, w2, { b1, b2, b3, b4, b5, b6, b7, b8 } }
+DEFINE_GUID_(IID_IUnknown_, 0x00000000, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+DEFINE_GUID_(IID_IClassFactory_, 0x00000001, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+
+/* a function of another built-in DLL (most are static in their files) */
+static inline void *dll_fn(const char *dll, const char *name) { return find_export(find_dll(dll), name); }
+#define DLLFN(var, dll, name, type) static type var; if (!var) var = (type)dll_fn(dll, name)
+
+/* ole32.c: small string helpers (UTF-16) */
+int   wlen_(const wchar *s);
+void  wcpy_(wchar *d, const wchar *s, int n);
+void  w2a_(const wchar *s, char *d, int n);
+void  a2w_(const char *s, wchar *d, int n);
+int   wicmp_(const wchar *a, const wchar *b);
+/* ole32.c */
+void *WINAPI CoTaskMemAlloc(size_t n);
+void  WINAPI CoTaskMemFree(void *p);
+int   WINAPI StringFromGUID2(const GUID *g, wchar *out, int cch);
+HRESULT WINAPI CLSIDFromString(const wchar *s, CLSID *out);
+/* built-in in-process classes of other parts of Portals (shell32: CLSID_FileOpenDialog...) */
+#ifndef SHELL32_CLASSES_IMPL
+HRESULT shell32_get_class_object(const CLSID *clsid, const IID *iid, void **out) __attribute__((weak));
+#else
+HRESULT shell32_get_class_object(const CLSID *clsid, const IID *iid, void **out);
+#endif
+#endif

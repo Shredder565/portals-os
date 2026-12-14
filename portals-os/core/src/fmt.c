@@ -139,7 +139,7 @@ static int fmt_double(char *b, double v, int prec, char conv, int alt)
 int fmt_vformat(fmt_out_fn out, void *ctx, const char *f, va_list ap)
 {
     sink s = { out, ctx, 0 };
-    static char buf[480];               /* one field; the core is single threaded */
+    char buf[480];                      /* one field (on the stack: programs print from many threads) */
     for (; *f; f++) {
         if (*f != '%') { put(&s, *f); continue; }
         f++;
@@ -200,8 +200,13 @@ int fmt_vformat(fmt_out_fn out, void *ctx, const char *f, va_list ap)
             break;
         }
         case 'c': case 'C': {
-            char ch = (char)va_arg(ap, int);
-            emit(&s, "", &ch, 1, width, left, 0);
+            int wide = (c == 'C') ? (lng != -1) : (lng == 1);
+            int v = va_arg(ap, int);
+            if (wide && (v & 0xFFFF) >= 0x80) {          /* %lc / %C: a UTF-16 unit, printed as UTF-8 */
+                wchar w = (wchar)v;
+                int bl = (int)utf16_to_utf8(&w, 1, buf, 8);
+                emit(&s, "", buf, bl, width, left, 0);
+            } else { char ch = (char)v; emit(&s, "", &ch, 1, width, left, 0); }
             break;
         }
         case 's': case 'S': {

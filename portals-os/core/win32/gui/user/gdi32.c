@@ -201,7 +201,8 @@ static COLORREF WINAPI GetPixel(HDC dc, int x, int y) { int a[2] = { x, y }; ret
 static BOOL WINAPI PatBlt(HDC dc, int x, int y, int w, int h, DWORD rop) { int a[4] = { x, y, w, h }; return (BOOL)SYS(NtDraw, dc, DR_PATBLT, a, 4, rop); }
 BOOL WINAPI DrawIconEx(HDC dc, int x, int y, HICON icon, int cx, int cy, UINT step, HBRUSH bg, UINT flags)
 {
-    (void)cy; (void)step; (void)bg; (void)flags;
+    (void)step; (void)bg; (void)flags;
+    if (uicon_draw(dc, x, y, icon, cx, cy)) return TRUE;          /* an icon from a resource (image.c) */
     int a[3] = { x, y, cx > 0 ? cx : 32 };
     return (BOOL)SYS(NtDraw, dc, DR_ICON, a, 3, icon);
 }
