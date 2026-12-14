@@ -24,7 +24,7 @@ defaults:
 jobs:
   build-test-release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -50,6 +50,66 @@ jobs:
       - name: Test in QEMU (UEFI; 1 and 4 CPUs; processes, threads, exceptions, storage, network, desktop)
         run: core/test.sh
 
+      - name: Package portals-core (amd64)
+        run: |
+          set -euo pipefail
+          # /usr/lib/portals/core: `portals boot sync-bootmgr` copies these to the EFI
+          # partition (\EFI\PortalsCore\BOOTX64.EFI, \PORTALS\APPS, \PORTALS\SYSTEM,
+          # \PORTALS\STARTUP.TXT) where the Portals Boot Manager is installed, and
+          # offers "Portals Core (preview)" in its "Choose an option" menu.
+          version="0.2.${{ github.run_number }}"
+          root=$(mktemp -d)
+          chmod 755 "$root"
+          dest="$root/usr/lib/portals/core"
+          install -D -m 644 core/out/BOOTX64.EFI "$dest/BOOTX64.EFI"
+          install -d -m 755 "$dest/apps" "$dest/system"
+          find core/out/apps -maxdepth 1 -type f \( -iname '*.exe' -o -iname '*.dll' \) \
+            -exec install -m 644 -t "$dest/apps" {} +
+          find core/out/system -maxdepth 1 -type f -iname '*.dll' -exec install -m 644 -t "$dest/system" {} +
+          install -m 644 core/tests/STARTUP.TXT "$dest/STARTUP.TXT"
+          install -D -m 644 core/README.md "$root/usr/share/doc/portals-core/README.md"
+          mkdir -p "$root/DEBIAN"
+          cat > "$root/DEBIAN/control" <<EOF
+          Package: portals-core
+          Version: $version
+          Architecture: amd64
+          Maintainer: Portals project <portals@example.invalid>
+          Recommends: portals (>= 0.2), portals-bootmgr
+          Section: admin
+          Priority: optional
+          Installed-Size: $(du -sk "$root/usr" | cut -f1)
+          Description: Portals Core: Portals' own operating system (preview)
+           Portals Core is not Linux: our own kernel, started as a UEFI program, that
+           runs small 64-bit Windows programs. With the Portals Boot Manager installed
+           it is offered as "Portals Core (preview)" in "Choose an option" (hold
+           Shift or Space while the computer starts). Early development: try it in a
+           virtual machine.
+          EOF
+          # Install/upgrade: copy it to the EFI partition (only where the Portals Boot
+          # Manager is installed). Removal: take it off the EFI partition again.
+          cat > "$root/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = configure ] && [ -f /usr/lib/portals/portals/boot/bootmgr.py ]; then
+          	PYTHONPATH=/usr/lib/portals python3 -m portals.boot.bootmgr sync-bootmgr --if-installed --quiet || \
+          		echo "portals-core: could not copy Portals Core to the EFI partition" >&2
+          fi
+          exit 0
+          EOF
+          cat > "$root/DEBIAN/prerm" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = remove ] && [ -f /usr/lib/portals/portals/boot/bootmgr.py ]; then
+          	PYTHONPATH=/usr/lib/portals python3 -m portals.boot.bootmgr sync-bootmgr --if-installed --no-core --quiet || \
+          		echo "portals-core: could not remove Portals Core from the EFI partition" >&2
+          fi
+          exit 0
+          EOF
+          chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm"
+          dpkg-deb --root-owner-group --build "$root" "core/out/portals-core_${version}_amd64.deb"
+          dpkg-deb --info "core/out/portals-core_${version}_amd64.deb"
+          dpkg-deb --contents "core/out/portals-core_${version}_amd64.deb" | sed -n "1,20p"
+
       - name: Upload build output
         if: always()
         uses: actions/upload-artifact@v4
@@ -59,6 +119,7 @@ jobs:
             portals-os/core/out/portals-core.img
             portals-os/core/out/portals-core.iso
             portals-os/core/out/BOOTX64.EFI
+            portals-os/core/out/portals-core_*_amd64.deb
             portals-os/core/out/serial.log
             portals-os/core/out/serial-smp.log
             portals-os/core/out/screen.png
@@ -74,29 +135,33 @@ jobs:
           set -euo pipefail
           TAG="core-${{ github.run_number }}"
           cd core/out
-          sha256sum portals-core.img portals-core.iso BOOTX64.EFI > SHA256SUMS
+          sha256sum portals-core.img portals-core.iso BOOTX64.EFI portals-core_*_amd64.deb > SHA256SUMS
           cat > notes.md <<EOF
           WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
 
-          Portals Core milestone 3, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
+          Portals Core milestone 4, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
           Boots on x86-64 UEFI with its own kernel (memory management, interrupts, APIC timer,
           SMP, PCI, PS/2 keyboard, framebuffer console, ACPI power off) and runs small 64-bit
           Windows console programs (under 2 MB) as processes in user mode: threads, waits,
           events/mutexes/semaphores, CreateProcess, TLS, structured exceptions and C++ exceptions.
           Also: disks (virtio-blk, AHCI/SATA, NVMe; FAT32 read/write, NTFS read-only), networking
           (virtio-net, Intel e1000/e1000e, RTL8139; DHCP, DNS, TCP/IP, Winsock) and a Windows 11-style
-          desktop for small GUI programs (type "desktop"; PS/2 mouse).
+          desktop for small GUI programs (type "desktop"). Milestone 4 adds real Windows DLL loading,
+          files for programs, the registry, menus/dialogs/common controls, COM, Open/Save dialogs,
+          USB (xHCI, EHCI, UHCI, OHCI), IPv6, HD Audio sound, and display drivers with resolution changes.
 
           - portals-core.img: GPT disk image (FAT EFI system partition). Attach it as a disk.
           - portals-core.iso: UEFI-bootable ISO.
           - BOOTX64.EFI: the core alone.
+          - portals-core_*_amd64.deb: for installed Portals systems with the Portals Boot Manager:
+            adds "Portals Core (preview)" to its "Choose an option" menu (sudo apt install ./portals-core_*.deb).
 
           Enable EFI in the virtual machine. See portals-os/core/README.md.
           EOF
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Portals Core build ${{ github.run_number }}" --notes-file notes.md \
             --prerelease --latest=false \
-            portals-core.img portals-core.iso BOOTX64.EFI SHA256SUMS
+            portals-core.img portals-core.iso BOOTX64.EFI portals-core_*_amd64.deb SHA256SUMS
 
       - name: Keep only the 5 newest core releases
         if: github.ref == 'refs/heads/main'
