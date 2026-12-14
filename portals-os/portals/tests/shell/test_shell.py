@@ -1131,8 +1131,11 @@ class ScreensOsdDesktop(unittest.TestCase):
         write(os.path.join(desk, ".hidden"), "x")
         write(os.path.join(desk, "kate.desktop"), "[Desktop Entry]\nType=Application\nName=Kate\nIcon=kate\nExec=kate\n")
         items = DK.list_items(desk)
-        self.assertEqual([(i["name"], i["kind"], i["icon"]) for i in items],
-                         [("zeta", "folder", "folder"), ("a.txt", "file", "text-plain"), ("Kate", "app", "kate")])
+        got = [(i["name"], i["kind"], i["icon"]) for i in items]
+        # a .txt is text-plain where the system's MIME database is found, else the generic text icon
+        self.assertIn(got[1][2], ("text-plain", "text-x-generic"))
+        self.assertEqual([g[:2] for g in got], [("zeta", "folder"), ("a.txt", "file"), ("Kate", "app")])
+        self.assertEqual((got[0][2], got[2][2]), ("folder", "kate"))
         self.assertEqual(DK.layout(5, 2 * DK.CELL_H + 2 * DK.MARGIN),
                          [(10, 10), (10, 10 + DK.CELL_H), (10 + DK.CELL_W, 10), (10 + DK.CELL_W, 10 + DK.CELL_H),
                           (10 + 2 * DK.CELL_W, 10)])
