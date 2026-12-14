@@ -67,6 +67,8 @@ if [ -d "$share/aurorae/themes" ]; then
 	cp -R "$share/aurorae/themes/." "$root/usr/share/aurorae/themes/"
 fi
 install -d "$root/etc/xdg"
+# Plasma session environment (startplasma sources these): software pointer on nouveau/simpledrm
+install -D -m 644 "$share/plasma-env/portals-gpu.sh" "$root/etc/xdg/plasma-workspace/env/portals-gpu.sh"
 printf '[org.kde.kdecoration2]\nlibrary=org.kde.kwin.aurorae\ntheme=__aurorae__svg__Portals\nButtonsOnLeft=M\nButtonsOnRight=IAX\n' > "$root/etc/xdg/kwinrc"
 
 # Task Manager on Ctrl+Shift+Esc: Plasma reads X-KDE-Shortcuts from desktop files here

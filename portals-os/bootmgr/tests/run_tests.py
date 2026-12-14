@@ -31,7 +31,7 @@ import qemu  # noqa: E402
 from fakesys import FakeSystem, ROOT_UUID  # noqa: E402
 from portals.boot import bootmgr  # noqa: E402
 
-PORTALS_OPTS = "quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0"
+PORTALS_OPTS = "quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0 nouveau.config=NvGspRm=1"
 BASE_OPTS = f"root=UUID={ROOT_UUID} ro rootflags=subvol=@ {PORTALS_OPTS}"
 UP, DOWN, ENTER = b"\x1b[A", b"\x1b[B", b"\r"
 TIMEOUT = int(os.environ.get("TIMEOUT", "120"))

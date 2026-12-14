@@ -78,7 +78,7 @@ VENDOR_GUID = "1930ed97-1646-4fdf-b2f8-89aa930e6000"
 GLOBAL_GUID = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 GRUB_LOADERS = ("shimx64.efi", "grubx64.efi")
 MARGIN = 16 * 1024 * 1024          # always leave this much free on the ESP
-PORTALS_OPTIONS = "quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0"
+PORTALS_OPTIONS = "quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0 nouveau.config=NvGspRm=1"
 SAFE_OPTIONS = "single dis_ucode_ldr"   # Debian's recovery-mode options
 PYTHON_CMD = "PYTHONPATH=/usr/lib/portals python3 -m portals.boot.bootmgr"
 CORE_DIR = "/usr/lib/portals/core"         # package portals-core

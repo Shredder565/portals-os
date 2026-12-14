@@ -32,6 +32,9 @@ firmware-iwlwifi
 firmware-realtek
 firmware-amd-graphics
 firmware-intel-graphics
+# NVIDIA GSP firmware: the free nouveau driver needs it on GTX 16xx and RTX cards
+# (without it the desktop falls back to slow software drawing)
+firmware-nvidia-graphics
 # Boot: UEFI, plus GRUB's BIOS files so the installer also works on BIOS-only PCs
 grub-efi-amd64
 grub-pc-bin
