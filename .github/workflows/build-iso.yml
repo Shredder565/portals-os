@@ -76,6 +76,10 @@ jobs:
           if [ -n "$snd" ]; then
             gh release download "$snd" --pattern 'portals-audio_*_amd64.deb' --dir config/packages.chroot
           fi
+          # Optional: Portals Core, our own OS (adds "Portals Core (preview, our own OS)" to the UEFI menu).
+          for tag in $(gh release list --limit 200 --json tagName --jq '.[].tagName' | grep -E '^core-[0-9]+$' | sort -t- -k2 -n -r || true); do
+            if gh release download "$tag" --dir config/packages.chroot --pattern 'portals-core_*_amd64.deb' 2>/dev/null; then echo "Portals Core from $tag"; break; fi
+          done
           # The Portals kernel, when a build exists: auto/config then uses it
           # instead of Debian's.
           kern=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^kernel-' | sort -t- -k2 -n -r | head -n 1)
