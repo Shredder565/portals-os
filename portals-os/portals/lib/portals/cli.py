@@ -30,6 +30,7 @@ Commands:
   portals terminal          open the Terminal (--workdir DIR, -e CMD ...)
   portals taskmgr           open Task Manager (--page performance|startup|details|services)
   portals notepad [FILE]    open Notepad
+  portals dimensions [URL]  open Dimensions, the web browser (--private, --safe)
   portals regedit [NAME]    open the Registry Editor for a program's capsule (--key KEY, --read-only)
   portals os-install        install Portals onto this computer's disk (from the
                             live session; --plan shows the steps without doing them)
@@ -55,7 +56,7 @@ Commands:
 The old commands portals-run and portals-install still work.
 """
 
-COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "taskmgr", "notepad", "regedit", "os-install", "update", "theme", "prewarm", "boot", "login", "shell", "net", "bt", "audio", "pkg", "version")
+COMMANDS = ("install", "uninstall", "list", "run", "apps", "settings", "files", "terminal", "taskmgr", "notepad", "dimensions", "regedit", "os-install", "update", "theme", "prewarm", "boot", "login", "shell", "net", "bt", "audio", "pkg", "version")
 
 
 def _call(module, prog, args):
@@ -155,7 +156,7 @@ def main(argv=None):
         return cmd_uninstall(rest)
     if cmd == "list":
         return cmd_list(rest)
-    if cmd in ("apps", "settings", "files", "terminal", "taskmgr", "notepad"):
+    if cmd in ("apps", "settings", "files", "terminal", "taskmgr", "notepad", "dimensions"):
         return _gui(cmd, rest)
     if cmd == "regedit":
         return _gui("registry.editor", rest)

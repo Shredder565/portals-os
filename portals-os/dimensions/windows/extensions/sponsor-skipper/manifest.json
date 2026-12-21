@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Dimensions Sponsor Skipper",
+  "version": "1.0.0",
+  "description": "Skips sponsored segments in YouTube videos using the community SponsorBlock database.",
+  "host_permissions": ["https://sponsor.ajay.app/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://www.youtube-nocookie.com/*"],
+      "js": ["skip.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}

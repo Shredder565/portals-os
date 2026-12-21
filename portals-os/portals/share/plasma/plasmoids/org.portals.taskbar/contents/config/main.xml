@@ -7,7 +7,7 @@
     <group name="General">
         <entry name="launchers" type="StringList">
             <label>Pinned apps, in order (TasksModel launcher URLs such as applications:portals-files.desktop). Pin/unpin and drag-reordering write back here.</label>
-            <default>applications:portals-files.desktop,applications:firefox-esr.desktop,applications:portals-terminal.desktop,applications:portals-apps.desktop</default>
+            <default>applications:portals-files.desktop,applications:portals-dimensions.desktop,applications:portals-terminal.desktop,applications:portals-apps.desktop</default>
         </entry>
         <entry name="showOnlyCurrentDesktop" type="Bool">
             <label>Only show windows from the current virtual desktop.</label>

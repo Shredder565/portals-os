@@ -117,9 +117,13 @@ install -D -m 644 "$share/bt/bt.conf" "$root/usr/share/portals/bt/bt.conf"
 # Timers
 for kind in system user; do
 	for f in "$share/systemd/$kind"/*; do
+		[ -f "$f" ] || continue
 		install -D -m 644 "$f" "$root/usr/lib/systemd/$kind/$(basename "$f")"
 	done
 done
+# Environment generator for user sessions: software mouse pointer where KWin's hardware one is invisible
+install -D -m 755 "$share/systemd/user-environment-generators/60-portals-cursor" \
+	"$root/usr/lib/systemd/user-environment-generators/60-portals-cursor"
 
 install -d "$root/usr/share/portals/profiles"
 install -d "$root/var/lib/portals/capsules"

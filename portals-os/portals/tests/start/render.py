@@ -104,6 +104,8 @@ def icon_index():
     for name, target in aliases.items():
         if name not in idx and target in idx:
             idx[name] = idx[target]
+    # the Dimensions icon ships with Portals (share/dimensions), not with the icon theme
+    idx.setdefault("portals-dimensions", os.path.join(ROOT, "share", "dimensions", "portals-dimensions.svg"))
     return idx
 
 

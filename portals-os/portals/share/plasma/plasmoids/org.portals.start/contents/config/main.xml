@@ -11,7 +11,7 @@
         </entry>
         <entry name="favorites" type="StringList">
             <label>Initial pinned apps (desktop file ids). Imported once into the KActivities-backed favorites store, like Kickoff does.</label>
-            <default>portals-files.desktop,firefox-esr.desktop,portals-terminal.desktop,portals-apps.desktop,portals-settings.desktop</default>
+            <default>portals-files.desktop,portals-dimensions.desktop,portals-terminal.desktop,portals-apps.desktop,portals-settings.desktop</default>
         </entry>
         <entry name="favoritesPortedToKAstats" type="Bool">
             <label>Whether the favorites list above was already imported into KActivitiesStats.</label>

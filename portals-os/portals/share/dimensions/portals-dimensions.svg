@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Dimensions (Portals browser). Original artwork: frames of a portal
+       receding into the distance, in the Portals Autumn colours. -->
+  <defs>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fbb77a"/>
+      <stop offset="0.5" stop-color="#e8731a"/>
+      <stop offset="1" stop-color="#a5490f"/>
+    </linearGradient>
+    <linearGradient id="deep" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#2b1d14"/>
+      <stop offset="1" stop-color="#5a3a22"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.68" cy="0.32" r="0.5">
+      <stop offset="0" stop-color="#fff1dc"/>
+      <stop offset="1" stop-color="#fff1dc" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <circle cx="32" cy="32" r="29" fill="url(#rim)"/>
+  <circle cx="32" cy="32" r="22.5" fill="url(#deep)"/>
+  <circle cx="35.5" cy="28.5" r="16" fill="none" stroke="#f28c38" stroke-width="2.6" opacity="0.85"/>
+  <circle cx="38.5" cy="25.5" r="10" fill="none" stroke="#f8a662" stroke-width="2.3" opacity="0.9"/>
+  <circle cx="40.5" cy="23.5" r="4.6" fill="none" stroke="#ffd2a1" stroke-width="2"/>
+  <circle cx="41.5" cy="22.5" r="9" fill="url(#glow)" opacity="0.55"/>
+  <circle cx="41.3" cy="22.7" r="1.7" fill="#fff6ea"/>
+</svg>

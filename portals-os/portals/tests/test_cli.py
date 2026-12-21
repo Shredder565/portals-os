@@ -76,6 +76,15 @@ class Package(unittest.TestCase):
             "./usr/lib/systemd/user/portals-theme.timer",
             "./usr/share/portals/profiles/",
             "./var/lib/portals/capsules/",
+            "./usr/bin/dimensions",
+            "./usr/lib/portals/portals/dimensions/filters.py",
+            "./usr/lib/portals/portals/dimensions/window.py",
+            "./usr/share/applications/portals-dimensions.desktop",
+            "./usr/share/icons/hicolor/scalable/apps/portals-dimensions.svg",
+            "./usr/share/portals/dimensions/extensions/sponsor-skipper/manifest.json",
+            "./usr/share/portals/dimensions/extensions/sponsor-skipper/skip.js",
+            "./usr/share/portals/dimensions/extensions/no-super-chat/manifest.json",
+            "./usr/share/portals/dimensions/extensions/no-super-chat/hide.css",
         ]:
             self.assertIn(f" {path}\n", self.contents + "\n", path)
         for py in glob.glob(os.path.join(LIB, "portals", "*.py")):
@@ -86,6 +95,7 @@ class Package(unittest.TestCase):
         self.assertIn("./usr/bin/portals-install -> portals", self.contents)
         self.assertNotIn("__pycache__", self.contents)
         self.assertRegex(self.contents, r"-rwxr-xr-x root/root .* \./usr/bin/portals\n")
+        self.assertRegex(self.contents, r"-rwxr-xr-x root/root .* \./usr/bin/dimensions\n")
         if os.path.isdir(os.path.join(TOP, "share", "sddm", "themes")):
             self.assertIn("./usr/share/sddm/themes/", self.contents)
 
@@ -93,7 +103,9 @@ class Package(unittest.TestCase):
         for line in ["Package: portals", "Version: 9.8.7", "Architecture: all",
                      "Replaces: portals-run (<< 0.2)", "Breaks: portals-run (<< 0.2)",
                      "Provides: portals-run", "python3-pyside6.qtwidgets",
-                     "policykit-1 | pkexec", "Recommends: vulkan-tools, portals-splash, portals-term-core, portals-launch"]:
+                     "policykit-1 | pkexec", "Recommends: vulkan-tools, portals-splash, portals-term-core, portals-launch",
+                     "python3-pyside6.qtwebenginecore", "python3-pyside6.qtwebenginewidgets",
+                     "python3-pyside6.qtwebchannel"]:
             self.assertIn(line, self.info)
         for script in ("postinst", "prerm", "postrm", "triggers"):
             self.assertIn(script, self.info)
@@ -107,7 +119,7 @@ class Package(unittest.TestCase):
                        "make-wallpaper.py", "dpkg-divert", "20-portals-theme.conf",
                        "systemctl --global enable portals-theme.timer",
                        "systemctl enable portals-update.timer", "portals-runtime-update.timer",
-                       "VERSION='9.8.7'"]:
+                       "VERSION='9.8.7'", "--install /usr/bin/x-www-browser x-www-browser", "/usr/bin/dimensions 80"]:
             self.assertIn(needle, post)
         if shutil.which("shellcheck"):
             for script in ("postinst", "prerm", "postrm"):

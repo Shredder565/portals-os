@@ -32,7 +32,7 @@ var tasks = panel.addWidget("org.portals.taskbar");
 tasks.currentConfigGroup = ["General"];
 tasks.writeConfig("launchers", [
     "applications:portals-files.desktop",
-    "applications:firefox-esr.desktop",
+    "applications:portals-dimensions.desktop",
     "applications:portals-terminal.desktop",
     "applications:portals-settings.desktop"
 ].join(","));

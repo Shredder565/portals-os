@@ -2,6 +2,7 @@
 ColorScheme=PortalsAutumnLight
 TerminalApplication=portals-terminal
 TerminalService=portals-terminal.desktop
+BrowserApplication=portals-dimensions.desktop
 
 [KDE]
 LookAndFeelPackage=org.portals.autumn.desktop

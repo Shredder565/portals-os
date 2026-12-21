@@ -1,0 +1,15 @@
+#!/bin/sh
+# systemd user environment generator: runs when a user's systemd starts, before
+# the desktop (KWin runs as a systemd user service). On nouveau (free NVIDIA
+# driver) and firmware framebuffers KWin's hardware pointer stays invisible,
+# so KWin draws the pointer itself. Same check: portals/gpuquirks.py.
+[ "${PORTALS_HW_CURSOR:-0}" = 1 ] && exit 0
+for drv in /sys/class/drm/card*/device/driver; do
+	[ -e "$drv" ] || continue
+	case "$(basename "$(readlink -f "$drv")")" in
+		nouveau|simple-framebuffer|simpledrm|efi-framebuffer|vesa-framebuffer)
+			echo "KWIN_FORCE_SW_CURSOR=1"
+			exit 0 ;;
+	esac
+done
+exit 0

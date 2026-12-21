@@ -17,6 +17,7 @@ dark.
 | `portals apps` | Open the Portals Apps window. |
 | `portals settings` | Open the Portals Settings window. |
 | `portals update` | Install updates for Portals and the Windows runtime (needs `sudo`). `--check` only looks (no `sudo` needed), `--json` prints the result for scripts, `--system` also runs `apt-get update` and `apt-get upgrade`. |
+| `portals dimensions [URL]` | Open Dimensions, the web browser (also `/usr/bin/dimensions`; `--private`, `--new-window`, `--safe`). |
 | `portals theme` | Switch between the light and dark Portals colours by time of day (settings in `~/.config/portals-theme.conf`). |
 | `portals version` | Show the Portals version. |
 
@@ -34,11 +35,52 @@ them with apt. It runs a minute after boot and then daily
 just tries again later when offline. What it found is kept in
 `/var/lib/portals/update-state.json`.
 
+### Dimensions (web browser)
+
+Dimensions is the Portals web browser and the default one (`text/html`,
+`http`/`https` links, the taskbar and Start pins; `x-www-browser`). It is the
+Linux version of the Windows browser in `dimensions/windows` (formerly
+Kestrel): Python, PySide6 and QtWebEngine (Chromium). `firefox-esr` stays
+installed as a fallback for now.
+
+- Tabs (Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+L, Ctrl+Shift+N private window,
+  middle-click closes a tab), address bar searching with Brave Search,
+  downloads to `~/Downloads` with a Downloads list (Ctrl+J).
+- Its own ad and tracker blocker (`lib/portals/dimensions/filters.py`, the
+  EasyList network-rule syntax): EasyList and EasyPrivacy are downloaded on
+  first run, refreshed every 4 days and cached; a small built-in list works
+  before that. The Shields button shows what was blocked on the page and
+  switches blocking off or on per site (`shields-off.txt`).
+- HTTPS first (asks before loading a site over plain HTTP), no third-party
+  cookies, `Sec-GPC: 1` and `DNT: 1` on every request,
+  `navigator.globalPrivacyControl`, pop-ups only after a click, private
+  windows that write nothing to disk, and hidden tabs are frozen after 5
+  minutes and discarded after 30 (they reload when shown).
+- Extensions: every folder with a `manifest.json` in
+  `/usr/share/portals/dimensions/extensions` (Sponsor Skipper, Disable YouTube
+  Super Chat) and `~/.local/share/dimensions/extensions`; switch them on or
+  off in the ••• menu. QtWebEngine has no extension API, so only content
+  scripts are supported (matches, globs, css/js, run_at, all_frames, world)
+  plus `fetch()` to the `host_permissions` hosts; background scripts,
+  pop-ups, options pages and `chrome.*` APIs are not (details in
+  `lib/portals/dimensions/extensions.py`).
+- Data: `~/.local/share/dimensions` (profile, filter lists, Shields, extension
+  choices), cache in `~/.cache/dimensions`. Delete them to reset.
+- Graphics: Wayland-native with GPU acceleration. `dimensions --safe` turns
+  the GPU off; Dimensions does that by itself on machines without a 3D driver
+  and after it crashed while starting (`dimensions --gpu` tries the GPU again).
+- No DRM (Widevine): Netflix and similar services do not play.
+
+Tests: `python3 -m pytest portals/tests/dimensions` (the end-to-end part runs
+QtWebEngine offscreen against local servers only).
+
 ## Source layout
 
 ```
 bin/portals             the program (adds lib/ to the Python path)
 lib/portals/            Python package: cli, run, install, update, theme, core, windows
+lib/portals/dimensions/ Dimensions, the web browser
+share/dimensions/       its icon and bundled extensions
 share/applications/     menu entries and mimeapps.list (.exe/.msi open with Portals)
 share/color-schemes/    Portals Autumn light and dark colours
 share/theme/            wallpaper drawing script and Start button icon

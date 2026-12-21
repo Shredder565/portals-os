@@ -8,3 +8,7 @@ application/x-ms-installer=portals-install.desktop
 inode/directory=portals-files.desktop
 text/plain=portals-notepad.desktop
 text/x-log=portals-notepad.desktop
+text/html=portals-dimensions.desktop
+application/xhtml+xml=portals-dimensions.desktop
+x-scheme-handler/http=portals-dimensions.desktop
+x-scheme-handler/https=portals-dimensions.desktop

@@ -367,6 +367,8 @@ def icon_index():
     for name, target in aliases.items():
         if name not in idx and target in idx:
             idx[name] = idx[target]
+    # the Dimensions icon ships with Portals (share/dimensions), not with the icon theme
+    idx.setdefault("portals-dimensions", os.path.join(ROOT, "share", "dimensions", "portals-dimensions.svg"))
     return idx
 
 
@@ -398,13 +400,13 @@ def main():
 
     defaults = config_defaults()
     default_launchers = [u for u in (defaults.get("launchers") or "").split(",") if u]
-    check(default_launchers == ["applications:portals-files.desktop", "applications:firefox-esr.desktop",
+    check(default_launchers == ["applications:portals-files.desktop", "applications:portals-dimensions.desktop",
                                 "applications:portals-terminal.desktop", "applications:portals-apps.desktop"],
           f"main.xml default launchers ({default_launchers})")
 
     apps = {
         "portals-files": {"name": "Files", "icon": "system-file-manager", "url": default_launchers[0]},
-        "firefox-esr": {"name": "Firefox ESR", "icon": "firefox-esr", "url": default_launchers[1]},
+        "portals-dimensions": {"name": "Dimensions", "icon": "portals-dimensions", "url": default_launchers[1]},
         "portals-terminal": {"name": "Terminal", "icon": "utilities-terminal", "url": default_launchers[2]},
         "org.kde.kate": {"name": "Kate", "icon": "accessories-text-editor",
                          "url": "applications:org.kde.kate.desktop"},
@@ -480,14 +482,14 @@ def main():
 
     # --- layout
     names = [t.property("mainText") for t in tasks()]
-    check(names == ["Files", "Firefox ESR", "Terminal", "Kate", "Elisa"],
+    check(names == ["Files", "Dimensions", "Terminal", "Kate", "Elisa"],
           f"pinned launchers first, then running unpinned apps ({names})")
     dol = task("Files")
     check(dol.property("isGroup") and dol.property("isActive") and dol.property("pinned"),
           "Dolphin is a pinned, active group of 2 windows")
     check(task("Kate").property("demandsAttention") and task("Elisa").property("isMinimized"),
           "Kate demands attention, Elisa is minimized")
-    check(not task("Firefox ESR").property("running"), "Firefox is a launcher only (no pill)")
+    check(not task("Dimensions").property("running"), "Dimensions is a launcher only (no pill)")
     check(abs(bar.property("iconSize") - round(56 * 0.56)) <= 1, f"icon size follows thickness ({bar.property('iconSize')})")
     shot("bar.png")
 
@@ -538,7 +540,7 @@ def main():
           f"click minimized Elisa -> unminimize + activate ({model.calls})")
     # launcher -> requestActivate (starts the app)
     model.calls.clear()
-    click(task("Firefox ESR"))
+    click(task("Dimensions"))
     check(last_call() and last_call()[:2] == ("requestActivate", 1), f"click launcher -> requestActivate ({last_call()})")
 
     # --- middle click -> requestNewInstance
@@ -563,7 +565,7 @@ def main():
         check(url not in model.launcherList and url not in cfg and len(cfg) == 2,
               f"Unpin updates launcherList and config ({cfg})")
         names = [t.property("mainText") for t in tasks()]
-        check(names[:2] == ["Firefox ESR", "Terminal"] and "Files" in names[2:], f"Dolphin moved after pinned ({names})")
+        check(names[:2] == ["Dimensions", "Terminal"] and "Files" in names[2:], f"Dolphin moved after pinned ({names})")
         check(not bar.property("contextMenuOpen"), "context menu closed")
 
     # Pin it back via the menu
@@ -594,8 +596,8 @@ def main():
     QTest.keyClick(view, Qt.Key_Escape)
     process(250)
 
-    # --- drag Konsole onto Firefox -> reorder pinned launchers + config
-    src, dst = center(task("Terminal")), center(task("Firefox ESR"))
+    # --- drag Konsole onto Dimensions -> reorder pinned launchers + config
+    src, dst = center(task("Terminal")), center(task("Dimensions"))
     model.calls.clear()
     QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, src)
     for k in range(1, 11):
@@ -604,7 +606,7 @@ def main():
     QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, dst)
     process(300)
     cfg = list(host.property("configLaunchers"))
-    check(cfg[:2] == ["applications:portals-terminal.desktop", "applications:firefox-esr.desktop"]
+    check(cfg[:2] == ["applications:portals-terminal.desktop", "applications:portals-dimensions.desktop"]
           and ("syncLaunchers", -1, -1) in model.calls,
           f"drag reorders pinned launchers and saves them ({cfg})")
     check(not model.called("requestActivate"), "drag does not activate")

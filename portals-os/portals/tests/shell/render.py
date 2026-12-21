@@ -383,10 +383,10 @@ def extra_sections(env):
         names = [b.property("mainText") for b in walk(tb) if b.metaObject().className().startswith("TaskButton")]
         has_tray = find(bar, "trayOverflowButton").isVisible()
         if primary:
-            check(names == ["Files", "Firefox ESR", "Terminal", "Portals Apps"] and has_tray,
+            check(names == ["Files", "Dimensions", "Terminal", "Portals Apps"] and has_tray,
                   f"two monitors: DP-1 taskbar has the pins, Files' windows and the tray ({names})")
         else:
-            check(names == ["Files", "Firefox ESR", "Terminal", "Portals Apps", "Kate", "Elisa"] and not has_tray,
+            check(names == ["Files", "Dimensions", "Terminal", "Portals Apps", "Kate", "Elisa"] and not has_tray,
                   f"two monitors: HDMI-A-1 taskbar has the pins and Kate, Elisa; no tray ({names})")
             fb = [b for b in walk(tb) if b.metaObject().className().startswith("TaskButton")][0]
             check(fb.property("isLauncher") if fb.property("isLauncher") is not None else True,
@@ -455,7 +455,7 @@ def extra_sections(env):
     QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, QPoint(int(b.x()), int(b.y())))
     process(300)
     favs = env.config.start_favorites
-    check(favs[:3] == ["firefox-esr.desktop", "portals-terminal.desktop", "portals-files.desktop"]
+    check(favs[:3] == ["portals-dimensions.desktop", "portals-terminal.desktop", "portals-files.desktop"]
           and env.shell.popup == "start", f"start: dragging a pin reorders the pins ({favs[:3]})")
     env.models["favorites"].moveRow(2, 0)
     env.shell.closePopup()
@@ -479,7 +479,7 @@ def main():
     tb = find(bar, "taskBar")
     buttons = [it for it in walk(tb) if it.metaObject().className().startswith("TaskButton")]
     names = [b.property("mainText") for b in buttons]
-    check(names == ["Files", "Firefox ESR", "Terminal", "Portals Apps", "Kate", "Elisa"],
+    check(names == ["Files", "Dimensions", "Terminal", "Portals Apps", "Kate", "Elisa"],
           f"taskbar: pinned apps (config defaults) then running ones ({names})")
     files = buttons[0]
     check(files.property("isGroup") and files.property("isActive"), "taskbar: Files is an active group of 2 windows")
@@ -487,9 +487,9 @@ def main():
     check(buttons[4].property("demandsAttention"), "taskbar: Kate demands attention")
     shot(view, "taskbar")
     shot(view, "taskbar-middle", (190, 0, 900, 48))
-    # click Firefox (launcher) -> launched
+    # click Dimensions (launcher) -> launched
     click(view, buttons[1])
-    check(env.launched and getattr(env.launched[-1], "id", "") == "firefox-esr.desktop",
+    check(env.launched and getattr(env.launched[-1], "id", "") == "portals-dimensions.desktop",
           "taskbar: clicking a pinned app starts it")
     # click Kate (running, not active) -> activated
     click(view, buttons[4])
@@ -543,7 +543,7 @@ def main():
     check(menu is not None, "start: menu created on first open")
     tiles = [it for it in walk(menu) if it.metaObject().className().startswith("AppTile") and it.isVisible()]
     labels = [t.property("label") for t in tiles]
-    check(labels == ["Files", "Firefox ESR", "Terminal", "Portals Apps", "Portals Settings"],
+    check(labels == ["Files", "Dimensions", "Terminal", "Portals Apps", "Portals Settings"],
           f"start: pinned grid = config defaults ({labels})")
     shot(view, "start", (280, 20, 720, 732))
     # launch a pinned app

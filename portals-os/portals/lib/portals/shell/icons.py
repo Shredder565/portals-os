@@ -18,6 +18,7 @@ ALIASES = {
     "system-file-manager": ["folder", "inode-directory"],
     "utilities-terminal": ["terminal", "org.gnome.Terminal", "konsole"],
     "firefox-esr": ["firefox", "web-browser", "internet-web-browser"],
+    "portals-dimensions": ["web-browser", "internet-web-browser"],
     "portals-apps": ["system-software-install", "plasmadiscover", "applications-other"],
     "portals-settings": ["preferences-system", "preferences-desktop", "systemsettings"],
     "search": ["edit-find-symbolic", "system-search-symbolic", "edit-find", "system-search"],

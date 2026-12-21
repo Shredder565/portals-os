@@ -26,6 +26,7 @@ import time
 from . import config as config_mod
 from . import pam as pam_mod
 from . import protocol, session, testmode, users
+from .. import gpuquirks
 
 _stop = False
 
@@ -157,7 +158,8 @@ def run_greeter(cfg, chan, lib, libc=None):
         opened = True
         extra = {"PORTALS_LOGIN_SOCKET": cfg.socket,
                  "PORTALS_LOGIN_CONFIG": os.environ.get("PORTALS_LOGIN_CONFIG", config_mod.CONFIG_PATH),
-                 "QT_QUICK_CONTROLS_STYLE": "Basic", "XDG_CURRENT_DESKTOP": "KDE"}
+                 "QT_QUICK_CONTROLS_STYLE": "Basic", "XDG_CURRENT_DESKTOP": "KDE",
+                 **gpuquirks.cursor_env()}
         env = session.session_env(plan, p.getenvlist(), vt=cfg.vt, seat=cfg.seat,
                                   session_class="greeter", lang_env=session.read_locale(), extra=extra)
         if not drop:
@@ -303,7 +305,7 @@ def run_login(cfg, chan, lib, libc=None):
         pidfile = _write_pidfile(cfg)
         env = session.session_env(plan, p.getenvlist(), vt=cfg.vt, seat=cfg.seat,
                                   desktop_names=sess.desktop_names, session_id=sess.id,
-                                  lang_env=session.read_locale())
+                                  lang_env=session.read_locale(), extra=gpuquirks.cursor_env() or None)
         argv = session.session_argv(plan, sess.exec, bool(cfg.use_login_shell),
                                     _log_wrapper(cfg, f"portals-session-{plan.user}"))
         try:

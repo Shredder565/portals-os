@@ -19,9 +19,9 @@ taskbar, those pins are taken over once (from plasma-org.kde.plasma.desktop-appl
 import json
 import os
 
-TASKBAR_DEFAULT = ["portals-files.desktop", "firefox-esr.desktop", "portals-terminal.desktop",
+TASKBAR_DEFAULT = ["portals-files.desktop", "portals-dimensions.desktop", "portals-terminal.desktop",
                    "portals-apps.desktop"]
-START_DEFAULT = ["portals-files.desktop", "firefox-esr.desktop", "portals-terminal.desktop",
+START_DEFAULT = ["portals-files.desktop", "portals-dimensions.desktop", "portals-terminal.desktop",
                  "portals-apps.desktop", "portals-settings.desktop"]
 
 
@@ -42,7 +42,7 @@ def normalize_id(item):
     if s.startswith("file://"):
         s = os.path.basename(s[len("file://"):])
     if s.startswith("preferred://"):
-        s = {"preferred://browser": "firefox-esr.desktop",
+        s = {"preferred://browser": "portals-dimensions.desktop",
              "preferred://filemanager": "portals-files.desktop"}.get(s, "")
     if s and not s.endswith(".desktop"):
         s += ".desktop"

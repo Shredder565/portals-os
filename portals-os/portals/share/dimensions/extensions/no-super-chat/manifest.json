@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Disable YouTube Super Chat",
+  "version": "1.0.0",
+  "description": "Hides Super Chats, Super Stickers and the buy button in YouTube live chat.",
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://studio.youtube.com/*"],
+      "css": ["hide.css"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

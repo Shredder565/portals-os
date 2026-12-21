@@ -1,0 +1,17 @@
+/* Disable YouTube Super Chat. Live chat runs in an embedded frame, which is
+   why the manifest sets all_frames. */
+
+/* Paid messages and stickers in the chat stream */
+yt-live-chat-paid-message-renderer,
+yt-live-chat-paid-sticker-renderer,
+
+/* Their pinned chips in the bar above the chat */
+yt-live-chat-ticker-paid-message-item-renderer,
+yt-live-chat-ticker-paid-sticker-item-renderer,
+
+/* The button and panel for buying one */
+yt-live-chat-message-input-renderer #picker-buttons,
+yt-live-chat-product-picker-renderer,
+yt-live-chat-message-buy-flow-renderer {
+  display: none !important;
+}
