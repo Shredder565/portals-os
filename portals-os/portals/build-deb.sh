@@ -79,6 +79,15 @@ ln -s ../applications/portals-taskmgr.desktop "$root/usr/share/kglobalaccel/port
 printf '#!/bin/sh\nexec portals terminal "$@"\n' > "$root/usr/bin/portals-terminal"
 chmod 755 "$root/usr/bin/portals-terminal"
 
+# Dimensions, the web browser: its command (also x-www-browser), icon and the
+# bundled extensions (users add their own in ~/.local/share/dimensions/extensions)
+printf '#!/bin/sh\nexec portals dimensions "$@"\n' > "$root/usr/bin/dimensions"
+chmod 755 "$root/usr/bin/dimensions"
+install -D -m 644 "$share/dimensions/portals-dimensions.svg" \
+	"$root/usr/share/icons/hicolor/scalable/apps/portals-dimensions.svg"
+install -d "$root/usr/share/portals/dimensions"
+cp -R "$share/dimensions/extensions" "$root/usr/share/portals/dimensions/"
+
 if [ -d "$share/sddm/themes" ]; then
 	install -d "$root/usr/share/sddm/themes"
 	cp -R "$share/sddm/themes/." "$root/usr/share/sddm/themes/"
@@ -173,8 +182,8 @@ Package: portals
 Version: $version
 Architecture: all
 Maintainer: Portals project <portals@example.invalid>
-Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte, python3-psutil, btrfs-progs, snapper, python3-pyside6.qtqml, python3-pyside6.qtquick, python3-pyside6.qtnetwork, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtqml-workerscript, libpam0g, libpam-systemd, util-linux, openssl, qt6-svg-plugins
-Recommends: vulkan-tools, portals-splash, portals-term-core, portals-launch, wireplumber, network-manager, wpasupplicant, bluez, power-profiles-daemon, accountsservice, portals-bootmgr, kwin-wayland, python3-pyside6.qtdbus, qml6-module-qtquick-effects, liblayershellqtinterface6, qt6-wayland, qml6-module-qtquick-layouts, qml6-module-qtquick-window, qml6-module-qtqml-models, fonts-inter, pulseaudio-utils, rfkill, portals-compositor, portals-audio, libasound2-plugins
+Depends: python3 (>= 3.11), icoutils, python3-pil, libnotify-bin, desktop-file-utils, xdg-utils, policykit-1 | pkexec, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, python3-pyside6.qtsvg, libglib2.0-bin, xdg-user-dirs, python3-pyte, python3-psutil, btrfs-progs, snapper, python3-pyside6.qtqml, python3-pyside6.qtquick, python3-pyside6.qtnetwork, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtqml-workerscript, libpam0g, libpam-systemd, util-linux, openssl, qt6-svg-plugins, python3-pyside6.qtwebenginecore, python3-pyside6.qtwebenginewidgets, python3-pyside6.qtwebchannel
+Recommends: vulkan-tools, portals-splash, portals-term-core, portals-launch, wireplumber, network-manager, wpasupplicant, bluez, power-profiles-daemon, accountsservice, portals-bootmgr, kwin-wayland, python3-pyside6.qtdbus, qml6-module-qtquick-effects, liblayershellqtinterface6, qt6-wayland, qml6-module-qtquick-layouts, qml6-module-qtquick-window, qml6-module-qtqml-models, fonts-inter, pulseaudio-utils, rfkill, portals-compositor, portals-audio, libasound2-plugins, ca-certificates
 Replaces: portals-run (<< 0.2)
 Breaks: portals-run (<< 0.2)
 Provides: portals-run (= $version)
@@ -187,6 +196,9 @@ Description: Portals: run Windows programs in capsules
  up to date and switches the Portals Autumn look between light and dark.
  .
  The old portals-run and portals-install commands are kept as links.
+ .
+ Also contains Dimensions, the Portals web browser (QtWebEngine), with its
+ own ad and tracker blocker.
 EOF
 
 # Re-apply the desktop change when Plasma updates its shell defaults.
@@ -286,6 +298,9 @@ fi
 if command -v update-alternatives >/dev/null 2>&1; then
 	update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator \
 		/usr/bin/portals-terminal 45 >/dev/null 2>&1 || true
+	# Dimensions as the system's web browser (firefox-esr registers 70)
+	update-alternatives --install /usr/bin/x-www-browser x-www-browser \
+		/usr/bin/dimensions 80 >/dev/null 2>&1 || true
 fi
 
 # Timers. Works in a chroot too (only creates links); never fails the install.
@@ -400,6 +415,7 @@ if [ "$1" = remove ] && command -v systemctl >/dev/null 2>&1 && \
 fi
 if [ "$1" = remove ] && command -v update-alternatives >/dev/null 2>&1; then
 	update-alternatives --remove x-terminal-emulator /usr/bin/portals-terminal >/dev/null 2>&1 || true
+	update-alternatives --remove x-www-browser /usr/bin/dimensions >/dev/null 2>&1 || true
 fi
 if [ "$1" = remove ] && command -v systemctl >/dev/null 2>&1; then
 	if [ -d /run/systemd/system ]; then
