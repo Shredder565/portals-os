@@ -189,7 +189,7 @@ class Config(unittest.TestCase):
         st = kcfg_default(os.path.join(base, "org.portals.start", "contents", "config", "main.xml"), "favorites")
         self.assertEqual(config.TASKBAR_DEFAULT, [config.normalize_id(x) for x in tb.split(",")])
         self.assertEqual(config.START_DEFAULT, [config.normalize_id(x) for x in st.split(",")])
-        self.assertEqual(config.TASKBAR_DEFAULT, ["portals-files.desktop", "firefox-esr.desktop",
+        self.assertEqual(config.TASKBAR_DEFAULT, ["portals-files.desktop", "portals-dimensions.desktop",
                                                   "portals-terminal.desktop", "portals-apps.desktop"])
 
     def test_save_load_and_normalize(self):
@@ -507,11 +507,11 @@ class Tasks(unittest.TestCase):
                 for r in range(m.rowCount())]
 
     def test_pins_windows_groups(self):
-        self.assertEqual([r[0] for r in self.rows()], ["Files", "Firefox ESR", "Terminal", "Portals Apps"])
-        self.wb.upsert(1, app_id="firefox-esr", title="Portals — Firefox", active=True)
+        self.assertEqual([r[0] for r in self.rows()], ["Files", "Dimensions", "Terminal", "Portals Apps"])
+        self.wb.upsert(1, app_id="portals-dimensions", title="Portals — Dimensions", active=True)
         self.wb.upsert(2, app_id="org.kde.kate", title="notes.md — Kate")
         self.wb.upsert(3, app_id="weird", title="Weird")
-        self.assertEqual(self.rows(), [("Files", True), ("Portals — Firefox", False), ("Terminal", True),
+        self.assertEqual(self.rows(), [("Files", True), ("Portals — Dimensions", False), ("Terminal", True),
                                        ("Portals Apps", True), ("notes.md — Kate", False), ("Weird", False)])
         m = self.model
         r = m.index(1, 0)
@@ -538,7 +538,7 @@ class Tasks(unittest.TestCase):
         self.assertTrue(m.move(0, 1))
         m.syncLaunchers()
         self.assertEqual(config.ShellConfig().taskbar_launchers[:2], ["portals-terminal.desktop",
-                                                                      "firefox-esr.desktop"])
+                                                                      "portals-dimensions.desktop"])
 
     def test_missing_pinned_app_hidden(self):
         self.cfg.taskbar_launchers = ["nothere.desktop", "portals-files.desktop"]
@@ -560,8 +560,8 @@ class Start(unittest.TestCase):
         m = A.build_models(idx, cfg, wb, launch=launched.append)
         fav = m["favorites"]
         self.assertEqual([fav.data(fav.index(i, 0)) for i in range(fav.rowCount())],
-                         ["Files", "Firefox ESR", "Terminal", "Portals Apps", "Portals Settings"])
-        fav.removeFavorite("firefox-esr.desktop")
+                         ["Files", "Dimensions", "Terminal", "Portals Apps", "Portals Settings"])
+        fav.removeFavorite("portals-dimensions.desktop")
         fav.addFavorite("org.kde.kate.desktop", 0)
         self.assertEqual(config.ShellConfig().start_favorites[:2], ["org.kde.kate.desktop", "portals-files.desktop"])
         self.assertTrue(fav.trigger(0, "", None))
