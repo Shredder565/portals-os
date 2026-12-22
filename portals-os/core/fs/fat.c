@@ -716,5 +716,6 @@ static int fat_mount(blkdev *dev, void **out)
 
 const fs_type fat_fs = {
     "FAT", fat_mount, fat_unmount, fat_volinfo, fat_root, fat_readdir, fat_read,
-    fat_write, fat_truncate, fat_create, fat_remove, fat_rename, fat_update, fat_sync,
+    fat_write, fat_truncate, fat_create, fat_remove, fat_rename, fat_update, fat_sync, NULL,
+    NULL,                                   /* no security descriptors on FAT (src/se.c has a policy instead) */
 };

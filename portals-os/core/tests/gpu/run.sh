@@ -57,6 +57,10 @@ mkimg() {   # mkimg IMAGE STARTUP
     mcopy -i "$esp" "$O/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
     mcopy -i "$esp" "$O"/gpu/apps/*.exe ::/PORTALS/APPS/
     mcopy -i "$esp" "$2" ::/PORTALS/STARTUP.TXT
+    if ls "$O"/fonts/*.ttf >/dev/null 2>&1; then                 # TrueType fonts, as tests/gui/run.sh does
+        mmd -i "$esp" ::/PORTALS/FONTS
+        mcopy -i "$esp" "$O"/fonts/* ::/PORTALS/FONTS/
+    fi
     python3 "$S/core/tools/mkgpt.py" "$1" "$esp"
     rm -f "$esp"
 }

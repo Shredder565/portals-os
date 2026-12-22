@@ -1,0 +1,22 @@
+LIBRARY glu32.dll
+EXPORTS
+    gluBuild2DMipmaps
+    gluCylinder
+    gluDeleteQuadric
+    gluDisk
+    gluErrorString
+    gluGetString
+    gluLookAt
+    gluNewQuadric
+    gluOrtho2D
+    gluPerspective
+    gluPickMatrix
+    gluProject
+    gluQuadricCallback
+    gluQuadricDrawStyle
+    gluQuadricNormals
+    gluQuadricOrientation
+    gluQuadricTexture
+    gluScaleImage
+    gluSphere
+    gluUnProject

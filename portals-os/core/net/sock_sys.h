@@ -34,6 +34,7 @@ enum {
     NET_SYS_RECVFROM_SA,      /* (s, buf, len, net_sysaddr *out or 0) -> bytes */
     NET_SYS_GETNAME_SA,       /* (s, peer?, net_sysaddr *out) -> 0 */
     NET_SYS_LOOKUP,           /* (const char *name, u8 (*out)[16], max, family 0/4/6) -> count (RFC 6724 order) */
+    NET_SYS_FW,               /* (NET_FW_GET, buf, size) -> bytes | (NET_FW_SET, fw_rule *, n | enabled << 16) -> 0 */
     NET_SYS_COUNT
 };
 
@@ -56,6 +57,23 @@ typedef struct {
     unsigned int scope;       /* sin6_scope_id */
     unsigned char addr[16];
 } net_sysaddr;
+
+/* The firewall's rules (net/fw.c) as user mode passes them (net/fwuser.c). */
+#define FW_MAX_RULES 64
+#define FW_ALLOW 1
+#define FW_BLOCK 2
+typedef struct {
+    char name[32];
+    unsigned char action;     /* FW_ALLOW / FW_BLOCK */
+    unsigned char proto;      /* 0 any, 6 TCP, 17 UDP */
+    unsigned short port_lo, port_hi;
+    char app[32];             /* program file name ("fwtest.exe"), "" or "*" = any */
+} fw_rule;
+typedef struct { unsigned int enabled, loaded, nrules, nlog; unsigned long long blocked; } fw_state_hdr;
+#define NET_FW_GET 0
+#define NET_FW_SET 1
+int fw_set_rules(const fw_rule *r, int n, int enabled);   /* kernel */
+int fw_get_state(unsigned char *out, int max);            /* kernel: header, rules, log lines */
 
 unsigned long long net_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
                                unsigned long long a3, unsigned long long a4);

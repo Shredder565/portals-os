@@ -1,0 +1,5 @@
+# tests/media/run.sh, boot 3: intel-hda + hda-duplex with -audiodev none (its
+# input is silence at real time; the wav backend cannot record): WASAPI capture
+wascap
+sound
+shutdown

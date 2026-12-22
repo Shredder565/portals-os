@@ -85,6 +85,7 @@ int udp_sendto6(udp_pcb *u, const void *data, int len, const ip6_addr *dst, u16 
     if (len < 0 || len > NB_SIZE - NB_HEADROOM - 8) return NET_EMSGSIZE;
     if (v4 && len > NB_SIZE - NB_HEADROOM - 8 - 20) return NET_EMSGSIZE;
     if (!u->lport) { int r = udp_bind6(u, NULL, 0); if (r) return r; }
+    u->sent = 1;
     nbuf nb;
     nb_init(&nb);
     memcpy(nb_data(&nb) + 8, data, (size_t)len);
@@ -166,7 +167,8 @@ static int udp_deliver(const ip6_addr *src, const ip6_addr *dst, u32 scope, int 
         best = u;
         if (u->rport) break;                              /* a connected socket wins */
     }
-    if (!best) return 0;
+    if (!best) return fw_closed_port(IP_UDP, src, sport, dport) ? 0 : 1;   /* 1: dropped quietly (no port unreachable) */
+    if (!fw_udp_in(src, sport, dport, best->app, best->sent || !best->app[0])) return 1;
     if (best->qbytes + ulen > UDP_QUEUE_MAX) return 1;
     udp_dgram *d = kmalloc(sizeof *d + (size_t)(ulen - 8));
     if (!d) return 1;

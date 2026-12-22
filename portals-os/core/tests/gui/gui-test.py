@@ -478,6 +478,247 @@ def filedlg_test(d, ser, check, launch):
     check("gfiledlg: program ends", me is not None)
 
 
+def fonts_test(d, ser, check, launch):
+    """gtext.exe: TrueType faces through the substitutes, metrics, Unicode (Latin-1, the check mark, CJK from the
+    fallback face, a surrogate pair), kerning pairs, EnumFontFamiliesEx, AddFontResourceEx, the registry key."""
+    t0 = ser.text()
+    mf = re.search(r"\[gui\] fonts: (\d+) TrueType faces from (\d+) files", t0)
+    check("TrueType fonts loaded from C:\\PORTALS\\FONTS", mf is not None and int(mf.group(1)) >= 4, mf.group(0) if mf else "no fonts line")
+    pos = len(ser.text())
+    launch("gtext")
+    m, _ = ser.wait_re(r"GUITEST text sample baseline at (\d+),(\d+) height (\d+)", 90, pos)
+    ser.wait_re(r"GUITEST text FontSubstitutes", 20, pos)
+    t = ser.text()[pos:]
+    def face(name):
+        mm = re.search(r"GUITEST text face \[%s\] -?\d+ -> \[([^\]]*)\] height=(\d+) ascent=(\d+) descent=(\d+) avg=(\d+) weight=(\d+) truetype=(\d) hello=(\d+)x(\d+)" % re.escape(name), t)
+        return mm
+    f1, f2, f3, f4 = face("Segoe UI"), face("Consolas"), face("Times New Roman"), face("Arial")
+    check("CreateFont \"Segoe UI\" -12 -> Liberation Sans (FontSubstitutes), TrueType metrics (height 14, ascent 11)",
+          f1 is not None and f1.group(1) == "Liberation Sans" and f1.group(7) == "1" and f1.group(2) == "14" and f1.group(3) == "11", f1.group(0) if f1 else "")
+    check("CreateFont \"Consolas\" -> DejaVu Sans Mono; \"Times New Roman\" and \"Arial\" bold -> Liberation Sans (700)",
+          f2 is not None and f2.group(1) == "DejaVu Sans Mono" and f3 is not None and f3.group(1) == "Liberation Sans"
+          and f4 is not None and f4.group(6) == "700", "%s | %s" % (f2.group(0) if f2 else "", f4.group(0) if f4 else ""))
+    mu = re.search(r"GUITEST text unicode extent=(\d+) surrogate_pair=(\d+) cjk=(\d+) widths W=(\d+) u-umlaut=(\d+) cjk=(\d+)", t)
+    check("Unicode extents: a surrogate pair (U+1D670) is one glyph, CJK from the fallback face is full-width",
+          mu is not None and 6 <= int(mu.group(2)) <= 12 and 14 <= int(mu.group(3)) <= 18 and int(mu.group(6)) == int(mu.group(3)), mu.group(0) if mu else "")
+    mk = re.search(r"GUITEST text kerning pairs=(\d+) got=(\d+) AV=(-?\d+)", t)
+    check("GetKerningPairs: the kern table of Liberation Sans (A-V negative)", mk is not None and int(mk.group(1)) > 100 and int(mk.group(3)) < 0, mk.group(0) if mk else "")
+    mfam = re.search(r"GUITEST text families (.*)", t)
+    fams = mfam.group(1).split(",") if mfam else []
+    check("EnumFontFamiliesEx lists the shipped families", all(x in fams for x in ("Liberation Sans", "DejaVu Sans Mono", "Noto Sans CJK JP Subset")), ", ".join(fams))
+    check("AddFontResourceEx (a face that is there already) and HKLM FontSubstitutes created with Portals' defaults",
+          "GUITEST text AddFontResourceEx=1" in t and "GUITEST text FontSubstitutes Segoe UI=[Liberation Sans]" in t)
+    if m:
+        bx, by, bh = map(int, m.groups())
+        time.sleep(1.5)
+        d.move(bx + 560, by + 340)
+        d.screenshot("40-text-fonts")
+        levels, dark = set(), 0
+        for y in range(by - bh + 4, by + 4):
+            for x in range(bx, bx + 320):
+                r, g, b = d.pixel(x, y)
+                if r < 0x50 and g < 0x50: dark += 1
+                elif r < 0xF8: levels.add((r // 8, g // 8, b // 8))
+        check("text is anti-aliased (many grey levels at the glyph edges) and drawn", len(levels) >= 12 and dark >= 80, "%d levels, %d dark pixels" % (len(levels), dark))
+    pos = len(ser.text())
+    d.key("esc")
+    me, _ = ser.wait_re(r"\[portals\] gtext.exe exited with code 0", 20, pos)
+    check("gtext: closed", me is not None)
+
+
+def clipboard_test(d, ser, check, launch):
+    """gclip.exe twice (A and B): EDIT Ctrl+A/C/V between processes, CF_UNICODETEXT <-> CF_TEXT/CF_OEMTEXT,
+    registered formats, CF_BITMAP <-> CF_DIB, delayed rendering, listeners, the OLE clipboard, the EDIT context menu."""
+    WANT = "Gr\u00fc\u00dfe \u2713 \u65e5\u672c \U0001D670"
+    pos = len(ser.text())
+    launch("gclip")
+    ma, _ = ser.wait_re(r"GUITEST clip A ready edit at (\d+),(\d+) format Portals.Test=(\d+) same_as_message=(\d)", 90, pos)
+    if not check("gclip A: window, RegisterClipboardFormat (== RegisterWindowMessage)", ma is not None and int(ma.group(3)) >= 0xC000 and ma.group(4) == "1",
+                 ma.group(0) if ma else "no window"):
+        return
+    ax, ay = int(ma.group(1)), int(ma.group(2))
+    time.sleep(1.5)
+    p0 = len(ser.text())
+    d.click(ax, ay)
+    d.key("ctrl-a"); d.key("ctrl-c")
+    mu, _ = ser.wait_re(r"GUITEST clip A update seq=(\d+)", 20, p0)
+    check("EDIT Ctrl+A, Ctrl+C -> the system clipboard; WM_CLIPBOARDUPDATE to the listener", mu is not None)
+    pos = len(ser.text())
+    launch("gclip")
+    mb, _ = ser.wait_re(r"GUITEST clip B ready edit at (\d+),(\d+)", 90, pos)
+    if not check("gclip B: a second process", mb is not None):
+        return
+    bx, by = int(mb.group(1)), int(mb.group(2))
+    time.sleep(1.5)
+    p0 = len(ser.text())
+    d.click(bx, by)
+    d.key("ctrl-v")
+    me, _ = ser.wait_re(r"GUITEST clip B edit=\[(.*)\] len=(\d+)", 20, p0)
+    check("EDIT Ctrl+V in another process pastes \"%s\" (surrogate pair included: 13 UTF-16 units)" % WANT,
+          me is not None and me.group(1) == WANT and me.group(2) == "13", me.group(0) if me else "nothing pasted")
+    time.sleep(1)
+    d.screenshot("41-clipboard-pasted")
+    p0 = len(ser.text())
+    d.key("f2")
+    mf, _ = ser.wait_re(r"GUITEST clip B formats (\S+) seq=(\d+) count=(\d+)", 20, p0)
+    mt, _ = ser.wait_re(r"GUITEST clip B unicode=\[(.*)\] text=\[(.*)\] oem=\[(.*)\] text_hex=(\w+) acp=(\d+) locale=(\w+) text_matches_unicode=(\d)", 20, p0)
+    check("EnumClipboardFormats: CF_UNICODETEXT then the synthesized CF_TEXT, CF_OEMTEXT, CF_LOCALE",
+          mf is not None and mf.group(1).startswith("CF_UNICODETEXT,CF_TEXT,CF_OEMTEXT,CF_LOCALE"), mf.group(0) if mf else "")
+    check("CF_UNICODETEXT -> CF_TEXT / CF_OEMTEXT conversion (ANSI code page 65001: UTF-8 bytes, \"Gr\\xc3\\xbc...\"), CF_LOCALE 0409",
+          mt is not None and mt.group(1) == WANT and mt.group(7) == "1" and mt.group(4).startswith("4772c3bc") and mt.group(5) == "65001" and mt.group(6) == "0409",
+          mt.group(0) if mt else "")
+    p0 = len(ser.text())
+    d.key("f3")
+    ms, _ = ser.wait_re(r"GUITEST clip B set CF_TEXT", 20, p0)
+    mu, _ = ser.wait_re(r"GUITEST clip A update", 20, p0)
+    check("B sets CF_TEXT + a registered format + CF_BITMAP; A's listener is told", ms is not None and mu is not None)
+    p0 = len(ser.text())
+    d.click(ax, ay)
+    d.key("f2")
+    mt, _ = ser.wait_re(r"GUITEST clip A unicode=\[(.*)\] text=\[(.*)\]", 20, p0)
+    mp, _ = ser.wait_re(r"GUITEST clip A Portals.Test=\[(.*)\] size=(\d+)", 20, p0)
+    md, _ = ser.wait_re(r"GUITEST clip A CF_DIB (\d+)x(\d+) bpp=(\d+) first_pixel=(\w+)", 20, p0)
+    mbm, _ = ser.wait_re(r"GUITEST clip A CF_BITMAP (\d+)x(\d+) pixel0=(\w+)", 20, p0)
+    check("CF_TEXT (UTF-8) -> CF_UNICODETEXT conversion in the other process", mt is not None and mt.group(1) == "B says Gr\u00fc\u00dfe \u2713 \u65e5\u672c",
+          mt.group(0) if mt else "")
+    check("registered format read back (\"Portals.Test\", 14 bytes)", mp is not None and mp.group(1) == "private bytes" and mp.group(2) == "14", mp.group(0) if mp else "")
+    check("CF_BITMAP set by B -> CF_DIB (16x8, 32 bpp, orange) and back to a CF_BITMAP in A",
+          md is not None and md.groups()[:3] == ("16", "8", "32") and md.group(4) == "e8731a" and mbm is not None and mbm.group(3) == "1a73e8",
+          "%s | %s" % (md.group(0) if md else "", mbm.group(0) if mbm else ""))
+    # delayed rendering: A promises, B reads, A renders on WM_RENDERFORMAT
+    p0 = len(ser.text())
+    d.key("f5")
+    mdl, _ = ser.wait_re(r"GUITEST clip A delayed formats set, owner=1", 20, p0)
+    d.click(bx, by)
+    d.key("f2")
+    mr, _ = ser.wait_re(r"GUITEST clip A WM_RENDERFORMAT CF_UNICODETEXT", 20, p0)
+    mt, _ = ser.wait_re(r"GUITEST clip B unicode=\[(.*)\] text=\[(.*)\]", 20, p0)
+    mp, _ = ser.wait_re(r"GUITEST clip B Portals.Test=\[(.*)\]", 20, p0)
+    check("delayed rendering: SetClipboardData(fmt, NULL); the reader's GetClipboardData sends WM_RENDERFORMAT to the owner process",
+          mdl is not None and mr is not None and mt is not None and mt.group(1) == "delayed text from A \u2713" and mp is not None and mp.group(1) == "delayed private",
+          (mt.group(0) if mt else "no text") + (" / render" if mr else " / no WM_RENDERFORMAT"))
+    # the OLE clipboard
+    p0 = len(ser.text())
+    d.click(ax, ay)
+    d.key("f6")
+    mo, _ = ser.wait_re(r"GUITEST clip A OleSetClipboard hr=(\w+) current=(\d)", 20, p0)
+    d.click(bx, by)
+    d.key("f6")
+    mg, _ = ser.wait_re(r"GUITEST clip B OleGetClipboard formats (\S+) text=\[(.*)\] private=\[(.*)\] querygetdata=(\d)", 20, p0)
+    check("OleSetClipboard(IDataObject) in A; OleGetClipboard in B: EnumFormatEtc, GetData of both formats",
+          mo is not None and mo.groups() == ("00000000", "1") and mg is not None and "CF_UNICODETEXT" in mg.group(1) and "Portals.Test" in mg.group(1)
+          and mg.group(2) == "OLE data from A \u2713" and mg.group(3) == "ole private" and mg.group(4) == "1", mg.group(0) if mg else "")
+    p0 = len(ser.text())
+    d.click(ax, ay)
+    d.key("f7")
+    mc, _ = ser.wait_re(r"GUITEST clip A OleIsCurrentClipboard=(\d)", 20, p0)
+    mfl, _ = ser.wait_re(r"GUITEST clip A after flush unicode=(\d)", 20, p0)
+    check("OleIsCurrentClipboard, OleFlushClipboard keeps the data", mc is not None and mc.group(1) == "1" and mfl is not None and mfl.group(1) == "1")
+    # the EDIT context menu in B: Select All, Cut, Paste
+    def menu(item):
+        q0 = len(ser.text())
+        d.click(bx, by, button=2)
+        mm, _ = ser.wait_re(r"\[gui\] menu item %s at (\d+),(\d+)" % item, 20, q0)
+        if not mm:
+            return False
+        time.sleep(0.8)
+        if item == "SelectAll":
+            d.move(int(mm.group(1)), int(mm.group(2)))
+            time.sleep(0.6)
+            d.screenshot("42-edit-context-menu")
+        d.click(int(mm.group(1)), int(mm.group(2)))
+        return True
+    p0 = len(ser.text())
+    ok = menu("SelectAll") and menu("Cut")
+    mcut, _ = ser.wait_re(r"GUITEST clip B edit=\[\] len=0", 20, p0)
+    ok2 = menu("Paste")
+    mpaste, _ = ser.wait_re(r"GUITEST clip B edit=\[(.*)\] len=(\d+)", 20, (mcut.end() if mcut else p0))
+    check("EDIT right-click menu: Select All, Cut (empty, on the clipboard), Paste (back)",
+          ok and ok2 and mcut is not None and mpaste is not None and mpaste.group(1) == WANT, mpaste.group(0) if mpaste else "")
+    for x, y in ((bx, by), (ax, ay)):
+        p0 = len(ser.text())
+        d.click(x, y)
+        d.key("alt-f4")
+        ser.wait_re(r"GUITEST clip \w closed", 15, p0)
+    me, _ = ser.wait_re(r"gclip.exe exited with code 0[\s\S]*gclip.exe exited with code 0", 20, pos)
+    check("gclip: both closed", me is not None)
+
+
+def dragdrop_test(d, ser, check, launch):
+    """gdrags.exe (a file list, DoDragDrop) and gdropt.exe (an OLE drop target and a DragAcceptFiles window) in two
+    processes: drop on each, on the source's own target, and on the desktop (cancelled); the drag image."""
+    pos = len(ser.text())
+    launch("gdropt")
+    mt, _ = ser.wait_re(r"GUITEST drop ready register=(\w+) ole zone (\d+),(\d+) files zone (\d+),(\d+) again=(\w+)", 90, pos)
+    if not check("gdropt: RegisterDragDrop (S_OK, then DRAGDROP_E_ALREADYREGISTERED), DragAcceptFiles",
+                 mt is not None and mt.group(1) == "00000000" and mt.group(6) == "80040101", mt.group(0) if mt else "no window"):
+        return
+    ox, oy, fx, fy = map(int, mt.groups()[1:5])
+    pos = len(ser.text())
+    launch("gdrags")
+    ms, _ = ser.wait_re(r"GUITEST drag ready items=(\d+) zone (\d+),(\d+)", 90, pos)
+    if not check("gdrags: a list of files", ms is not None and int(ms.group(1)) >= 4, ms.group(0) if ms else ""):
+        return
+    items = [(mm.group(2), int(mm.group(3)), int(mm.group(4))) for mm in re.finditer(r"GUITEST drag item (\d+) \[(.*?)\] at (\d+),(\d+)", ser.text()[pos:])]
+    zx, zy = int(ms.group(2)), int(ms.group(3))
+    time.sleep(2)
+
+    def drag(i, x1, y1, shot=None):
+        name, x0, y0 = items[i]
+        d.move(x0, y0)
+        d.mon.cmd("mouse_button 1"); time.sleep(0.4)
+        d.move(x0 + 14, y0 + 2, verify=False); time.sleep(0.6)
+        d.move(x1, y1, steps=8, verify=False)
+        d.mon.cmd("mouse_move 1 0"); time.sleep(0.25); d.mon.cmd("mouse_move -1 0"); time.sleep(0.8)
+        if shot:
+            d.screenshot(shot)
+        d.mon.cmd("mouse_button 0"); time.sleep(0.8)
+        return name
+
+    p0 = len(ser.text())
+    n0 = drag(0, ox, oy, shot="43-drag-image")
+    me, _ = ser.wait_re(r"GUITEST drop ole enter formats=(\S+)", 20, p0)
+    md, _ = ser.wait_re(r"GUITEST drop ole drop files=(\d+) \[(.*?)\] text=\[(.*?)\] at (-?\d+),(-?\d+) effect=(\d+)", 20, p0)
+    mr, _ = ser.wait_re(r"GUITEST drag result hr=(\w+) effect=(\d+) feedback=(\d)", 20, p0)
+    path0 = "C:\\PORTALS\\APPS\\" + n0
+    check("drag to an OLE drop target in another process: DragEnter sees CF_HDROP + CF_UNICODETEXT (from the broker)",
+          me is not None and me.group(1) == "CF_HDROP,CF_UNICODETEXT", me.group(0) if me else "no DragEnter")
+    check("... Drop: DragQueryFileW on the dropped CF_HDROP, the text; DoDragDrop returns DRAGDROP_S_DROP, DROPEFFECT_COPY, GiveFeedback called",
+          md is not None and md.group(2) == path0 and md.group(3) == path0 and md.group(6) == "1" and mr is not None and mr.groups() == ("00040100", "1", "1"),
+          "%s | %s" % (md.group(0) if md else "no drop", mr.group(0) if mr else "no result"))
+    if d.shot:
+        lx, ly = ox + 14, oy + 18
+        found = any(near(d.pixel(x, y), (0xE8, 0x73, 0x1A), 40) for x in range(lx, lx + 30) for y in range(ly, ly + 24))
+        check("drag image: a label with the file name follows the pointer", found)
+    p0 = len(ser.text())
+    n1 = drag(1, fx, fy)
+    mf, _ = ser.wait_re(r"GUITEST drop files n=(\d+) \[(.*?)\] ansi=\[(.*?)\] pt=(-?\d+),(-?\d+) client=(\d)", 20, p0)
+    mr, _ = ser.wait_re(r"GUITEST drag result hr=(\w+) effect=(\d+)", 20, p0)
+    check("drag to a DragAcceptFiles window in another process: WM_DROPFILES, DragQueryFileW/A, DragQueryPoint, DragFinish",
+          mf is not None and mf.group(1) == "1" and mf.group(2) == "C:\\PORTALS\\APPS\\" + n1 and mf.group(3) == mf.group(2) and mf.group(6) == "1"
+          and 50 < int(mf.group(4)) < 200 and mr is not None and mr.group(1) == "00040100", mf.group(0) if mf else "no WM_DROPFILES")
+    p0 = len(ser.text())
+    n2 = drag(2, zx, zy)
+    ml, _ = ser.wait_re(r"GUITEST drag local drop text=\[(.*?)\]", 20, p0)
+    check("drag to a drop target in the same process (IDropTarget called directly)", ml is not None and ml.group(1) == "C:\\PORTALS\\APPS\\" + n2,
+          ml.group(0) if ml else "")
+    p0 = len(ser.text())
+    drag(3, 900, 620)
+    mr, _ = ser.wait_re(r"GUITEST drag result hr=(\w+) effect=(\d+)", 20, p0)
+    check("drop on the desktop (no target): DRAGDROP_S_CANCEL, no effect", mr is not None and mr.groups() == ("00040101", "0"), mr.group(0) if mr else "")
+    time.sleep(1)
+    d.move(640, 700)
+    d.screenshot("44-dropped")
+    for x, y in ((zx, zy - 160), (ox, oy - 100)):
+        p0 = len(ser.text())
+        d.click(x, y)
+        d.key("alt-f4")
+        ser.wait_re(r"GUITEST (drag|drop) closed", 15, p0)
+    me1, _ = ser.wait_re(r"gdrags.exe exited with code 0", 20, pos)
+    me2, _ = ser.wait_re(r"gdropt.exe exited with code 0", 20, pos)
+    check("gdrags, gdropt: closed", me1 is not None and me2 is not None)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--img", required=True)
@@ -487,7 +728,7 @@ def main():
     ap.add_argument("--out", required=True, help="folder for the screenshots")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--extra", default="")
-    ap.add_argument("--only", default="", help="run only these tests (controls,filedlg), then shut down")
+    ap.add_argument("--only", default="", help="run only these tests (controls,filedlg,fonts,clipboard,dragdrop), then shut down")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
@@ -630,7 +871,7 @@ def main():
                       m.group(1) if m else "no click")
                 time.sleep(1.5)
                 d.screenshot("08-buttons-clicked")
-                check("gbutton: label text drawn", any(d.pixel(x, cy + 112)[0] < 90 for x in range(cx + 20, cx + 200)))
+                check("gbutton: label text drawn", any(d.pixel(x, y)[0] < 90 for y in range(cy + 100, cy + 118, 2) for x in range(cx + 20, cx + 200)))
                 pos = len(ser.text())
                 d.key("alt-f4")
                 m, _ = ser.wait_re(r"GUITEST button closed", 20, pos)
@@ -743,8 +984,9 @@ def main():
             resources_test(d, ser, check, launch)
 
         # ---- 7c. the newer controls and the common dialogs (win32/comctl32, comdlg32, user32 controls2.c)
-        for name in (a.only.split(",") if a.only else ["controls", "filedlg"]):
-            {"controls": controls_test, "filedlg": filedlg_test}[name](d, ser, check, launch)
+        for name in (a.only.split(",") if a.only else ["controls", "filedlg", "fonts", "clipboard", "dragdrop"]):
+            {"controls": controls_test, "filedlg": filedlg_test, "fonts": fonts_test, "clipboard": clipboard_test,
+             "dragdrop": dragdrop_test}[name](d, ser, check, launch)
 
         # ---- 8. idle: composition only on change
         time.sleep(2)

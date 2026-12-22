@@ -88,4 +88,12 @@ HRESULT shell32_get_class_object(const CLSID *clsid, const IID *iid, void **out)
 #else
 HRESULT shell32_get_class_object(const CLSID *clsid, const IID *iid, void **out);
 #endif
+/* Built-in classes of other folders (win32/mmdevapi, win32/dsound, win32/mf...):
+ * BUILTIN_CLASS_PROVIDER(fn) with HRESULT fn(clsid, iid, out) returning
+ * CLASS_E_CLASSNOTAVAILABLE for classes it does not have. CoGetClassObject
+ * asks every provider (collected by the linker, like USER_DLL) before the
+ * registry. */
+typedef HRESULT (*builtin_class_fn)(const CLSID *clsid, const IID *iid, void **out);
+#define BUILTIN_CLASS_PROVIDER(fn) \
+    __attribute__((used, section(".ucls$m"))) static const builtin_class_fn fn##_provider_ = fn
 #endif

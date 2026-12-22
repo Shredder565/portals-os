@@ -71,12 +71,10 @@ Not yet tried on physical machines. Known realities and what we do about them:
 
 ## Not yet / next
 
-- **WASAPI / MMDevAPI (milestone 2)** needs COM (being built next): `IMMDeviceEnumerator` / `IMMDevice`
-  (one render and one capture endpoint, the device names of `snd_info`), `IAudioClient` in shared mode (mix format
-  48 kHz float stereo; `GetDevicePeriod`; event-driven mode signalled from the mixer's period), `IAudioRenderClient`
-  / `IAudioCaptureClient` (a ring buffer shared with the kernel stream instead of copying through `SNDSYS_WRITE`),
-  `IAudioClock` (the "played" position), `ISimpleAudioVolume` (`SNDCTL_SETVOL`), `IAudioEndpointVolume` (master).
-  DirectSound (`dsound.dll`) and XAudio2 then sit on top of the same streams.
+- **WASAPI / MMDevAPI and DirectSound: done in milestone 2** (`core/win32/mmdevapi/README.md`), on the same streams;
+  the mixer got `audio_stream_set_event` (WASAPI's event-driven mode, set once per period) and `audio_stream_set_rate`
+  (DirectSound `SetFrequency`), as `SNDCTL_SETEVENT` / `SNDCTL_SETRATE`. Still copying through `SNDSYS_WRITE` (a ring
+  shared with the kernel would save a copy). XAudio2 is next on top of them.
 - A better resampler (windowed sinc / polyphase; linear interpolation loses 0.7% at 1 kHz from 22 kHz and aliases
   above), float mixing, more than two channels, exclusive mode.
 - USB Audio Class (needs isochronous transfers in drivers/usb), HDMI audio, AC'97 for old VMs (VirtualBox

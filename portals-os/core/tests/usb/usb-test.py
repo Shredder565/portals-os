@@ -403,13 +403,13 @@ def main():
                                                 {"type": "abs", "data": {"axis": "y", "value": 0x7FFF * ty // h}}])
             time.sleep(3)
             _, _, a1 = screendump(mon, tmp, os.path.join(a.out, "usb-%s-tablet.png" % a.mode))
-            box = diff_box(a0, a1, w, h)
+            box = diff_box(a0, a1, w, h - 48)   # not the taskbar: its clock may tick between the screenshots
             ok = box is not None and box[0] - 4 <= tx <= box[0] + 4 and box[1] - 4 <= ty <= box[1] + 4
             check("tablet: the pointer moved to (%d,%d)" % (tx, ty), ok, "(changed area %s)" % (box,))
             mon.cmd("mouse_move 60 40")
             time.sleep(3)
             _, _, a2 = screendump(mon, tmp, os.path.join(a.out, "usb-%s-mouse.png" % a.mode))
-            box2 = diff_box(a1, a2, w, h)
+            box2 = diff_box(a1, a2, w, h - 48)
             ok = box2 is not None and abs(box2[2] - (tx + 60)) < 40 and box2[0] - 4 <= tx <= box2[0] + 4
             check("mouse: the pointer moved by (60,40)", ok, "(changed area %s)" % (box2,))
 

@@ -14,6 +14,11 @@ CC=${CC:-x86_64-w64-mingw32-gcc}
 OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 
+# host unit test of the TrueType rasteriser against FreeType (Pillow) and fontTools (a few seconds; skipped without them)
+echo "== ttftest (host)"
+if ! python3 "$here/font/ttftest.py" > "/tmp/ttftest-$$.log" 2>&1; then cat "/tmp/ttftest-$$.log"; echo "FAIL ttftest (the TrueType rasteriser)"; exit 1; fi
+grep -E "^(SKIP|== ttftest)" "/tmp/ttftest-$$.log" | sed 's/^/   /'; rm -f "/tmp/ttftest-$$.log"
+
 rm -rf "$S"; mkdir -p "$S"
 cp -r "$core" "$S/core"
 rm -rf "$S/core/out"
@@ -44,6 +49,10 @@ mmd -i "$img" ::/EFI ::/EFI/BOOT ::/PORTALS ::/PORTALS/APPS
 mcopy -i "$img" "$O/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$img" "$O"/apps/hello.exe "$O"/gui/apps/*.exe ::/PORTALS/APPS/
 mcopy -i "$img" "$here/STARTUP-GUI.TXT" ::/PORTALS/STARTUP.TXT
+if ls "$O"/fonts/*.ttf >/dev/null 2>&1; then                 # TrueType fonts (build.sh: win32/gui/font/mkfonts.py)
+    mmd -i "$img" ::/PORTALS/FONTS
+    mcopy -i "$img" "$O"/fonts/* ::/PORTALS/FONTS/
+fi
 python3 "$S/core/tools/mkgpt.py" "$O/gui/portals-gui-test.img" "$img"
 rm -f "$img"
 

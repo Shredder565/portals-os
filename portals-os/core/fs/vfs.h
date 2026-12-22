@@ -104,7 +104,7 @@ typedef struct {                         /* GetVolumeInformationW / GetDiskFreeS
 typedef struct vfs_file vfs_file;
 typedef struct vfs_dir  vfs_dir;
 
-/* Volumes. In the kernel, kapi's fs_automount() mounts every FAT/NTFS
+/* Volumes. In the kernel, kapi's fs_automount() mounts every FAT/exFAT/NTFS
  * block device and hands out the letters (the VFS registers itself as a
  * kapi file system); vfs_init() just runs it. Without kapi (unit tests),
  * vfs_init() mounts everything itself: C: = the boot partition (or the
@@ -114,6 +114,7 @@ int  vfs_mount(char letter, blkdev *dev);      /* tests: letter 0 = next free */
 u32  vfs_drives(void);                         /* bit 0 = A:, bit 2 = C: ... */
 int  vfs_volume_info(char letter, vfs_volinfo *out);
 int  vfs_sync(void);                           /* write back everything (shutdown) */
+const char *vfs_volume_note(char letter);      /* NTFS: why it is (not) writable; else NULL */
 
 /* Files. vfs_open with VFS_OPEN_ALWAYS / VFS_CREATE_ALWAYS on a file that
  * already exists returns VFS_E_ALREADY_EXISTS (183) AND a valid handle,
@@ -130,6 +131,9 @@ int  vfs_close(vfs_file *f);
 
 /* Names */
 int  vfs_stat(const char *path, vfs_info *out);
+/* The security descriptor stored with the file (NTFS); VFS_E_NOT_SUPPORTED on FAT/exFAT,
+ * which have none (the kernel's src/se.c then applies its own policy). */
+int  vfs_get_security(const char *path, u8 *buf, u32 max, u32 *len);
 int  vfs_set_attr(const char *path, u32 attr);
 int  vfs_set_times(const char *path, u64 ctime, u64 atime, u64 mtime);   /* 0 = leave as is */
 int  vfs_mkdir(const char *path);
@@ -142,6 +146,26 @@ int  vfs_rename(const char *from, const char *to, int replace);
 int  vfs_opendir(const char *path, vfs_dir **out);
 int  vfs_readdir(vfs_dir *d, vfs_info *out);   /* VFS_E_NO_MORE_FILES at the end */
 void vfs_closedir(vfs_dir *d);
+
+/* Change notices (ReadDirectoryChangesW, FindFirstChangeNotification:
+ * fs/win32/files_sys.c). After every change the VFS calls the hook with the
+ * folder's full path ("D:\a\b", "D:\" for a root), the name in it, a
+ * FILE_ACTION_* value and the FILE_NOTIFY_CHANGE_* bits the change touches.
+ * The hook runs with the VFS lock held: it must not call the VFS. */
+#define VFS_ACT_ADDED     1
+#define VFS_ACT_REMOVED   2
+#define VFS_ACT_MODIFIED  3
+#define VFS_ACT_OLD_NAME  4
+#define VFS_ACT_NEW_NAME  5
+#define VFS_CH_FILE_NAME  0x01
+#define VFS_CH_DIR_NAME   0x02
+#define VFS_CH_ATTRIBUTES 0x04
+#define VFS_CH_SIZE       0x08
+#define VFS_CH_LAST_WRITE 0x10
+#define VFS_CH_LAST_ACCESS 0x20
+#define VFS_CH_CREATION   0x40
+typedef void (*vfs_notify_fn)(const char *dir, const char *name, int action, u32 what);
+void vfs_set_notify(vfs_notify_fn fn);
 
 /* Helpers */
 int  vfs_match(const char *pattern, const char *name);   /* Windows wildcards * and ?, case-insensitive */

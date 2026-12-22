@@ -353,7 +353,7 @@ enum {
     NR_DeleteObject,            /* (h) */
     NR_SelectObject,            /* (hdc, h) */
     NR_GetObject,               /* (h, size, void *out, ansi) */
-    NR_ObjInfo,                 /* (op 0 type 1 current, h, kind) */
+    NR_ObjInfo,                 /* (op 0 type 1 current 2 window of a DC, h, kind) */
     NR_DCAttr,                  /* (hdc, op DA_*, a, b, void *out) */
     NR_Clip,                    /* (hdc, op, a, b, RECT *) */
     NR_Draw,                    /* (hdc, op DR_*, const int *args, n, u64 extra) */
@@ -419,6 +419,66 @@ enum { DSP_DEVICE,              /* (i, 0, dsp_device *) -> 1 if it exists */
 typedef struct { wchar name[32]; wchar desc[128]; wchar id[64]; u32 flags; } dsp_device;   /* flags: DISPLAY_DEVICE_* */
 typedef struct { u32 width, height, refresh, bpp, flags; } dsp_mode;                     /* flags: DMODE_* (kapi.h) */
 
+
+/* ==== text and data exchange: clipboard, drag and drop, fonts ============
+ * Kernel half: kernel/clipbrd.c (the clipboard object and the drag and drop
+ * broker) and kernel/font.c (TrueType); user half: user/clipbrd.c,
+ * user/fonts.c, ../ole32/user/oledd.c, ../shell32/user/drop.c. */
+#define NR_Clipboard 0x10D0     /* (op CB_*, a, b, c, d) */
+#define NR_DragDrop  0x10D1     /* (op DD_*, a, b, c, d) */
+#define NR_Font      0x10D2     /* (op FONT_*, a, b, c, d): see kernel/font.c */
+enum { CB_OPEN,                 /* (hwnd) -> 1, 0 if another thread has it open */
+       CB_CLOSE,                /* () -> 1: if it changed, sequence + 1 and listeners/viewers told */
+       CB_EMPTY,                /* () -> 1: all formats go, the open window becomes the owner */
+       CB_SET,                  /* (fmt, data or NULL = delayed rendering, size) -> 1 */
+       CB_GET,                  /* (fmt, buf, bufsize) -> size, CBR_* */
+       CB_HAS,                  /* (fmt) -> 1 if it is there (rendered or delayed) */
+       CB_ENUM,                 /* (index) -> format id, 0 at the end */
+       CB_SEQ,                  /* () -> GetClipboardSequenceNumber */
+       CB_OWNER,                /* () -> owner hwnd */
+       CB_OPENWND,              /* () -> the window that has it open */
+       CB_REGISTER,             /* (const wchar *name) -> format id 0xC000.. */
+       CB_FMTNAME,              /* (id, wchar *buf, n) -> length */
+       CB_LISTENER,             /* (hwnd, add) -> 1: AddClipboardFormatListener (WM_CLIPBOARDUPDATE) */
+       CB_VIEWER,               /* (hwnd, add) -> previous viewer: SetClipboardViewer / ChangeClipboardChain (WM_DRAWCLIPBOARD) */
+       CB_ISOPEN,               /* () -> 1 if the calling thread has it open */
+       CB_DELAYED };            /* (fmt) -> 1 if fmt waits for WM_RENDERFORMAT */
+#define CBR_NONE   ((u64)-1)    /* CB_GET: no such format */
+#define CBR_SELF   ((u64)-2)    /* CB_GET: delayed, and the owner is the calling thread: send WM_RENDERFORMAT, ask again */
+#define CBR_DENIED ((u64)-3)    /* CB_GET: the clipboard is not open by this thread */
+enum { DD_BEGIN,                /* (const wchar *label) -> drag id: a new drag, the previous data goes */
+       DD_SETDATA,              /* (fmt, data, size): one format of the dragged data (rendered by the source) */
+       DD_GETDATA,              /* (fmt, buf, bufsize) -> size or CBR_NONE: the target reads the current drag's data */
+       DD_ENUM,                 /* (index) -> format, 0 at the end */
+       DD_SEND,                 /* (hwnd, op DDO_*, keys | effects << 32, pt x | y << 32) -> DROPEFFECT (waits for the target) */
+       DD_REPLY,                /* (effect): the target thread's answer to the WM_PORTALS_DRAG it is handling */
+       DD_DROPFILES,            /* (hwnd, x | y << 32, nc) -> 1: post WM_DROPFILES with the CF_HDROP of the drag */
+       DD_TAKEFILES,            /* (token, buf, bufsize) -> size: WM_DROPFILES' DROPFILES block in the target */
+       DD_IMAGE,                /* (on, effect, const wchar *label): the drag image */
+       DD_END };                /* () the drag is over */
+enum { DDO_ENTER = 1, DDO_OVER, DDO_LEAVE, DDO_DROP };
+#define WM_PORTALS_DRAG 0xC002  /* private, sent by the broker: wp = DDO_* | keys << 8, lp = x | y << 16 (screen), allowed effects in time */
+#define WM_DROPFILES 0x0233
+#define WM_CUT 0x0300
+#define WM_COPY 0x0301
+#define WM_PASTE 0x0302
+#define WM_CLEAR 0x0303
+#define WM_RENDERFORMAT 0x0305
+#define WM_RENDERALLFORMATS 0x0306
+#define WM_DESTROYCLIPBOARD 0x0307
+#define WM_DRAWCLIPBOARD 0x0308
+#define WM_CHANGECBCHAIN 0x030D
+#define WM_CLIPBOARDUPDATE 0x031D
+#define WM_CONTEXTMENU 0x007B
+#define WS_EX_ACCEPTFILES 0x10
+#define CF_TEXT 1
+#define CF_BITMAP 2
+#define CF_OEMTEXT 7
+#define CF_DIB 8
+#define CF_UNICODETEXT 13
+#define CF_HDROP 15
+#define CF_LOCALE 16
+#define CF_DIBV5 17
 
 #define GMF_REMOVE 1
 #define GMF_WAIT   2           /* block until a message comes (GetMessage) */

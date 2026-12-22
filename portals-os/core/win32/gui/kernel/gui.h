@@ -13,6 +13,8 @@
 #include "kglue.h"
 #include "../shared/w32.h"
 
+typedef struct wnd *wnd_tag_t;
+
 /* ==== gfx.c: surfaces and drawing ======================================== */
 typedef struct { int l, t, r, b; } rect_t;                 /* same layout as RECT */
 typedef struct { u32 *px; int w, h, stride; } surf_t;      /* px = row 0; stride in pixels, may be < 0 */
@@ -32,9 +34,17 @@ static inline rect_t r_off(rect_t a, int dx, int dy) { return mkrect(a.l + dx, a
 static inline int r_has(const rect_t *r, int x, int y) { return x >= r->l && x < r->r && y >= r->t && y < r->b; }
 #define SPX(s, x, y) ((s)->px[(long long)(y) * (s)->stride + (x)])
 
-/* fonts: our 8x16 bitmap font, scaled 1x-4x (2x and 4x smoothed), proportional or fixed */
-typedef struct { int scale, bold, italic, underline, strike, fixed; } gfont;
-extern const gfont g_font_ui, g_font_bold, g_font_fixed, g_font_title;
+/* fonts: a request (face name, height, weight, italic...) drawn with a TrueType
+ * face (font.c) when one is loaded, else with our 8x16 bitmap font scaled
+ * 1x-4x (2x and 4x smoothed), proportional or fixed */
+typedef struct finst finst;
+typedef struct gfont {
+    int scale, bold, italic, underline, strike, fixed;   /* also the bitmap font's parameters */
+    int height, weight;            /* LOGFONT lfHeight (< 0 em, > 0 cell, 0 default) and lfWeight (0 = bold ? 700 : 400) */
+    wchar face[32];                /* LOGFONT lfFaceName ("" = the UI font) */
+    finst *tt; u32 gen, key;       /* the TrueType instance it resolved to (font.c): valid while gen == font_gen and key == the request's hash */
+} gfont;
+extern gfont g_font_ui, g_font_bold, g_font_fixed, g_font_title;
 
 void gfx_init(void);
 static inline u32 g_blend(u32 d, u32 s, int a)        /* a = 0..256 */
@@ -55,10 +65,38 @@ void g_ellipse(surf_t *s, rect_t clip, rect_t r, int fill, u32 fc, int outline, 
 void g_circle_aa(surf_t *s, rect_t clip, float cx, float cy, float rad, u32 c);
 void g_blit(surf_t *d, rect_t clip, int dx, int dy, const surf_t *src, int sx, int sy, int w, int h);
 void g_stretch(surf_t *d, rect_t clip, rect_t dr, const surf_t *src, rect_t sr);
-int  g_char_w(const gfont *f, wchar ch);
-int  g_text_w(const gfont *f, const wchar *s, int n);
+int  g_char_w(const gfont *f, u32 cp);          /* advance of one code point */
+int  g_text_w(const gfont *f, const wchar *s, int n);   /* UTF-16, surrogate pairs */
 int  g_font_h(const gfont *f);
 int  g_font_ascent(const gfont *f);
+void g_font_lines(const gfont *f, int *ul_y, int *ul_th, int *st_y);   /* underline / strike-out, from the cell top */
+void g_unit_widths(const gfont *f, const wchar *s, int n, int *out);   /* per UTF-16 unit (low surrogates 0) */
+
+/* ==== font.c: TrueType faces, matching, glyph cache ======================= */
+extern u32 font_gen;
+void   font_init(void);
+void   font_start(void);                 /* read C:\PORTALS\FONTS (once; a kernel thread) */
+void   font_wait_ready(u64 ms);
+finst *font_resolve(const gfont *f);             /* NULL: no TrueType font, use the bitmap font */
+int    font_cp_w(finst *in, u32 cp);
+int    font_text_w(finst *in, const wchar *s, int n);
+void   font_unit_widths(finst *in, const wchar *s, int n, int *out);
+int    font_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, finst *in, u32 c);
+void   font_info(finst *in, int *height, int *asc, int *desc, int *ext, int *avg, int *maxw);
+void   font_lines(finst *in, int *ul, int *ul_th, int *st);
+int    font_em(finst *in);
+int    font_weight(finst *in);
+int    font_fixed(finst *in);
+const char *font_family(finst *in);
+int    font_has_glyph(finst *in, u32 cp);
+void   font_syscalls_register(void);
+void   wm_fonts_changed(void);           /* wm.c: the font set changed while the desktop is on: redraw */
+void   wm_drag_image(const wchar *label, int on, int effect);   /* wm.c: the label that follows the pointer while dragging */
+/* clipbrd.c: the clipboard and drag and drop broker */
+void   clip_syscalls_register(void);
+void   clip_window_destroyed(wnd_tag_t w);
+void   clip_thread_exit(u32 tid, u32 pid);
+
 int  g_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, const gfont *f, u32 c);
 int  g_text_a(surf_t *s, rect_t clip, int x, int y, const char *t, const gfont *f, u32 c);
 int  g_text_w_a(const gfont *f, const char *t);
@@ -105,6 +143,7 @@ typedef struct wnd {
     surf_t  surf;                  /* top-level windows: their own pixels (incl. frame) */
     rect_t  upd;  int has_upd, erase;
     int     destroying, minimized, maximized;
+    int     msgonly;                     /* a message-only window (parent HWND_MESSAGE): never on the screen */
     rect_t  restore;
     HICON   icon;
     HFONT   font;
@@ -190,6 +229,7 @@ HDC   gdi_window_dc(wnd *w, int client, const rect_t *clip_client);   /* window/
 void  gdi_release_window_dc(HDC h);
 void  gdi_process_exit(u32 pid);
 HFONT gdi_stock_font(int which);
+HFONT gdi_dc_font(HDC h);             /* the font selected into a DC */
 const gfont *gdi_font_of(HFONT f);    /* never NULL */
 HBRUSH gdi_sys_brush(int index);
 u32   gdi_brush_color(HBRUSH b, int *is_null);

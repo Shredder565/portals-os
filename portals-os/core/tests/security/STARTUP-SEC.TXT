@@ -1,0 +1,18 @@
+# Security + services test run (tests/security/run.sh): the same disk is booted twice.
+ver
+whoami
+sectest
+runas /limited sectest limited
+runas /user:alice svctest denied
+svctest
+runas /user:alice svctest denied
+sc create shelldemo binPath= C:\PORTALS\APPS\svcdemo.exe start= demand DisplayName= ShellDemo
+sc start shelldemo one
+sc query shelldemo
+sc qc shelldemo
+sc stop shelldemo
+sc delete shelldemo
+sc query
+users
+eventlog 40
+shutdown

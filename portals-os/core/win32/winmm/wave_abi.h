@@ -26,6 +26,9 @@
 #define SNDCTL_GETVOL 6
 #define SNDCTL_START  7        /* capture on */
 #define SNDCTL_STOP   8        /* capture off */
+#define SNDCTL_SETEVENT 9      /* arg: an event handle of the process (0 = none), set whenever the mixer
+                                  took data from (out) or captured into (in) the stream: WASAPI / DirectSound */
+#define SNDCTL_SETRATE 10      /* arg: new sample rate (DirectSound SetFrequency) */
 
 #define SNDBEEP_ASYNC   1
 #define SNDBEEP_MSGBEEP 2      /* first argument is a MessageBeep type (MB_ICONHAND ...) */

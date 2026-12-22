@@ -21,6 +21,7 @@
  * switched to the boot protocol (3 buttons, X, Y, maybe a wheel byte).
  */
 #include "usb.h"
+#include "input/hidparse.h"
 
 #define HID_KBD    1
 #define HID_MOUSE  2
@@ -147,56 +148,27 @@ static void set_leds(void *arg)
 }
 
 /* ---- report descriptors -------------------------------------------------------- */
+/* The descriptor is parsed by the parser all HID transports share
+ * (drivers/input/hidparse.c, also used for I2C touchpads); here we pick the
+ * fields of a pointer: X, Y, wheel, buttons 1..8. */
 static void parse_report(hid_dev *h, const u8 *p, int n)
 {
-    struct { u32 page, rsize, rcount, rid; s32 lmin, lmax; } g, stack[4];
-    int sp = 0, nu = 0, range = 0;
-    u32 usages[16], umin = 0, umax = 0;
-    u16 pos[256];
-    memset(&g, 0, sizeof g);
-    memset(pos, 0, sizeof pos);
-    for (int i = 0; i < n; ) {
-        u8 b = p[i];
-        if (b == 0xFE) { i += 3 + (i + 1 < n ? p[i + 1] : 0); continue; }   /* long item */
-        int sz = b & 3; if (sz == 3) sz = 4;
-        if (i + 1 + sz > n) break;
-        u32 v = 0;
-        for (int k = 0; k < sz; k++) v |= (u32)p[i + 1 + k] << (8 * k);
-        s32 sv = sz == 1 ? (s8)v : sz == 2 ? (s16)v : (s32)v;
-        int type = (b >> 2) & 3, tag = b >> 4;
-        i += 1 + sz;
-        if (type == 0) {                                       /* main */
-            if (tag == 8) {                                    /* Input */
-                for (u32 k = 0; k < g.rcount && !(v & 1) && (v & 2); k++) {
-                    u32 u = range ? (umin + k <= umax ? umin + k : umax) : nu ? usages[k < (u32)nu ? k : (u32)nu - 1] : 0;
-                    if (u <= 0xFFFF) u |= g.page << 16;
-                    hfield f = { (u16)(pos[g.rid & 255] + k * g.rsize), (u8)g.rsize, g.lmin < 0, (v & 4) != 0, (u8)g.rid, g.lmin, g.lmax };
-                    if (g.rsize > 32) continue;
-                    if (u == 0x10030 && !h->x.size) h->x = f;
-                    else if (u == 0x10031 && !h->y.size) h->y = f;
-                    else if (u == 0x10038 && !h->wheel.size) h->wheel = f;
-                    else if ((u >> 16) == 9 && (u & 0xFFFF) >= 1 && (u & 0xFFFF) <= 8 && !h->btn[(u & 0xFFFF) - 1].size) h->btn[(u & 0xFFFF) - 1] = f;
-                }
-                pos[g.rid & 255] = (u16)(pos[g.rid & 255] + g.rsize * g.rcount);
-            }
-            nu = 0; range = 0;
-        } else if (type == 1) {                                /* global */
-            switch (tag) {
-            case 0: g.page = v; break;
-            case 1: g.lmin = sv; break;
-            case 2: g.lmax = g.lmin < 0 ? sv : (s32)v; break;
-            case 7: g.rsize = v; break;
-            case 8: g.rid = v; h->ids = 1; break;
-            case 9: g.rcount = v; break;
-            case 10: if (sp < 4) stack[sp++] = g; break;
-            case 11: if (sp > 0) g = stack[--sp]; break;
-            }
-        } else if (type == 2) {                                /* local */
-            if (tag == 0 && nu < 16) usages[nu++] = v;
-            else if (tag == 1) { umin = v; range = 1; }
-            else if (tag == 2) { umax = v; range = 1; }
+    hid_desc *d = hid_parse ? kmalloc(sizeof *d) : NULL;       /* no drivers/input: boot protocol */
+    if (!d) return;
+    if (hid_parse(p, n, d) > 0) {
+        h->ids = d->uses_ids;
+        for (int i = 0; i < d->n; i++) {
+            const hid_field *q = &d->f[i];
+            if (q->type != HID_INPUT || (q->flags & HID_F_ARRAY)) continue;
+            hfield f = { q->bitoff, q->bits, (q->flags & HID_F_SIGNED) != 0, (q->flags & HID_F_REL) != 0, q->report_id, q->lmin, q->lmax };
+            u32 u = q->usage;
+            if (u == HID_U_X && !h->x.size) h->x = f;
+            else if (u == HID_U_Y && !h->y.size) h->y = f;
+            else if (u == HID_U_WHEEL && !h->wheel.size) h->wheel = f;
+            else if ((u >> 16) == 9 && (u & 0xFFFF) >= 1 && (u & 0xFFFF) <= 8 && !h->btn[(u & 0xFFFF) - 1].size) h->btn[(u & 0xFFFF) - 1] = f;
         }
     }
+    kfree(d);
     for (int k = 0; k < 8; k++) if (h->btn[k].size && h->btn[k].rid == h->x.rid) h->nbuttons = k + 1;
 }
 

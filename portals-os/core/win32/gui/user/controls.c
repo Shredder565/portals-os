@@ -7,8 +7,10 @@
  *   STATIC  text (left/centre/right, word wrap, vertical centre), simple
  *           rectangles and frames, etched lines, an icon.
  *   EDIT    single-line and multi-line text: caret, selection with the mouse
- *           and Shift+arrows, Home/End, Delete/Backspace, Ctrl+A/C/X/V (a
- *           clipboard of this process for now), password, read-only, number
+ *           and Shift+arrows, Home/End, Delete/Backspace, Ctrl+A/C/X/V and
+ *           Shift+Del/Ins, Ctrl+Ins (the system clipboard, clipbrd.c), the
+ *           right-click menu (Cut/Copy/Paste/Delete/Select all), Unicode with
+ *           surrogate pairs (one caret step), password, read-only, number
  *           and upper/lower case styles, EN_CHANGE/EN_SETFOCUS/EN_KILLFOCUS.
  *   MessageBox  our own dialog: icon, wrapped text, the standard buttons,
  *           modal (its owner is disabled while it is open).
@@ -97,8 +99,9 @@ static void btn_paint(HWND h, btn_t *b, wnd_info *wi)
     wchar t[256];
     int len = text_of(h, t, 256);
     const int *fw = pd_widths(dc);
-    int tw = 0;
-    for (int i = 0; i < len; i++) tw += fw[(t[i] >= 32 && t[i] < 127) ? t[i] - 32 : '?' - 32];
+    int tw = 0, uw[256];
+    pd_unit_widths(dc, t, len, uw);
+    for (int i = 0; i < len; i++) tw += uw[i];
     int th = fw[95];
     HWND focus = GetFocus();
     if (push) {
@@ -306,6 +309,8 @@ typedef struct {
     int scrollx, topline;
     int limit, modified, selecting, focused;
     int cw[97];                 /* advances of ' '..'~', height, ascent */
+    HWND hwnd;
+    struct { u32 cp; int w; } wc[64];    /* advances of other code points (asked from the font when first seen) */
 } edit_t;
 
 #define ES_MULTILINE 4
@@ -316,11 +321,37 @@ typedef struct {
 #define ES_READONLY 0x800
 #define ES_NUMBER 0x2000
 
-static wchar *clip_text;        /* the clipboard of this process until there is a system one */
-
 static int ed_selmin(edit_t *e) { return e->caret < e->anchor ? e->caret : e->anchor; }
 static int ed_selmax(edit_t *e) { return e->caret > e->anchor ? e->caret : e->anchor; }
-static int cwid(edit_t *e, wchar c) { return c == '\t' ? e->cw[0] * 4 : e->cw[(c >= 32 && c < 127) ? c - 32 : '?' - 32]; }
+static int is_hi(wchar c) { return c >= 0xD800 && c < 0xDC00; }
+static int is_lo(wchar c) { return c >= 0xDC00 && c < 0xE000; }
+
+/* the advance of a code point: ASCII from the table, the rest from the font (cached) */
+static int cp_wid(edit_t *e, u32 cp)
+{
+    if (cp == '\t') return e->cw[0] * 4;
+    if (cp >= 32 && cp < 127) return e->cw[cp - 32];
+    if (cp < 32) return 0;
+    int slot = (int)((cp * 2654435761u) >> 26) & 63;
+    if (e->wc[slot].cp == cp && e->wc[slot].w > 0) return e->wc[slot].w;
+    wchar t[2]; int n = 1, w[2] = { 0, 0 };
+    if (cp >= 0x10000) { t[0] = (wchar)(0xD800 + ((cp - 0x10000) >> 10)); t[1] = (wchar)(0xDC00 + ((cp - 0x10000) & 0x3FF)); n = 2; }
+    else t[0] = (wchar)cp;
+    HDC dc = GetDC(e->hwnd);
+    pd_unit_widths(dc, t, n, w);
+    ReleaseDC(e->hwnd, dc);
+    e->wc[slot].cp = cp; e->wc[slot].w = w[0] > 0 ? w[0] : 1;
+    return e->wc[slot].w;
+}
+/* the advance of the UTF-16 unit at i of the text (a pair counts at its first half) */
+static int uwid(edit_t *e, UINT style, int i)
+{
+    if (style & 0x20) return cp_wid(e, '*');                        /* ES_PASSWORD */
+    wchar c = e->buf[i];
+    if (is_lo(c) && i > 0 && is_hi(e->buf[i - 1])) return 0;
+    if (is_hi(c) && i + 1 < e->len && is_lo(e->buf[i + 1])) return cp_wid(e, 0x10000 + ((u32)(c - 0xD800) << 10) + (e->buf[i + 1] - 0xDC00));
+    return cp_wid(e, c);
+}
 
 static void ed_metrics(HWND h, edit_t *e)
 {
@@ -328,6 +359,8 @@ static void ed_metrics(HWND h, edit_t *e)
     const int *w = pd_widths(dc);
     memcpy(e->cw, w, sizeof e->cw);
     ReleaseDC(h, dc);
+    e->hwnd = h;
+    memset(e->wc, 0, sizeof e->wc);
 }
 
 static int ed_reserve(edit_t *e, int n)
@@ -351,7 +384,7 @@ static int line_count(edit_t *e) { return line_of(e, e->len) + 1; }
 static int text_x(edit_t *e, UINT style, int from, int to)
 {
     int x = 0;
-    for (int i = from; i < to; i++) x += (style & ES_PASSWORD) ? cwid(e, '*') : cwid(e, e->buf[i]);
+    for (int i = from; i < to; i++) x += uwid(e, style, i);
     return x;
 }
 
@@ -437,11 +470,12 @@ static int ed_pos_from_xy(edit_t *e, wnd_info *wi, int x, int y)
     for (int p = ls; p <= le; p++) {
         if (px <= tx) best = p;
         if (p < le) {
-            int w = (wi->style & ES_PASSWORD) ? cwid(e, '*') : cwid(e, e->buf[p]);
+            int w = uwid(e, wi->style, p);
             if (px + w / 2 <= tx) best = p + 1;
             px += w;
         }
     }
+    if (best > 0 && best < e->len && is_lo(e->buf[best]) && is_hi(e->buf[best - 1])) best--;    /* never inside a pair */
     return best;
 }
 
@@ -499,9 +533,11 @@ static void ed_paint(HWND h, edit_t *e, wnd_info *wi)
             int sel = show_sel && i >= smin && i < smax, n = 0, x0 = x;
             while (i < le && n < 255 && (show_sel && i >= smin && i < smax) == sel) {
                 wchar c = (wi->style & ES_PASSWORD) ? '*' : e->buf[i];
+                if ((wi->style & ES_PASSWORD) && is_lo(e->buf[i]) && i > 0 && is_hi(e->buf[i - 1])) { i++; continue; }
                 run[n++] = c == '\t' ? ' ' : c;
-                x += cwid(e, c);
+                x += uwid(e, wi->style, i);
                 i++;
+                if (n == 255 && is_hi(c) && i < le) { run[n++] = e->buf[i]; i++; }   /* keep a pair in one run */
             }
             if (x >= 0 && x0 < W) {
                 if (sel) pd_fill(dc, x0, y, x, y + lh, e->focused ? TH_ACCENT : 0xD8CCC0);
@@ -519,16 +555,47 @@ static void ed_paint(HWND h, edit_t *e, wnd_info *wi)
     EndPaint(h, &ps);
 }
 
-static void ed_copy(edit_t *e)
+/* the system clipboard (clipbrd.c): CF_UNICODETEXT, other programs read CF_TEXT too */
+static void ed_copy(HWND h, edit_t *e, wnd_info *wi)
 {
     int a = ed_selmin(e), b = ed_selmax(e);
-    if (a == b) return;
-    proc_free(clip_text);
-    clip_text = proc_alloc((size_t)(b - a + 1) * 2);
-    if (!clip_text) return;
-    memcpy(clip_text, e->buf + a, (size_t)(b - a) * 2);
-    clip_text[b - a] = 0;
+    if (a == b || (wi->style & ES_PASSWORD)) return;
+    clip_put_text(h, e->buf + a, b - a);
 }
+
+static void ed_paste(HWND h, edit_t *e, wnd_info *wi)
+{
+    int n = 0;
+    wchar *t = clip_get_text(h, &n);
+    if (!t) return;
+    ed_replace(h, e, wi, t, n, 1);
+    ed_changed(h, e, wi);
+    proc_free(t);
+}
+
+static int ed_prev(edit_t *e, int p)        /* one character back: CR LF and surrogate pairs are one step */
+{
+    if (p <= 0) return 0;
+    if (p >= 2 && e->buf[p - 1] == '\n' && e->buf[p - 2] == '\r') return p - 2;
+    if (p >= 2 && is_lo(e->buf[p - 1]) && is_hi(e->buf[p - 2])) return p - 2;
+    return p - 1;
+}
+static int ed_next(edit_t *e, int p)
+{
+    if (p >= e->len) return e->len;
+    if (e->buf[p] == '\r' && p + 1 < e->len && e->buf[p + 1] == '\n') return p + 2;
+    if (is_hi(e->buf[p]) && p + 1 < e->len && is_lo(e->buf[p + 1])) return p + 2;
+    return p + 1;
+}
+
+/* the right-click menu: Undo, Cut, Copy, Paste, Delete, Select all (like Windows' EDIT) */
+typedef HMENU (WINAPI *cpm_fn)(void);
+typedef BOOL (WINAPI *apm_fn)(HMENU, UINT, UINT_PTR, const wchar *);
+typedef BOOL (WINAPI *tpm_fn)(HMENU, UINT, int, int, int, HWND, const RECT *);
+typedef BOOL (WINAPI *dm_fn)(HMENU);
+typedef BOOL (WINAPI *isclip_fn)(UINT);
+static void *u32fn(const char *n) { return find_export(find_dll("user32.dll"), n); }
+static void ed_context_menu(HWND h, edit_t *e, wnd_info *wi, int x, int y);
 
 static void ed_move(HWND h, edit_t *e, wnd_info *wi, int pos, int extend)
 {
@@ -539,6 +606,34 @@ static void ed_move(HWND h, edit_t *e, wnd_info *wi, int pos, int extend)
     if (!extend) e->anchor = pos;
     if (had_sel || extend) inval(h);
     ed_update_caret(h, e, wi);
+}
+
+static void ed_context_menu(HWND h, edit_t *e, wnd_info *wi, int x, int y)
+{
+    cpm_fn cpm = (cpm_fn)u32fn("CreatePopupMenu");
+    apm_fn apm = (apm_fn)u32fn("AppendMenuW");
+    tpm_fn tpm = (tpm_fn)u32fn("TrackPopupMenu");
+    dm_fn dm = (dm_fn)u32fn("DestroyMenu");
+    isclip_fn avail = (isclip_fn)u32fn("IsClipboardFormatAvailable");
+    if (!cpm || !apm || !tpm) return;
+    int ro = (wi->style & ES_READONLY) != 0, sel = e->caret != e->anchor, pw = (wi->style & ES_PASSWORD) != 0;
+    int can_paste = !ro && avail && avail(CF_UNICODETEXT);
+    HMENU m = cpm();
+    #define MF_GRAYED_ 1
+    #define MF_SEP_ 0x800
+    apm(m, MF_GRAYED_, 0x300 + 0x10, (const wchar *)L"&Undo");
+    apm(m, MF_SEP_, 0, NULL);
+    apm(m, (ro || !sel || pw) ? MF_GRAYED_ : 0, WM_CUT, (const wchar *)L"Cu&t");
+    apm(m, (!sel || pw) ? MF_GRAYED_ : 0, WM_COPY, (const wchar *)L"&Copy");
+    apm(m, can_paste ? 0 : MF_GRAYED_, WM_PASTE, (const wchar *)L"&Paste");
+    apm(m, (ro || !sel) ? MF_GRAYED_ : 0, WM_CLEAR, (const wchar *)L"&Delete");
+    apm(m, MF_SEP_, 0, NULL);
+    apm(m, e->len ? 0 : MF_GRAYED_, 0x00B1, (const wchar *)L"Select &All");
+    gui_log("[gui] edit context menu at %d,%d\n", x, y);
+    UINT cmd = (UINT)tpm(m, 0x100 | 0x2, x, y, 0, h, NULL);       /* TPM_RETURNCMD | TPM_RIGHTBUTTON */
+    if (dm) dm(m);
+    if (cmd == 0x00B1) send_msg(h, 0x00B1, 0, -1);                /* EM_SETSEL(0, -1) */
+    else if (cmd) send_msg(h, cmd, 0, 0);                          /* WM_CUT / WM_COPY / WM_PASTE / WM_CLEAR */
 }
 
 static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -612,8 +707,8 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN: {
         int ext = shift;
         switch (wp) {
-        case VK_LEFT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmin(e) : e->caret - ((e->caret >= 2 && e->buf[e->caret - 1] == '\n' && e->buf[e->caret - 2] == '\r') ? 2 : 1), ext); return 0;
-        case VK_RIGHT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmax(e) : e->caret + ((e->caret < e->len && e->buf[e->caret] == '\r') ? 2 : 1), ext); return 0;
+        case VK_LEFT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmin(e) : ed_prev(e, e->caret), ext); return 0;
+        case VK_RIGHT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmax(e) : ed_next(e, e->caret), ext); return 0;
         case VK_HOME: ed_move(h, e, &wi, (ctrl || !multi) ? 0 : line_start(e, e->caret), ext); return 0;
         case VK_END: ed_move(h, e, &wi, (ctrl || !multi) ? e->len : line_end(e, e->caret), ext); return 0;
         case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT:
@@ -632,15 +727,20 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (ro) return 0;
             if (e->caret == e->anchor) {
                 if (e->caret >= e->len) return 0;
-                e->anchor = e->caret + ((e->buf[e->caret] == '\r' && e->caret + 1 < e->len) ? 2 : 1);
+                e->anchor = ed_next(e, e->caret);
             }
-            if (shift) ed_copy(e);
+            if (shift) ed_copy(h, e, &wi);
             ed_replace(h, e, &wi, NULL, 0, 0);
             ed_changed(h, e, &wi);
             return 0;
         case VK_INSERT:
-            if (ctrl) ed_copy(e);
-            else if (shift && clip_text && !ro) { ed_replace(h, e, &wi, clip_text, wlen(clip_text), 1); ed_changed(h, e, &wi); }
+            if (ctrl) ed_copy(h, e, &wi);
+            else if (shift && !ro) ed_paste(h, e, &wi);
+            return 0;
+        case 0x5D:                                       /* the context menu key / Shift+F10 */
+        case 0x79:
+            if (wp == 0x79 && !shift) return 0;
+            { int x, y; ed_caret_xy(e, &wi, &x, &y); POINT p = { x, y + e->cw[95] }; SYS(NtMapPoints, h, 0, &p, 1); ed_context_menu(h, e, &wi, p.x, p.y); }
             return 0;
         }
         return 0;
@@ -648,14 +748,14 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CHAR: {
         wchar c = (wchar)wp;
         if (c == 1) { e->anchor = 0; e->caret = e->len; inval(h); ed_update_caret(h, e, &wi); return 0; }      /* Ctrl+A */
-        if (c == 3) { ed_copy(e); return 0; }                                                                       /* Ctrl+C */
+        if (c == 3) { ed_copy(h, e, &wi); return 0; }                                                               /* Ctrl+C */
         if (ro) return 0;
-        if (c == 24) { ed_copy(e); ed_replace(h, e, &wi, NULL, 0, 0); ed_changed(h, e, &wi); return 0; }          /* Ctrl+X */
-        if (c == 22) { if (clip_text) { ed_replace(h, e, &wi, clip_text, wlen(clip_text), 1); ed_changed(h, e, &wi); } return 0; }   /* Ctrl+V */
+        if (c == 24) { if (e->caret != e->anchor && !(wi.style & ES_PASSWORD)) { ed_copy(h, e, &wi); ed_replace(h, e, &wi, NULL, 0, 0); ed_changed(h, e, &wi); } return 0; }   /* Ctrl+X */
+        if (c == 22) { ed_paste(h, e, &wi); return 0; }                                                             /* Ctrl+V */
         if (c == 8) {
             if (e->caret == e->anchor) {
                 if (!e->caret) return 0;
-                e->anchor = e->caret - ((e->caret >= 2 && e->buf[e->caret - 1] == '\n' && e->buf[e->caret - 2] == '\r') ? 2 : 1);
+                e->anchor = ed_prev(e, e->caret);
             }
             ed_replace(h, e, &wi, NULL, 0, 0);
             ed_changed(h, e, &wi);
@@ -729,9 +829,16 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         SYS(NtSetLong, h, (u64)(s64)-16, wp ? (wi.style | ES_READONLY) : (wi.style & ~(UINT)ES_READONLY), 4, 1);
         inval(h);
         return TRUE;
-    case 0x0301: ed_copy(e); return 0;                   /* WM_COPY */
-    case 0x0300: if (!ro) { ed_copy(e); ed_replace(h, e, &wi, NULL, 0, 0); ed_changed(h, e, &wi); } return 0;   /* WM_CUT */
-    case 0x0302: if (!ro && clip_text) { ed_replace(h, e, &wi, clip_text, wlen(clip_text), 1); ed_changed(h, e, &wi); } return 0;
+    case 0x0301: ed_copy(h, e, &wi); return 0;           /* WM_COPY */
+    case 0x0300: if (!ro && e->caret != e->anchor) { ed_copy(h, e, &wi); ed_replace(h, e, &wi, NULL, 0, 0); ed_changed(h, e, &wi); } return 0;   /* WM_CUT */
+    case 0x0302: if (!ro) ed_paste(h, e, &wi); return 0;  /* WM_PASTE */
+    case WM_CONTEXTMENU: {
+        int x = (short)(lp & 0xFFFF), y = (short)(lp >> 16);
+        if (lp == -1) { int cx, cy; ed_caret_xy(e, &wi, &cx, &cy); POINT p = { cx, cy }; SYS(NtMapPoints, h, 0, &p, 1); x = p.x; y = p.y; }
+        if (GetFocus() != h) SetFocus(h);
+        ed_context_menu(h, e, &wi, x, y);
+        return 0;
+    }
     case 0x0303: if (!ro) { ed_replace(h, e, &wi, NULL, 0, 0); ed_changed(h, e, &wi); } return 0;   /* WM_CLEAR */
     case WM_SETFONT: DefWindowProcW(h, msg, wp, lp); ed_metrics(h, e); inval(h); return 0;
     case WM_GETDLGCODE: return 0x81 | 0x4 | (multi ? 0x2 : 0);

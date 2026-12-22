@@ -296,6 +296,8 @@ typedef struct udp_pcb {
     u8 fam;                              /* NET_FAM_V4 | NET_FAM_V6: which IP versions it takes */
     udp_dgram *q, *qtail; int qbytes;    /* received datagrams */
     int err;
+    u8 sent;                             /* firewall: it sent something (answers to it are "related") */
+    char app[24];                        /* firewall: the program that bound it ("" = the kernel) */
     struct udp_pcb *next;
 } udp_pcb;
 udp_pcb *udp_new(void);
@@ -342,6 +344,7 @@ typedef struct tcp_pcb {
     int backlog, pending;
     int err;                              /* NET_ECONNRESET, ... once the connection failed */
     int app_closed;                       /* the program let go: free when done */
+    char app[24];                         /* firewall: the program that listens ("" = the kernel) */
     struct tcp_pcb *next, *qnext;
 } tcp_pcb;
 
@@ -421,6 +424,13 @@ int  dns_parse_answer(const u8 *msg, int len, u16 id, u32 *ip, u32 *ttl);
 int  dns_parse_answers(const u8 *msg, int len, u16 id, u16 qtype, ip6_addr *out, int max, int *count, u32 *ttl);
 #define DNS_A    1
 #define DNS_AAAA 28
+
+/* ---- inbound packet filter (fw.c; rules and state: sock_sys.h) -------- */
+extern int fw_enabled;
+int  fw_tcp_syn(const ip6_addr *src, u16 sport, u16 dport, const char *app);   /* 1: let the SYN in */
+int  fw_udp_in(const ip6_addr *src, u16 sport, u16 dport, const char *app, int related);
+int  fw_closed_port(u8 proto, const ip6_addr *src, u16 sport, u16 dport);     /* 1: answer with RST / unreachable */
+void fw_listen_notice(u8 proto, u16 port, const char *app);
 
 /* ---- small shell commands (nettest.c) ---------------------------------- */
 int net_shell(const char *cmd, const char *args);   /* 1 if it was a network command */

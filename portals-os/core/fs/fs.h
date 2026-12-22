@@ -37,9 +37,21 @@ typedef struct fs_type {
     int  (*rename)(void *vol, fs_node *n, const fs_node *newdir, const char *newname);
     int  (*update)(void *vol, fs_node *n);               /* write attr and times back */
     int  (*sync)(void *vol);
+    /* Optional: may this volume be written now? (NULL = yes if write is set).
+     * NTFS says no when ntfs_write is off or the volume was refused. */
+    int  (*can_write)(void *vol);
+    /* Optional (NTFS): the node's security descriptor, self-relative (from $Secure). */
+    int  (*get_security)(void *vol, const fs_node *n, u8 *buf, u32 max, u32 *len);
 } fs_type;
 
-extern const fs_type fat_fs, ntfs_fs;
+extern const fs_type fat_fs, exfat_fs, ntfs_fs;
+
+/* ntfs.c: how much NTFS writing is allowed (the "ntfs_write" setting). */
+#define NTFS_WRITE_OFF  0
+#define NTFS_WRITE_SAFE 1                                    /* the default */
+#define NTFS_WRITE_FULL 2
+extern int ntfs_write_mode;
+const char *ntfs_write_status(void *vol);                    /* why a volume is (not) writable */
 
 /* fsutil.c */
 u32  utf8_next(const char **s);                          /* next code point, 0 at the end */

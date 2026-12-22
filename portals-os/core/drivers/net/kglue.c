@@ -145,3 +145,4 @@ int ng_irq_pci(pci_dev_t *d, irq_handler_t h, void *ctx, int allow_msix)
     }
     return irq_register_pci(d, h, ctx) >= 0 ? 1 : 0;
 }
+

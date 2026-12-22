@@ -1,0 +1,12 @@
+# tests/media/run.sh, boot 1: intel-hda + hda-duplex, output into a WAV file.
+# 1. WASAPI event-driven 440 Hz float32, endpoint volume 0.5 after 2 s
+# 2. three APIs at once: winmm 1 kHz, DirectSound 660 Hz (half volume), WASAPI polling 2 kHz
+sound
+wasapi
+snooze 500
+start wotone 1000 3000
+start dsplay 660 3000
+wasplay 2000 3000
+snooze 2500
+sound
+shutdown

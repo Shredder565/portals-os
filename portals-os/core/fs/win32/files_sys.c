@@ -18,6 +18,14 @@
  * The current directory lives in process_t.cwd ("C:\Users\Me", no final
  * '\' except for a root); process_create copies the parent's (the shell
  * has one too). Relative paths in every call are resolved against it.
+ *
+ * Folder change notices: the VFS reports every change (vfs_set_notify); a
+ * directory handle that ReadDirectoryChangesW used gets a watch that keeps
+ * FILE_NOTIFY_INFORMATION records until they are read (synchronously, or
+ * into the buffer of a pending OVERLAPPED read: the kernel writes the
+ * records and the OVERLAPPED, then sets its event). FindFirstChange-
+ * Notification handles are waitable objects that become signalled.
+ * ReadFile/WriteFile tell section.c, so mapped views of a file stay coherent.
  */
 #include "core.h"
 #include "../fs.h"
@@ -42,6 +50,16 @@
 #define K_FILE 1
 #define K_DIR  2
 #define K_FIND 3
+#define K_CHANGE 4                       /* FindFirstChangeNotification */
+#define STATUS_PENDING   0x103
+#define STATUS_CANCELLED 0xC0000120u
+#define ERROR_IO_PENDING 997
+#define ERROR_OPERATION_ABORTED 995
+
+int  uvm_write(process_t *p, u64 va, const void *src, u64 n);              /* src/mm.c */
+void mmsec_before_read(const char *path);                                  /* section.c */
+void mmsec_after_write(const char *path, u64 off, const void *buf, u32 len);
+struct watch;
 
 typedef struct wf_obj {
     kobj_ext x;
@@ -53,8 +71,14 @@ typedef struct wf_obj {
     char *path;                          /* full path (K_FIND: the directory) */
     char pattern[VFS_NAME_MAX];          /* K_FIND */
     int dots;                            /* K_FIND: "." and ".." still to come (2, 1, 0) */
+    struct watch *w;                     /* K_DIR (ReadDirectoryChangesW), K_CHANGE */
     struct wf_obj *next;                 /* list of open files (share modes) */
 } wf_obj;
+
+static void watch_drop(wf_obj *o);
+/* src/se.c: may the calling program do this? (0 or ERROR_ACCESS_DENIED; kernel callers always may) */
+u32 se_file_access(const char *full, u32 wf_access, u32 disp, u32 flags) __attribute__((weak));
+u32 se_file_op(const char *full, int op) __attribute__((weak));
 
 static wf_obj *open_list;
 static sg_lock_t list_lk;
@@ -139,6 +163,7 @@ static void wf_destroy(kobj_ext *x)
             if (q->kind != K_FIND && same_path(q->path, o->path)) { q->flags |= WF_F_DELETE_ON_CLOSE; del = 0; break; }
     }
     sg_unlock(&list_lk);
+    if (o->w) watch_drop(o);
     if (o->f) vfs_close(o->f);
     if (o->d) vfs_closedir(o->d);
     if (del) { if (o->kind == K_DIR) vfs_rmdir(o->path); else vfs_delete(o->path); }
@@ -182,7 +207,7 @@ static u64 new_handle(wf_obj *o)
 static int share_conflict(const char *path, u32 access, u32 share)
 {
     for (wf_obj *q = open_list; q; q = q->next) {
-        if (q->kind == K_FIND || !same_path(q->path, path)) continue;
+        if (q->kind == K_FIND || q->kind == K_CHANGE || !same_path(q->path, path)) continue;
         if (((access & WF_A_READ) && !(q->share & FILE_SHARE_READ)) ||
             ((access & (WF_A_WRITE | WF_A_APPEND)) && !(q->share & FILE_SHARE_WRITE)) ||
             ((access & WF_A_DELETE) && !(q->share & FILE_SHARE_DELETE)) ||
@@ -196,7 +221,7 @@ static int is_open_path(const char *path)
 {
     sg_lock(&list_lk);
     int r = 0;
-    for (wf_obj *q = open_list; q && !r; q = q->next) if (q->kind != K_FIND && same_path(q->path, path)) r = 1;
+    for (wf_obj *q = open_list; q && !r; q = q->next) if (q->kind != K_FIND && q->kind != K_CHANGE && same_path(q->path, path)) r = 1;
     sg_unlock(&list_lk);
     return r;
 }
@@ -276,6 +301,7 @@ static u64 sys_open(ARGS)
     if (!full) return ERROR_NOT_ENOUGH_MEMORY;
     u32 e = user_path(a1, full);
     wf_obj *o = NULL;
+    if (!e && se_file_access) e = se_file_access(full, (u32)a2 | ((u32)a5 & WF_F_DELETE_ON_CLOSE ? WF_A_DELETE : 0), (u32)a4, (u32)a5);
     if (!e) e = open_obj(full, (u32)a2, (u32)a3, (u32)a4, (u32)a5, &o);
     kfree(full);
     if (o) {
@@ -301,11 +327,15 @@ static u64 rw(ARGS, int write)
         sg_lock(&o->lk);
         if (a5 != ~0ull) e = (u32)vfs_seek(o->f, (long long)a5, VFS_SEEK_SET, NULL);     /* OVERLAPPED offset */
         else if (write && (o->access & WF_A_APPEND) && !(o->access & WF_A_WRITE)) e = (u32)vfs_seek(o->f, 0, VFS_SEEK_END, NULL);
+        if (!e && !write) mmsec_before_read(o->path);              /* mapped views' changes first */
         while (!e && total < len) {
             u32 n = len - total < 65536 ? len - total : 65536, got = 0;
             if (write) {
+                u64 at = 0;
                 if (copy_from_user(buf, (const u8 *)a2 + total, n)) { e = ERROR_NOACCESS; break; }
+                vfs_seek(o->f, 0, VFS_SEEK_CUR, &at);
                 e = (u32)vfs_write(o->f, buf, n, &got);
+                if (got) mmsec_after_write(o->path, at, buf, got);      /* pages of mapped views see it */
             } else {
                 e = (u32)vfs_read(o->f, buf, n, &got);
                 if (!e && got && copy_to_user((u8 *)a2 + total, buf, got)) { e = ERROR_NOACCESS; break; }
@@ -402,6 +432,7 @@ static u64 sys_set_attr(ARGS)
     (void)a3; (void)a4; (void)a5; (void)a6;
     char *full = kmalloc(VFS_PATH_MAX);
     u64 e = full ? user_path(a1, full) : ERROR_NOT_ENOUGH_MEMORY;
+    if (!e && se_file_op) e = se_file_op(full, 4);            /* FILE_WRITE_ATTRIBUTES */
     if (!e) e = (u64)vfs_set_attr(full, (u32)a2);
     kfree(full);
     return e;
@@ -507,6 +538,7 @@ static u64 path_op(u64 upath, int op)
 {
     char *full = kmalloc(VFS_PATH_MAX);
     u64 e = full ? user_path(upath, full) : ERROR_NOT_ENOUGH_MEMORY;
+    if (!e && se_file_op) e = se_file_op(full, op);
     if (!e) {
         if (op != 0 && is_open_path(full)) e = ERROR_SHARING_VIOLATION;
         else if (op == 0) e = (u64)vfs_mkdir(full);
@@ -528,6 +560,8 @@ static u64 sys_rename(ARGS)
     char *from = kmalloc(VFS_PATH_MAX), *to = kmalloc(VFS_PATH_MAX);
     u64 e = from && to ? user_path(a1, from) : ERROR_NOT_ENOUGH_MEMORY;
     if (!e) e = user_path(a2, to);
+    if (!e && se_file_op) e = se_file_op(from, 3);
+    if (!e && se_file_access) e = se_file_access(to, WF_A_WRITE, VFS_OPEN_ALWAYS, 0);
     if (!e && (is_open_path(from) || (!same_path(from, to) && is_open_path(to)))) e = ERROR_SHARING_VIOLATION;
     if (!e) {
         e = (u64)vfs_rename(from, to, (a3 & MOVEFILE_REPLACE_EXISTING) != 0);
@@ -548,6 +582,8 @@ static u64 sys_copy(ARGS)
     char *from = kmalloc(VFS_PATH_MAX), *to = kmalloc(VFS_PATH_MAX);
     u64 e = from && to ? user_path(a1, from) : ERROR_NOT_ENOUGH_MEMORY;
     if (!e) e = user_path(a2, to);
+    if (!e && se_file_access) e = se_file_access(from, WF_A_READ, VFS_OPEN_EXISTING, 0);
+    if (!e && se_file_access) e = se_file_access(to, WF_A_WRITE, a3 ? VFS_CREATE_NEW : VFS_CREATE_ALWAYS, 0);
     if (!e) e = copy_file(from, to, a3 != 0);
     kfree(from); kfree(to);
     return e;
@@ -634,6 +670,299 @@ static u64 sys_get_path(ARGS)
     wf_obj *o = wf_get(a1, 0);
     if (!o) return ERROR_INVALID_HANDLE;
     u64 e = copy_to_user((void *)a2, o->path, strlen(o->path) + 1) ? ERROR_NOACCESS : 0;
+    wf_put(o);
+    return e;
+}
+
+/* ---- folder change notices ------------------------------------------------------------- */
+typedef struct watch {
+    struct watch *next;
+    wf_obj *o;                           /* the directory handle (or change handle) */
+    char *dir;                           /* its full path */
+    u32 filter; int subtree;
+    int more;                            /* change handle: changes after it was signalled */
+    u8 *buf; u32 len, cap, last;         /* FILE_NOTIFY_INFORMATION records (each NextEntryOffset = its size) */
+    int overflow;
+    kevent_t ev;                         /* auto-reset: records came */
+    process_t *ap; u64 abuf, aovl; u32 alen; kevent_t *aev; int apending;   /* a pending OVERLAPPED read */
+} watch_t;
+static watch_t *watches;
+static spinlock_t watch_lk = SPINLOCK_INIT;
+
+/* Is folder `dir` the watched folder (-> "") or inside it with subtree (-> the rest)? */
+static const char *watch_rel(const watch_t *w, const char *dir)
+{
+    const char *a = w->dir, *b = dir;
+    for (;;) {
+        const char *pa = a, *pb = b;
+        u32 x = utf8_next(&pa), y = utf8_next(&pb);
+        if (!x) break;
+        if (fs_upcase(x) != fs_upcase(y)) return NULL;
+        a = pa; b = pb;
+    }
+    if (!*b) return "";
+    if (!w->subtree) return NULL;
+    if (a > w->dir && a[-1] == '\\') return b;                /* the watched folder is a root: "D:\" */
+    return *b == '\\' ? b + 1 : NULL;
+}
+
+/* Records [0, k) that fit in len bytes; their total size. */
+static u32 records_fit(watch_t *w, u32 len, u32 *lastoff)
+{
+    u32 k = 0;
+    *lastoff = 0;
+    while (k < w->len) {
+        u32 sz = *(u32 *)(w->buf + k);
+        if (k + sz > len) break;
+        *lastoff = k;
+        k += sz;
+    }
+    return k;
+}
+static void records_drop(watch_t *w, u32 k)
+{
+    memmove(w->buf, w->buf + k, w->len - k);
+    w->len -= k;
+    w->last = 0;
+}
+
+/* Finish a pending OVERLAPPED read (watch_lk held): records (or a status) into the caller's memory. */
+static void watch_complete(watch_t *w, u32 status)
+{
+    u32 n = 0, lastoff;
+    if (!status && !w->overflow) {
+        n = records_fit(w, w->alen, &lastoff);
+        if (n) {
+            uvm_write(w->ap, w->abuf, w->buf, n);
+            u32 zero = 0;
+            uvm_write(w->ap, w->abuf + lastoff, &zero, 4);    /* the last one ends the list */
+            records_drop(w, n);
+        }
+    }
+    if (!status) w->overflow = 0;
+    u64 io[2] = { status, n };                                 /* OVERLAPPED.Internal, InternalHigh */
+    uvm_write(w->ap, w->aovl, io, 16);
+    if (w->aev) { kevent_set(w->aev); kobj_unref((kobj *)w->aev); }
+    kobj_unref(&w->ap->h);
+    w->ap = NULL; w->aev = NULL; w->apending = 0;
+}
+
+static void notify_hook(const char *dir, const char *name, int action, u32 what)
+{
+    u64 f = spin_lock_irqsave(&watch_lk);
+    for (watch_t *w = watches; w; w = w->next) {
+        if (!(w->filter & what)) continue;
+        const char *rest = watch_rel(w, dir);
+        if (!rest) continue;
+        if (w->o->kind == K_CHANGE) {
+            u64 g = spin_lock_irqsave(&sched_lock);
+            if (w->o->x.h.signaled) w->more = 1;
+            else { w->o->x.h.signaled = 1; kobj_signal(&w->o->x.h); }
+            spin_unlock_irqrestore(&sched_lock, g);
+            continue;
+        }
+        wchar u[VFS_PATH_MAX];
+        int n = utf8_to_utf16z(rest, u, VFS_PATH_MAX - 300);
+        if (n < 0) continue;
+        if (n) u[n++] = '\\';
+        int m = utf8_to_utf16z(name, u + n, VFS_PATH_MAX - n);
+        if (m < 0) continue;
+        n += m;
+        u32 sz = (12 + 2 * (u32)n + 3) & ~3u;
+        if (w->len && action == VFS_ACT_MODIFIED) {           /* the same change again: once is enough */
+            u8 *l = w->buf + w->last;
+            if (*(u32 *)(l + 4) == (u32)action && *(u32 *)(l + 8) == 2 * (u32)n && !memcmp(l + 12, u, 2 * (u32)n)) goto done;
+        }
+        if (w->len + sz > w->cap) { w->overflow = 1; goto done; }
+        u8 *r = w->buf + w->len;
+        memset(r, 0, sz);
+        *(u32 *)r = sz; *(u32 *)(r + 4) = (u32)action; *(u32 *)(r + 8) = 2 * (u32)n;
+        memcpy(r + 12, u, 2 * (u32)n);
+        w->last = w->len;
+        w->len += sz;
+    done:
+        if (w->apending) watch_complete(w, 0);
+        else kevent_set(&w->ev);
+    }
+    spin_unlock_irqrestore(&watch_lk, f);
+}
+
+static void watch_drop(wf_obj *o)
+{
+    watch_t *w = o->w;
+    u64 f = spin_lock_irqsave(&watch_lk);
+    for (watch_t **pp = &watches; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
+    if (w->apending) watch_complete(w, STATUS_CANCELLED);
+    spin_unlock_irqrestore(&watch_lk, f);
+    o->w = NULL;
+    kfree(w->buf); kfree(w->dir); kfree(w);
+}
+
+/* The watch of a directory handle (made the first time), with this filter. */
+static watch_t *watch_of(wf_obj *o, u32 filter, int subtree, u32 len)
+{
+    sg_lock(&o->lk);
+    watch_t *w = o->w;
+    if (!w && (w = kzalloc(sizeof *w))) {
+        w->cap = len < 4096 ? 4096 : len > 65536 ? 65536 : len;
+        w->buf = kmalloc(w->cap);
+        w->dir = kmalloc(strlen(o->path) + 1);
+        if (!w->buf || !w->dir) { kfree(w->buf); kfree(w->dir); kfree(w); w = NULL; }
+        else {
+            strcpy(w->dir, o->path);
+            w->o = o;
+            kevent_init(&w->ev, 0, 0);
+            u64 f = spin_lock_irqsave(&watch_lk);
+            w->filter = filter; w->subtree = subtree;
+            w->next = watches; watches = w;
+            spin_unlock_irqrestore(&watch_lk, f);
+            o->w = w;
+        }
+    }
+    if (w) { u64 f = spin_lock_irqsave(&watch_lk); w->filter = filter; w->subtree = subtree; spin_unlock_irqrestore(&watch_lk, f); }
+    sg_unlock(&o->lk);
+    return w;
+}
+
+/* Take what fits in len into kbuf (watch_lk held): bytes, 0 with *had set after an overflow. */
+static u32 watch_take(watch_t *w, u8 *kbuf, u32 len, int *had)
+{
+    u32 lastoff, n;
+    *had = w->len || w->overflow;
+    if (w->overflow) { w->overflow = 0; w->len = 0; return 0; }
+    n = records_fit(w, len, &lastoff);
+    if (!n) return 0;
+    memcpy(kbuf, w->buf, n);
+    *(u32 *)(kbuf + lastoff) = 0;
+    records_drop(w, n);
+    return n;
+}
+
+/* ReadDirectoryChangesW, synchronous: (dir h, buf, len, u32 *got, filter | subtree << 31, timeout) */
+static u64 sys_watch_read(ARGS)
+{
+    wf_obj *o = wf_get(a1, K_DIR);
+    if (!o) return ERROR_INVALID_HANDLE;
+    u32 len = (u32)a3, filter = (u32)a5 & 0x17F, e = 0, n = 0;
+    watch_t *w = o->kind == K_DIR && filter ? watch_of(o, filter, (int)(a5 >> 31) & 1, len) : NULL;
+    u8 *kbuf = w ? kmalloc(len ? len : 1) : NULL;
+    if (!w) e = o->kind != K_DIR ? ERROR_DIRECTORY : filter ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    else if (!kbuf) e = ERROR_NOT_ENOUGH_MEMORY;
+    while (!e) {
+        int had;
+        u64 f = spin_lock_irqsave(&watch_lk);
+        n = watch_take(w, kbuf, len, &had);
+        spin_unlock_irqrestore(&watch_lk, f);
+        if (n || had) break;
+        int r = kevent_wait(&w->ev, a6 == ~0ull ? KWAIT_INFINITE : a6);
+        if (r == 1) e = WAIT_TIMEOUT;
+        else if (r < 0) e = ERROR_OPERATION_ABORTED;
+    }
+    if (!e && n && copy_to_user((void *)a2, kbuf, n)) e = ERROR_NOACCESS;
+    if (!e && a4 && copy_to_user((void *)a4, &n, 4)) e = ERROR_NOACCESS;
+    kfree(kbuf);
+    wf_put(o);
+    return e;
+}
+
+/* ReadDirectoryChangesW with an OVERLAPPED: (dir h, buf, len, OVERLAPPED *, filter | subtree << 31, event h) */
+static u64 sys_watch_async(ARGS)
+{
+    wf_obj *o = wf_get(a1, K_DIR);
+    if (!o) return ERROR_INVALID_HANDLE;
+    u32 len = (u32)a3, filter = (u32)a5 & 0x17F, e = 0, n = 0;
+    watch_t *w = o->kind == K_DIR && filter ? watch_of(o, filter, (int)(a5 >> 31) & 1, len) : NULL;
+    kevent_t *ev = a6 ? (kevent_t *)handle_get(current_process(), a6, OBJ_EVENT) : NULL;
+    u8 *kbuf = w ? kmalloc(len ? len : 1) : NULL;
+    if (!w) e = o->kind != K_DIR ? ERROR_DIRECTORY : filter ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    else if (!kbuf || (a6 && !ev)) e = kbuf ? ERROR_INVALID_HANDLE : ERROR_NOT_ENOUGH_MEMORY;
+    int done = 0;
+    if (!e) {
+        int had;
+        u64 f = spin_lock_irqsave(&watch_lk);
+        if (w->apending) e = ERROR_INVALID_PARAMETER;              /* one read at a time */
+        else {
+            n = watch_take(w, kbuf, len, &had);
+            if (n || had) done = 1;
+            else {                                                  /* wait for the next change */
+                w->ap = current_process(); kobj_ref(&w->ap->h);
+                w->abuf = a2; w->alen = len; w->aovl = a4; w->aev = ev; ev = NULL;
+                w->apending = 1;
+                e = ERROR_IO_PENDING;
+            }
+        }
+        spin_unlock_irqrestore(&watch_lk, f);
+    }
+    if (done) {
+        u64 io[2] = { 0, n };
+        if ((n && copy_to_user((void *)a2, kbuf, n)) || copy_to_user((void *)a4, io, 16)) e = ERROR_NOACCESS;
+        if (ev) kevent_set(ev);
+    }
+    if (ev) kobj_unref((kobj *)ev);
+    kfree(kbuf);
+    wf_put(o);
+    return e;
+}
+
+/* CancelIo on a directory handle */
+static u64 sys_watch_cancel(ARGS)
+{
+    UNUSED6;
+    wf_obj *o = wf_get(a1, 0);
+    if (!o) return ERROR_INVALID_HANDLE;
+    if (o->w) {
+        u64 f = spin_lock_irqsave(&watch_lk);
+        if (o->w->apending) watch_complete(o->w, STATUS_CANCELLED);
+        spin_unlock_irqrestore(&watch_lk, f);
+    }
+    wf_put(o);
+    return 0;
+}
+
+/* FindFirstChangeNotification: (path, subtree, filter, u64 *handle) */
+static u64 sys_change_first(ARGS)
+{
+    (void)a5; (void)a6;
+    char *full = kmalloc(VFS_PATH_MAX);
+    u64 e = full ? user_path(a1, full) : ERROR_NOT_ENOUGH_MEMORY;
+    vfs_info vi;
+    u32 filter = (u32)a3 & 0x17F;
+    if (!e && !filter) e = ERROR_INVALID_PARAMETER;
+    if (!e && (e = (u64)vfs_stat(full, &vi)) == VFS_E_FILE_NOT_FOUND) e = VFS_E_PATH_NOT_FOUND;
+    if (!e && !(vi.attr & VFS_ATTR_DIRECTORY)) e = ERROR_DIRECTORY;
+    wf_obj *o = e ? NULL : wf_new(K_CHANGE, full);
+    if (!e && !o) e = ERROR_NOT_ENOUGH_MEMORY;
+    kfree(full);
+    if (e) return e;
+    o->x.h.signaled = 0;
+    if (!watch_of(o, filter, a2 != 0, 0)) { wf_put(o); return ERROR_NOT_ENOUGH_MEMORY; }
+    u64 h = new_handle(o);
+    if (!h) return 4;
+    if (copy_to_user((void *)a4, &h, 8)) { handle_close(current_process(), h); return ERROR_NOACCESS; }
+    return 0;
+}
+
+/* FindNextChangeNotification: (h) */
+static u64 sys_change_next(ARGS)
+{
+    UNUSED6;
+    wf_obj *o = wf_get(a1, K_CHANGE);
+    if (!o) return ERROR_INVALID_HANDLE;
+    u64 f = spin_lock_irqsave(&watch_lk);
+    if (o->w && o->w->more) o->w->more = 0;                       /* changes came meanwhile: stays signalled */
+    else o->x.h.signaled = 0;
+    spin_unlock_irqrestore(&watch_lk, f);
+    wf_put(o);
+    return 0;
+}
+
+/* For section.c: the full path and WF_A_* access of a file handle. */
+u32 winfile_handle_path(u64 h, char *path, u32 size, u32 *access)
+{
+    wf_obj *o = wf_get(h, K_FILE);
+    if (!o) return ERROR_INVALID_HANDLE;
+    u32 e = o->kind != K_FILE ? ERROR_ACCESS_DENIED : strlen(o->path) >= size ? ERROR_FILENAME_EXCED_RANGE : 0;
+    if (!e) { strcpy(path, o->path); *access = o->access; }
     wf_put(o);
     return e;
 }
@@ -858,6 +1187,25 @@ static void sh_drives(void)
     }
 }
 
+/* ntfs_write [off|safe|full]: show or set how much NTFS writing is allowed */
+static void sh_ntfs_write(const char *args)
+{
+    char a[16];
+    word(args, a, sizeof a);
+    static const char *names[] = { "off", "safe", "full" };
+    if (a[0]) {
+        int m = -1;
+        for (int i = 0; i < 3; i++) if (!strcmp(a, names[i])) m = i;
+        if (m < 0) { kprintf("usage: ntfs_write [off|safe|full]\n"); return; }
+        ntfs_write_mode = m;
+    }
+    kprintf("ntfs_write = %s\n", names[ntfs_write_mode]);
+    for (int i = 0; i < 26; i++) {
+        const char *note = (vfs_drives() >> i & 1) ? vfs_volume_note((char)('A' + i)) : NULL;
+        if (note) kprintf("  %c: NTFS, %s\n", 'A' + i, note);
+    }
+}
+
 static void sh_cd(const char *args)
 {
     char *a = kmalloc(VFS_PATH_MAX);
@@ -872,6 +1220,7 @@ static void sh_cd(const char *args)
 int winfile_shell(const char *cmd, const char *args)
 {
     if (!strcmp(cmd, "drives")) { sh_drives(); return 1; }
+    if (!strcmp(cmd, "ntfs_write")) { sh_ntfs_write(args); return 1; }
     if (!vfs_drives()) return 0;                                /* no disks: "dir" lists the RAM disk */
     if (cmd[0] && cmd[1] == ':' && !cmd[2]) {                   /* "D:" */
         char d[4] = { cmd[0], ':', '\\', 0 };
@@ -902,10 +1251,13 @@ static int files_init(void)
         { WF_RENAME, sys_rename }, { WF_COPY, sys_copy }, { WF_FULL_PATH, sys_full_path }, { WF_GET_CWD, sys_get_cwd },
         { WF_SET_CWD, sys_set_cwd }, { WF_DRIVES, sys_drives }, { WF_VOLUME, sys_volume },
         { WF_HANDLE_KIND, sys_handle_kind }, { WF_GET_PATH, sys_get_path },
+        { WF_WATCH_READ, sys_watch_read }, { WF_WATCH_ASYNC, sys_watch_async }, { WF_WATCH_CANCEL, sys_watch_cancel },
+        { WF_CHANGE_FIRST, sys_change_first }, { WF_CHANGE_NEXT, sys_change_next },
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof tab / sizeof tab[0]; i++) if (ksyscall_register(tab[i].nr, tab[i].fn)) bad++;
     if (bad) klog("files", "%d system call numbers were taken\n", bad);
+    vfs_set_notify(notify_hook);
     return bad ? -1 : 0;
 }
 static driver_t files_driver = { "win32-files", files_init, NULL };

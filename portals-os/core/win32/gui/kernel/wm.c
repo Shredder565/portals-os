@@ -125,6 +125,7 @@ void wm_dirty(rect_t r)
     if (!g_gui_active) return;
     r = r_and(r, mkrect(0, 0, g_scr_w, g_scr_h));
     if (r_empty(&r)) return;
+    wm_kick();                                /* the compositor may be asleep for up to 1 s (media: frames drawn with GetDC) */
     for (int i = 0; i < ndirty; i++) {
         rect_t u = r_or(dirty[i], r);
         long long au = (long long)(u.r - u.l) * (u.b - u.t);
@@ -289,7 +290,7 @@ void wm_paint_nc(wnd *w)
         int right = w->w - 8;
         for (int i = 0; i < 3; i++) if (cap_has(w, i)) right = cap_btn(w, i).l;
         rect_t tclip = r_and(clip, mkrect(0, 0, right - 4, w->nct));
-        if (w->text) g_text(s, tclip, tx, (CAPTION_H - 16) / 2, w->text, wstrlen(w->text), &g_font_title, text);
+        if (w->text) g_text(s, tclip, tx, (CAPTION_H - g_font_h(&g_font_title)) / 2, w->text, wstrlen(w->text), &g_font_title, text);
         if (w->menu_h) {                      /* the menu bar under the caption (items from user32 SetMenu) */
             rect_t mb = mkrect(1, CAPTION_H, w->w - 1, CAPTION_H + w->menu_h);
             g_fill(s, clip, mb, 0xFAF6F2);
@@ -298,7 +299,7 @@ void wm_paint_nc(wnd *w)
             const wchar *it = w->menu_items;
             for (int i = 0; it && *it && wm_menu_item(w, i, &ir); i++, it += wstrlen(it) + 1) {
                 if (i == w->menu_hot) g_fill_round(s, clip, mkrect(ir.l, ir.t + 2, ir.r, ir.b - 3), 4, 0xE9DDD1);
-                g_text(s, r_and(clip, mb), ir.l + 10, ir.t + (w->menu_h - 16) / 2 - 1, it, wstrlen(it), &g_font_ui, TH_CTRL_TEXT);
+                g_text(s, r_and(clip, mb), ir.l + 10, ir.t + (w->menu_h - g_font_h(&g_font_ui)) / 2 - 1, it, wstrlen(it), &g_font_ui, TH_CTRL_TEXT);
             }
         }
         for (int i = 0; i < 3; i++) {
@@ -476,8 +477,30 @@ void wm_work_area(rect_t *r) { *r = mkrect(0, 0, g_scr_w ? g_scr_w : 1024, (g_sc
 
 /* ---- mouse pointer and caret ------------------------------------------ */
 static void hw_cursor_load(void);
+/* drag and drop: a small label that follows the pointer (DoDragDrop's drag image) */
+static wchar drag_label[64];
+static int drag_on, drag_effect;
+static rect_t drag_r;
+static rect_t drag_rect_at(int x, int y)
+{
+    int w = g_text_w(&g_font_ui, drag_label, wstrlen(drag_label)) + 40;
+    return mkrect(x + 14, y + 18, x + 14 + w, y + 18 + g_font_h(&g_font_ui) + 12);
+}
+void wm_drag_image(const wchar *label, int on, int effect)
+{
+    if (drag_on) wm_dirty(drag_r);
+    drag_on = on && g_gui_active;
+    drag_effect = effect;
+    if (label) wstrcpyn(drag_label, label, 64);
+    if (drag_on) { drag_r = drag_rect_at(g_mouse_x, g_mouse_y); wm_dirty(drag_r); }
+}
+
 static void cursor_dirty(void)
 {
+    if (drag_on) {
+        rect_t n = drag_rect_at(g_mouse_x, g_mouse_y);
+        if (n.l != drag_r.l || n.t != drag_r.t) { wm_dirty(drag_r); drag_r = n; wm_dirty(n); }
+    }
     if (hw_cursor) {                          /* the cursor plane moves; nothing to compose */
         if (g_mouse_x != hw_cursor_x || g_mouse_y != hw_cursor_y) {
             hw_cursor_x = g_mouse_x; hw_cursor_y = g_mouse_y;
@@ -593,6 +616,37 @@ static void civil(u64 ft, int *Y, int *M, int *D, int *h, int *m)
     *h = (int)(rem / 3600000); *m = (int)(rem / 60000 % 60);
 }
 
+/* The battery in the tray (only on machines that have one): an outline with
+ * a fill proportional to the charge (red at 10 %, amber at 20 %, green while
+ * charging), a plug mark on AC power, and the percentage. xr = right edge. */
+int acpi_power_tray(int *percent, int *charging, int *ac_online) __attribute__((weak));
+static int tray_pct = -2, tray_chg, tray_ac;
+static void tray_battery_draw(surf_t *s, rect_t clip, int xr)
+{
+    int pct = -1, chg = 0, ac = -1;
+    if (!acpi_power_tray || !acpi_power_tray(&pct, &chg, &ac)) { tray_pct = -2; return; }
+    tray_pct = pct; tray_chg = chg; tray_ac = ac;
+    int bw = 26, bh = 13, x = xr - bw - 3, y = (TASKBAR_H - bh) / 2;
+    u32 line = TH_TEXT, fill = chg ? 0x5CC46A : pct < 0 ? 0x9C8570 : pct <= 10 ? 0xE0503C : pct <= 20 ? 0xE0A030 : TH_TEXT;
+    g_fill_round(s, clip, mkrect(x, y, x + bw, y + bh), 3, line);
+    g_fill_round(s, clip, mkrect(x + 1, y + 1, x + bw - 1, y + bh - 1), 2, TH_TASKBAR);
+    g_fill(s, clip, mkrect(x + bw, y + 4, x + bw + 2, y + bh - 4), line);          /* the terminal */
+    int inner = bw - 4, fw = pct < 0 ? 0 : (inner * pct + 50) / 100;
+    if (pct > 0 && fw < 2) fw = 2;
+    if (fw) g_fill(s, clip, mkrect(x + 2, y + 2, x + 2 + fw, y + bh - 2), fill);
+    if (ac == 1) {                                             /* on AC: a small lightning bolt over the cell */
+        static const signed char bolt[9][2] = { {14, 1}, {13, 2}, {12, 4}, {11, 5}, {10, 6}, {14, 6}, {13, 7}, {12, 9}, {11, 11} };
+        for (int i = 0; i < 9; i++) {
+            int w = i == 4 || i == 5 ? 4 : 3, bx = x + bolt[i][0] - (i >= 5 ? 1 : 0), by = y + bolt[i][1];
+            g_fill(s, clip, mkrect(bx - 1, by, bx + w, by + (i == 8 ? 1 : 2)), 0x241A12);
+            g_fill(s, clip, mkrect(bx, by, bx + w - 2, by + (i == 8 ? 1 : 2)), 0xFFD860);
+        }
+    }
+    char t[8];
+    if (pct >= 0) fmt_snprintf(t, sizeof t, "%d%%", pct); else strcpy(t, "?");
+    g_text_a(s, clip, x - 6 - g_text_w_a(&g_font_ui, t), (TASKBAR_H - 17) / 2, t, &g_font_ui, TH_TEXT);
+}
+
 static void taskbar_draw(void)
 {
     if (!g_gui_active || !taskbar.px) return;
@@ -652,6 +706,7 @@ static void taskbar_draw(void)
     int w1 = g_text_w_a(&g_font_ui, t1), w2 = g_text_w_a(&g_font_ui, t2), cw = rmax(w1, w2);
     g_text_a(s, clip, W - 16 - (cw + w1) / 2, 6, t1, &g_font_ui, TH_TEXT);
     g_text_a(s, clip, W - 16 - (cw + w2) / 2, 25, t2, &g_font_ui, TH_TEXT);
+    tray_battery_draw(s, clip, W - 16 - cw - 14);        /* the tray: battery (drivers/acpi), left of the clock */
     wm_dirty(mkrect(0, y0, W, H));
 }
 
@@ -850,9 +905,12 @@ static void flush_rect(rect_t r)
     }
 }
 
+static void uac_compose(rect_t d);
+static volatile int *uac_on;
 static void compose_rect(rect_t d)
 {
     int W = g_scr_w;
+    if (uac_on && *uac_on) { uac_compose(d); return; }     /* the secure desktop: the consent prompt alone */
     for (int y = d.t; y < d.b; y++) memcpy(&SPX(&back, d.l, y), wall + (long long)y * W + d.l, (size_t)(d.r - d.l) * 4);
     wnd *list[256];
     int n = 0;
@@ -876,6 +934,18 @@ static void compose_rect(rect_t d)
         g_frame_round(&back, d, toast_r, 8, 0x5A4536);
         g_text_a(&back, d, toast_r.l + 16, toast_r.t + 14, toast, &g_font_ui, TH_TEXT);
     }
+    if (drag_on && !r_empty(&drag_r)) {       /* the drag image: a translucent label with a document glyph */
+        rect_t r = drag_r;
+        rect_t dd = r_and(d, r);
+        if (!r_empty(&dd)) {
+            g_fill_round(&back, d, r, 6, g_blend(0xFFFFFF, TH_ACCENT, 40));
+            g_frame_round(&back, d, r, 6, drag_effect ? TH_ACCENT : 0xB0A090);
+            g_fill_round(&back, d, mkrect(r.l + 8, r.t + 5, r.l + 22, r.b - 5), 2, drag_effect ? TH_ACCENT : 0xB0A090);
+            g_fill(&back, d, mkrect(r.l + 11, r.t + 10, r.l + 19, r.t + 11), 0xFFFFFF);
+            g_fill(&back, d, mkrect(r.l + 11, r.t + 13, r.l + 19, r.t + 14), 0xFFFFFF);
+            g_text(&back, d, r.l + 30, r.t + 6, drag_label, wstrlen(drag_label), &g_font_ui, drag_effect ? TH_CTRL_TEXT : 0x8F8277);
+        }
+    }
     if (caret_w && caret_shown > 0 && caret_on && wnd_visible(caret_w) && wnd_top(caret_w) == g_active) {
         rect_t cr = r_and(caret_screen(), d);
         int cx, cy;
@@ -888,9 +958,11 @@ static void compose_rect(rect_t d)
     if (!hw_cursor) g_cursor(&back, d, g_mouse_x, g_mouse_y, cursor_kind);
 }
 
+static int screen_off;              /* wm_screen_power(0): nothing is drawn until it is back on */
 static void wm_compose(void)
 {
     if (!g_gui_active || !ndirty) return;
+    if (screen_off) { ndirty = 0; return; }
     u64 t0 = kg_tsc();
     int n = ndirty;
     rect_t list[MAXDIRTY];
@@ -1193,9 +1265,10 @@ static void mouse_event(const input_event_t *e)
     if (rup) post_mouse(w, WM_RBUTTONUP);
     if (mup) post_mouse(w, WM_MBUTTONUP);
     if (e->dz) {
-        int delta = e->dz * 120;
+        /* touchpads (drivers/input/ptp.c): INPUT_MOUSE_HIRES = dz already in WHEEL_DELTA units, INPUT_MOUSE_HWHEEL = horizontal */
+        int delta = (e->pressed & INPUT_MOUSE_HIRES) ? e->dz : e->dz * 120;
         wnd *t = g_focus && wnd_top(g_focus) == top ? g_focus : w;
-        queue_post(t->tid, t->hwnd, WM_MOUSEWHEEL, ((WPARAM)(u16)(short)delta << 16) | mk_flags(),
+        queue_post(t->tid, t->hwnd, (e->pressed & INPUT_MOUSE_HWHEEL) ? 0x020E /* WM_MOUSEHWHEEL */ : WM_MOUSEWHEEL, ((WPARAM)(u16)(short)delta << 16) | mk_flags(),
                    (LPARAM)(((u32)(u16)y << 16) | (u16)x), 0);
     }
 }
@@ -1246,6 +1319,164 @@ static void set_hover(wnd *w)
     hover_hwnd = h;
 }
 
+/* ---- the secure desktop: User Account Control ---------------------------------
+ * wm_consent_prompt() is called by the kernel's security code (src/se.c
+ * SE_SYS_ELEVATE: ShellExecute "runas", programs whose manifest asks for an
+ * administrator). While it is up the screen shows a dimmed snapshot of the
+ * desktop and our dialog, nothing else: programs cannot draw over it and get
+ * no mouse or keyboard input (the input thread feeds only the dialog), so the
+ * answer is the user's. Administrators answer Yes or No; a standard user must
+ * give an administrator's name and password (checked by se.c, never by a
+ * program). Returns 1 yes, 0 no, -1 when there is no desktop to ask on. */
+static struct {
+    volatile int active;
+    int result, need_cred, focus;            /* focus: 0 user name, 1 password, 2 Yes, 3 No */
+    char prog[96], path[200], user[32], pw[64];
+    u32 *snap;
+    rect_t box, yes, no, f_user, f_pw;
+    kevent_t done;
+} uac;
+static volatile int uac_busy;
+
+static void uac_compose(rect_t d)
+{
+    int W = g_scr_w;
+    for (int y = d.t; y < d.b; y++) memcpy(&SPX(&back, d.l, y), uac.snap + (long long)y * W + d.l, (size_t)(d.r - d.l) * 4);
+    rect_t b = uac.box;
+    shadow(b, d, 400);
+    g_fill_round(&back, d, b, 10, TH_FACE);
+    g_fill_round(&back, d, mkrect(b.l, b.t, b.r, b.t + 54), 10, TH_ACCENT);
+    g_fill(&back, d, mkrect(b.l, b.t + 44, b.r, b.t + 54), TH_ACCENT);
+    g_frame_round(&back, d, b, 10, TH_ACCENT_DARK);
+    /* a shield */
+    g_fill_round(&back, d, mkrect(b.l + 18, b.t + 13, b.l + 42, b.t + 33), 4, 0xFFFFFF);
+    g_fill_round(&back, d, mkrect(b.l + 23, b.t + 28, b.l + 37, b.t + 42), 7, 0xFFFFFF);
+    g_fill(&back, d, mkrect(b.l + 29, b.t + 17, b.l + 31, b.t + 37), TH_ACCENT);
+    g_fill(&back, d, mkrect(b.l + 22, b.t + 24, b.l + 38, b.t + 26), TH_ACCENT);
+    g_text_a(&back, d, b.l + 54, b.t + 17, "User Account Control", &g_font_bold, 0xFFFFFF);
+    int y = b.t + 72, lh = g_font_h(&g_font_ui) + 6;
+    g_text_a(&back, d, b.l + 24, y, "Do you want to allow this app to make", &g_font_title, TH_CTRL_TEXT); y += g_font_h(&g_font_title) + 4;
+    g_text_a(&back, d, b.l + 24, y, "changes to your device?", &g_font_title, TH_CTRL_TEXT); y += g_font_h(&g_font_title) + 16;
+    g_text_a(&back, d, b.l + 24, y, uac.prog, &g_font_bold, TH_CTRL_TEXT); y += lh;
+    g_text_a(&back, d, b.l + 24, y, "Verified publisher: Unknown", &g_font_ui, 0x6B5B4E); y += lh;
+    char line[240];
+    fmt_snprintf(line, sizeof line, "Command: %.60s", uac.path);
+    g_text_a(&back, d, b.l + 24, y, line, &g_font_ui, 0x6B5B4E); y += lh + 6;
+    if (uac.need_cred) {
+        g_text_a(&back, d, b.l + 24, y, "To continue, enter an administrator's user name and password.", &g_font_ui, TH_CTRL_TEXT);
+        for (int i = 0; i < 2; i++) {
+            rect_t f = i ? uac.f_pw : uac.f_user;
+            g_text_a(&back, d, b.l + 24, f.t + 7, i ? "Password" : "User name", &g_font_ui, TH_CTRL_TEXT);
+            g_fill_round(&back, d, f, 4, 0xFFFFFF);
+            g_frame_round(&back, d, f, 4, uac.focus == i ? TH_ACCENT : TH_CTRL_BORDER);
+            char t[72];
+            if (i) { size_t n = strlen(uac.pw); if (n > 40) n = 40; memset(t, '*', n); t[n] = 0; }
+            else fmt_snprintf(t, sizeof t, "%s", uac.user);
+            int tw = g_text_a(&back, d, f.l + 8, f.t + 7, t, &g_font_ui, TH_CTRL_TEXT);
+            (void)tw;
+            if (uac.focus == i) { int cx = f.l + 9 + g_text_w_a(&g_font_ui, t); g_fill(&back, d, mkrect(cx, f.t + 6, cx + 1, f.b - 6), TH_CTRL_TEXT); }
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        rect_t r = i ? uac.no : uac.yes;
+        int foc = uac.focus == 2 + i;
+        g_fill_round(&back, d, r, 5, i ? 0xFFFFFF : TH_ACCENT);
+        g_frame_round(&back, d, r, 5, foc ? TH_CTRL_TEXT : i ? TH_CTRL_BORDER : TH_ACCENT_DARK);
+        const char *t = i ? "No" : "Yes";
+        g_text_a(&back, d, (r.l + r.r - g_text_w_a(&g_font_ui, t)) / 2, r.t + (r.b - r.t - g_font_h(&g_font_ui)) / 2, t, &g_font_ui, i ? TH_CTRL_TEXT : 0xFFFFFF);
+    }
+    if (!hw_cursor) g_cursor(&back, d, g_mouse_x, g_mouse_y, cursor_kind);
+}
+static void uac_finish(int r) { uac.result = r; kevent_set(&uac.done); }
+static void uac_input(const input_event_t *e)
+{
+    if (e->type == INPUT_MOUSE) {
+        int ox = g_mouse_x, oy = g_mouse_y, ob = g_mouse_buttons;
+        int nx = ox + e->dx, ny = oy + e->dy;
+        if (e->pressed & INPUT_MOUSE_ABSOLUTE) { nx = (int)((s64)e->dx * g_scr_w >> 16); ny = (int)((s64)e->dy * g_scr_h >> 16); }
+        if (nx < 0) nx = 0;
+        if (ny < 0) ny = 0;
+        if (nx >= g_scr_w) nx = g_scr_w - 1;
+        if (ny >= g_scr_h) ny = g_scr_h - 1;
+        if (nx != ox || ny != oy) { cursor_dirty(); g_mouse_x = nx; g_mouse_y = ny; cursor_dirty(); }
+        g_mouse_buttons = e->buttons & 7;
+        if ((e->buttons & 1) && !(ob & 1)) {
+            if (r_has(&uac.yes, nx, ny)) uac_finish(1);
+            else if (r_has(&uac.no, nx, ny)) uac_finish(0);
+            else if (uac.need_cred && r_has(&uac.f_user, nx, ny)) uac.focus = 0;
+            else if (uac.need_cred && r_has(&uac.f_pw, nx, ny)) uac.focus = 1;
+            wm_dirty(uac.box);
+        }
+        return;
+    }
+    if (e->type != INPUT_KEY || !e->pressed) return;
+    if (e->vk == VK_ESCAPE) uac_finish(0);
+    else if (e->vk == VK_RETURN) uac_finish(uac.focus == 3 ? 0 : 1);
+    else if (e->vk == VK_TAB) uac.focus = uac.need_cred ? (uac.focus + 1) % 4 : (uac.focus == 2 ? 3 : 2);
+    else if (uac.focus < 2 && uac.need_cred) {
+        char *t = uac.focus ? uac.pw : uac.user;
+        size_t max = uac.focus ? sizeof uac.pw : sizeof uac.user, n = strlen(t);
+        if (e->vk == VK_BACK) { if (n) t[n - 1] = 0; }
+        else if (e->ch >= 32 && e->ch < 127 && n + 1 < max) { t[n] = (char)e->ch; t[n + 1] = 0; }
+    } else if (!uac.need_cred && (e->vk == 'Y' || e->vk == 'N')) uac_finish(e->vk == 'Y');
+    wm_dirty(uac.box);
+}
+int wm_consent_prompt(const char *program, const char *path, int need_cred, char *user, int ulen, char *pw, int plen)
+{
+    if (!g_gui_active || !threads_started || !back.px) return -1;
+    while (__atomic_exchange_n(&uac_busy, 1, __ATOMIC_ACQUIRE)) sleep_ms(50);
+    int W = g_scr_w, H = g_scr_h;
+    u32 *snap = kmalloc((size_t)W * H * 4);
+    if (!snap) { __atomic_store_n(&uac_busy, 0, __ATOMIC_RELEASE); return -1; }
+    W32_LOCK();
+    if (!g_gui_active || W != g_scr_w || H != g_scr_h) { W32_UNLOCK(); kfree(snap); __atomic_store_n(&uac_busy, 0, __ATOMIC_RELEASE); return -1; }
+    wm_dirty(mkrect(0, 0, W, H));
+    wm_compose();                                         /* what is on the screen now, */
+    for (int y = 0; y < H; y++) {                         /* dimmed */
+        const u32 *src = &SPX(&back, 0, y);
+        u32 *dst = snap + (long long)y * W;
+        for (int x = 0; x < W; x++) dst[x] = ((src[x] >> 2) & 0x3F3F3F) + ((src[x] >> 3) & 0x1F1F1F);
+    }
+    uac.user[0] = uac.pw[0] = 0;
+    strncpy(uac.prog, program, sizeof uac.prog - 1); uac.prog[sizeof uac.prog - 1] = 0;
+    strncpy(uac.path, path, sizeof uac.path - 1); uac.path[sizeof uac.path - 1] = 0;
+    uac.need_cred = need_cred;
+    uac.focus = need_cred ? 0 : 3;                        /* Enter on a fresh prompt says No */
+    uac.result = 0;
+    uac.snap = snap;
+    int bw = 540, bh = need_cred ? 392 : 286, bx = (W - bw) / 2, by = (H - bh) / 2;
+    uac.box = mkrect(bx, by, bx + bw, by + bh);
+    uac.f_user = mkrect(bx + 130, by + bh - 150, bx + bw - 24, by + bh - 118);
+    uac.f_pw = mkrect(bx + 130, by + bh - 108, bx + bw - 24, by + bh - 76);
+    uac.yes = mkrect(bx + bw - 24 - 2 * 120 - 12, by + bh - 54, bx + bw - 24 - 120 - 12, by + bh - 20);
+    uac.no = mkrect(bx + bw - 24 - 120, by + bh - 54, bx + bw - 24, by + bh - 20);
+    kevent_reset(&uac.done);
+    start_open = 0; drag = DRAG_NONE;
+    uac.active = 1;
+    wm_dirty(mkrect(0, 0, W, H));
+    W32_UNLOCK();
+    kevent_set(&wm_ev);
+    kg_log("[gui] UAC: consent prompt for %s on the secure desktop (%s) at %d,%d %dx%d yes=%d,%d no=%d,%d user=%d,%d password=%d,%d\n", uac.prog,
+           need_cred ? "administrator credentials" : "Yes/No", bx, by, bw, bh, (uac.yes.l + uac.yes.r) / 2, (uac.yes.t + uac.yes.b) / 2,
+           (uac.no.l + uac.no.r) / 2, (uac.no.t + uac.no.b) / 2, (uac.f_user.l + uac.f_user.r) / 2, (uac.f_user.t + uac.f_user.b) / 2,
+           (uac.f_pw.l + uac.f_pw.r) / 2, (uac.f_pw.t + uac.f_pw.b) / 2);
+    int w = kevent_wait(&uac.done, 120000);
+    W32_LOCK();
+    int r = w == 0 ? uac.result : 0;
+    uac.active = 0;
+    if (user && ulen > 0) { strncpy(user, uac.user, (size_t)ulen - 1); user[ulen - 1] = 0; }
+    if (pw && plen > 0) { strncpy(pw, uac.pw, (size_t)plen - 1); pw[plen - 1] = 0; }
+    memset(uac.pw, 0, sizeof uac.pw);
+    uac.snap = NULL;
+    if (g_gui_active) wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));
+    W32_UNLOCK();
+    kevent_set(&wm_ev);
+    kfree(snap);
+    kg_log("[gui] UAC: %s\n", w != 0 ? "no answer (timed out)" : r ? "the user allowed it" : "the user refused");
+    __atomic_store_n(&uac_busy, 0, __ATOMIC_RELEASE);
+    return r;
+}
+
 /* ---- the threads ------------------------------------------------------------ */
 static volatile int last_minute = -1;
 
@@ -1263,6 +1494,7 @@ static void input_thread(void *arg)
         do {
             st_events++;
             if (!g_gui_active) continue;
+            if (uac.active) { uac_input(&e); continue; }  /* the secure desktop takes all input */
             if (e.type == INPUT_MOUSE) mouse_event(&e);
             else if (e.type == INPUT_KEY) key_event(&e);
         } while (++n < 64 && input_poll(&e));
@@ -1340,6 +1572,8 @@ static void compose_thread(void *arg)
 void wm_init(void)
 {
     kevent_init(&wm_ev, 0, 0);
+    kevent_init(&uac.done, 1, 0);
+    uac_on = &uac.active;
     kevent_init(&desktop_done, 0, 0);
 #ifdef KAPI_SHELL_COMMANDS
     kapi_shell_command("desktop", "show the Portals desktop (Start > Console comes back)", desktop_cmd);
@@ -1552,6 +1786,7 @@ void wm_bench(int frames)
 int gui_enter(void)
 {
     if (g_gui_active) return 1;
+    font_start();                             /* the TrueType fonts (font.c), if nobody asked yet */
     dpy = display_primary();
     if (!dpy || !dpy->mode.width) {
         if (dpy && dpy->set_mode && dpy->get_modes) {           /* a display nobody has set up yet: its preferred mode */
@@ -1632,6 +1867,19 @@ static void gui_leave_locked(void)
     kg_log("[gui] desktop off, back to the console\n");
 }
 
+/* The TrueType fonts arrived (or changed) while the desktop is on: redraw the
+ * frames, the taskbar and every window with the new metrics (lock held). */
+void wm_fonts_changed(void)
+{
+    for (wnd *w = g_ztop; w; w = w->znext) {
+        wm_paint_nc(w);
+        wnd_invalidate(w, NULL, 1);
+        wm_dirty_window(w);
+    }
+    taskbar_draw();
+    wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));
+}
+
 /* The last window closed: give the screen back unless the desktop was asked for. */
 void gui_maybe_leave(void)
 {
@@ -1646,6 +1894,7 @@ static __attribute__((unused)) void desktop_cmd(const char *args) { (void)args; 
 
 void gui_desktop(void)
 {
+    font_wait_ready(15000);                   /* C:\PORTALS\FONTS (font.c): draw with TrueType from the start */
     W32_LOCK();
     desktop_mode = 1;
     int ok = gui_enter();
@@ -1654,4 +1903,45 @@ void gui_desktop(void)
     kg_log("[gui] desktop ready: click Start (or press the Windows key)\n");
     kevent_reset(&desktop_done);
     while (desktop_mode) kevent_wait(&desktop_done, 1000);
+}
+
+/* ---- power (drivers/acpi/power_sys.c) ------------------------------------------ */
+/* WM_POWERBROADCAST to every top-level window (PBT_APMPOWERSTATUSCHANGE when
+ * the AC adapter or the battery changed), and the tray is drawn again. */
+void wm_power_broadcast(u32 wparam)
+{
+    W32_LOCK();
+    for (wnd *w = g_ztop; w; w = w->znext)
+        if (!w->parent) queue_post(w->tid, w->hwnd, 0x0218 /* WM_POWERBROADCAST */, wparam, 0, 0);
+    if (g_gui_active) taskbar_draw();
+    W32_UNLOCK();
+    wm_kick();
+}
+
+/* The screen off (lid closed, standby) or on again. There is no panel power
+ * control yet (eDP/DPMS): off = black pixels and no composing, plus the
+ * backlight at its lowest where the display driver has one. Returns 1 if the
+ * desktop owns the screen (0: the caller blanks the text console itself). */
+int wm_screen_power(int on)
+{
+    static int saved_backlight = -1;
+    W32_LOCK();
+    if (!g_gui_active) { W32_UNLOCK(); return 0; }
+    if (!on && !screen_off) {
+        screen_off = 1;
+        if (hw_cursor) { dpy->cursor_image(dpy, NULL, 0, 0, 0, 0); hw_cursor_kind = -1; }
+        for (int y = 0; y < g_scr_h; y++) memset((u32 *)fb.base + (long long)y * fb.stride, 0, (size_t)g_scr_w * 4);
+        display_rect_t all = { 0, 0, g_scr_w, g_scr_h };
+        if (dpy && dpy->present) dpy->present(dpy, &all, 1);
+        if (dpy && dpy->set_backlight) { saved_backlight = dpy->set_backlight(dpy, -1); dpy->set_backlight(dpy, 0); }
+    } else if (on && screen_off) {
+        screen_off = 0;
+        if (dpy && dpy->set_backlight && saved_backlight >= 0) dpy->set_backlight(dpy, saved_backlight);
+        if (hw_cursor) { hw_cursor_x = -1; hw_cursor_load(); }
+        taskbar_draw();
+        wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));
+    }
+    W32_UNLOCK();
+    wm_kick();
+    return 1;
 }

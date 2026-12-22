@@ -358,16 +358,25 @@ static SOCKET WSAAPI ws_socket(int af, int type, int proto)
 
 static int WSAAPI ws_closesocket(SOCKET s) { GET_SD(s); s64 r = sys(NET_SYS_CLOSE, (u64)k_, 0, 0, 0); return r < 0 ? fail(r) : 0; }
 
+/* the firewall's rules come from the registry: loaded by the first program that waits for inbound traffic */
+#ifndef WS2_HOST
+void fw_user_ensure_loaded(void);                         /* net/fwuser.c */
+#define FW_ENSURE() fw_user_ensure_loaded()
+#else
+#define FW_ENSURE() ((void)0)
+#endif
+
 static int WSAAPI ws_bind(SOCKET s, const void *name, int len)
 {
     GET_SD(s);
+    FW_ENSURE();
     net_sysaddr a;
     if (read_addr(name, len, &a)) return SOCKET_ERROR;
     s64 r = sys(NET_SYS_BIND_SA, (u64)k_, (u64)&a, 0, 0);
     return r < 0 ? fail(r) : 0;
 }
 
-static int WSAAPI ws_listen(SOCKET s, int backlog) { GET_SD(s); s64 r = sys(NET_SYS_LISTEN, (u64)k_, (u64)backlog, 0, 0); return r < 0 ? fail(r) : 0; }
+static int WSAAPI ws_listen(SOCKET s, int backlog) { GET_SD(s); FW_ENSURE(); s64 r = sys(NET_SYS_LISTEN, (u64)k_, (u64)backlog, 0, 0); return r < 0 ? fail(r) : 0; }
 
 static SOCKET WSAAPI ws_accept(SOCKET s, void *addr, int *len)
 {

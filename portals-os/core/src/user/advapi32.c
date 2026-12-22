@@ -150,11 +150,17 @@ static NTSTATUS WINAPI NtUnloadKey(const OA *a) { (void)a; return 0xC0000061; }
 
 static const wchar *user_key_path(void)
 {
-    static wchar path[96];
-    if (!path[0]) {
-        const char *s = "\\Registry\\User\\" CM_USER_SID;
-        size_t n = utf8_to_utf16(s, strlen(s), path, 95);
-        path[n] = 0;
+    static wchar path[128];
+    if (!path[0]) {                                       /* \Registry\User\<the SID of this process's user> */
+        wchar tmp[128], sid[96];
+        const char *s = "\\Registry\\User\\";
+        size_t n = utf8_to_utf16(s, strlen(s), tmp, 30);
+        u32 k = (u32)cm_info(U(CMI_USER_SID), U(sid), U(96));
+        if (k >= 96) { const char *d = CM_USER_SID; k = (u32)utf8_to_utf16(d, strlen(d), sid, 95); }
+        memcpy(tmp + n, sid, 2ull * k);
+        tmp[n + k] = 0;
+        memcpy(path + 1, tmp + 1, 2ull * (n + k));
+        path[0] = tmp[0];
     }
     return path;
 }
@@ -244,6 +250,9 @@ static LONG real_key(HKEY h, HANDLE *out)
     *out = k;
     return ERROR_SUCCESS;
 }
+
+/* security.c: the kernel handle of a key (predefined keys opened on the way) */
+long adv_real_key(void *h, void **out) { return real_key(h, out); }
 
 static wchar *a2w_dup(const char *s)
 {
@@ -868,16 +877,6 @@ static LONG WINAPI RegConnectRegistryW(const wchar *machine, HKEY h, HKEY *out)
     return ERROR_SUCCESS;
 }
 static LONG WINAPI RegConnectRegistryA(const char *machine, HKEY h, HKEY *out) { return RegConnectRegistryW(machine && *machine ? (const wchar *)L"x" : NULL, h, out); }
-static LONG WINAPI RegGetKeySecurity(HKEY h, DWORD info, void *sd, DWORD *cb)
-{
-    (void)h; (void)info;
-    if (!cb) return ERROR_INVALID_PARAMETER;
-    if (*cb < 20 || !sd) { *cb = 20; return ERROR_INSUFFICIENT_BUFFER; }
-    memset(sd, 0, 20); ((u8 *)sd)[0] = 1; ((u16 *)sd)[1] = 0x8000;   /* an empty self-relative descriptor */
-    *cb = 20;
-    return ERROR_SUCCESS;
-}
-static LONG WINAPI RegSetKeySecurity(HKEY h, DWORD info, void *sd) { (void)h; (void)info; (void)sd; return ERROR_SUCCESS; }
 /* RegLoadMUIString: the value itself, or "@file,-id" through the file's string table */
 
 static LONG WINAPI RegLoadMUIStringW(HKEY h, const wchar *value, wchar *out, DWORD cb, DWORD *need, DWORD flags, const wchar *dir)
@@ -911,429 +910,6 @@ static LONG WINAPI RegLoadMUIStringW(HKEY h, const wchar *value, wchar *out, DWO
     memcpy(out, s, 2ull * n); out[n] = 0;
     proc_free(d);
     return ERROR_SUCCESS;
-}
-
-/* ==== the user, tokens, SIDs ====================================================== */
-static BOOL WINAPI GetUserNameW(wchar *buf, DWORD *n)
-{
-    wchar name[64];
-    u32 len = (u32)cm_info(U(CMI_USER_NAME), U(name), U(64));
-    if (len >= 64) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!n) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!buf || *n < len + 1) { *n = len + 1; set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, name, 2ull * len + 2);
-    *n = len + 1;
-    return TRUE;
-}
-static BOOL WINAPI GetUserNameA(char *buf, DWORD *n)
-{
-    wchar w[64]; DWORD wn = 64;
-    if (!GetUserNameW(w, &wn)) return FALSE;
-    char a[192];
-    u32 al = (u32)utf16_to_utf8(w, wn - 1, a, sizeof a - 1);
-    a[al] = 0;
-    if (!n) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!buf || *n < al + 1) { *n = al + 1; set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, a, al + 1);
-    *n = al + 1;
-    return TRUE;
-}
-
-/* SIDs: revision 1, count, 6-byte authority (big endian), sub-authorities */
-typedef struct { u8 rev, count, auth[6]; u32 sub[15]; } SID_;
-static u32 sid_len(const SID_ *s) { return 8 + 4u * s->count; }
-static int parse_sid(const char *str, SID_ *s)
-{
-    if (strncmp(str, "S-1-", 4)) return 0;
-    memset(s, 0, sizeof *s);
-    s->rev = 1;
-    char *e;
-    u64 auth = strtoull(str + 4, &e, 10);
-    for (int i = 0; i < 6; i++) s->auth[5 - i] = (u8)(auth >> (8 * i));
-    while (*e == '-' && s->count < 15) { s->sub[s->count++] = (u32)strtoull(e + 1, &e, 10); }
-    return *e == 0;
-}
-static void sid_str(const SID_ *s, char *out, size_t max)
-{
-    u64 auth = 0;
-    for (int i = 0; i < 6; i++) auth = auth << 8 | s->auth[i];
-    size_t n = (size_t)fmt_snprintf(out, max, "S-%u-%llu", s->rev, auth);
-    for (int i = 0; i < s->count && n < max; i++) n += (size_t)fmt_snprintf(out + n, max - n, "-%u", s->sub[i]);
-}
-static const struct { const char *sid, *name, *domain; u32 use; } known[] = {
-    { CM_USER_SID, CM_USER_NAME, "PORTALS", 1 },                    /* SidTypeUser */
-    { "S-1-5-32-544", "Administrators", "BUILTIN", 4 },             /* SidTypeAlias */
-    { "S-1-5-32-545", "Users", "BUILTIN", 4 },
-    { "S-1-1-0", "Everyone", "", 5 },                               /* SidTypeWellKnownGroup */
-    { "S-1-5-11", "Authenticated Users", "NT AUTHORITY", 5 },
-    { "S-1-5-4", "INTERACTIVE", "NT AUTHORITY", 5 },
-    { "S-1-5-18", "SYSTEM", "NT AUTHORITY", 5 },
-    { "S-1-5-19", "LOCAL SERVICE", "NT AUTHORITY", 5 },
-    { "S-1-5-20", "NETWORK SERVICE", "NT AUTHORITY", 5 },
-    { "S-1-16-12288", "High Mandatory Level", "Mandatory Label", 10 },
-};
-static BOOL WINAPI IsValidSid(const SID_ *s) { return s && s->rev == 1 && s->count <= 15; }
-static DWORD WINAPI GetLengthSid(const SID_ *s) { return IsValidSid(s) ? sid_len(s) : 0; }
-static BOOL WINAPI EqualSid(const SID_ *a, const SID_ *b) { return IsValidSid(a) && IsValidSid(b) && sid_len(a) == sid_len(b) && !memcmp(a, b, sid_len(a)); }
-static BOOL WINAPI CopySid(DWORD len, SID_ *d, const SID_ *s)
-{
-    if (!IsValidSid(s) || len < sid_len(s)) { set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(d, s, sid_len(s));
-    return TRUE;
-}
-static DWORD WINAPI GetSidLengthRequired(u8 n) { return 8 + 4u * n; }
-static BOOL WINAPI InitializeSid(SID_ *s, const u8 *auth, u8 n)
-{
-    if (!s || n > 15) return FALSE;
-    s->rev = 1; s->count = n; memcpy(s->auth, auth, 6);
-    for (int i = 0; i < n; i++) s->sub[i] = 0;
-    return TRUE;
-}
-static u32 *WINAPI GetSidSubAuthority(SID_ *s, DWORD i) { return &s->sub[i]; }
-static u8 *WINAPI GetSidSubAuthorityCount(SID_ *s) { return &s->count; }
-static u8 *WINAPI GetSidIdentifierAuthority(SID_ *s) { return s->auth; }
-static BOOL WINAPI AllocateAndInitializeSid(const u8 *auth, u8 n, u32 a0, u32 a1, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, SID_ **out)
-{
-    if (!out || n > 8) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    SID_ *s = proc_alloc(8 + 4u * n);
-    if (!s) { set_err(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    u32 v[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
-    s->rev = 1; s->count = n; memcpy(s->auth, auth, 6);
-    for (int i = 0; i < n; i++) s->sub[i] = v[i];
-    *out = s;
-    return TRUE;
-}
-static void *WINAPI FreeSid(SID_ *s) { wfree(s); return NULL; }
-typedef void *(WINAPI *localalloc_fn)(u32, size_t);
-static void *local_alloc(size_t n)
-{
-    static localalloc_fn la;
-    if (!la) la = (localalloc_fn)k32("LocalAlloc");
-    return la ? la(0x40, n) : NULL;
-}
-static BOOL WINAPI ConvertSidToStringSidA(const SID_ *s, char **out)
-{
-    if (!IsValidSid(s) || !out) { set_err(ERROR_INVALID_SID); return FALSE; }
-    char b[192];
-    sid_str(s, b, sizeof b);
-    *out = local_alloc(strlen(b) + 1);
-    if (!*out) { set_err(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    strcpy(*out, b);
-    return TRUE;
-}
-static BOOL WINAPI ConvertSidToStringSidW(const SID_ *s, wchar **out)
-{
-    if (!IsValidSid(s) || !out) { set_err(ERROR_INVALID_SID); return FALSE; }
-    char b[192];
-    sid_str(s, b, sizeof b);
-    size_t n = strlen(b);
-    *out = local_alloc(2 * n + 2);
-    if (!*out) { set_err(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    utf8_to_utf16(b, n, *out, n); (*out)[n] = 0;
-    return TRUE;
-}
-static BOOL WINAPI ConvertStringSidToSidA(const char *str, SID_ **out)
-{
-    SID_ s;
-    if (!str || !out || !parse_sid(str, &s)) { set_err(ERROR_INVALID_SID); return FALSE; }
-    *out = local_alloc(sid_len(&s));
-    if (!*out) { set_err(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    memcpy(*out, &s, sid_len(&s));
-    return TRUE;
-}
-static BOOL WINAPI ConvertStringSidToSidW(const wchar *str, SID_ **out)
-{
-    char a[192];
-    if (!str) { set_err(ERROR_INVALID_SID); return FALSE; }
-    size_t n = utf16_to_utf8(str, wcslen(str), a, sizeof a - 1); a[n] = 0;
-    return ConvertStringSidToSidA(a, out);
-}
-static int known_index(const SID_ *s)
-{
-    char b[192];
-    if (!IsValidSid(s)) return -1;
-    sid_str(s, b, sizeof b);
-    for (unsigned i = 0; i < sizeof known / sizeof known[0]; i++) if (!strcmp(b, known[i].sid)) return (int)i;
-    return -1;
-}
-static BOOL put_name_w(const char *s, wchar *out, DWORD *cch)
-{
-    size_t n = strlen(s);
-    if (!out || *cch <= n) { *cch = (DWORD)n + 1; return FALSE; }
-    size_t k = utf8_to_utf16(s, n, out, n); out[k] = 0;
-    *cch = (DWORD)k;
-    return TRUE;
-}
-static BOOL put_name_a(const char *s, char *out, DWORD *cch)
-{
-    size_t n = strlen(s);
-    if (!out || *cch <= n) { *cch = (DWORD)n + 1; return FALSE; }
-    memcpy(out, s, n + 1);
-    *cch = (DWORD)n;
-    return TRUE;
-}
-static BOOL WINAPI LookupAccountSidW(const wchar *sys, const SID_ *s, wchar *name, DWORD *cn, wchar *dom, DWORD *cd, u32 *use)
-{
-    (void)sys;
-    int i = known_index(s);
-    if (i < 0) { set_err(ERROR_NONE_MAPPED); return FALSE; }
-    if (!cn || !cd) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    BOOL a = put_name_w(known[i].name, name, cn), b = put_name_w(known[i].domain, dom, cd);
-    if (!a || !b) { set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (use) *use = known[i].use;
-    return TRUE;
-}
-static BOOL WINAPI LookupAccountSidA(const char *sys, const SID_ *s, char *name, DWORD *cn, char *dom, DWORD *cd, u32 *use)
-{
-    (void)sys;
-    int i = known_index(s);
-    if (i < 0) { set_err(ERROR_NONE_MAPPED); return FALSE; }
-    if (!cn || !cd) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    BOOL a = put_name_a(known[i].name, name, cn), b = put_name_a(known[i].domain, dom, cd);
-    if (!a || !b) { set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (use) *use = known[i].use;
-    return TRUE;
-}
-static BOOL lookup_name(const char *n, SID_ *s, u32 *idx)
-{
-    const char *bs = strrchr(n, '\\');
-    if (bs) n = bs + 1;
-    for (unsigned i = 0; i < sizeof known / sizeof known[0]; i++)
-        if (!stricmp_(n, known[i].name)) { parse_sid(known[i].sid, s); *idx = i; return TRUE; }
-    return FALSE;
-}
-static BOOL WINAPI LookupAccountNameA(const char *sys, const char *n, SID_ *sid, DWORD *cb, char *dom, DWORD *cd, u32 *use)
-{
-    (void)sys;
-    SID_ s; u32 i;
-    if (!n || !cb || !cd || !lookup_name(n, &s, &i)) { set_err(ERROR_NONE_MAPPED); return FALSE; }
-    BOOL ok = *cb >= sid_len(&s) && sid;
-    if (ok) memcpy(sid, &s, sid_len(&s));
-    *cb = sid_len(&s);
-    if (!put_name_a(known[i].domain, dom, cd) || !ok) { set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (use) *use = known[i].use;
-    return TRUE;
-}
-static BOOL WINAPI LookupAccountNameW(const wchar *sys, const wchar *n, SID_ *sid, DWORD *cb, wchar *dom, DWORD *cd, u32 *use)
-{
-    (void)sys;
-    char a[256];
-    SID_ s; u32 i;
-    if (!n || !cb || !cd) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t k = utf16_to_utf8(n, wcslen(n), a, sizeof a - 1); a[k] = 0;
-    if (!lookup_name(a, &s, &i)) { set_err(ERROR_NONE_MAPPED); return FALSE; }
-    BOOL ok = *cb >= sid_len(&s) && sid;
-    if (ok) memcpy(sid, &s, sid_len(&s));
-    *cb = sid_len(&s);
-    if (!put_name_w(known[i].domain, dom, cd) || !ok) { set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (use) *use = known[i].use;
-    return TRUE;
-}
-static BOOL WINAPI CreateWellKnownSid(u32 type, const SID_ *dom, SID_ *out, DWORD *cb)
-{
-    (void)dom;
-    const char *s = type == 1 ? "S-1-1-0" : type == 22 ? "S-1-5-18" : type == 26 ? "S-1-5-32-544" : type == 27 ? "S-1-5-32-545" :
-                    type == 17 ? "S-1-5-11" : type == 13 ? "S-1-5-4" : type == 23 ? "S-1-5-19" : type == 24 ? "S-1-5-20" :
-                    type == 68 ? "S-1-16-12288" : type == 66 ? "S-1-16-4096" : type == 67 ? "S-1-16-8192" : NULL;
-    SID_ sid;
-    if (!s || !cb || !parse_sid(s, &sid)) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!out || *cb < sid_len(&sid)) { *cb = sid_len(&sid); set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(out, &sid, sid_len(&sid));
-    *cb = sid_len(&sid);
-    return TRUE;
-}
-static BOOL WINAPI IsWellKnownSid(const SID_ *s, u32 type)
-{
-    u8 buf[68]; DWORD cb = sizeof buf;
-    return CreateWellKnownSid(type, NULL, (SID_ *)buf, &cb) && EqualSid(s, (SID_ *)buf);
-}
-static BOOL WINAPI CheckTokenMembership(HANDLE tok, const SID_ *s, BOOL *is)
-{
-    (void)tok;
-    if (!is) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    int i = known_index(s);
-    *is = i >= 0 && i <= 5;                                   /* the user, Administrators, Users, Everyone, ... */
-    return TRUE;
-}
-
-/* tokens: a real kernel handle (an event) so CloseHandle works; there is one user */
-static BOOL WINAPI OpenProcessToken(HANDLE proc, DWORD access, HANDLE *out)
-{
-    (void)proc; (void)access;
-    if (!out) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    *out = (HANDLE)sys_create_event(1, 0);
-    return *out != NULL;
-}
-static BOOL WINAPI OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *out)
-{
-    (void)th; (void)access; (void)self;
-    if (out) *out = NULL;
-    set_err(ERROR_NO_TOKEN);
-    return FALSE;
-}
-static BOOL WINAPI DuplicateTokenEx(HANDLE t, DWORD a, void *sa, int lvl, int type, HANDLE *out) { (void)t; (void)a; (void)sa; (void)lvl; (void)type; return OpenProcessToken(NULL, 0, out); }
-static BOOL WINAPI DuplicateToken(HANDLE t, int lvl, HANDLE *out) { (void)t; (void)lvl; return OpenProcessToken(NULL, 0, out); }
-static BOOL WINAPI ImpersonateSelf(int lvl) { (void)lvl; return TRUE; }
-static BOOL WINAPI RevertToSelf(void) { return TRUE; }
-static BOOL WINAPI SetThreadToken(HANDLE *th, HANDLE tok) { (void)th; (void)tok; return TRUE; }
-
-static const char *const privs[] = { NULL, NULL, "SeCreateTokenPrivilege", "SeAssignPrimaryTokenPrivilege", "SeLockMemoryPrivilege",
-    "SeIncreaseQuotaPrivilege", "SeMachineAccountPrivilege", "SeTcbPrivilege", "SeSecurityPrivilege", "SeTakeOwnershipPrivilege",
-    "SeLoadDriverPrivilege", "SeSystemProfilePrivilege", "SeSystemtimePrivilege", "SeProfileSingleProcessPrivilege",
-    "SeIncreaseBasePriorityPrivilege", "SeCreatePagefilePrivilege", "SeCreatePermanentPrivilege", "SeBackupPrivilege",
-    "SeRestorePrivilege", "SeShutdownPrivilege", "SeDebugPrivilege", "SeAuditPrivilege", "SeSystemEnvironmentPrivilege",
-    "SeChangeNotifyPrivilege", "SeRemoteShutdownPrivilege", "SeUndockPrivilege", "SeSyncAgentPrivilege",
-    "SeEnableDelegationPrivilege", "SeManageVolumePrivilege", "SeImpersonatePrivilege", "SeCreateGlobalPrivilege",
-    "SeTrustedCredManAccessPrivilege", "SeRelabelPrivilege", "SeIncreaseWorkingSetPrivilege", "SeTimeZonePrivilege",
-    "SeCreateSymbolicLinkPrivilege", "SeDelegateSessionUserImpersonatePrivilege" };
-#define N_PRIVS (sizeof privs / sizeof privs[0])
-static BOOL WINAPI LookupPrivilegeValueA(const char *sys, const char *name, u32 *luid)
-{
-    (void)sys;
-    for (u32 i = 2; name && i < N_PRIVS; i++) if (!stricmp_(name, privs[i])) { luid[0] = i; luid[1] = 0; return TRUE; }
-    set_err(1313);                                             /* ERROR_NO_SUCH_PRIVILEGE */
-    return FALSE;
-}
-static BOOL WINAPI LookupPrivilegeValueW(const wchar *sys, const wchar *name, u32 *luid)
-{
-    (void)sys;
-    char a[64];
-    if (!name) { set_err(1313); return FALSE; }
-    size_t n = utf16_to_utf8(name, wcslen(name), a, sizeof a - 1); a[n] = 0;
-    return LookupPrivilegeValueA(NULL, a, luid);
-}
-static BOOL WINAPI LookupPrivilegeNameW(const wchar *sys, const u32 *luid, wchar *out, DWORD *cch)
-{
-    (void)sys;
-    if (!luid || luid[0] < 2 || luid[0] >= N_PRIVS || !cch) { set_err(1313); return FALSE; }
-    if (!put_name_w(privs[luid[0]], out, cch)) { set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    return TRUE;
-}
-static BOOL WINAPI LookupPrivilegeNameA(const char *sys, const u32 *luid, char *out, DWORD *cch)
-{
-    (void)sys;
-    if (!luid || luid[0] < 2 || luid[0] >= N_PRIVS || !cch) { set_err(1313); return FALSE; }
-    if (!put_name_a(privs[luid[0]], out, cch)) { set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    return TRUE;
-}
-static BOOL WINAPI AdjustTokenPrivileges(HANDLE t, BOOL all, const void *np, DWORD len, void *prev, DWORD *ret)
-{
-    (void)t; (void)all; (void)np;
-    if (prev && len >= 4) memset(prev, 0, 4);
-    if (ret) *ret = 4;
-    set_err(ERROR_SUCCESS);                                    /* everything granted: we are the administrator */
-    return TRUE;
-}
-static BOOL WINAPI PrivilegeCheck(HANDLE t, void *set, BOOL *res) { (void)t; (void)set; if (res) *res = TRUE; return TRUE; }
-
-/* GetTokenInformation: the classes programs ask for */
-static BOOL WINAPI GetTokenInformation(HANDLE tok, u32 cls, void *buf, DWORD len, DWORD *ret)
-{
-    (void)tok;
-    u8 tmp[512];
-    memset(tmp, 0, sizeof tmp);
-    u32 need = 0;
-    SID_ s;
-    u64 base = (u64)buf;                                       /* pointers inside are absolute: built for buf */
-    switch (cls) {
-    case 1: case 4: case 5: {                                  /* TokenUser / TokenOwner / TokenPrimaryGroup */
-        parse_sid(CM_USER_SID, &s);
-        u32 off = cls == 1 ? 16 : 8;
-        *(u64 *)tmp = base + off;
-        memcpy(tmp + off, &s, sid_len(&s));
-        need = off + sid_len(&s);
-        break;
-    }
-    case 2: {                                                  /* TokenGroups */
-        static const char *const g[] = { "S-1-1-0", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-4", "S-1-5-11", "S-1-16-12288" };
-        static const u32 attr[] = { 7, 0xF, 7, 7, 7, 0x60 };
-        u32 n = 6, off = 8 + 16 * n;
-        *(u32 *)tmp = n;
-        for (u32 i = 0; i < n; i++) {
-            parse_sid(g[i], &s);
-            *(u64 *)(tmp + 8 + 16 * i) = base + off;
-            *(u32 *)(tmp + 16 + 16 * i) = attr[i];
-            memcpy(tmp + off, &s, sid_len(&s));
-            off += sid_len(&s);
-        }
-        need = off;
-        break;
-    }
-    case 3: {                                                  /* TokenPrivileges: shutdown, change notify (enabled) */
-        *(u32 *)tmp = 2;
-        *(u32 *)(tmp + 4) = 19; *(u32 *)(tmp + 12) = 0;
-        *(u32 *)(tmp + 16) = 23; *(u32 *)(tmp + 24) = 3;
-        need = 28;
-        break;
-    }
-    case 6: need = 8; break;                                   /* TokenDefaultDacl: none */
-    case 7: memcpy(tmp, "User32  ", 8); need = 16; break;      /* TokenSource */
-    case 8: *(u32 *)tmp = 1; need = 4; break;                  /* TokenType: primary */
-    case 10: *(u32 *)tmp = 0x1000; *(u32 *)(tmp + 8) = 0x3E7; *(s64 *)(tmp + 16) = 0x7FFFFFFFFFFFFFFFll;
-             *(u32 *)(tmp + 24) = 1; *(u32 *)(tmp + 40) = 6; *(u32 *)(tmp + 44) = 2; need = 56; break;   /* TokenStatistics */
-    case 12: *(u32 *)tmp = 1; need = 4; break;                 /* TokenSessionId */
-    case 17: *(u32 *)tmp = 0x3E7; need = 8; break;             /* TokenOrigin */
-    case 18: *(u32 *)tmp = 1; need = 4; break;                 /* TokenElevationType: default (no split token) */
-    case 20: *(u32 *)tmp = 1; need = 4; break;                 /* TokenElevation: elevated */
-    case 23: case 24: case 26: case 29: need = 4; break;       /* virtualization allowed/enabled, UIAccess, AppContainer: 0 */
-    case 25: {                                                 /* TokenIntegrityLevel: high */
-        parse_sid("S-1-16-12288", &s);
-        *(u64 *)tmp = base + 16; *(u32 *)(tmp + 8) = 0x60;
-        memcpy(tmp + 16, &s, sid_len(&s));
-        need = 16 + sid_len(&s);
-        break;
-    }
-    case 27: *(u32 *)tmp = 1; need = 4; break;                 /* TokenMandatoryPolicy: NO_WRITE_UP */
-    default: set_err(ERROR_INVALID_PARAMETER); return FALSE;
-    }
-    if (ret) *ret = need;
-    if (!buf || len < need) { set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, tmp, need);
-    return TRUE;
-}
-static BOOL WINAPI SetTokenInformation(HANDLE t, u32 c, void *b, DWORD l) { (void)t; (void)c; (void)b; (void)l; return TRUE; }
-
-/* security descriptors: enough for programs that build one for CreateFile / pipes */
-static BOOL WINAPI InitializeSecurityDescriptor(void *sd, DWORD rev)
-{
-    if (!sd) return FALSE;
-    memset(sd, 0, 40); ((u8 *)sd)[0] = (u8)rev;
-    return TRUE;
-}
-static BOOL WINAPI SetSecurityDescriptorDacl(void *sd, BOOL present, void *acl, BOOL def)
-{
-    if (!sd) return FALSE;
-    u16 *ctl = (u16 *)((u8 *)sd + 2);
-    *ctl = (u16)((*ctl & ~0xC) | (present ? 4 : 0) | (def ? 8 : 0));
-    *(void **)((u8 *)sd + 32) = acl;
-    return TRUE;
-}
-static BOOL WINAPI SetSecurityDescriptorOwner(void *sd, void *o, BOOL def) { (void)def; if (!sd) return FALSE; *(void **)((u8 *)sd + 8) = o; return TRUE; }
-static BOOL WINAPI SetSecurityDescriptorGroup(void *sd, void *g, BOOL def) { (void)def; if (!sd) return FALSE; *(void **)((u8 *)sd + 16) = g; return TRUE; }
-static BOOL WINAPI IsValidSecurityDescriptor(void *sd) { return sd && ((u8 *)sd)[0] == 1; }
-static BOOL WINAPI InitializeAcl(void *acl, DWORD size, DWORD rev)
-{
-    if (!acl || size < 8) return FALSE;
-    u8 *a = acl;
-    memset(a, 0, 8); a[0] = (u8)rev; *(u16 *)(a + 2) = (u16)size;
-    return TRUE;
-}
-static BOOL WINAPI AddAccessAllowedAce(void *acl, DWORD rev, DWORD mask, void *sid) { (void)acl; (void)rev; (void)mask; (void)sid; return TRUE; }
-static BOOL WINAPI AddAccessAllowedAceEx(void *acl, DWORD rev, DWORD fl, DWORD mask, void *sid) { (void)fl; return AddAccessAllowedAce(acl, rev, mask, sid); }
-static BOOL WINAPI ConvertStringSecurityDescriptorToSecurityDescriptorW(const wchar *s, DWORD rev, void **sd, DWORD *len)
-{
-    (void)s; (void)rev;
-    if (!sd) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    *sd = local_alloc(20);
-    if (!*sd) return FALSE;
-    ((u8 *)*sd)[0] = 1; ((u16 *)*sd)[1] = 0x8000;
-    if (len) *len = 20;
-    return TRUE;
-}
-static BOOL WINAPI ConvertStringSecurityDescriptorToSecurityDescriptorA(const char *s, DWORD rev, void **sd, DWORD *len)
-{
-    (void)s;
-    return ConvertStringSecurityDescriptorToSecurityDescriptorW(NULL, rev, sd, len);
 }
 
 /* ==== random numbers: ChaCha20, seeded from the CPU ================================ */
@@ -1462,85 +1038,21 @@ static BOOL WINAPI IsTextUnicode(const void *buf, int len, int *flags)
     return (out & (0x1 | 0x2)) && !(out & 0x20) && n > 0;
 }
 
-/* ==== event log and service manager: stubs ============================================= */
-static HANDLE WINAPI RegisterEventSourceW(const wchar *srv, const wchar *src) { (void)srv; (void)src; return (HANDLE)0xE7E0; }
-static HANDLE WINAPI RegisterEventSourceA(const char *srv, const char *src) { (void)srv; (void)src; return (HANDLE)0xE7E0; }
-static BOOL WINAPI DeregisterEventSource(HANDLE h) { (void)h; return TRUE; }
-static BOOL WINAPI ReportEventW(HANDLE h, u16 type, u16 cat, DWORD id, void *sid, u16 n, DWORD datalen, const wchar **strs, void *data)
-{
-    (void)h; (void)cat; (void)sid; (void)datalen; (void)data;
-    char line[256];
-    int k = fmt_snprintf(line, sizeof line, "eventlog: type %u id %u:", type, id & 0xFFFF);
-    for (u16 i = 0; strs && i < n && k < 240; i++) {
-        line[k++] = ' ';
-        k += (int)utf16_to_utf8(strs[i], wcslen(strs[i]), line + k, (size_t)(250 - k));
-    }
-    line[k++] = '\n'; line[k] = 0;
-    sys_debug(line);
-    return TRUE;
-}
-static BOOL WINAPI ReportEventA(HANDLE h, u16 type, u16 cat, DWORD id, void *sid, u16 n, DWORD datalen, const char **strs, void *data)
-{
-    wchar *w[8] = { 0 };
-    u16 m = n > 8 ? 8 : n;
-    for (u16 i = 0; i < m; i++) w[i] = a2w_dup(strs[i]);
-    BOOL r = ReportEventW(h, type, cat, id, sid, m, datalen, (const wchar **)w, data);
-    for (u16 i = 0; i < m; i++) wfree(w[i]);
-    return r;
-}
-static HANDLE WINAPI OpenEventLogW(const wchar *s, const wchar *n) { (void)s; (void)n; return (HANDLE)0xE7E1; }
-static HANDLE WINAPI OpenEventLogA(const char *s, const char *n) { (void)s; (void)n; return (HANDLE)0xE7E1; }
-static BOOL WINAPI CloseEventLog(HANDLE h) { (void)h; return TRUE; }
-static BOOL WINAPI ReadEventLogW(HANDLE h, DWORD f, DWORD o, void *b, DWORD n, DWORD *r, DWORD *m)
-{
-    (void)h; (void)f; (void)o; (void)b; (void)n;
-    if (r) *r = 0;
-    if (m) *m = 0;
-    set_err(ERROR_HANDLE_EOF);
-    return FALSE;
-}
-static BOOL WINAPI GetNumberOfEventLogRecords(HANDLE h, DWORD *n) { (void)h; if (n) *n = 0; return TRUE; }
-static BOOL WINAPI ClearEventLogW(HANDLE h, const wchar *b) { (void)h; (void)b; return TRUE; }
-static HANDLE WINAPI OpenSCManagerW(const wchar *m, const wchar *d, DWORD a) { (void)m; (void)d; (void)a; return (HANDLE)0x5C30; }
-static HANDLE WINAPI OpenSCManagerA(const char *m, const char *d, DWORD a) { (void)m; (void)d; (void)a; return (HANDLE)0x5C30; }
-static HANDLE WINAPI OpenServiceW(HANDLE scm, const wchar *n, DWORD a) { (void)scm; (void)n; (void)a; set_err(ERROR_SERVICE_DOES_NOT_EXIST); return NULL; }
-static HANDLE WINAPI OpenServiceA(HANDLE scm, const char *n, DWORD a) { (void)scm; (void)n; (void)a; set_err(ERROR_SERVICE_DOES_NOT_EXIST); return NULL; }
-static BOOL WINAPI CloseServiceHandle(HANDLE h) { (void)h; return TRUE; }
-static BOOL WINAPI StartServiceCtrlDispatcherW(const void *t) { (void)t; set_err(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT); return FALSE; }
-static BOOL WINAPI StartServiceCtrlDispatcherA(const void *t) { (void)t; set_err(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT); return FALSE; }
-static HANDLE WINAPI RegisterServiceCtrlHandlerExW(const wchar *n, void *f, void *c) { (void)n; (void)f; (void)c; set_err(1083); return NULL; }
-static HANDLE WINAPI RegisterServiceCtrlHandlerW(const wchar *n, void *f) { (void)n; (void)f; set_err(1083); return NULL; }
-
 #define E(n) { #n, (void *)n }
 static const export_t advapi32_exports[] = {
     E(RegCloseKey), E(RegConnectRegistryA), E(RegConnectRegistryW), E(RegCreateKeyA), E(RegCreateKeyExA), E(RegCreateKeyExW),
     E(RegCreateKeyW), E(RegDeleteKeyA), E(RegDeleteKeyExA), E(RegDeleteKeyExW), E(RegDeleteKeyValueA), E(RegDeleteKeyValueW),
     E(RegDeleteKeyW), E(RegDeleteTreeA), E(RegDeleteTreeW), E(RegDeleteValueA), E(RegDeleteValueW),
     E(RegDisablePredefinedCache), E(RegDisablePredefinedCacheEx), E(RegEnumKeyA), E(RegEnumKeyExA), E(RegEnumKeyExW),
-    E(RegEnumKeyW), E(RegEnumValueA), E(RegEnumValueW), E(RegFlushKey), E(RegGetKeySecurity), E(RegGetValueA),
+    E(RegEnumKeyW), E(RegEnumValueA), E(RegEnumValueW), E(RegFlushKey), E(RegGetValueA),
     E(RegGetValueW), E(RegLoadKeyA), E(RegLoadKeyW), E(RegLoadMUIStringW), E(RegNotifyChangeKeyValue), E(RegOpenCurrentUser),
     E(RegOpenKeyA), E(RegOpenKeyExA), E(RegOpenKeyExW), E(RegOpenKeyW), E(RegOpenUserClassesRoot), E(RegOverridePredefKey),
     E(RegQueryInfoKeyA), E(RegQueryInfoKeyW), E(RegQueryValueA), E(RegQueryValueExA), E(RegQueryValueExW), E(RegQueryValueW),
-    E(RegRestoreKeyW), E(RegSaveKeyW), E(RegSetKeySecurity), E(RegSetKeyValueA), E(RegSetKeyValueW), E(RegSetValueA),
+    E(RegRestoreKeyW), E(RegSaveKeyW), E(RegSetKeyValueA), E(RegSetKeyValueW), E(RegSetValueA),
     E(RegSetValueExA), E(RegSetValueExW), E(RegSetValueW), E(RegUnLoadKeyW),
     { "SHDeleteKeyW", (void *)SHDeleteKeyW },
-    E(GetUserNameA), E(GetUserNameW), E(OpenProcessToken), E(OpenThreadToken), E(GetTokenInformation), E(SetTokenInformation),
-    E(DuplicateToken), E(DuplicateTokenEx), E(ImpersonateSelf), E(RevertToSelf), E(SetThreadToken), E(AdjustTokenPrivileges),
-    E(LookupPrivilegeValueA), E(LookupPrivilegeValueW), E(LookupPrivilegeNameA), E(LookupPrivilegeNameW), E(PrivilegeCheck),
-    E(LookupAccountSidA), E(LookupAccountSidW), E(LookupAccountNameA), E(LookupAccountNameW), E(ConvertSidToStringSidA),
-    E(ConvertSidToStringSidW), E(ConvertStringSidToSidA), E(ConvertStringSidToSidW), E(IsValidSid), E(GetLengthSid),
-    E(EqualSid), E(CopySid), E(GetSidLengthRequired), E(InitializeSid), E(GetSidSubAuthority), E(GetSidSubAuthorityCount),
-    E(GetSidIdentifierAuthority), E(AllocateAndInitializeSid), E(FreeSid), E(CreateWellKnownSid), E(IsWellKnownSid),
-    E(CheckTokenMembership), E(InitializeSecurityDescriptor), E(SetSecurityDescriptorDacl), E(SetSecurityDescriptorOwner),
-    E(SetSecurityDescriptorGroup), E(IsValidSecurityDescriptor), E(InitializeAcl), E(AddAccessAllowedAce), E(AddAccessAllowedAceEx),
-    E(ConvertStringSecurityDescriptorToSecurityDescriptorA), E(ConvertStringSecurityDescriptorToSecurityDescriptorW),
     E(SystemFunction036), E(SystemFunction040), E(SystemFunction041), E(CryptAcquireContextA), E(CryptAcquireContextW),
     E(CryptReleaseContext), E(CryptGenRandom), E(IsTextUnicode),
-    E(RegisterEventSourceA), E(RegisterEventSourceW), E(DeregisterEventSource), E(ReportEventA), E(ReportEventW),
-    E(OpenEventLogA), E(OpenEventLogW), E(CloseEventLog), E(ReadEventLogW), E(GetNumberOfEventLogRecords),
-    { "ClearEventLogW", (void *)ClearEventLogW },
-    E(OpenSCManagerA), E(OpenSCManagerW), E(OpenServiceA), E(OpenServiceW), E(CloseServiceHandle),
-    E(StartServiceCtrlDispatcherA), E(StartServiceCtrlDispatcherW), E(RegisterServiceCtrlHandlerExW), E(RegisterServiceCtrlHandlerW),
     { NULL, NULL }
 };
 USER_DLL(advapi32, "advapi32.dll", advapi32_exports);
@@ -1551,9 +1063,6 @@ static const export_t kbase_exports[] = {
     E(RegEnumValueW), E(RegFlushKey), E(RegGetValueA), E(RegGetValueW), E(RegLoadMUIStringW), E(RegNotifyChangeKeyValue),
     E(RegOpenCurrentUser), E(RegOpenKeyExA), E(RegOpenKeyExW), E(RegQueryInfoKeyA), E(RegQueryInfoKeyW), E(RegQueryValueExA),
     E(RegQueryValueExW), E(RegSetValueExA), E(RegSetValueExW), E(RegSetKeyValueW), E(RegDeleteKeyValueW),
-    E(GetUserNameW), E(OpenProcessToken), E(OpenThreadToken), E(GetTokenInformation), E(CheckTokenMembership),
-    E(AllocateAndInitializeSid), E(FreeSid), E(EqualSid), E(GetLengthSid), E(IsValidSid), E(CopySid), E(CreateWellKnownSid),
-    E(AdjustTokenPrivileges), E(InitializeSecurityDescriptor), E(SetSecurityDescriptorDacl),
     { NULL, NULL }
 };
 USER_DLL(kbase_reg, "kernel32.dll", kbase_exports);

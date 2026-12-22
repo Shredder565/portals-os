@@ -18,7 +18,7 @@
  *   (StringFromGUID2, StringFromCLSID/IID, CLSIDFromString, IIDFromString,
  *   CLSIDFromProgID, ProgIDFromCLSID), CoCreateGuid (and rpcrt4's UuidCreate),
  *   CreateStreamOnHGlobal (a memory IStream), PropVariantClear, error info
- *   objects, and stubs for drag and drop / security / the clipboard.
+ *   objects, and stubs for security (drag and drop and the OLE clipboard: oledd.c).
  */
 #include "com.h"
 
@@ -79,6 +79,24 @@ static int apt_find(u32 tid, int make)
     for (int i = 0; i < MAXAPT; i++) if (apts[i].count <= 0) { apts[i].tid = tid; apts[i].count = 0; apts[i].ole = 0; return i; }
     return -1;
 }
+/* remote.c: marshaling, proxies, local servers */
+void com_apartment_gone(u32 tid);
+HRESULT com_register_local(const CLSID *clsid, IUnknown *obj, u32 flags, u32 cookie);
+void com_revoke_local(u32 cookie);
+HRESULT com_resume_classes(void);
+HRESULT com_local_class(const CLSID *clsid, const IID *iid, void **out);
+HRESULT WINAPI com_CoMarshalInterface(void *stm, const IID *iid, IUnknown *unk, u32 ctx, void *pv, u32 flags);
+HRESULT WINAPI com_CoUnmarshalInterface(void *stm, const IID *iid, void **out);
+HRESULT WINAPI com_CoMarshalInterThread(const IID *iid, IUnknown *unk, void **out);
+HRESULT WINAPI com_CoGetInterfaceAndReleaseStream(void *stm, const IID *iid, void **out);
+HRESULT WINAPI com_CoWaitForMultipleHandles(u32 flags, u32 ms, u32 n, void *const *h, u32 *index);
+int com_apartment_model(u32 tid)
+{
+    ulock(&apt_lock);
+    int i = apt_find(tid, 0), m = i >= 0 ? apts[i].model : 0;
+    uunlock(&apt_lock);
+    return m;
+}
 static HRESULT WINAPI CoInitializeEx(void *res, u32 flags)
 {
     (void)res;
@@ -102,9 +120,10 @@ static void WINAPI CoUninitialize(void)
 {
     ulock(&apt_lock);
     int i = apt_find(current_tid_u(), 0);
-    int last = 0;
-    if (i >= 0 && --apts[i].count == 0) { if (apts[i].model == 2) mta_users--; apts[i].tid = 0; last = 1; }
+    int last = 0, sta = 0;
+    if (i >= 0 && --apts[i].count == 0) { if (apts[i].model == 2) mta_users--; else sta = 1; apts[i].tid = 0; last = 1; }
     uunlock(&apt_lock);
+    if (sta) com_apartment_gone(current_tid_u());             /* what the apartment exported is disconnected */
     if (last) CoFreeUnusedLibraries();
 }
 static HRESULT WINAPI OleInitialize(void *res)
@@ -217,6 +236,8 @@ typedef LONG (WINAPI *regquery_fn)(HKEY, const wchar *, u32 *, u32 *, u8 *, u32 
 typedef LONG (WINAPI *regclose_fn)(HKEY);
 typedef u32 (WINAPI *expand_fn)(const wchar *, wchar *, u32);
 /* the default (name NULL) or named string value of HKCR\sub; expands REG_EXPAND_SZ */
+static int reg_string(const wchar *sub, const wchar *name, wchar *out, int cch);
+int com_reg_string(const wchar *sub, const wchar *name, wchar *out, int cch) { return reg_string(sub, name, out, cch); }
 static int reg_string(const wchar *sub, const wchar *name, wchar *out, int cch)
 {
     DLLFN(ro, "advapi32.dll", "RegOpenKeyExW", regopen_fn);
@@ -282,6 +303,10 @@ static HRESULT WINAPI CoRegisterClassObject(const CLSID *clsid, IUnknown *obj, u
     wchar g[40]; char a[40];
     StringFromGUID2(clsid, g, 40); w2a_(g, a, 40);
     com_log("[com] class %s registered in this process (cookie %u)\n", a, *cookie);
+    if (ctx & CLSCTX_LOCAL_SERVER) {                              /* other processes find it through remote.c */
+        HRESULT r = com_register_local(clsid, obj, flags, *cookie);
+        if (FAILED(r)) com_log("[com] class %s: cannot be offered to other processes (0x%08x)\n", a, (u32)r);
+    }
     return S_OK;
 }
 static HRESULT WINAPI CoRevokeClassObject(u32 cookie)
@@ -291,13 +316,15 @@ static HRESULT WINAPI CoRevokeClassObject(u32 cookie)
     for (int i = 0; i < MAXREG; i++) if (regs[i].used && regs[i].cookie == cookie) { o = regs[i].obj; regs[i].used = 0; }
     uunlock(&reg_lock);
     if (!o) return CO_E_OBJNOTREG;
+    com_revoke_local(cookie);
     o->lpVtbl->Release(o);
     return S_OK;
 }
-static HRESULT WINAPI CoResumeClassObjects(void) { return S_OK; }
+static HRESULT WINAPI CoResumeClassObjects(void) { return com_resume_classes(); }
 static HRESULT WINAPI CoSuspendClassObjects(void) { return S_OK; }
-static u32 WINAPI CoAddRefServerProcess(void) { return 1; }
-static u32 WINAPI CoReleaseServerProcess(void) { return 0; }
+static u32 server_locks;
+static u32 WINAPI CoAddRefServerProcess(void) { return __atomic_add_fetch(&server_locks, 1, __ATOMIC_SEQ_CST); }
+static u32 WINAPI CoReleaseServerProcess(void) { return server_locks ? __atomic_sub_fetch(&server_locks, 1, __ATOMIC_SEQ_CST) : 0; }
 
 /* in-process server DLLs we loaded */
 #define MAXDLL 32
@@ -342,6 +369,17 @@ static HRESULT inproc_class(const CLSID *clsid, const IID *iid, void **out)
     return r;
 }
 
+/* BUILTIN_CLASS_PROVIDER (com.h): providers of other folders, collected by the linker between these two */
+__attribute__((used, section(".ucls$a"))) static const builtin_class_fn ucls_start = NULL;
+__attribute__((used, section(".ucls$z"))) static const builtin_class_fn ucls_end = NULL;
+static HRESULT builtin_classes(const CLSID *clsid, const IID *iid, void **out)
+{
+    const builtin_class_fn *a = &ucls_start + 1, *b = &ucls_end;
+    __asm__("" : "+r"(a), "+r"(b));
+    for (; a < b; a++) if (*a) { HRESULT r = (*a)(clsid, iid, out); if (r != CLASS_E_CLASSNOTAVAILABLE) return r; }
+    return CLASS_E_CLASSNOTAVAILABLE;
+}
+
 static HRESULT WINAPI CoGetClassObject(const CLSID *clsid, u32 ctx, void *server, const IID *iid, void **out)
 {
     (void)server;
@@ -352,17 +390,19 @@ static HRESULT WINAPI CoGetClassObject(const CLSID *clsid, u32 ctx, void *server
     for (int i = 0; i < MAXREG; i++) if (regs[i].used && guid_eq(&regs[i].clsid, clsid) && (regs[i].ctx & ctx)) {
         o = regs[i].obj;
         o->lpVtbl->AddRef(o);
-        if (regs[i].flags == REGCLS_SINGLEUSE) regs[i].used = 0;
+        if ((regs[i].flags & 3) == REGCLS_SINGLEUSE && !(regs[i].ctx & CLSCTX_LOCAL_SERVER)) regs[i].used = 0;
         break;
     }
     uunlock(&reg_lock);
     if (o) { HRESULT r = o->lpVtbl->QueryInterface(o, iid, out); o->lpVtbl->Release(o); return r; }
     if (shell32_get_class_object) { HRESULT r = shell32_get_class_object(clsid, iid, out); if (r != CLASS_E_CLASSNOTAVAILABLE) return r; }
+    { HRESULT r = builtin_classes(clsid, iid, out); if (r != CLASS_E_CLASSNOTAVAILABLE) return r; }
     if (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) {
         HRESULT r = inproc_class(clsid, iid, out);
         if (r != REGDB_E_CLASSNOTREG || !(ctx & CLSCTX_LOCAL_SERVER)) return r;
     }
-    return REGDB_E_CLASSNOTREG;                                 /* LocalServer32 / remote servers: not yet */
+    if (ctx & CLSCTX_LOCAL_SERVER) return com_local_class(clsid, iid, out);      /* HKCR\CLSID\{..}\LocalServer32 (remote.c) */
+    return REGDB_E_CLASSNOTREG;
 }
 
 static HRESULT WINAPI CoCreateInstance(const CLSID *clsid, IUnknown *outer, u32 ctx, const IID *iid, void **out)
@@ -430,16 +470,7 @@ static HRESULT WINAPI CoSetProxyBlanket(void *p, u32 a, u32 b, wchar *c, u32 d, 
 static HRESULT WINAPI CoImpersonateClient(void) { return S_OK; }
 static HRESULT WINAPI CoRevertToSelf(void) { return S_OK; }
 typedef u32 (WINAPI *waitmulti_fn)(u32, const void *const *, BOOL, u32);
-static HRESULT WINAPI CoWaitForMultipleHandles(u32 flags, u32 ms, u32 n, void *const *h, u32 *index)
-{
-    DLLFN(wf, "kernel32.dll", "WaitForMultipleObjects", waitmulti_fn);
-    if (!index || !h || !n) return E_INVALIDARG;
-    u32 r;
-    if (wf) r = wf(n, (const void *const *)h, (flags & 1) != 0, ms); else r = 0x102;
-    if (r == 0x102) return (HRESULT)0x8001011F;                   /* RPC_S_CALLPENDING */
-    *index = r;
-    return S_OK;
-}
+static HRESULT WINAPI CoWaitForMultipleHandles(u32 flags, u32 ms, u32 n, void *const *h, u32 *index) { return com_CoWaitForMultipleHandles(flags, ms, n, h, index); }
 
 /* ==== a memory IStream (CreateStreamOnHGlobal) ===================================================== */
 typedef struct { const void *vtbl; u32 refs; u8 *data; u64 size, cap, pos; IUnknown *ptr; } memstream;
@@ -570,27 +601,10 @@ static void *WINAPI SHCreateMemStream(const u8 *init, u32 n)
     if (s && init && n && ms_reserve(s, n)) { memcpy(s->data, init, n); s->size = n; }
     return s;
 }
-static HRESULT WINAPI CoMarshalInterThreadInterfaceInStream(const IID *iid, IUnknown *u, void **out)
-{
-    if (!u || !out) return E_INVALIDARG;
-    memstream *s = ms_new();
-    if (!s) return E_OUTOFMEMORY;
-    HRESULT r = u->lpVtbl->QueryInterface(u, iid, (void **)&s->ptr);       /* the pointer itself travels */
-    if (FAILED(r)) { ms_release(s); return r; }
-    *out = s;
-    return S_OK;
-}
-static HRESULT WINAPI CoGetInterfaceAndReleaseStream(void *stm, const IID *iid, void **out)
-{
-    memstream *s = stm;
-    if (!s || !out) return E_INVALIDARG;
-    HRESULT r = s->ptr ? s->ptr->lpVtbl->QueryInterface(s->ptr, iid, out) : E_NOINTERFACE;
-    ms_release(s);
-    return r;
-}
-static HRESULT WINAPI CoMarshalInterface(void *stm, const IID *iid, IUnknown *u, u32 a, void *b, u32 c)
-{ (void)stm; (void)iid; (void)u; (void)a; (void)b; (void)c; return E_NOTIMPL; }
-static HRESULT WINAPI CoUnmarshalInterface(void *stm, const IID *iid, void **out) { (void)stm; (void)iid; if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI CoMarshalInterThreadInterfaceInStream(const IID *iid, IUnknown *u, void **out) { return com_CoMarshalInterThread(iid, u, out); }
+static HRESULT WINAPI CoGetInterfaceAndReleaseStream(void *stm, const IID *iid, void **out) { return com_CoGetInterfaceAndReleaseStream(stm, iid, out); }
+static HRESULT WINAPI CoMarshalInterface(void *stm, const IID *iid, IUnknown *u, u32 a, void *b, u32 c) { return com_CoMarshalInterface(stm, iid, u, a, b, c); }
+static HRESULT WINAPI CoUnmarshalInterface(void *stm, const IID *iid, void **out) { return com_CoUnmarshalInterface(stm, iid, out); }
 
 /* ==== PROPVARIANT, error info, OLE stubs ======================================================== */
 typedef struct { u16 vt, r1, r2, r3; union { void *p; u64 u; wchar *s; IUnknown *unk; } v; u64 pad; } PROPVARIANT_;
@@ -618,14 +632,6 @@ static HRESULT WINAPI PropVariantCopy(PROPVARIANT_ *d, const PROPVARIANT_ *s)
 static IUnknown *thread_errinfo;                                  /* one per process for now */
 static HRESULT WINAPI SetErrorInfo(u32 r, IUnknown *e) { (void)r; if (e) e->lpVtbl->AddRef(e); if (thread_errinfo) thread_errinfo->lpVtbl->Release(thread_errinfo); thread_errinfo = e; return S_OK; }
 static HRESULT WINAPI GetErrorInfo(u32 r, IUnknown **e) { (void)r; if (!e) return E_INVALIDARG; *e = thread_errinfo; thread_errinfo = NULL; return *e ? S_OK : S_FALSE; }
-static HRESULT WINAPI RegisterDragDrop(void *h, void *t) { (void)h; (void)t; return S_OK; }
-static HRESULT WINAPI RevokeDragDrop(void *h) { (void)h; return S_OK; }
-static HRESULT WINAPI DoDragDrop(void *a, void *b, u32 c, u32 *d) { (void)a; (void)b; (void)c; if (d) *d = 0; return (HRESULT)0x00040101; }   /* DRAGDROP_S_CANCEL */
-static HRESULT WINAPI OleSetClipboard(void *d) { (void)d; return (HRESULT)0x800401D0; }       /* CLIPBRD_E_CANT_OPEN */
-static HRESULT WINAPI OleGetClipboard(void **d) { if (d) *d = NULL; return (HRESULT)0x800401D0; }
-static HRESULT WINAPI OleFlushClipboard(void) { return S_OK; }
-static HRESULT WINAPI OleIsCurrentClipboard(void *d) { (void)d; return S_FALSE; }
-static void WINAPI ReleaseStgMedium(void *m) { (void)m; }
 static HRESULT WINAPI CoRegisterMessageFilter(void *a, void **b) { (void)a; if (b) *b = NULL; return S_OK; }
 static HRESULT WINAPI CoGetObjectContext(const IID *iid, void **out) { (void)iid; if (out) *out = NULL; return E_NOINTERFACE; }
 static HRESULT WINAPI CoGetCallContext(const IID *iid, void **out) { (void)iid; if (out) *out = NULL; return (HRESULT)0x8001010D; }
@@ -688,11 +694,11 @@ static const export_t ole32_exports[] = {
     E(CoMarshalInterface), E(CoRegisterClassObject), E(CoRegisterMessageFilter), E(CoReleaseServerProcess),
     E(CoResumeClassObjects), E(CoRevertToSelf), E(CoRevokeClassObject), E(CoSetProxyBlanket), E(CoSuspendClassObjects),
     E(CoTaskMemAlloc), E(CoTaskMemFree), E(CoTaskMemRealloc), E(CoUninitialize), E(CoUnmarshalInterface),
-    E(CoWaitForMultipleHandles), E(CreateBindCtx), E(CreateStreamOnHGlobal), E(DoDragDrop), E(GetErrorInfo),
-    E(GetHGlobalFromStream), E(IIDFromString), E(IsEqualGUID), E(MkParseDisplayName), E(OleFlushClipboard),
-    E(OleGetClipboard), E(OleInitialize), E(OleIsCurrentClipboard), E(OleSetClipboard), E(OleUninitialize),
-    E(ProgIDFromCLSID), E(PropVariantClear), E(PropVariantCopy), E(RegisterDragDrop), E(ReleaseStgMedium),
-    E(RevokeDragDrop), E(SetErrorInfo), E(StgCreateDocfile), E(StgOpenStorage), E(StringFromCLSID), E(StringFromGUID2),
+    E(CoWaitForMultipleHandles), E(CreateBindCtx), E(CreateStreamOnHGlobal), E(GetErrorInfo),
+    E(GetHGlobalFromStream), E(IIDFromString), E(IsEqualGUID), E(MkParseDisplayName), 
+    E(OleInitialize), E(OleUninitialize),
+    E(ProgIDFromCLSID), E(PropVariantClear), E(PropVariantCopy), 
+    E(SetErrorInfo), E(StgCreateDocfile), E(StgOpenStorage), E(StringFromCLSID), E(StringFromGUID2),
     { "StringFromIID", (void *)StringFromCLSID }, { "CLSIDFromStringWrap", (void *)CLSIDFromStringWrap },
     { NULL, NULL }
 };

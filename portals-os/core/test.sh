@@ -249,12 +249,18 @@ if [ "${SKIP_EXTRA:-0}" != 1 ]; then
     tests/net/run-host-tests.sh || fail=1   # network stack on the host: IPv4 + IPv6 golden bytes, TCP on a lossy link (v4/v6), Winsock
     tests/gpu/intel/run.sh || fail=1        # Intel display driver: register-level fake (host) + idle in QEMU
     python3 tests/net/net-test.py --img out/portals-core-test.img --log out --wsget || fail=1   # every NIC: IPv4 + IPv6 (SLAAC, DHCPv6, ping6, AAAA, HTTP, PMTU), wsget.exe v4/v6
+    tests/net/tls/run.sh out || fail=1      # TLS 1.2/1.3 + X.509 + crypto (vectors, OpenSSL interop), Schannel, WinHTTP/WinINet/urlmon, CNG, firewall (QEMU)
     tests/usb/run.sh out || fail=1          # xHCI: keyboard, mouse, tablet, hub, sticks, hot-plug
     tests/audio/run.sh out || fail=1        # sound: HD Audio, mixer, winmm (waveOut/In, PlaySound, Beep)
+    tests/media/run.sh out || fail=1        # sound + media 2: WASAPI/MMDevAPI, DirectSound, Media Foundation (MP3, MJPEG AVI), a player
     tests/com/run.sh out || fail=1          # COM (regsvr32, CoCreateInstance, BSTR/VARIANT/SAFEARRAY), shell32 (known folders, ShellExecute)
+    tests/security/run.sh out || fail=1     # users + tokens + ACLs (two boots), services (SCM, sc, auto-start, failure restart), out-of-process COM, the UAC prompt
     tests/usb/run.sh out ehci-uhci ehci uhci ohci || fail=1   # the same on EHCI (+ UHCI companions), UHCI, OHCI
+    tests/acpi/run.sh out || fail=1         # ACPI: AML interpreter (host, iasl), events/EC/power (host), q35 + pc with a fake battery SSDT: tray, WM_POWERBROADCAST, lid, power button, S5
+    tests/input/run.sh || fail=1            # touchpads (host): DesignWare I2C model, HID over I2C, Precision Touchpad gestures
     if [ "${GUI_TESTS:-1}" = 1 ]; then tests/gui/run.sh || fail=1; fi
     if [ "${GPU_TESTS:-1}" = 1 ]; then tests/gpu/run.sh || fail=1; fi   # display drivers: virtio-gpu, std VGA, VMware SVGA, GOP
+    if [ "${GL_TESTS:-1}" = 1 ]; then tests/opengl/run.sh || fail=1; fi   # OpenGL: GLSL compiler, conformance against Mesa (host), the demos in QEMU
 fi
 
 if [ $fail != 0 ]; then

@@ -39,8 +39,20 @@
 #define WF_SET_CWD     0x1913   /* (path) */
 #define WF_DRIVES      0x1914   /* () -> bit mask, bit 0 = A: */
 #define WF_VOLUME      0x1915   /* (drive letter, wf_volinfo *) */
-#define WF_HANDLE_KIND 0x1916   /* (h) -> 0 not a file handle, 1 file, 2 directory, 3 find */
+#define WF_HANDLE_KIND 0x1916   /* (h) -> 0 not a file handle, 1 file, 2 directory, 3 find, 4 change notification */
 #define WF_GET_PATH    0x1917   /* (h, char out[WF_PATH_MAX]) */
+/* folder change notices (ReadDirectoryChangesW, FindFirstChangeNotification) */
+#define WF_WATCH_READ  0x1918   /* (dir h, buf, len, u32 *got, filter | subtree << 31, timeout ms / ~0) -> 0, 258 timeout */
+#define WF_WATCH_ASYNC 0x1919   /* (dir h, buf, len, OVERLAPPED *, filter | subtree << 31, event h or 0) -> 0 done, 997 pending */
+#define WF_WATCH_CANCEL 0x191A  /* (dir h): CancelIo - a pending read ends with STATUS_CANCELLED */
+#define WF_CHANGE_FIRST 0x191B  /* (path, subtree, filter, u64 *handle): a waitable change handle */
+#define WF_CHANGE_NEXT  0x191C  /* (h): re-arm (stays signalled if more changes came) */
+/* sections and views (fs/win32/section.c) */
+#define WF_SECTION_CREATE 0x1920 /* (file h or 0, PAGE_* | SEC_*, size, name or 0, u64 *h) -> 0 / 183 existed */
+#define WF_SECTION_OPEN   0x1921 /* (name, access, u64 *h) */
+#define WF_MAP_VIEW       0x1922 /* (section h, FILE_MAP_*, offset, size, u64 *base in/out) */
+#define WF_UNMAP_VIEW     0x1923 /* (address in the view) */
+#define WF_FLUSH_VIEW     0x1924 /* (address, size) */
 
 #define WF_PATH_MAX 1024        /* UTF-8 bytes, with the 0 */
 

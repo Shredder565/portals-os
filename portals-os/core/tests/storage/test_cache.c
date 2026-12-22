@@ -19,6 +19,10 @@
  *      foreign clusters or a chain shorter than the file;
  *   3. eviction: with far more dirty blocks than the cache holds, the
  *      order still holds (sampled fsck runs).
+ * With a third argument "exfat" the image is exFAT: the same workload, with
+ * fsck.exfat as the judge (it reports clusters in use but marked free,
+ * entries pointing at free clusters, bad entry set checksums; clusters
+ * marked used that nothing points to are what a power cut may leave).
  * Prints PASS/FAIL lines; exits 1 on failure.
  */
 #include "../../fs/fs.h"
@@ -94,9 +98,26 @@ static long find_bytes_write(const u8 *pat, u32 len, size_t from, size_t upto)
 
 /* ---- crash replay ------------------------------------------------------------------- */
 static const char *workdir;
+static int exfat_mode;
 static int fsck_ok(const char *img, char *why, size_t whysz)
 {
     char cmd[1024];
+    if (exfat_mode) {
+        snprintf(cmd, sizeof cmd, "fsck.exfat -n '%s' 2>&1", img);
+        FILE *p = popen(cmd, "r");
+        char line[512];
+        int ok = 1;
+        why[0] = 0;
+        while (p && fgets(line, sizeof line, p)) {
+            /* acceptable after a power cut: an appended chain the entry does not count yet */
+            if (strstr(line, "ERROR") && !strstr(line, "more clusters are allocated")) {
+                ok = 0;
+                if (!why[0]) snprintf(why, whysz, "%s", line);
+            }
+        }
+        if (p) pclose(p);
+        return ok;
+    }
     snprintf(cmd, sizeof cmd, "fsck.fat -n -V '%s' 2>&1", img);
     FILE *p = popen(cmd, "r");
     char line[512];
@@ -170,8 +191,9 @@ static int put(const char *path, const void *data, u32 len)
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) { fprintf(stderr, "usage: test_cache IMAGE WORKDIR\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: test_cache IMAGE WORKDIR [exfat]\n"); return 2; }
     workdir = argv[2];
+    exfat_mode = argc > 3 && !strcmp(argv[3], "exfat");
     FILE *f = fopen(argv[1], "rb");
     if (!f) { perror(argv[1]); return 2; }
     fseek(f, 0, SEEK_END);
@@ -181,7 +203,7 @@ int main(int argc, char **argv)
     if (fread(disk, 1, disk_bytes, f) != disk_bytes) return 2;
     fclose(f);
     memcpy(orig, disk, disk_bytes);
-    layout();
+    if (!exfat_mode) layout();
 
     static blkdev mem;
     strcpy(mem.name, "mem0");
@@ -190,7 +212,9 @@ int main(int argc, char **argv)
     blk_register(&mem);
     vfs_init();
     vfs_volinfo vi;
-    check(vfs_volume_info('C', &vi) == 0, "volume mounted (%s, %u sectors per cluster)", vi.fs_name, spc);
+    memset(&vi, 0, sizeof vi);
+    int vierr = vfs_volume_info('C', &vi);
+    check(vierr == 0, "volume mounted (%s, %u bytes per cluster)", vi.fs_name, vi.cluster_size);
     vfs_sync();
     memcpy(orig, disk, disk_bytes);                            /* the state the log starts from */
     recording = 1;
@@ -201,6 +225,14 @@ int main(int argc, char **argv)
     memcpy(data, "PORTALS-DATA-MARK", 17);
     size_t s1 = n_log;
     put("C:\\FILE1.TXT", data, sizeof data);
+    if (exfat_mode) {                                           /* data before the entry set naming it */
+        static const u8 uname[] = { 'F', 0, 'I', 0, 'L', 0, 'E', 0, '1', 0, '.', 0, 'T', 0, 'X', 0, 'T', 0 };
+        vfs_sync();
+        long namew = find_bytes_write(uname, sizeof uname, s1, n_log);
+        long dataw = find_bytes_write((const u8 *)"PORTALS-DATA-MARK", 17, s1, n_log);
+        check(namew >= 0 && dataw >= 0 && dataw < namew, "file data written before its directory entry set (#%ld < #%ld)",
+              dataw - (long)s1, namew - (long)s1);
+    } else {
     u64 writes_before_sync = 0;                                 /* (file data of whole blocks goes straight out) */
     for (size_t i = s1; i < n_log; i++) if (log_[i].data && (log_[i].lba < data_start || find_entry_write("FILE1   TXT", i) == (long)i)) writes_before_sync++;
     vfs_sync();
@@ -215,6 +247,7 @@ int main(int argc, char **argv)
     check(dirw > 0 && lastfat >= 0 && lastfat < dirw && barrier_between,
           "FAT written (and flushed) before the directory entry (last FAT write #%ld, entry #%ld)", lastfat - (long)s1, dirw - (long)s1);
     check(dataw >= 0 && dataw < dirw, "file data written before the directory entry (#%ld < #%ld)", dataw - (long)s1, dirw - (long)s1);
+    }
 
     /* 2. folders, many files (the directory grows), append, truncate, rename, delete */
     vfs_mkdir("C:\\DIR");

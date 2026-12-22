@@ -109,6 +109,7 @@ void  kuser_init(void);                      /* kuser.c: fill it (after SMP star
 void  kuser_tick(void);                      /* kuser.c: the clocks, every timer tick on CPU 0 */
 void  cm_boot(void);                         /* cm.c: load the registry hives (disks mounted) */
 void  cm_shutdown(void);                     /* cm.c: write changed hives (before the disks sync) */
+void  se_boot(void);                         /* se.c: accounts, the logon session, services.exe (after cm_boot) */
 size_t mm_total_pages(void);
 extern u64 *kernel_pml4;
 extern u64 user_min;                         /* lowest user address (above the identity map) */
@@ -284,6 +285,7 @@ typedef struct thread {
     void  *karg;
     u64    user_start, user_arg, user_rdx, user_rsp;   /* user thread start */
     u64    cpu_ms;                           /* time used (ticks) */
+    struct token *imp_token;                 /* impersonation token (se.c), NULL = the process token */
 } thread_t;
 
 void   sched_init(void);
@@ -340,6 +342,9 @@ typedef struct process {
     int    foreground;
     spinlock_t lock;
     char   cwd[260];                         /* current directory (fs/win32), inherited by children */
+    struct token *token;                     /* primary access token (se.c) */
+    u8    *sd; u32 sdlen;                    /* security descriptor of the process object */
+    u32    hacc[MAX_HANDLES];                /* access granted to each handle */
 } process_t;
 extern process_t *all_procs;
 process_t *current_process(void);
@@ -347,10 +352,16 @@ process_t *current_process(void);
  * (NULL = default). Returns the process with one reference held by the
  * caller, or NULL (*err = Windows error). */
 process_t *process_create(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err);
+/* The same with a primary token (NULL: a copy of the creator's; the kernel shell's for kernel threads).
+ * The token reference is taken over. *err = 740 if the program asks for an administrator and the token is not elevated. */
+struct token;
+process_t *process_create_ex(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err, struct token *tok);
 void process_terminate(process_t *p, u32 code);
 void process_thread_exited(thread_t *t);
 process_t *process_by_pid(u32 pid);
-u64  handle_add(process_t *p, kobj *o);      /* 0 if the table is full */
+u64  handle_add(process_t *p, kobj *o);      /* 0 if the table is full; full access */
+u64  handle_add_access(process_t *p, kobj *o, u32 access);   /* with the access the open was granted */
+u32  handle_access(process_t *p, u64 h);     /* granted access of a handle (all for pseudo handles) */
 kobj *handle_get(process_t *p, u64 h, int type);   /* type 0 = any; adds no reference */
 int  handle_close(process_t *p, u64 h);
 void handles_close_all(process_t *p);

@@ -73,12 +73,17 @@ int irq_register_isa(int isa_irq, irq_handler_t h, void *ctx)
     return irq_register_gsi(gsi, level, low, h, ctx);
 }
 
+int acpi_pci_irq(pci_dev_t *d, u32 *gsi, int *level, int *active_low) __attribute__((weak));
+
 int irq_register_pci(pci_dev_t *d, irq_handler_t h, void *ctx)
 {
     if (pci_find_cap(d, 0x05)) {
         int v = irq_alloc_vector();
         if (v >= 0 && irq_register(v, h, ctx) == 0 && pci_enable_msi(d, v) == 0) return v;
     }
+    /* The ACPI driver's answer from the bridge's _PRT (drivers/acpi/acpi.c), when it is there. */
+    u32 gsi; int level, low;
+    if (acpi_pci_irq && acpi_pci_irq(d, &gsi, &level, &low) == 0) return irq_register_gsi(gsi, level, low, h, ctx);
     if (!d->irq_pin || d->irq_line == 0xFF || !d->irq_line) return -1;
     /* Without an AML interpreter we trust the firmware's interrupt line
      * register (QEMU and most PCs fill it in for the I/O APIC numbering). */
@@ -206,8 +211,11 @@ static spinlock_t ev_lock = SPINLOCK_INIT;
 static kevent_t ev_ready;
 static int ev_init;
 
+void (*volatile input_activity_hook)(void);      /* drivers/acpi/power_sys.c: user activity ends standby */
+
 void input_push(const input_event_t *ev)
 {
+    if (input_activity_hook) input_activity_hook();
     if (!ev_init) { kevent_init(&ev_ready, 0, 0); ev_init = 1; }
     u64 f = spin_lock_irqsave(&ev_lock);
     if (ev_head - ev_tail >= INQ) ev_tail++;                /* full: drop the oldest */

@@ -29,14 +29,20 @@ int uvm_write(process_t *p, u64 va, const void *src, u64 n);
 
 /* ---- handles ------------------------------------------------------------------ */
 #define HANDLE_BASE 0x400
-u64 handle_add(process_t *p, kobj *o)
+u64 handle_add_access(process_t *p, kobj *o, u32 access)
 {
     u64 f = spin_lock_irqsave(&p->lock);
     u64 h = 0;
     for (int i = 0; i < MAX_HANDLES; i++)
-        if (!p->handles[i]) { p->handles[i] = o; kobj_ref(o); h = HANDLE_BASE + 4 * (u64)i; break; }
+        if (!p->handles[i]) { p->handles[i] = o; p->hacc[i] = access; kobj_ref(o); h = HANDLE_BASE + 4 * (u64)i; break; }
     spin_unlock_irqrestore(&p->lock, f);
     return h;
+}
+u64 handle_add(process_t *p, kobj *o) { return handle_add_access(p, o, 0x1FFFFFFF); }
+u32 handle_access(process_t *p, u64 h)
+{
+    if (h >= HANDLE_BASE && h < HANDLE_BASE + 4 * MAX_HANDLES && !(h & 3)) return p->hacc[(h - HANDLE_BASE) / 4];
+    return 0x1FFFFFFF;
 }
 
 /* Returns the object with a reference added (kobj_unref when done), or NULL. */
@@ -81,7 +87,8 @@ void handles_close_all(process_t *p)
     }
 }
 
-void process_free(process_t *p) { kfree(p); }
+void se_process_free(process_t *p) __attribute__((weak));
+void process_free(process_t *p) { if (se_process_free) se_process_free(p); kfree(p); }
 
 process_t *process_by_pid(u32 pid)
 {
@@ -354,7 +361,15 @@ static size_t wput(wchar *dst, const char *s)
 int winfile_find_program(const char *cwd, const char *prog, char *full, u32 fullsize, u8 **data, u64 *size) __attribute__((weak));
 const char *winfile_shell_cwd(void) __attribute__((weak));
 
+/* se.c: the token of a new process (tok or a copy of the creator's), its security descriptor,
+ * and the manifest check; 0 or a Windows error. */
+u32 se_process_setup(process_t *p, struct token *tok, const u8 *exe, u64 size) __attribute__((weak));
+void se_token_drop(struct token *t) __attribute__((weak));
 process_t *process_create(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err)
+{
+    return process_create_ex(cmdline, env, suspended, main_thread, err, NULL);
+}
+process_t *process_create_ex(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err, struct token *tok)
 {
     char name[64];
     int n = 0;
@@ -373,7 +388,7 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
     for (const char *q = ns; q < ne; q++) if (*q == '\\' || *q == '/' || *q == ':') { ns = q + 1; has_dir = 1; }
     for (const char *q = ns; q < ne && n < 50; q++) name[n++] = *q;
     name[n] = 0;
-    if (n == 0) return NULL;
+    if (n == 0) { if (tok && se_token_drop) se_token_drop(tok); return NULL; }
     if (n < 4 || stricmp_(name + n - 4, ".exe") != 0) strcat(name, ".exe");
 
     /* The current directory: the parent's (a process, or the shell's). */
@@ -386,7 +401,7 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
     u8 *vdata = NULL;
     u64 dsize = 0;
     int found = winfile_find_program ? winfile_find_program(cwd, prog, path, sizeof path, &vdata, &dsize) : 2;
-    if (found == 8) { kprintf("[portals] %s is larger than 2 MB; Portals only runs programs under 2 MB for now\n", name); *err = 8; return NULL; }
+    if (found == 8) { kprintf("[portals] %s is larger than 2 MB; Portals only runs programs under 2 MB for now\n", name); *err = 8; if (tok && se_token_drop) se_token_drop(tok); return NULL; }
     if (found == 0) {                                  /* the process is named like the file on the disk */
         data = vdata;
         const char *b = path;
@@ -398,6 +413,7 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
         if (!f || !f->data) {
             if (f && f->size > MAX_APP_SIZE) { kprintf("[portals] %s is larger than 2 MB; Portals only runs programs under 2 MB for now\n", name); *err = 8; }
             else kprintf("[portals] %s: not found in \\PORTALS\\APPS\n", has_dir ? prog : name);
+            if (tok && se_token_drop) se_token_drop(tok);
             return NULL;
         }
         data = f->data;
@@ -405,7 +421,11 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
     }
 
     process_t *p = kzalloc(sizeof *p);
-    if (!p) { kfree(vdata); *err = 8; return NULL; }
+    if (!p) { kfree(vdata); *err = 8; if (tok && se_token_drop) se_token_drop(tok); return NULL; }
+    if (se_process_setup) {                            /* takes tok over */
+        u32 se = se_process_setup(p, tok, data, dsize);
+        if (se) { kfree(vdata); kfree(p); *err = se; return NULL; }
+    }
     obj_init(&p->h, OBJ_PROCESS);                      /* refs = 1: "alive" */
     kobj_ref(&p->h);                                   /* the caller's reference */
     strcpy(p->name, name);
@@ -486,6 +506,7 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
     return p;
 fail:
     as_destroy(p);
+    if (se_process_free) se_process_free(p);
     kfree(p);
     return NULL;
 }
@@ -512,10 +533,11 @@ int kapi_on_thread_exit(kapi_thread_exit_fn fn)
     return 0;
 }
 
+struct token *se_desktop_token(void) __attribute__((weak));
 u32 kapi_process_start(const char *cmdline)
 {
-    u32 err = 0;
-    process_t *p = process_create(cmdline, NULL, 0, NULL, &err);
+    u32 err = 0;                                       /* the desktop's programs: the filtered (UAC) token */
+    process_t *p = process_create_ex(cmdline, NULL, 0, NULL, &err, se_desktop_token ? se_desktop_token() : NULL);
     if (!p) return 0;
     u32 pid = p->pid;
     kobj_unref(&p->h);
@@ -527,6 +549,7 @@ void net_process_exit(u32 pid) __attribute__((weak));      /* drivers/net */
 void process_thread_exited(thread_t *t)
 {
     process_t *p = t->proc;
+    if (t->imp_token && se_token_drop) { se_token_drop(t->imp_token); t->imp_token = NULL; }
     u64 fl = spin_lock_irqsave(&sched_lock);
     mutexes_abandon(t);
     spin_unlock_irqrestore(&sched_lock, fl);

@@ -1,0 +1,6 @@
+# tests/media/run.sh, boot 2: intel-hda + hda-duplex into a WAV file, std VGA:
+# mplay.exe plays TEST.AVI (Motion JPEG + MP3) in a window (the desktop opens
+# by itself); player-test.py takes a screenshot when the player says SNAPSHOT.
+mplay
+sound
+shutdown

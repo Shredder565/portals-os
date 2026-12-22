@@ -27,6 +27,8 @@ typedef struct snd_obj { kobj_ext x; audio_stream_t *s; int dir; u32 block; } sn
 static void snd_destroy(kobj_ext *x)
 {
     snd_obj *o = (snd_obj *)x;
+    kevent_t *ev = audio_stream_set_event(o->s, NULL);
+    if (ev) kobj_unref((kobj *)ev);
     audio_stream_close(o->s);
     kfree(o);
 }
@@ -152,6 +154,14 @@ static u64 k_ctl(u64 h, u64 op, u64 arg, u64 uout, u64 a5, u64 a6)
     case SNDCTL_GETVOL: audio_stream_volume(o->s, 0, 0, &v); break;
     case SNDCTL_START:  audio_stream_start(o->s, 1); break;
     case SNDCTL_STOP:   audio_stream_start(o->s, 0); break;
+    case SNDCTL_SETEVENT: {
+        kobj *ev = NULL;
+        if (arg && !(ev = handle_get(current_process(), arg, OBJ_EVENT))) { snd_put(o); return MMSYSERR_INVALHANDLE; }
+        kevent_t *old = audio_stream_set_event(o->s, (kevent_t *)ev);    /* the stream keeps the reference */
+        if (old) kobj_unref((kobj *)old);
+        break;
+    }
+    case SNDCTL_SETRATE: if (audio_stream_set_rate(o->s, (u32)arg)) { snd_put(o); return MMSYSERR_INVALPARAM; } break;
     default: snd_put(o); return MMSYSERR_INVALPARAM;
     }
     snd_put(o);

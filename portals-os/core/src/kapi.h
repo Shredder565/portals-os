@@ -319,6 +319,13 @@ typedef struct input_event {
  * as 0..65535 across the whole screen (like Windows MOUSEEVENTF_ABSOLUTE);
  * the consumer scales it to its screen size. buttons and dz as usual. */
 #define INPUT_MOUSE_ABSOLUTE 1
+/* KAPI v1.3 (touchpads, drivers/input/ptp.c): more flags in `pressed` of a
+ * mouse event that only scrolls. INPUT_MOUSE_HIRES: dz is in Windows
+ * WHEEL_DELTA units (120 = one notch) instead of notches, for smooth
+ * scrolling. INPUT_MOUSE_HWHEEL: dz scrolls horizontally (WM_MOUSEHWHEEL;
+ * > 0 = to the right). */
+#define INPUT_MOUSE_HIRES  2
+#define INPUT_MOUSE_HWHEEL 4
 void input_push(const input_event_t *ev);
 /* KAPI v1.1 (keyboard drivers other than PS/2, e.g. USB): a typed character
  * for the text console (also from interrupt handlers; 3 = Ctrl+C), and
@@ -428,8 +435,10 @@ int        display_listen(void (*fn)(display_t *d, int ev));            /* up to
  * (net/sock_sys.h), 0x1900..0x19FF the Win32 file API (fs/win32/files_abi.h:
  * CreateFile, ReadFile, FindFirstFile, current directory, drives ...),
  * 0x1A00..0x1A3F the registry (src/cm_abi.h: Nt*Key for ntdll/advapi32),
+ * 0x1B00..0x1BFF security, message ports (LPC) and the event log (src/se_abi.h),
  * 0x1C00..0x1CFF sound (win32/winmm/wave_abi.h: waveOut/waveIn streams,
- * Beep, MessageBeep, master volume; drivers/audio). The
+ * Beep, MessageBeep, master volume; drivers/audio), 0x1D00..0x1D0F power
+ * (drivers/acpi/power_sys.c: battery and AC status, standby). The
  * handler gets up to 6 arguments (the user stub uses the Windows convention:
  * mov r10, rcx; mov eax, NR; syscall) and its return value goes to RAX.
  * It runs in the calling thread with interrupts on, may block, and must

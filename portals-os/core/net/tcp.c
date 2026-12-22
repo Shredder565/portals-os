@@ -658,10 +658,14 @@ static void segment(const ip6_addr *src, const ip6_addr *dst, u32 scope, const u
     int seglen = (int)dlen + !!(fl & F_SYN) + !!(fl & F_FIN);
 
     tcp_pcb *t = find_pcb(src, dst, sport, dport);
-    if (!t) { if (!(fl & F_RST)) send_reset(dst, src, scope, dport, sport, fl, seq, ack, seglen); return; }
+    if (!t) {
+        if (!(fl & F_RST) && fw_closed_port(IP_TCP, src, sport, dport)) send_reset(dst, src, scope, dport, sport, fl, seq, ack, seglen);
+        return;
+    }
 
     if (t->state == TCP_LISTEN) {
         if (fl & F_RST) return;
+        if (!fw_tcp_syn(src, sport, dport, t->app)) return;   /* the firewall: dropped (and logged) */
         if (fl & F_ACK) { send_reset(dst, src, scope, dport, sport, fl, seq, ack, seglen); return; }
         if (fl & F_SYN) listen_input(t, src, dst, scope, h, hl, seq);
         return;

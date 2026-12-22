@@ -35,12 +35,14 @@ void print_banner(void)
 /* Power off or restart: our own ACPI code first, the firmware's runtime
  * services only if that did not work. */
 int vfs_sync(void) __attribute__((weak));        /* core/fs: write everything out first */
+void acpi_enter_s5(void) __attribute__((weak));  /* drivers/acpi: \_PTS(5), \_S5 from the AML namespace, PM1 control */
 
 void sys_reset(int shutdown)
 {
     kprintf("[portals] %s...\n", shutdown ? "shutting down" : "restarting");
     cm_shutdown();                               /* the registry's changes first */
     if (vfs_sync) vfs_sync();
+    if (shutdown && acpi_enter_s5) acpi_enter_s5();   /* returns only if the machine is still on */
     if (shutdown) acpi_poweroff(); else acpi_reboot();
     kprintf("[portals] ACPI %s did not work; asking the UEFI firmware\n", shutdown ? "power off" : "restart");
     cli();
@@ -58,11 +60,11 @@ static void dir_entry(const char *name, u64 size, void *ctx)
     (*count)++;
 }
 
-static struct { const char *name, *help; void (*fn)(const char *); } ext_cmds[16];
+static struct { const char *name, *help; void (*fn)(const char *); } ext_cmds[40];
 static int n_ext_cmds;
 int kapi_shell_command(const char *name, const char *help, void (*fn)(const char *args))
 {
-    if (n_ext_cmds >= 16) return -1;
+    if (n_ext_cmds >= 40) return -1;
     ext_cmds[n_ext_cmds].name = name; ext_cmds[n_ext_cmds].help = help; ext_cmds[n_ext_cmds].fn = fn;
     n_ext_cmds++;
     return 0;
@@ -156,11 +158,11 @@ static void shell_exec(char *line)
 }
 
 /* Run a program: in the foreground (wait; Ctrl+C ends it) or the background. */
-static void run_program(const char *cmdline, int background)
+void shell_run_token(const char *cmdline, int background, struct token *tok)
 {
     u32 err;
-    process_t *p = process_create(cmdline, NULL, 0, NULL, &err);
-    if (!p) return;
+    process_t *p = process_create_ex(cmdline, NULL, 0, NULL, &err, tok);
+    if (!p) { if (err == 740) kprintf("[portals] the program needs an administrator (elevation required)\n"); return; }
     if (background) {
         kprintf("[portals] started %s (process %u)\n", p->name, p->pid);
         kobj_unref(&p->h);
@@ -176,6 +178,7 @@ static void run_program(const char *cmdline, int background)
     }
     kobj_unref(&p->h);
 }
+static void run_program(const char *cmdline, int background) { shell_run_token(cmdline, background, NULL); }
 
 static void run_startup(void)
 {
@@ -205,6 +208,7 @@ static void shell_thread(void *arg)
     drivers_init();
     fs_automount();
     cm_boot();                      /* the registry: hives from C:\PORTALS\CONFIG */
+    se_boot();                      /* accounts, the logon session, the service control manager */
     kprintf("[portals] screen: %ux%u framebuffer console; %llu MB free memory; %d CPU(s)\n",
             boot.fb_width, boot.fb_height, (u64)mm_free_pages() * PAGE_SIZE >> 20, n_cpus);
     run_startup();

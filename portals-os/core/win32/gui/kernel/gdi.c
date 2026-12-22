@@ -102,11 +102,18 @@ static void stock_init(void)
     stock[6] = gnew(OBJ_PEN, &o); o->pen.color = 0xFFFFFF; o->pen.width = 1; o->stock = 1; o->pid = 0;
     stock[7] = gnew(OBJ_PEN, &o); o->pen.color = 0x000000; o->pen.width = 1; o->stock = 1; o->pid = 0;
     stock[8] = gnew(OBJ_PEN, &o); o->pen.style = 5; o->stock = 1; o->pid = 0;                   /* NULL_PEN */
-    for (int i = 10; i <= 17; i++) {
+    for (int i = 10; i <= 17; i++) {      /* OEM_FIXED, ANSI_FIXED, ANSI_VAR, SYSTEM, DEVICE_DEFAULT, -, SYSTEM_FIXED, DEFAULT_GUI */
         if (i == 15) continue;
         stock[i] = gnew(OBJ_FONT, &o); o->stock = 1; o->pid = 0;
-        o->font.f = (i == 10 || i == 11 || i == 16) ? g_font_fixed : g_font_ui;
-        o->font.lf.lfHeight = -12; o->font.lf.lfWeight = 400;
+        int fixed = (i == 10 || i == 11 || i == 16);
+        o->font.f = fixed ? g_font_fixed : g_font_ui;
+        o->font.f.tt = NULL;
+        o->font.lf.lfHeight = -13; o->font.lf.lfWeight = 400;
+        o->font.lf.lfPitchAndFamily = fixed ? 0x31 : 0x22;
+        /* SYSTEM_FONT (a DC's default) is the regular UI face here, not Windows' bold "System" */
+        o->font.f.height = -13;
+        a2w(fixed ? "Courier New" : i == 12 ? "Arial" : i == 13 ? "System" : "MS Shell Dlg", o->font.lf.lfFaceName, 32);
+        if (i == 13) a2w("Segoe UI", o->font.f.face, 32);
     }
     stock[18] = gnew(OBJ_BRUSH, &o); o->brush.style = 9; o->stock = 1; o->pid = 0;              /* DC_BRUSH */
     stock[19] = gnew(OBJ_PEN, &o); o->pen.style = 9; o->pen.width = 1; o->stock = 1; o->pid = 0; /* DC_PEN */
@@ -117,6 +124,7 @@ static HGDIOBJ WINAPI GetStockObject(int i) { stock_init(); return (i >= 0 && i 
 HBRUSH gdi_sys_brush(int i) { stock_init(); return (i >= 0 && i < 31) ? sysbrush[i] : NULL; }
 HFONT gdi_stock_font(int which) { return GetStockObject(which); }
 const gfont *gdi_font_of(HFONT f) { gobj *o = gget(f, OBJ_FONT); return o ? &o->font.f : &g_font_ui; }
+HFONT gdi_dc_font(HDC h);
 
 static HBRUSH brush_handle(HBRUSH b)          /* (HBRUSH)(COLOR_xxx + 1) is allowed too */
 {
@@ -325,6 +333,10 @@ static HFONT WINAPI CreateFontIndirectW(const LOGFONTW *lf)
     f.underline = lf->lfUnderline != 0;
     f.strike = lf->lfStrikeOut != 0;
     f.fixed = (lf->lfPitchAndFamily & 3) == 1 || (lf->lfPitchAndFamily & 0xF0) == 0x30 || face_is_fixed(lf->lfFaceName);
+    f.height = lf->lfHeight;              /* TrueType: the exact size (font.c) */
+    f.weight = lf->lfWeight > 0 ? lf->lfWeight : 0;
+    wstrcpyn(f.face, lf->lfFaceName, 32);
+    f.tt = NULL; f.gen = 0;
     o->font.f = f;
     return h;
 }
@@ -993,6 +1005,19 @@ static BOOL WINAPI GetTextMetricsW(HDC hdc, TEXTMETRICW *tm)
     const gfont *f = d ? dc_font(d) : &g_font_ui;
     if (!tm) return FALSE;
     memset(tm, 0, sizeof *tm);
+    finst *in = font_resolve(f);
+    if (in) {                                                  /* TrueType: the face's own metrics at this size */
+        int h, a, de, e, av, mw;
+        font_info(in, &h, &a, &de, &e, &av, &mw);
+        tm->tmHeight = h; tm->tmAscent = a; tm->tmDescent = de; tm->tmInternalLeading = h - font_em(in);
+        tm->tmExternalLeading = e; tm->tmAveCharWidth = av; tm->tmMaxCharWidth = mw;
+        tm->tmWeight = font_weight(in); tm->tmDigitizedAspectX = tm->tmDigitizedAspectY = 96;
+        tm->tmFirstChar = 32; tm->tmLastChar = 0xFFFC; tm->tmDefaultChar = 0x25A1; tm->tmBreakChar = ' ';
+        tm->tmItalic = (BYTE)(f->italic != 0); tm->tmUnderlined = (BYTE)f->underline; tm->tmStruckOut = (BYTE)f->strike;
+        int fixed = font_fixed(in);
+        tm->tmPitchAndFamily = (BYTE)((fixed ? 0 : 1) | 2 | 4 | (fixed ? 0x30 : 0x20));   /* variable pitch bit, TMPF_VECTOR, TMPF_TRUETYPE */
+        return TRUE;
+    }
     int sc = f->scale;
     tm->tmHeight = 16 * sc; tm->tmAscent = 12 * sc; tm->tmDescent = 4 * sc; tm->tmInternalLeading = 2 * sc;
     tm->tmAveCharWidth = f->fixed ? 8 * sc : 7 * sc; tm->tmMaxCharWidth = 8 * sc + (f->bold ? 1 : 0);
@@ -1006,7 +1031,8 @@ static int WINAPI GetTextFaceW(HDC hdc, int n, wchar *out)
 {
     dcs *d = dc_of(hdc);
     const gfont *f = d ? dc_font(d) : &g_font_ui;
-    const char *name = f->fixed ? "Portals Mono" : "Portals UI";
+    finst *in = font_resolve(f);
+    const char *name = in ? font_family(in) : f->fixed ? "Portals Mono" : "Portals UI";
     if (out && n > 0) a2w(name, out, n);
     return (int)strlen(name) + 1;
 }
@@ -1014,7 +1040,7 @@ static BOOL WINAPI GetCharWidth32W(HDC hdc, UINT first, UINT last, int *out)
 {
     dcs *d = dc_of(hdc);
     const gfont *f = d ? dc_font(d) : &g_font_ui;
-    for (UINT c = first; c <= last; c++) out[c - first] = g_char_w(f, (wchar)c);
+    for (UINT c = first; c <= last; c++) out[c - first] = g_char_w(f, c);
     return TRUE;
 }
 
@@ -1054,12 +1080,14 @@ static int WINAPI DrawTextW(HDC hdc, const wchar *str, int n, RECT *rc, UINT fmt
         if (fmt & DT_SINGLELINE) e = m;
         else while (e < m && t[e] != '\n' && t[e] != '\r') e++;
         if ((fmt & DT_WORDBREAK) && !(fmt & DT_SINGLELINE) && g_text_w(f, t + s0, e - s0) > width) {
-            int x = 0, lastsp = -1, k = s0;
+            int x = 0, lastsp = -1, k = s0, uw[64];
             for (; k < e; k++) {
                 if (t[k] == ' ') lastsp = k;
-                x += g_char_w(f, t[k]);
+                if ((k - s0) % 64 == 0) g_unit_widths(f, t + k, rmin(64, e - k), uw);
+                x += uw[(k - s0) % 64];
                 if (x > width && k > s0) break;
             }
+            if (k < e && k > s0 && t[k] >= 0xDC00 && t[k] < 0xE000) k--;     /* never between the halves of a pair */
             if (k < e) { e = (lastsp > s0) ? lastsp : k; }
         }
         starts[nl] = s0; lens[nl] = e - s0;
@@ -1103,8 +1131,10 @@ static int WINAPI DrawTextW(HDC hdc, const wchar *str, int n, RECT *rc, UINT fmt
         if (d->bkmode == 2) g_fill(s, tclip, mkrect(x, y, x + lw, y + lh), d->bk);
         g_text(s, tclip, x, y, ls, len, f, d->text);
         if (ul >= starts[k] && ul < starts[k] + lens[k]) {
-            int ux = x + g_text_w(f, ls, ul - starts[k]);
-            g_fill(s, tclip, mkrect(ux, y + 13 * f->scale, ux + g_char_w(f, ls[ul - starts[k]]) - 1, y + 14 * f->scale), d->text);
+            int ux = x + g_text_w(f, ls, ul - starts[k]), uy, uth, sty;
+            g_font_lines(f, &uy, &uth, &sty);
+            int cw = g_text_w(f, ls + (ul - starts[k]), (ls[ul - starts[k]] >= 0xD800 && ls[ul - starts[k]] < 0xDC00) ? 2 : 1);
+            g_fill(s, tclip, mkrect(ux, y + uy, ux + cw - 1, y + uy + uth), d->text);
         }
         touched(d, mkrect(x, y, x + lw, y + lh), tclip);
     }
@@ -1220,7 +1250,9 @@ static u64 k_GetObject(HGDIOBJ h, int size, void *out, int ansi)
 static u64 k_ObjInfo(int op, HGDIOBJ h, UINT kind)
 {
     W32_LOCK();
-    u64 r = op == 0 ? (u64)GetObjectType(h) : (u64)GetCurrentObject((HDC)h, kind);
+    u64 r;
+    if (op == 2) { dcs *d = dc_of((HDC)h); r = (d && d->kind == 0) ? (u64)d->hwnd : 0; }      /* WindowFromDC (opengl32: the window of a DC) */
+    else r = op == 0 ? (u64)GetObjectType(h) : (u64)GetCurrentObject((HDC)h, kind);
     W32_UNLOCK();
     return r;
 }
@@ -1435,6 +1467,20 @@ static u64 k_TextMetrics(HDC hdc, void *out, int op, u64 a, u64 b)
     union { TEXTMETRICW tm; wchar face[32]; int widths[256]; } u;
     size_t n = 0;
     u64 r = 0;
+    if (op == 3) {                                         /* (text, n <= 256): the advance of each UTF-16 unit */
+        int cnt = (int)b;
+        if (cnt <= 0 || cnt > 256) return 0;
+        wchar *t = copy_text((const wchar *)a, cnt);
+        if (!t) return 0;
+        W32_LOCK();
+        dcs *d = dc_of(hdc);
+        g_unit_widths(d ? dc_font(d) : &g_font_ui, t, cnt, u.widths);
+        W32_UNLOCK();
+        kg_free(t);
+        if (!UOK(out, (size_t)cnt * 4, 1)) return 0;
+        memcpy(out, u.widths, (size_t)cnt * 4);
+        return 1;
+    }
     W32_LOCK();
     if (op == 0) { r = GetTextMetricsW(hdc, &u.tm); n = sizeof u.tm; }
     else if (op == 1) { r = (u64)GetTextFaceW(hdc, 32, u.face); n = 64; }
@@ -1506,6 +1552,8 @@ static u64 k_PortalsDraw(HDC hdc, int op, int *uargs, const wchar *utext, int n)
     if (r == 2) { if (!UOK(uargs, 97 * 4, 1)) return 0; memcpy(uargs, widths, 97 * 4); r = 1; }
     return r;
 }
+
+HFONT gdi_dc_font(HDC h) { dcs *d = dc_of(h); return d ? d->font : NULL; }
 
 void gdi_syscalls_register(void)
 {

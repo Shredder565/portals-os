@@ -30,8 +30,8 @@
  * from disk through the files API, from memory (SND_MEMORY), system sound
  * aliases (generated tones), SND_ASYNC / SND_SYNC / SND_LOOP / SND_NOSTOP /
  * SND_PURGE; one PlaySound sound per process at a time, like Windows.
- * Not yet: SND_RESOURCE (needs FindResource), the registry's sound scheme,
- * WASAPI/MMDevAPI/DirectSound (they need COM; see core/drivers/audio/README.md).
+ * Not yet: SND_RESOURCE (needs FindResource), the registry's sound scheme.
+ * WASAPI/MMDevAPI and DirectSound use the same kernel streams: core/win32/mmdevapi.
  */
 #include "../../../src/user/user.h"
 #include "../wave_abi.h"

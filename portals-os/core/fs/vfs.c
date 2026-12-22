@@ -16,6 +16,7 @@ struct vfs_file {
     fs_node node;
     u64 pos;
     int access;
+    char *dir;                               /* full path of its folder, for change notices (NULL: none) */
     char name[VFS_NAME_MAX];
 };
 
@@ -35,7 +36,7 @@ static int vfs_readdir_nl(vfs_dir *d, vfs_info *out);
 static void vfs_closedir_nl(vfs_dir *d);
 static int vfs_sync_nl(void);
 static vfs_file *open_files;
-static const fs_type *fs_types[] = { &fat_fs, &ntfs_fs };
+static const fs_type *fs_types[] = { &fat_fs, &exfat_fs, &ntfs_fs };
 
 /* ---- paths ------------------------------------------------------------------ */
 /* Parse "C:\a\b" into a drive index and normalised components ("a\0b\0"). */
@@ -140,7 +141,49 @@ static void share_node(vfs_file *src, const fs_node *old)
         if (f != src && f->m == src->m && same_node(&f->node, old)) f->node = src->node;
 }
 
-static int writable(mount_t *m) { return m->fs->write != NULL; }
+static int writable(mount_t *m) { return m->fs->write != NULL && (!m->fs->can_write || m->fs->can_write(m->vol)); }
+
+/* ---- change notices ------------------------------------------------------------- */
+static vfs_notify_fn notify_fn;
+void vfs_set_notify(vfs_notify_fn fn) { notify_fn = fn; }
+
+static int drive_of_mount(mount_t *m)
+{
+    for (int l = 0; l < 26; l++) if (drive_mount(l) == m) return l;
+    return -1;
+}
+
+/* "X:\c0\c1" for the first n components of a path (malloc'd; NULL if unknown). */
+static char *dir_path(const path_t *p, mount_t *m, int n)
+{
+    int d = p->drive >= 0 ? p->drive : drive_of_mount(m);
+    if (d < 0) return NULL;
+    size_t len = 4;
+    for (int i = 0; i < n; i++) len += strlen(p->comp[i]) + 1;
+    char *s = sg_malloc(len);
+    if (!s) return NULL;
+    s[0] = (char)('A' + d); s[1] = ':'; s[2] = '\\'; s[3] = 0;
+    size_t o = 3;
+    for (int i = 0; i < n; i++) {
+        if (i) s[o++] = '\\';
+        size_t l = strlen(p->comp[i]);
+        memcpy(s + o, p->comp[i], l); o += l;
+    }
+    s[o] = 0;
+    return s;
+}
+
+/* Report a change to the last component of a path. */
+static void notify_path(const path_t *p, mount_t *m, int action, u32 what)
+{
+    if (!notify_fn || !p->n) return;
+    char *d = dir_path(p, m, p->n - 1);
+    if (d) { notify_fn(d, p->comp[p->n - 1], action, what); sg_free(d); }
+}
+static void notify_file(vfs_file *f, int action, u32 what)
+{
+    if (notify_fn && f->dir && f->name[0]) notify_fn(f->dir, f->name, action, what);
+}
 
 /* ---- files -------------------------------------------------------------------- */
 static int open_path(const char *path, path_t *pp, int access, int disp, u32 attr, vfs_file **out)
@@ -158,16 +201,19 @@ static int open_path(const char *path, path_t *pp, int access, int disp, u32 att
         if (disp == VFS_CREATE_ALWAYS || disp == VFS_TRUNCATE_EXISTING) {
             if (!(access & VFS_WRITE) || !writable(m)) return VFS_E_ACCESS_DENIED;
             if ((e = m->fs->truncate(m->vol, &node, 0))) return e;
+            notify_path(pp, m, VFS_ACT_MODIFIED, VFS_CH_SIZE | VFS_CH_LAST_WRITE);
         }
     } else {
         if (!pp->n) return VFS_E_ACCESS_DENIED;
         if (disp == VFS_OPEN_EXISTING || disp == VFS_TRUNCATE_EXISTING) return VFS_E_FILE_NOT_FOUND;
         if (!writable(m)) return VFS_E_WRITE_PROTECT;
         if ((e = m->fs->create(m->vol, &parent, pp->comp[pp->n - 1], (attr & 0x27) | VFS_ATTR_ARCHIVE, &node))) return e;
+        notify_path(pp, m, VFS_ACT_ADDED, VFS_CH_FILE_NAME);
     }
     vfs_file *f = sg_malloc(sizeof *f);
     if (!f) return VFS_E_NO_MEMORY;
     f->m = m; f->node = node; f->access = access;
+    f->dir = notify_fn && pp->n ? dir_path(pp, m, pp->n - 1) : NULL;
     strcpy(f->name, pp->n ? pp->comp[pp->n - 1] : "");
     f->next = open_files; open_files = f;
     for (vfs_file *g = f->next; g; g = g->next)                  /* truncation: tell the other handles */
@@ -202,6 +248,7 @@ static int vfs_write_nl(vfs_file *f, const void *buf, u32 len, u32 *done)
     int e = f->m->fs->write(f->m->vol, &f->node, f->pos, buf, len, done);
     f->pos += *done;
     share_node(f, &old);
+    if (*done) notify_file(f, VFS_ACT_MODIFIED, VFS_CH_LAST_WRITE | (f->node.size != old.size ? VFS_CH_SIZE : 0));
     return e;
 }
 
@@ -224,6 +271,7 @@ static int vfs_truncate_nl(vfs_file *f, u64 size)
     fs_node old = f->node;
     int e = f->m->fs->truncate(f->m->vol, &f->node, size);
     share_node(f, &old);
+    if (!e) notify_file(f, VFS_ACT_MODIFIED, VFS_CH_SIZE | VFS_CH_LAST_WRITE);
     return e;
 }
 
@@ -249,6 +297,7 @@ static int vfs_close_nl(vfs_file *f)
     if (!f) return VFS_E_INVALID_HANDLE;
     for (vfs_file **pp = &open_files; *pp; pp = &(*pp)->next)
         if (*pp == f) { *pp = f->next; break; }
+    sg_free(f->dir);
     sg_free(f);                     /* written back by the cache (flusher thread, FlushFileBuffers, shutdown) */
     return 0;
 }
@@ -274,6 +323,7 @@ static int change(const char *path, u32 attr, int set_attr, u64 c, u64 a, u64 mt
     if ((e = m->fs->update(m->vol, &node))) return e;
     for (vfs_file *f = open_files; f; f = f->next)
         if (f->m == m && same_node(&f->node, &node)) { f->node.attr = node.attr; f->node.ctime = node.ctime; f->node.atime = node.atime; f->node.mtime = node.mtime; }
+    notify_path(&p, m, VFS_ACT_MODIFIED, set_attr ? VFS_CH_ATTRIBUTES : (c ? VFS_CH_CREATION : 0) | (a ? VFS_CH_LAST_ACCESS : 0) | (mt ? VFS_CH_LAST_WRITE : 0));
     return m->fs->sync(m->vol);
 }
 
@@ -288,6 +338,7 @@ static int vfs_mkdir_nl(const char *path)
     if (e != VFS_E_FILE_NOT_FOUND) return e;
     if (!writable(m)) return VFS_E_WRITE_PROTECT;
     if ((e = m->fs->create(m->vol, &parent, p.comp[p.n - 1], VFS_ATTR_DIRECTORY, &node))) return e;
+    notify_path(&p, m, VFS_ACT_ADDED, VFS_CH_DIR_NAME);
     return m->fs->sync(m->vol);
 }
 
@@ -307,6 +358,7 @@ static int remove_node(const char *path, int dir)
             return e ? e : VFS_E_DIR_NOT_EMPTY;
     }
     if ((e = m->fs->remove(m->vol, &node))) return e;
+    notify_path(&p, m, VFS_ACT_REMOVED, dir ? VFS_CH_DIR_NAME : VFS_CH_FILE_NAME);
     return m->fs->sync(m->vol);
 }
 
@@ -335,13 +387,25 @@ static int vfs_rename_nl(const char *from, const char *to, int replace)
         if (dnode.attr & VFS_ATTR_READONLY) return VFS_E_ACCESS_DENIED;
         if (is_open(m, &dnode)) return VFS_E_SHARING_VIOLATION;
         if ((e = m->fs->remove(m->vol, &dnode))) return e;
+        notify_path(&pd, m, VFS_ACT_REMOVED, VFS_CH_FILE_NAME);
         /* removing may have changed where the parent's entries are: look again */
         if ((e = walk(&pd, &md, &dparent, pd.n - 1))) return e;
     } else if (e && e != VFS_E_FILE_NOT_FOUND) return e;
     fs_node old = snode;
     if ((e = m->fs->rename(m->vol, &snode, &dparent, pd.comp[pd.n - 1]))) return e;
     for (vfs_file *f = open_files; f; f = f->next)
-        if (f->m == m && same_node(&f->node, &old)) { f->node = snode; strcpy(f->name, pd.comp[pd.n - 1]); }
+        if (f->m == m && same_node(&f->node, &old)) {
+            f->node = snode; strcpy(f->name, pd.comp[pd.n - 1]);
+            if (f->dir) { sg_free(f->dir); f->dir = dir_path(&pd, m, pd.n - 1); }
+        }
+    if (notify_fn) {
+        u32 what = (snode.attr & VFS_ATTR_DIRECTORY) ? VFS_CH_DIR_NAME : VFS_CH_FILE_NAME;
+        char *sd = dir_path(&ps, m, ps.n - 1), *dd = dir_path(&pd, m, pd.n - 1);
+        int same = sd && dd && fs_name_eq(sd, dd);
+        if (sd) notify_fn(sd, ps.comp[ps.n - 1], same ? VFS_ACT_OLD_NAME : VFS_ACT_REMOVED, what);
+        if (dd) notify_fn(dd, pd.comp[pd.n - 1], same ? VFS_ACT_NEW_NAME : VFS_ACT_ADDED, what);
+        sg_free(sd); sg_free(dd);
+    }
     return m->fs->sync(m->vol);
 }
 
@@ -464,6 +528,12 @@ static int vfs_volume_info_nl(char letter, vfs_volinfo *out)
     return 0;
 }
 
+static const char *vfs_volume_note_nl(char letter)
+{
+    mount_t *m = drive_mount((letter | 32) - 'a');
+    return m && m->fs == &ntfs_fs ? ntfs_write_status(m->vol) : NULL;
+}
+
 static int vfs_sync_nl(void)
 {
     int err = 0;
@@ -483,6 +553,15 @@ int vfs_flush(vfs_file *f) { LOCKED(vfs_flush_nl(f)); }
 int vfs_fstat(vfs_file *f, vfs_info *out) { LOCKED(vfs_fstat_nl(f, out)); }
 int vfs_close(vfs_file *f) { LOCKED(vfs_close_nl(f)); }
 int vfs_stat(const char *path, vfs_info *out) { LOCKED(vfs_stat_nl(path, out)); }
+static int vfs_get_security_nl(const char *path, u8 *buf, u32 max, u32 *len)
+{
+    path_t p; mount_t *m; fs_node parent, node;
+    int e = resolve(path, &p, &m, &parent, &node, NULL);
+    if (e) return e;
+    if (!m->fs->get_security) return VFS_E_NOT_SUPPORTED;
+    return m->fs->get_security(m->vol, &node, buf, max, len);
+}
+int vfs_get_security(const char *path, u8 *buf, u32 max, u32 *len) { LOCKED(vfs_get_security_nl(path, buf, max, len)); }
 int vfs_set_attr(const char *path, u32 attr) { LOCKED(vfs_set_attr_nl(path, attr)); }
 int vfs_set_times(const char *path, u64 c, u64 a, u64 m) { LOCKED(vfs_set_times_nl(path, c, a, m)); }
 int vfs_mkdir(const char *path) { LOCKED(vfs_mkdir_nl(path)); }
@@ -496,6 +575,7 @@ int vfs_full_path(const char *cwd, const char *path, char *out, u32 size) { LOCK
 u32 vfs_drives(void) { LOCKED(vfs_drives_nl()); }
 int vfs_volume_info(char letter, vfs_volinfo *out) { LOCKED(vfs_volume_info_nl(letter, out)); }
 int vfs_sync(void) { LOCKED(vfs_sync_nl()); }
+const char *vfs_volume_note(char letter) { LOCKED(vfs_volume_note_nl(letter)); }
 
 #ifdef KG_HOST
 /* ---- drive letters without a kernel (unit tests): our own table ---------------- */
@@ -620,7 +700,7 @@ static u64 k_size(void *file) { LOCKED(((vfs_file *)file)->node.size); }
 static void k_close(void *file) { vfs_close(file); }
 static int k_readdir(void *vol, const char *path, fs_dirent_fn fn, void *ctx) { LOCKED(k_readdir_nl(vol, path, fn, ctx)); }
 
-static const filesystem_t portals_fs = { "fat/ntfs", k_mount, k_open, k_read, k_write, k_size, k_close, k_readdir };
+static const filesystem_t portals_fs = { "fat/exfat/ntfs", k_mount, k_open, k_read, k_write, k_size, k_close, k_readdir };
 
 static mount_t *drive_mount(int l)
 {

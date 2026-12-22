@@ -119,7 +119,8 @@ static u64 sys_terminate(u64 h, u64 code, u64 a3, u64 a4, u64 a5, u64 a6)
     kobj *o = handle_get(P(), h, 0);
     if (!o) return ERR;
     u64 r = 0;
-    if (o->type == OBJ_PROCESS) {
+    if ((o->type == OBJ_PROCESS || o->type == OBJ_THREAD) && !(handle_access(P(), h) & 1)) r = ERR;   /* PROCESS_/THREAD_TERMINATE */
+    else if (o->type == OBJ_PROCESS) {
         process_t *p = (process_t *)o;
         process_terminate(p, (u32)code);
         if (p == P()) { kobj_unref(o); sched_exit_current(); }
@@ -323,6 +324,7 @@ static u64 sys_event_op(u64 h, u64 op, u64 a3, u64 a4, u64 a5, u64 a6)
     (void)a3; (void)a4; (void)a5; (void)a6;
     kevent_t *e = (kevent_t *)handle_get(P(), h, OBJ_EVENT);
     if (!e) return ERR;
+    if (!(handle_access(P(), h) & 2)) { kobj_unref((kobj *)e); return ERR; }     /* EVENT_MODIFY_STATE */
     if (op == 0) kevent_set(e); else if (op == 1) kevent_reset(e); else kevent_pulse(e);
     kobj_unref((kobj *)e);
     return 0;
@@ -375,6 +377,7 @@ static u64 sys_wait(u64 n, u64 uh, u64 all, u64 timeout, u64 a5, u64 a6)
     if (n < 1 || n > 64 || copy_from_user(hs, (void *)uh, n * 8) < 0) return WAIT_FAILED;
     for (u64 i = 0; i < n; i++) {
         objs[i] = handle_get(P(), hs[i], 0);
+        if (objs[i] && !(handle_access(P(), hs[i]) & 0x100000)) { kobj_unref(objs[i]); objs[i] = NULL; }   /* SYNCHRONIZE */
         if (!objs[i]) { while (i--) kobj_unref(objs[i]); return WAIT_FAILED; }
     }
     u32 r = kwait_multiple(objs, (int)n, (int)all, (u32)timeout == 0xFFFFFFFF ? KWAIT_INFINITE : (u32)timeout);
@@ -392,10 +395,10 @@ static u64 sys_duplicate(u64 sproc, u64 h, u64 dproc, u64 uout, u64 options, u64
     process_t *sp = (process_t *)handle_get(P(), sproc, OBJ_PROCESS);
     process_t *dp = (process_t *)handle_get(P(), dproc, OBJ_PROCESS);
     u64 r = ERR;
-    if (sp && dp) {
+    if (sp && dp && (handle_access(P(), sproc) & 0x40) && (handle_access(P(), dproc) & 0x40)) {     /* PROCESS_DUP_HANDLE */
         kobj *o = handle_get(sp, h, 0);
         if (o) {
-            u64 nh = handle_add(dp, o);
+            u64 nh = handle_add_access(dp, o, handle_access(sp, h));
             kobj_unref(o);
             if (nh && (!uout || copy_to_user((void *)uout, &nh, 8) == 0)) r = 0;
             if (options & 1) handle_close(sp, h);              /* DUPLICATE_CLOSE_SOURCE */

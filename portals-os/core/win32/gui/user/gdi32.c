@@ -61,7 +61,8 @@ static HPEN WINAPI ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH *lb, DW
     (void)n; (void)st;
     return CreatePen((int)(style & 0xF), (int)width, lb ? lb->lbColor : 0);
 }
-static HFONT WINAPI CreateFontIndirectW(const LOGFONTW *lf) { return lf ? (HFONT)SYS(NtCreateObj, CO_FONT, lf) : NULL; }
+void font_subst_sync(void);                       /* fonts.c: HKLM\...\FontSubstitutes -> the kernel, once */
+static HFONT WINAPI CreateFontIndirectW(const LOGFONTW *lf) { if (!lf) return NULL; font_subst_sync(); return (HFONT)SYS(NtCreateObj, CO_FONT, lf); }
 static HFONT WINAPI CreateFontIndirectA(const LOGFONTA *lf)
 {
     if (!lf) return NULL;
@@ -308,12 +309,12 @@ static BOOL WINAPI GetTextExtentPoint32A(HDC dc, const char *s, int n, SIZE *sz)
 static BOOL WINAPI GetTextExtentExPointW(HDC dc, const wchar *s, int n, int maxw, int *fit, int *dx, SIZE *sz)
 {
     const int *wd = pd_widths(dc);
-    int x = 0, k = 0;
+    int x = 0, k = 0, uw[256];
     for (int i = 0; i < n; i++) {
-        wchar c = s[i];
-        x += wd[(c >= 32 && c < 127) ? c - 32 : '?' - 32];
+        if (i % 256 == 0) pd_unit_widths(dc, s + i, n - i < 256 ? n - i : 256, uw);
+        x += uw[i % 256];
         if (dx) dx[i] = x;
-        if (x <= maxw) k = i + 1;
+        if (x <= maxw && !(i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000)) k = i + 1;
     }
     if (fit) *fit = k;
     if (sz) { sz->cx = x; sz->cy = wd[95]; }
@@ -368,6 +369,14 @@ void pd_icon(HDC dc, int x, int y, int size, int kind, const char *name)
     SYS(NtPortalsDraw, dc, PD_ICON, a, w, wlen(w));
 }
 void pd_text(HDC dc, int x, int y, u32 c, const wchar *t, int n) { int a[16] = { x, y, (int)c }; SYS(NtPortalsDraw, dc, PD_TEXT, a, t, (u64)(s64)n); }
+int pd_unit_widths(HDC dc, const wchar *t, int n, int *out)
+{
+    for (int i = 0; i < n; i += 256) {
+        int k = n - i < 256 ? n - i : 256;
+        if (!SYS(NtTextMetrics, dc, out + i, 3, t + i, k)) { for (int j = 0; j < k; j++) out[i + j] = 7; }
+    }
+    return n;
+}
 const int *pd_widths(HDC dc)
 {
     static int w[100];          /* per process; the controls use one font at a time */
@@ -375,8 +384,27 @@ const int *pd_widths(HDC dc)
     return w;
 }
 
+/* ==== OpenGL (../../opengl): pixel formats and SwapBuffers ================
+ * As on Windows these gdi32 functions belong to the OpenGL implementation:
+ * they forward to opengl32.dll (C:\PORTALS\SYSTEM), loaded on first use. */
+void *WINAPI LoadLibraryA(const char *name);
+void *WINAPI GetProcAddress(void *h, const char *name);
+static void *ogl_proc(const char *name)
+{
+    static void *dll;
+    if (!dll) dll = LoadLibraryA("opengl32.dll");
+    return dll ? GetProcAddress(dll, name) : NULL;
+}
+static int WINAPI ChoosePixelFormat(HDC dc, const void *pfd) { int (WINAPI *f)(HDC, const void *) = ogl_proc("wglChoosePixelFormat"); return f ? f(dc, pfd) : 0; }
+static int WINAPI DescribePixelFormat(HDC dc, int fmt, UINT size, void *pfd) { int (WINAPI *f)(HDC, int, UINT, void *) = ogl_proc("wglDescribePixelFormat"); return f ? f(dc, fmt, size, pfd) : 0; }
+static int WINAPI GetPixelFormat(HDC dc) { int (WINAPI *f)(HDC) = ogl_proc("wglGetPixelFormat"); return f ? f(dc) : 0; }
+static BOOL WINAPI SetPixelFormat(HDC dc, int fmt, const void *pfd) { BOOL (WINAPI *f)(HDC, int, const void *) = ogl_proc("wglSetPixelFormat"); return f ? f(dc, fmt, pfd) : FALSE; }
+static BOOL WINAPI SwapBuffers(HDC dc) { BOOL (WINAPI *f)(HDC) = ogl_proc("wglSwapBuffers"); return f ? f(dc) : FALSE; }
+static HWND WINAPI WindowFromDC(HDC dc) { return (HWND)SYS(NtObjInfo, 2, dc); }
+
 #define E(n) { #n, (void *)n }
 static const export_t gdi32_exports[] = {
+    E(ChoosePixelFormat), E(DescribePixelFormat), E(GetPixelFormat), E(SetPixelFormat), E(SwapBuffers),
     E(BitBlt), E(CreateBitmap), E(CreateBrushIndirect), E(CreateCompatibleBitmap), E(CreateCompatibleDC), E(CreateDCA),
     E(CreateDCW), E(CreateDIBSection), E(CreateFontA), E(CreateFontIndirectA), E(CreateFontIndirectW), E(CreateFontW),
     E(CreateHatchBrush), E(CreatePatternBrush), E(CreatePen), E(CreatePenIndirect), E(CreateRectRgn),
@@ -396,6 +424,10 @@ static const export_t gdi32_exports[] = {
     { NULL, NULL }
 };
 USER_DLL(gdi32, "gdi32.dll", gdi32_exports);
+
+/* user32.dll: WindowFromDC (the DC is a GDI object, so it lives here) */
+static const export_t user32_dc_exports[] = { E(WindowFromDC), { NULL, NULL } };
+USER_DLL(user32_dc, "user32.dll", user32_dc_exports);
 
 /* msimg32.dll: TransparentBlt (colour key not applied yet) */
 static const export_t msimg32_exports[] = { E(TransparentBlt), { NULL, NULL } };

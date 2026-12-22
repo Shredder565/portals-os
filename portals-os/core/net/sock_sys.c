@@ -237,6 +237,31 @@ static u64 sys_resolve(u64 uname, u64 uip, u64 c, u64 d)
 }
 
 typedef u64 (*sys_fn)(u64, u64, u64, u64);
+/* the firewall: read its state, or load rules (from user mode: net/fwuser.c, which reads the registry) */
+static u64 sys_fw(u64 op, u64 ubuf, u64 n, u64 d)
+{
+    (void)d;
+    if (op == NET_FW_GET) {
+        int max = n > 32768 ? 32768 : (int)n;
+        u8 *b = kmalloc((size_t)max);
+        if (!b) return (u64)(s64)NET_ENOMEM;
+        int r = fw_get_state(b, max);
+        if (r > 0 && copy_to_user((void *)ubuf, b, (size_t)r)) r = NET_EINVAL;
+        kfree(b);
+        return (u64)(s64)r;
+    }
+    if (op == NET_FW_SET) {
+        int cnt = (int)(n & 0xFFFF), en = (int)((n >> 16) & 0xFF);
+        if (cnt > FW_MAX_RULES) return (u64)(s64)NET_EINVAL;
+        fw_rule *r = kmalloc(sizeof(fw_rule) * (size_t)(cnt ? cnt : 1));
+        if (!r) return (u64)(s64)NET_ENOMEM;
+        int e = cnt && copy_from_user(r, (void *)ubuf, sizeof(fw_rule) * (size_t)cnt) ? NET_EINVAL : fw_set_rules(r, cnt, en == 0xFF ? -1 : en);
+        kfree(r);
+        return (u64)(s64)e;
+    }
+    return (u64)(s64)NET_EINVAL;
+}
+
 static const sys_fn table[NET_SYS_COUNT] = {
     [NET_SYS_SOCKET] = sys_socket, [NET_SYS_BIND] = sys_bind, [NET_SYS_LISTEN] = sys_listen,
     [NET_SYS_ACCEPT] = sys_accept, [NET_SYS_CONNECT] = sys_connect, [NET_SYS_SENDTO] = sys_sendto,
@@ -244,7 +269,7 @@ static const sys_fn table[NET_SYS_COUNT] = {
     [NET_SYS_OPTION] = sys_option, [NET_SYS_GETNAME] = sys_getname, [NET_SYS_POLL] = sys_poll,
     [NET_SYS_RESOLVE] = sys_resolve, [NET_SYS_BIND_SA] = sys_bind_sa, [NET_SYS_CONNECT_SA] = sys_connect_sa,
     [NET_SYS_ACCEPT_SA] = sys_accept_sa, [NET_SYS_SENDTO_SA] = sys_sendto_sa, [NET_SYS_RECVFROM_SA] = sys_recvfrom_sa,
-    [NET_SYS_GETNAME_SA] = sys_getname_sa, [NET_SYS_LOOKUP] = sys_lookup,
+    [NET_SYS_GETNAME_SA] = sys_getname_sa, [NET_SYS_LOOKUP] = sys_lookup, [NET_SYS_FW] = sys_fw,
 };
 
 unsigned long long net_syscall(unsigned nr, unsigned long long a1, unsigned long long a2,
@@ -261,10 +286,11 @@ void net_process_exit(u32 pid) { sock_close_owner((void *)(u64)(pid + 1)); }
 /* One kernel entry point per number (the kernel passes up to 6 arguments). */
 #define ENTRY(n) static u64 entry_##n(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f) { (void)e; (void)f; return net_syscall(n, a, b, c, d); }
 ENTRY(0) ENTRY(1) ENTRY(2) ENTRY(3) ENTRY(4) ENTRY(5) ENTRY(6) ENTRY(7) ENTRY(8) ENTRY(9) ENTRY(10) ENTRY(11) ENTRY(12)
-ENTRY(13) ENTRY(14) ENTRY(15) ENTRY(16) ENTRY(17) ENTRY(18) ENTRY(19)
+ENTRY(13) ENTRY(14) ENTRY(15) ENTRY(16) ENTRY(17) ENTRY(18) ENTRY(19) ENTRY(20)
 static const ksyscall_fn entries[NET_SYS_COUNT] = { entry_0, entry_1, entry_2, entry_3, entry_4, entry_5, entry_6,
                                                      entry_7, entry_8, entry_9, entry_10, entry_11, entry_12,
-                                                     entry_13, entry_14, entry_15, entry_16, entry_17, entry_18, entry_19 };
+                                                     entry_13, entry_14, entry_15, entry_16, entry_17, entry_18, entry_19,
+                                                     entry_20 };
 
 void net_syscalls_register(void)
 {

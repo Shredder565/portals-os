@@ -166,6 +166,7 @@ LRESULT send_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     wnd_info i;
     if (!winfo(h, &i)) return 0;
     if (i.tid != my_tid()) { SYS(NtPostMessage, h, msg, wp, lp, 3); return 0; }
+    if (msg == WM_PORTALS_DRAG) return clip_portals_drag(h, wp, lp);     /* drag and drop from another process (clipbrd.c) */
     return call_proc(i.proc, i.unicode, h, msg, wp, lp);
 }
 
@@ -332,6 +333,7 @@ BOOL WINAPI DestroyWindow(HWND h)
     }
     HWND f = GetFocus();
     if (f && (f == h || SYS(NtQuery, Q_ISCHILD, h, f))) { SYS(NtFocus, FOC_SETFOCUS, 0); deliver_sent(); }
+    clip_window_destroying(h);                                       /* WM_RENDERALLFORMATS (clipbrd.c) */
     send_destroy(h);
     if (!IsWindow(h)) return TRUE;
     send_ncdestroy(h);
@@ -478,7 +480,7 @@ static BOOL WINAPI AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD ex)
 }
 static BOOL WINAPI AdjustWindowRect(RECT *r, DWORD style, BOOL menu) { return AdjustWindowRectEx(r, style, menu, 0); }
 static BOOL WINAPI AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, DWORD ex, UINT dpi) { (void)dpi; return AdjustWindowRectEx(r, style, menu, ex); }
-static int WINAPI GetSystemMetrics(int i) { return (int)SYS(NtMetrics, 0, i); }
+int WINAPI GetSystemMetrics(int i) { return (int)SYS(NtMetrics, 0, i); }
 static int WINAPI GetSystemMetricsForDpi(int i, UINT dpi) { (void)dpi; return GetSystemMetrics(i); }
 static BOOL WINAPI SystemParametersInfoW(UINT action, UINT p1, void *pv, UINT ini)
 {
@@ -631,7 +633,7 @@ BOOL WINAPI GetMessageW(MSG *m, HWND h, UINT lo, UINT hi)
         m->message = WM_QUIT; m->wParam = 0; m->hwnd = NULL;
         u64 r = SYS(NtGetMessage, m, h, lo, hi, GMF_REMOVE | GMF_WAIT, 0);
         if (r == GM_SENT) { send_msg(m->hwnd, m->message, m->wParam, m->lParam); continue; }
-        if (r == GM_MSG) return m->message != WM_QUIT;
+        if (r == GM_MSG) { clip_fix_message(m); return m->message != WM_QUIT; }
         m->message = WM_QUIT;
         return FALSE;                               /* GM_QUIT (or the thread is being ended) */
     }
@@ -645,6 +647,7 @@ static BOOL WINAPI PeekMessageW(MSG *m, HWND h, UINT lo, UINT hi, UINT flags)
     for (;;) {
         u64 r = SYS(NtGetMessage, m, h, lo, hi, (flags & PM_REMOVE) ? GMF_REMOVE : 0, 0);
         if (r == GM_SENT) { send_msg(m->hwnd, m->message, m->wParam, m->lParam); continue; }
+        if (r == GM_MSG && (flags & PM_REMOVE)) clip_fix_message(m);
         return r != GM_NONE;
     }
 }
@@ -702,9 +705,9 @@ static BOOL WINAPI GetMessageA(MSG *m, HWND h, UINT lo, UINT hi) { return GetMes
 static BOOL WINAPI PeekMessageA(MSG *m, HWND h, UINT lo, UINT hi, UINT f) { return PeekMessageW(m, h, lo, hi, f); }
 static LRESULT WINAPI DispatchMessageA(const MSG *m) { return DispatchMessageW(m); }
 
-static BOOL WINAPI PostMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp) { return (BOOL)SYS(NtPostMessage, h, msg, wp, lp, 0); }
-static BOOL WINAPI PostThreadMessageW(DWORD tid, UINT msg, WPARAM wp, LPARAM lp) { (void)tid; return (BOOL)SYS(NtPostMessage, 0, msg, wp, lp, 1); }
-static void WINAPI PostQuitMessage(int code) { SYS(NtPostMessage, 0, WM_QUIT, (u64)(s64)code, 0, 2); }
+BOOL WINAPI PostMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp) { return (BOOL)SYS(NtPostMessage, h, msg, wp, lp, 0); }
+static BOOL WINAPI PostThreadMessageW(DWORD tid, UINT msg, WPARAM wp, LPARAM lp) { return (BOOL)SYS(NtPostMessage, (HWND)(ULONG_PTR)tid, msg, wp, lp, 1); }
+void WINAPI PostQuitMessage(int code) { SYS(NtPostMessage, 0, WM_QUIT, (u64)(s64)code, 0, 2); }
 
 LRESULT WINAPI SendMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp) { return send_msg(h, msg, wp, lp); }
 static LRESULT WINAPI SendMessageA(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -786,6 +789,17 @@ LRESULT WINAPI DefWindowProcW(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 1;
     }
     case WM_CLOSE: DestroyWindow(h); return 0;
+    case WM_RBUTTONUP: {                                             /* -> WM_CONTEXTMENU at the screen point */
+        POINT p = { (short)(lp & 0xFFFF), (short)(lp >> 16) };
+        SYS(NtMapPoints, h, 0, &p, 1);
+        send_msg(h, WM_CONTEXTMENU, (WPARAM)h, (LPARAM)((u32)(u16)p.x | (u32)(u16)p.y << 16));
+        return 0;
+    }
+    case WM_CONTEXTMENU: {                                           /* a child passes it to its parent */
+        wnd_info i;
+        if (winfo(h, &i) && (i.style & WS_CHILD) && i.parent) return send_msg(i.parent, WM_CONTEXTMENU, wp, lp);
+        return 0;
+    }
     case WM_NCLBUTTONDOWN:
         if (wp == HTMENU) menu_nc_click(h, lp);
         else if (wp == HTVSCROLL || wp == HTHSCROLL) sb_nc_click(h, (int)wp, lp);    /* controls2.c */
@@ -1111,9 +1125,6 @@ static BOOL WINAPI GetMonitorInfoW(HANDLE mon, void *mi)
 static HANDLE WINAPI MonitorFromWindow(HWND h, DWORD f) { (void)h; (void)f; return (HANDLE)0x10020; }
 static HANDLE WINAPI MonitorFromPoint(POINT p, DWORD f) { (void)p; (void)f; return (HANDLE)0x10020; }
 static BOOL WINAPI FlashWindow(HWND h, BOOL inv) { (void)h; (void)inv; return FALSE; }
-static BOOL WINAPI OpenClipboard(HWND h) { (void)h; return FALSE; }
-static BOOL WINAPI CloseClipboard(void) { return TRUE; }
-static BOOL WINAPI IsClipboardFormatAvailable(UINT f) { (void)f; return FALSE; }
 static BOOL WINAPI TrackMouseEvent(void *t) { (void)t; return TRUE; }      /* WM_MOUSELEAVE comes anyway */
 static HWND WINAPI GetShellWindow(void) { return GetDesktopWindow(); }
 
@@ -1154,7 +1165,7 @@ static const export_t user32_exports[] = {
     E(BeginPaint), E(BringWindowToTop), { "CallWindowProcA", (void *)CallWindowProcW }, E(CallWindowProcW),
     E(CharLowerA), E(CharLowerW), E(CharNextA), E(CharNextW), E(CharPrevA), E(CharPrevW), E(CharUpperA), E(CharUpperW),
     E(CheckDlgButton), E(CheckRadioButton), E(ChildWindowFromPoint), E(ClientToScreen),
-    E(CloseClipboard), E(CloseWindow), E(CopyRect), E(CreateCaret), 
+    E(CloseWindow), E(CopyRect), E(CreateCaret), 
     E(CreateWindowExA), E(CreateWindowExW), E(DefWindowProcA),
     E(DefWindowProcW), E(DestroyCaret), E(DestroyWindow),
     E(DispatchMessageA), E(DispatchMessageW), E(DrawEdge), E(DrawFocusRect), E(DrawIcon), E(DrawIconEx),
@@ -1175,14 +1186,14 @@ static const export_t user32_exports[] = {
     E(GetWindowTextA), { "GetWindowTextLengthA", (void *)GetWindowTextLengthW }, E(GetWindowTextLengthW),
     E(GetWindowTextW), E(GetWindowThreadProcessId), E(GetWindowWord), E(HideCaret), E(InSendMessage),
     E(InflateRect), E(IntersectRect), E(InvalidateRect), E(InvalidateRgn), E(InvertRect), E(IsCharAlphaNumericW),
-    E(IsCharAlphaW), E(IsCharLowerW), E(IsCharUpperW), E(IsChild), E(IsClipboardFormatAvailable),
+    E(IsCharAlphaW), E(IsCharLowerW), E(IsCharUpperW), E(IsChild),
     { "IsDialogMessage", (void *)IsDialogMessageW }, { "IsDialogMessageA", (void *)IsDialogMessageW }, E(IsDialogMessageW),
     E(IsDlgButtonChecked), E(IsIconic), E(IsRectEmpty), E(IsWindow), E(IsWindowEnabled), E(IsWindowVisible),
     E(IsZoomed), E(KillTimer), 
     E(MapVirtualKeyW), { "MapVirtualKeyA", (void *)MapVirtualKeyW },
     E(MapWindowPoints), E(MessageBeep), E(MessageBoxA), E(MessageBoxExA), E(MessageBoxExW), E(MessageBoxIndirectW),
     E(MessageBoxW), E(MonitorFromPoint), E(MonitorFromWindow), E(MoveWindow), E(MsgWaitForMultipleObjects),
-    E(MsgWaitForMultipleObjectsEx), E(OffsetRect), E(OpenClipboard), E(OpenIcon), E(PeekMessageA), E(PeekMessageW),
+    E(MsgWaitForMultipleObjectsEx), E(OffsetRect), E(OpenIcon), E(PeekMessageA), E(PeekMessageW),
     { "PostMessageA", (void *)PostMessageW }, E(PostMessageW), E(PostQuitMessage),
     { "PostThreadMessageA", (void *)PostThreadMessageW }, E(PostThreadMessageW), E(PtInRect), E(RedrawWindow),
     E(RegisterClassA), E(RegisterClassExA), E(RegisterClassExW), E(RegisterClassW), E(ReleaseCapture), E(ReleaseDC),

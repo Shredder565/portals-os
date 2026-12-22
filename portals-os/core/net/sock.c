@@ -87,6 +87,16 @@ static net_sockaddr v4(u32 ip, u16 port)
     return a;
 }
 
+/* the firewall knows sockets by the program that owns them ("" for the kernel's) */
+static void tag_app(sock_t *k, char *app, size_t max)
+{
+    if (!k->owner) return;
+    const char *n = ng_process_name();
+    size_t i = 0;
+    for (; n && n[i] && i < max - 1; i++) app[i] = n[i];
+    app[i] = 0;
+}
+
 int sock_bind_sa(int s, const net_sockaddr *a)
 {
     sock_t *k = get(s);
@@ -95,7 +105,12 @@ int sock_bind_sa(int s, const net_sockaddr *a)
     int r = in_addr(k, a, &ip);
     if (r) return r;
     set_fam(k);
-    return k->tcp ? tcp_bind6(k->tcp, &ip, a->port) : udp_bind6(k->udp, &ip, a->port);
+    if (k->tcp) return tcp_bind6(k->tcp, &ip, a->port);
+    tag_app(k, k->udp->app, sizeof k->udp->app);
+    r = udp_bind6(k->udp, &ip, a->port);
+    if (!r && k->owner && !ip6_is_loopback(&ip) && !(ip6_is_v4(&ip) && (ip6_v4(&ip) >> 24) == 127))
+        fw_listen_notice(IP_UDP, k->udp->lport, k->udp->app);
+    return r;
 }
 
 int sock_bind(int s, u32 ip, u16 port) { net_sockaddr a = v4(ip, port); return sock_bind_sa(s, &a); }
@@ -106,7 +121,11 @@ int sock_listen(int s, int backlog)
     if (!k || !k->tcp) return NET_EINVAL;
     set_fam(k);
     if (!k->tcp->lport) { int r = tcp_bind6(k->tcp, NULL, 0); if (r) return r; }
-    return tcp_listen(k->tcp, backlog);
+    tag_app(k, k->tcp->app, sizeof k->tcp->app);
+    int r = tcp_listen(k->tcp, backlog);
+    if (!r && k->owner && !ip6_is_loopback(&k->tcp->lip) && !(ip6_is_v4(&k->tcp->lip) && (ip6_v4(&k->tcp->lip) >> 24) == 127))
+        fw_listen_notice(IP_TCP, k->tcp->lport, k->tcp->app);
+    return r;
 }
 
 /* Wait until ready() or the timeout (0 = forever); NET_EAGAIN / NET_ETIMEDOUT otherwise. */

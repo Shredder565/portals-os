@@ -49,7 +49,7 @@ for d in win32/*/user; do [ -d "$d" ] && compile_group user "$d" "${UFLAGS[@]}" 
 USER_OBJS=("${GROUP_OBJS[@]}")
 link_dll() {
     "$CC" "${UFLAGS[@]}" -shared -Wl,--image-base=0x7FF000000000 -Wl,-e,ldr_start -Wl,--dynamicbase -s \
-        -o "$OUT/portals.dll" src/user/*.c src/user/sys.S src/fmt.c src/libc.c "$@"
+        -o "$OUT/portals.dll" src/user/*.c src/user/sys.S src/fmt.c src/libc.c src/secutil.c "$@"
 }
 if ! link_dll "${USER_OBJS[@]}" 2>"$OUT/obj/dll-errors.txt"; then
     if [ ${#USER_OBJS[@]} -gt 0 ] && [ "${STRICT_EXTERNAL:-0}" != 1 ]; then
@@ -151,7 +151,26 @@ else
     "$CC" -O2 -s -D_UCRT -D__MSVCRT_VERSION__=0xE00 -nodefaultlibs -o "$OUT/apps/ucrtapp.exe" $D/ucrtapp.c \
         -lmingw32 -lmingwex -lucrt -lgcc -lucrt -lkernel32
 fi
+# ---- 3c. OpenGL (win32/opengl): opengl32.dll and glu32.dll in C:\PORTALS\SYSTEM ----
+# An ordinary mingw-w64 DLL (imports kernel32/user32/gdi32/msvcrt of portals.dll):
+# the GL front end, the GLSL compiler and the software rasteriser; gdi32's
+# ChoosePixelFormat/SetPixelFormat/SwapBuffers forward to it (win32/gui/user/gdi32.c).
+GLO="$OUT/obj/opengl"; mkdir -p "$GLO"
+WGL_EXPORTS="wglChoosePixelFormat wglCopyContext wglCreateContext wglCreateLayerContext wglDeleteContext wglDescribeLayerPlane
+    wglDescribePixelFormat wglGetCurrentContext wglGetCurrentDC wglGetLayerPaletteEntries wglGetPixelFormat wglGetProcAddress
+    wglMakeCurrent wglRealizeLayerPalette wglSetLayerPaletteEntries wglSetPixelFormat wglShareLists wglSwapBuffers
+    wglSwapLayerBuffers wglUseFontBitmapsA wglUseFontBitmapsW"
+GLFLAGS=(-std=gnu11 -O3 -msse2 -fno-math-errno -fno-strict-aliasing -fno-trapping-math -Wall -Wno-clobbered -Wno-attributes -Iwin32/opengl/src -I"$GLO")
+if python3 win32/opengl/tools/mkexports.py win32/opengl/src "$GLO" $WGL_EXPORTS &&
+   "$CC" "${GLFLAGS[@]}" -shared -static-libgcc -s -o "$OUT/system/opengl32.dll" win32/opengl/src/*.c win32/opengl/wgl/wgl.c \
+        "$GLO/opengl32.def" -Wl,--out-implib,"$GLO/libopengl32.a" -lgdi32 -luser32 2>"$GLO/errors.txt" &&
+   "$CC" "${GLFLAGS[@]}" -shared -static-libgcc -s -o "$OUT/system/glu32.dll" win32/opengl/glu/glu.c win32/opengl/glu/glu32.def \
+        -Wl,--out-implib,"$GLO/libglu32.a" "$GLO/libopengl32.a" 2>>"$GLO/errors.txt"; then :
+elif [ "${STRICT_EXTERNAL:-0}" = 1 ]; then cat "$GLO/errors.txt"; exit 1
+else echo "   ! win32/opengl does not compile right now; left out ($(grep -m1 -o 'error: .*' "$GLO/errors.txt" | cut -c1-90))"; rm -f "$OUT/system/opengl32.dll" "$OUT/system/glu32.dll"; fi
 for f in "$OUT"/apps/*.dll "$OUT"/system/*.dll; do echo "   $(basename "$f"): $(stat -c %s "$f") bytes"; done
+# TLS trust anchors (crypt32 Root store): Mozilla's CA list -> C:\PORTALS\SYSTEM\certs.pem
+net/tls/mkroots.sh "$OUT/system/certs.pem" || true
 
 # ---- 4. FAT file system with the core, the programs and STARTUP.TXT --------
 # make_fat IMAGE STARTUP_FILE [EXTRA_APP...]
@@ -166,9 +185,16 @@ make_fat() {
     mcopy -i "$img" "$OUT"/apps/*.exe ::/PORTALS/APPS/
     if ls "$OUT"/apps/*.dll >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/apps/*.dll ::/PORTALS/APPS/; fi
     if ls "$OUT"/system/*.dll >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/system/*.dll ::/PORTALS/SYSTEM/; fi
+    if [ -f "$OUT/system/certs.pem" ]; then mcopy -i "$img" "$OUT/system/certs.pem" ::/PORTALS/SYSTEM/; fi
     mcopy -i "$img" "$startup" ::/PORTALS/STARTUP.TXT
     for extra in "$@"; do mcopy -i "$img" "$extra" ::/PORTALS/APPS/; done
+    if ls "$OUT"/fonts/*.ttf >/dev/null 2>&1; then mmd -i "$img" ::/PORTALS/FONTS; mcopy -i "$img" "$OUT"/fonts/* ::/PORTALS/FONTS/; fi
 }
+
+# TrueType fonts for the GUI (C:\PORTALS\FONTS): copied from the build host's
+# font packages by win32/gui/font/mkfonts.py (permissive licences only; none
+# if they are not installed - the GUI then uses its bitmap font).
+python3 win32/gui/font/mkfonts.py "$OUT/fonts" || echo "   (no TrueType fonts)"
 
 echo "== building images"
 make_fat "$OUT/esp.img" tests/STARTUP.TXT

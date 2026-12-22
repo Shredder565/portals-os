@@ -504,45 +504,104 @@ static DWORD WINAPI WaitForSingleObject(HANDLE h, DWORD ms) { return WaitForMult
 static DWORD WINAPI WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL a) { (void)a; return WaitForSingleObject(h, ms); }
 static DWORD WINAPI WaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL a) { (void)a; return WaitForMultipleObjects(n, hs, all, ms); }
 
-static HANDLE WINAPI CreateEventA(void *sa, BOOL manual, BOOL initial, const char *name)
+/* Named events, mutexes and semaphores live in the kernel's name table (src/se.c) with a
+ * security descriptor (lpSecurityAttributes, or creator + SYSTEM + administrators); opening an
+ * existing one is an access check. Global\ and Local\ name the same table. */
+u64 se_named();                                            /* security.c: SE_SYS_NAMED */
+u64 se_open_process();
+void *se_sa_block(const void *sa);
+#define SEN_EVENT_ 1
+#define SEN_MUTEX_ 2
+#define SEN_SEM_ 3
+static HANDLE named_create(int type, const wchar *name, u64 a, u64 b, void *sa)
 {
-    (void)sa; (void)name;
-    u64 h = sys_create_event((u64)manual, (u64)initial);
-    if (!h) set_err(ERROR_NOT_ENOUGH_MEMORY);
+    u64 h = 0;
+    void *blk = se_sa_block(sa);
+    u64 e = se_named((u64)(0 | type << 8), (u64)name, a, b, (u64)blk, (u64)&h);
+    if (blk) proc_free(blk);
+    set_err((DWORD)e);                                     /* 0, or ERROR_ALREADY_EXISTS with a handle */
+    return (e == 0 || e == 183) ? (HANDLE)h : NULL;
+}
+static HANDLE named_open(int type, DWORD access, const wchar *name)
+{
+    u64 h = 0;
+    if (!name) { set_err(ERROR_INVALID_PARAMETER); return NULL; }
+    u64 e = se_named((u64)(1 | type << 8), (u64)name, 0, 0, (u64)access, (u64)&h);
+    if (e) { set_err((DWORD)e); return NULL; }
     return (HANDLE)h;
 }
-static HANDLE WINAPI CreateEventW(void *sa, BOOL manual, BOOL initial, const wchar *name) { (void)name; return CreateEventA(sa, manual, initial, NULL); }
+static wchar *name_w(const char *name, wchar *buf, int max)
+{
+    if (!name) return NULL;
+    size_t n = utf8_to_utf16(name, strlen(name), buf, (size_t)max - 1);
+    buf[n] = 0;
+    return buf;
+}
+static HANDLE WINAPI CreateEventW(void *sa, BOOL manual, BOOL initial, const wchar *name)
+{
+    if (name && *name) return named_create(SEN_EVENT_, name, (u64)manual, (u64)initial, sa);
+    u64 h = sys_create_event((u64)manual, (u64)initial);
+    set_err(h ? 0 : ERROR_NOT_ENOUGH_MEMORY);
+    return (HANDLE)h;
+}
+static HANDLE WINAPI CreateEventA(void *sa, BOOL manual, BOOL initial, const char *name)
+{
+    wchar w[128];
+    return CreateEventW(sa, manual, initial, name_w(name, w, 128));
+}
 static HANDLE WINAPI CreateEventExW(void *sa, const wchar *name, DWORD flags, DWORD access)
 {
-    (void)name; (void)access;
-    return CreateEventA(sa, (flags & 1) != 0, (flags & 2) != 0, NULL);   /* CREATE_EVENT_MANUAL_RESET, INITIAL_SET */
+    (void)access;
+    return CreateEventW(sa, (flags & 1) != 0, (flags & 2) != 0, name);   /* CREATE_EVENT_MANUAL_RESET, INITIAL_SET */
+}
+static HANDLE WINAPI OpenEventW(DWORD access, BOOL inherit, const wchar *name) { (void)inherit; return named_open(SEN_EVENT_, access, name); }
+static HANDLE WINAPI OpenEventA(DWORD access, BOOL inherit, const char *name) { wchar w[128]; (void)inherit; return named_open(SEN_EVENT_, access, name_w(name, w, 128)); }
+static HANDLE WINAPI OpenMutexW(DWORD access, BOOL inherit, const wchar *name) { (void)inherit; return named_open(SEN_MUTEX_, access, name); }
+static HANDLE WINAPI OpenMutexA(DWORD access, BOOL inherit, const char *name) { wchar w[128]; (void)inherit; return named_open(SEN_MUTEX_, access, name_w(name, w, 128)); }
+static HANDLE WINAPI OpenSemaphoreW(DWORD access, BOOL inherit, const wchar *name) { (void)inherit; return named_open(SEN_SEM_, access, name); }
+static HANDLE WINAPI OpenSemaphoreA(DWORD access, BOOL inherit, const char *name) { wchar w[128]; (void)inherit; return named_open(SEN_SEM_, access, name_w(name, w, 128)); }
+static HANDLE WINAPI OpenProcess(DWORD access, BOOL inherit, DWORD pid)
+{
+    u64 h = 0;
+    (void)inherit;
+    u64 e = se_open_process((u64)pid, (u64)access, 0, (u64)&h);
+    if (e) { set_err((DWORD)e); return NULL; }
+    return (HANDLE)h;
+}
+static HANDLE WINAPI OpenThread(DWORD access, BOOL inherit, DWORD tid)
+{
+    u64 h = 0;
+    (void)inherit;
+    u64 e = se_open_process((u64)tid, (u64)access, 1, (u64)&h);
+    if (e) { set_err((DWORD)e); return NULL; }
+    return (HANDLE)h;
 }
 static BOOL ev_op(HANDLE h, u64 op) { if (sys_event_op((u64)h, op) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
 static BOOL WINAPI SetEvent(HANDLE h) { return ev_op(h, 0); }
 static BOOL WINAPI ResetEvent(HANDLE h) { return ev_op(h, 1); }
 static BOOL WINAPI PulseEvent(HANDLE h) { return ev_op(h, 2); }
 
-static HANDLE WINAPI CreateMutexA(void *sa, BOOL owned, const char *name)
+static HANDLE WINAPI CreateMutexW(void *sa, BOOL owned, const wchar *name)
 {
-    (void)sa; (void)name;
+    if (name && *name) return named_create(SEN_MUTEX_, name, (u64)owned, 0, sa);
     u64 h = sys_create_mutex((u64)owned);
-    if (!h) set_err(ERROR_NOT_ENOUGH_MEMORY);
+    set_err(h ? 0 : ERROR_NOT_ENOUGH_MEMORY);
     return (HANDLE)h;
 }
-static HANDLE WINAPI CreateMutexW(void *sa, BOOL owned, const wchar *name) { (void)name; return CreateMutexA(sa, owned, NULL); }
+static HANDLE WINAPI CreateMutexA(void *sa, BOOL owned, const char *name) { wchar w[128]; return CreateMutexW(sa, owned, name_w(name, w, 128)); }
 static BOOL WINAPI ReleaseMutex(HANDLE h)
 {
     if (sys_release_mutex((u64)h) == ~0ull) { set_err(ERROR_NOT_OWNER); return FALSE; }
     return TRUE;
 }
-static HANDLE WINAPI CreateSemaphoreA(void *sa, long initial, long max, const char *name)
+static HANDLE WINAPI CreateSemaphoreW(void *sa, long initial, long max, const wchar *name)
 {
-    (void)sa; (void)name;
+    if (name && *name) return named_create(SEN_SEM_, name, (u64)initial, (u64)max, sa);
     u64 h = sys_create_sem((u64)initial, (u64)max);
-    if (!h) set_err(ERROR_INVALID_PARAMETER);
+    set_err(h ? 0 : ERROR_INVALID_PARAMETER);
     return (HANDLE)h;
 }
-static HANDLE WINAPI CreateSemaphoreW(void *sa, long initial, long max, const wchar *name) { (void)name; return CreateSemaphoreA(sa, initial, max, NULL); }
+static HANDLE WINAPI CreateSemaphoreA(void *sa, long initial, long max, const char *name) { wchar w[128]; return CreateSemaphoreW(sa, initial, max, name_w(name, w, 128)); }
 static BOOL WINAPI ReleaseSemaphore(HANDLE h, long n, long *prev)
 {
     s32 p = 0;
@@ -765,7 +824,8 @@ const export_t kernel32_exports[] = {
     E(AcquireSRWLockExclusive), { "AcquireSRWLockShared", (void *)AcquireSRWLockExclusive }, E(AddVectoredExceptionHandler),
     E(Beep),
     E(CloseHandle), E(CreateEventA), E(CreateEventExW), E(CreateEventW),
-    E(CreateMutexA), E(CreateMutexW), E(CreateProcessA), E(CreateProcessW), E(CreateSemaphoreA), E(CreateSemaphoreW),
+    E(CreateMutexA), E(CreateMutexW), E(OpenEventA), E(OpenEventW), E(OpenMutexA), E(OpenMutexW),
+    E(OpenSemaphoreA), E(OpenSemaphoreW), E(OpenProcess), E(OpenThread), E(CreateProcessA), E(CreateProcessW), E(CreateSemaphoreA), E(CreateSemaphoreW),
     E(CreateThread), E(DecodePointer), E(DeleteCriticalSection), E(DuplicateHandle), E(EncodePointer),
     E(EnterCriticalSection), E(ExitProcess), E(ExitThread),
     { "FreeEnvironmentStringsA", (void *)FreeEnvironmentStrings }, { "FreeEnvironmentStringsW", (void *)FreeEnvironmentStrings },

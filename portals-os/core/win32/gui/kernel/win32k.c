@@ -513,7 +513,10 @@ static u64 k_CreateWindow(const cw_args *ua)
         parent = wnd_get(a.parent);
         if (!parent) { W32_UNLOCK(); kg_free(title); return 0; }
     } else if (a.parent && a.parent != DESKTOP_HWND) ownerw = wnd_top(wnd_get(a.parent));
-    if (!(style & WS_CHILD)) {
+    /* HWND_MESSAGE: a window that only receives messages (COM's apartment window, win32/ole32/user/remote.c).
+     * It is not on the desktop, so a console program that makes one does not bring the desktop up. */
+    int msgonly = !(style & WS_CHILD) && a.parent == (HWND)(LONG_PTR)-3;
+    if (!(style & WS_CHILD) && !msgonly) {
         if (!(style & WS_POPUP)) style |= WS_CAPTION | WS_CLIPSIBLINGS;    /* overlapped windows always have a caption */
         gui_enter();
     }
@@ -522,6 +525,7 @@ static u64 k_CreateWindow(const cw_args *ua)
     w->cls = c; w->proc = c->proc; w->unicode = c->unicode;
     w->tid = tid; w->pid = pid; w->style = style & ~WS_VISIBLE; w->exstyle = a.ex;
     w->parent = parent; w->owner_wnd = ownerw;
+    w->msgonly = msgonly;
     w->id = (ULONG_PTR)a.menu; w->inst = a.inst;
     if (c->wnd_extra > 0) { w->cbextra = c->wnd_extra; w->extra = kg_zalloc((size_t)c->wnd_extra + 8); }
     nc_metrics(w->style, a.ex, parent != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
@@ -547,8 +551,9 @@ static u64 k_CreateWindow(const cw_args *ua)
         wnd **pp = &parent->child;
         while (*pp) pp = &(*pp)->next;
         *pp = w;
-    } else wm_window_added(w);
+    } else if (!msgonly) wm_window_added(w);
     HWND h = w->hwnd;
+    if (msgonly) { W32_UNLOCK(); return (u64)h; }
     if (!parent) {
         char t[64], cn[40];
         w2a(w->text, t, sizeof t);
@@ -581,6 +586,7 @@ static void free_window(wnd *w)
 {
     ULONG_PTR i = ((ULONG_PTR)w->hwnd - HBASE) / 4;
     wm_forget(w);
+    clip_window_destroyed(w);
     if (g_focus == w) g_focus = NULL;
     if (g_capture == w) g_capture = NULL;
     if (g_active == w) g_active = NULL;
@@ -621,6 +627,7 @@ void wnd_destroy(wnd *w)
         wnd_invalidate(p, &r, 1);
         return;
     }
+    if (w->msgonly) { wm_forget(w); destroy_rec(w); return; }
     wm_window_removed(w);
     destroy_rec(w);
     if (was_active) activate_next(NULL);
@@ -642,6 +649,7 @@ void user_thread_exit(u32 tid, u32 pid, int last)
         for (int i = 1; i < MAXWND; i++)
             if (wtab[i] && (wtab[i]->tid == tid || (last && wtab[i]->pid == pid)) && (pass || !wtab[i]->parent)) wnd_destroy(wtab[i]);
     for (int k = 0; k < MAXTIMERS; k++) if (timers[k].tid == tid) timers[k].used = 0;
+    clip_thread_exit(tid, pid);
     for (msgq **pp = &queues; *pp; ) {
         if ((*pp)->tid == tid) { msgq *q = *pp; *pp = q->next; kg_free(q); }
         else pp = &(*pp)->next;
@@ -1436,7 +1444,11 @@ static u64 k_PostMessage(HWND h, UINT msg, WPARAM wp, LPARAM lp, int kind)
     if (kind == 2) {
         msgq *q = q_for(current_tid(), 1);
         if (q) { q->quit = 1; q->quit_code = (int)wp; if (!q->pid) q->pid = current_pid(); kevent_set(&q->ev); }
-    } else if (kind == 1 || !h) queue_post(current_tid(), NULL, msg, wp, lp, 0);
+    } else if (kind == 1) {                                /* PostThreadMessage: h = the thread id (0 = this thread) */
+        u32 t = h ? (u32)(ULONG_PTR)h : current_tid();
+        if (t != current_tid() && !q_for(t, 0)) r = 0;     /* that thread has no message queue */
+        else queue_post(t, NULL, msg, wp, lp, 0);
+    } else if (!h) queue_post(current_tid(), NULL, msg, wp, lp, 0);
     else if (h == (HWND)0xFFFF) { for (wnd *t = g_ztop; t; t = t->znext) wnd_post(t, msg, wp, lp); }
     else {
         wnd *w = wnd_get(h);
@@ -1563,6 +1575,9 @@ static int win32k_init(void)
     int bad = 0;
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (ksyscall_register(t[i].nr, (ksyscall_fn)t[i].fn) < 0) bad++;
     gdi_syscalls_register();
+    font_syscalls_register();
+    clip_syscalls_register();
+    font_init();
     wm_init();
 #ifdef KAPI_THREAD_EXIT_HOOK
     kapi_on_thread_exit(win32k_thread_exit);

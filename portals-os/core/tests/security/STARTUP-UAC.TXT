@@ -1,0 +1,6 @@
+# User Account Control on the desktop (tests/security/uac-test.py answers the prompts).
+users add alice alice-pw1
+users addadmin boss Boss#2026
+runas /limited /bg uacdemo filtered
+runas /user:alice /bg uacdemo standard
+desktop

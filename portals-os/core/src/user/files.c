@@ -11,6 +11,12 @@
  * console handles from GetStdHandle (0x100, 0x104, 0x108) are not, and
  * ReadFile/WriteFile send them to the console as before. The current
  * directory is kept by the kernel per process and inherited by children.
+ *
+ * Also here (their own kernel32 table at the end): folder change notices
+ * (ReadDirectoryChangesW - synchronous or with an OVERLAPPED and its event,
+ * FindFirst/Next/CloseChangeNotification), GetOverlappedResult(Ex), CancelIo,
+ * and memory-mapped files (CreateFileMapping, OpenFileMapping, MapViewOfFile
+ * (Ex), UnmapViewOfFile, FlushViewOfFile; kernel: fs/win32/section.c).
  */
 #include "files.h"
 #include "../../fs/win32/files_abi.h"
@@ -67,6 +73,16 @@ USER_SYSCALL(wf_drives, 0x1914);
 USER_SYSCALL(wf_volume, 0x1915);
 USER_SYSCALL(wf_handle_kind, 0x1916);
 USER_SYSCALL(wf_get_path, 0x1917);
+USER_SYSCALL(wf_watch_read, 0x1918);
+USER_SYSCALL(wf_watch_async, 0x1919);
+USER_SYSCALL(wf_watch_cancel, 0x191A);
+USER_SYSCALL(wf_change_first, 0x191B);
+USER_SYSCALL(wf_change_next, 0x191C);
+USER_SYSCALL(wf_section_create, 0x1920);
+USER_SYSCALL(wf_section_open, 0x1921);
+USER_SYSCALL(wf_map_view, 0x1922);
+USER_SYSCALL(wf_unmap_view, 0x1923);
+USER_SYSCALL(wf_flush_view, 0x1924);
 
 _Static_assert(sizeof(f_info) == sizeof(wf_info), "f_info = wf_info");
 
@@ -696,3 +712,167 @@ void WINAPI k32f_SetFileApisToANSI(void) { }
 BOOL WINAPI k32f_LockFile(HANDLE h, DWORD a, DWORD b, DWORD c, DWORD d) { (void)a; (void)b; (void)c; (void)d; return wf_handle_kind(U(h)) ? TRUE : fail(ERROR_INVALID_HANDLE); }
 BOOL WINAPI k32f_LockFileEx(HANDLE h, DWORD f, DWORD r, DWORD a, DWORD b, void *o) { (void)f; (void)r; (void)a; (void)b; (void)o; return k32f_LockFile(h, 0, 0, 0, 0); }
 BOOL WINAPI k32f_UnlockFileEx(HANDLE h, DWORD r, DWORD a, DWORD b, void *o) { (void)r; (void)a; (void)b; (void)o; return k32f_LockFile(h, 0, 0, 0, 0); }
+
+/* ==== folder change notices ================================================================ */
+#define STATUS_PENDING_   0x103
+#define ERROR_IO_PENDING_ 997
+#define ERROR_IO_INCOMPLETE_ 996
+#define ERROR_OPERATION_ABORTED_ 995
+#define ERROR_NOT_SUPPORTED_ 50
+
+static BOOL WINAPI k32n_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL subtree, DWORD filter, DWORD *ret,
+                                             void *ovl, void *completion)
+{
+    OVERLAPPED *o = ovl;
+    u64 how = (u64)(filter & 0x17F) | (subtree ? 1ull << 31 : 0);
+    if (ret) *ret = 0;
+    if (!buf || !len) return fail(ERROR_INVALID_PARAMETER);
+    if (completion) return fail(ERROR_NOT_SUPPORTED_);       /* completion routines (APCs): not yet */
+    if (!o) {
+        u32 got = 0;
+        u64 e = wf_watch_read(U(h), U(buf), U(len), U(&got), how, ~0ull);
+        if (ret) *ret = got;
+        return result(e);
+    }
+    u64 ev = (u64)o->hEvent & ~1ull;
+    if (ev) sys_event_op(ev, 1);                               /* ResetEvent, like Windows does */
+    *(volatile u64 *)&o->Internal = STATUS_PENDING_;
+    o->InternalHigh = 0;
+    u64 e = wf_watch_async(U(h), U(buf), U(len), U(o), how, ev);
+    if (e == 0) { if (ret) *ret = (DWORD)o->InternalHigh; return TRUE; }
+    if (e == ERROR_IO_PENDING_) return TRUE;                   /* queued: GetOverlappedResult / the event */
+    *(volatile u64 *)&o->Internal = 0;
+    return fail((u32)e);
+}
+
+static u32 status_error(u64 st)
+{
+    if (st == 0xC0000120u) return ERROR_OPERATION_ABORTED_;
+    if (st == 0xC0000011u) return ERROR_HANDLE_EOF;
+    return st ? 31 : 0;                                         /* ERROR_GEN_FAILURE */
+}
+
+static BOOL WINAPI k32n_GetOverlappedResultEx(HANDLE h, void *ovl, DWORD *got, DWORD timeout, BOOL alertable)
+{
+    (void)h; (void)alertable;
+    OVERLAPPED *o = ovl;
+    if (!o) return fail(ERROR_INVALID_PARAMETER);
+    volatile u64 *st = (volatile u64 *)&o->Internal;
+    u64 ev = (u64)o->hEvent & ~1ull, start = tick_ms();
+    while (*st == STATUS_PENDING_) {
+        if (!timeout) return fail(ERROR_IO_INCOMPLETE_);
+        u64 left = timeout == 0xFFFFFFFFu ? ~0ull : (start + timeout > tick_ms() ? start + timeout - tick_ms() : 0);
+        if (!left) return fail(0x102);                         /* WAIT_TIMEOUT */
+        if (ev) sys_wait(1, &ev, 0, left > 50 ? 50 : left);    /* (re-checked: the event may be shared) */
+        else sys_sleep(1);
+    }
+    if (got) *got = (DWORD)o->InternalHigh;
+    u32 e = status_error(*st);
+    return e ? fail(e) : TRUE;
+}
+static BOOL WINAPI k32n_GetOverlappedResult(HANDLE h, void *ovl, DWORD *got, BOOL wait)
+{
+    return k32n_GetOverlappedResultEx(h, ovl, got, wait ? 0xFFFFFFFFu : 0, FALSE);
+}
+static BOOL WINAPI k32n_CancelIo(HANDLE h) { return result(wf_watch_cancel(U(h))); }
+static BOOL WINAPI k32n_CancelIoEx(HANDLE h, void *ovl) { (void)ovl; return result(wf_watch_cancel(U(h))); }
+
+static HANDLE WINAPI k32n_FindFirstChangeNotificationA(const char *path, BOOL subtree, DWORD filter)
+{
+    u64 h = 0;
+    u64 e = path ? wf_change_first(U(path), U(subtree != 0), U(filter), U(&h)) : ERROR_INVALID_PARAMETER;
+    if (e) { fail((u32)e); return INVALID_HANDLE; }
+    return (HANDLE)h;
+}
+static HANDLE WINAPI k32n_FindFirstChangeNotificationW(const wchar *path, BOOL subtree, DWORD filter)
+{
+    char p[WF_PATH_MAX];
+    u32 e = to8(path, p);
+    if (e) { fail(e); return INVALID_HANDLE; }
+    return k32n_FindFirstChangeNotificationA(p, subtree, filter);
+}
+static BOOL WINAPI k32n_FindNextChangeNotification(HANDLE h) { return result(wf_change_next(U(h))); }
+static BOOL WINAPI k32n_FindCloseChangeNotification(HANDLE h)
+{
+    if (wf_handle_kind(U(h)) != 4) return fail(ERROR_INVALID_HANDLE);
+    return result(sys_close(U(h)) == ~0ull ? ERROR_INVALID_HANDLE : 0);
+}
+
+/* ==== memory-mapped files ==================================================================== */
+static u32 name8(const wchar *w, char *out)
+{
+    if (!w) { out[0] = 0; return 0; }
+    size_t n = wcslen(w);
+    if (n > 120) return ERROR_FILENAME_EXCED_RANGE;
+    size_t k = utf16_to_utf8(w, n, out, 255);
+    out[k] = 0;
+    return 0;
+}
+
+static HANDLE WINAPI k32n_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const char *name)
+{
+    (void)sa;
+    u64 h = 0, size = (u64)hi << 32 | lo;
+    u64 e = wf_section_create(file == INVALID_HANDLE ? 0 : U(file), U(prot), size, U(name && name[0] ? name : NULL), U(&h));
+    if (e && e != ERROR_ALREADY_EXISTS) { fail((u32)e); return NULL; }
+    f_set_err((u32)e);                                         /* 183: it existed (a handle to it) */
+    return (HANDLE)h;
+}
+static HANDLE WINAPI k32n_CreateFileMappingW(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const wchar *name)
+{
+    char n[256];
+    u32 e = name8(name, n);
+    if (e) { fail(e); return NULL; }
+    return k32n_CreateFileMappingA(file, sa, prot, hi, lo, name ? n : NULL);
+}
+static HANDLE WINAPI k32n_CreateFileMappingNumaW(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const wchar *name, DWORD node)
+{
+    (void)node;
+    return k32n_CreateFileMappingW(file, sa, prot, hi, lo, name);
+}
+static HANDLE WINAPI k32n_OpenFileMappingA(DWORD access, BOOL inherit, const char *name)
+{
+    (void)inherit;
+    u64 h = 0;
+    u64 e = name ? wf_section_open(U(name), U(access), U(&h)) : ERROR_INVALID_PARAMETER;
+    if (e) { fail((u32)e); return NULL; }
+    return (HANDLE)h;
+}
+static HANDLE WINAPI k32n_OpenFileMappingW(DWORD access, BOOL inherit, const wchar *name)
+{
+    char n[256];
+    u32 e = name ? name8(name, n) : ERROR_INVALID_PARAMETER;
+    if (e) { fail(e); return NULL; }
+    return k32n_OpenFileMappingA(access, inherit, n);
+}
+static void *WINAPI k32n_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, u64 size, void *want)
+{
+    u64 base = (u64)want;
+    u64 e = wf_map_view(U(h), U(access), (u64)hi << 32 | lo, size, U(&base));
+    if (e) { fail((u32)e); return NULL; }
+    return (void *)base;
+}
+static void *WINAPI k32n_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, u64 size)
+{
+    return k32n_MapViewOfFileEx(h, access, hi, lo, size, NULL);
+}
+static void *WINAPI k32n_MapViewOfFileExNuma(HANDLE h, DWORD access, DWORD hi, DWORD lo, u64 size, void *want, DWORD node)
+{
+    (void)node;
+    return k32n_MapViewOfFileEx(h, access, hi, lo, size, want);
+}
+static BOOL WINAPI k32n_UnmapViewOfFile(const void *base) { return result(wf_unmap_view(U(base))); }
+static BOOL WINAPI k32n_UnmapViewOfFileEx(const void *base, DWORD flags) { (void)flags; return result(wf_unmap_view(U(base))); }
+static BOOL WINAPI k32n_FlushViewOfFile(const void *base, u64 size) { return result(wf_flush_view(U(base), size)); }
+
+#define N(x) { #x, (void *)k32n_##x }
+static const export_t files_k32_more[] = {
+    N(CancelIo), N(CancelIoEx), N(CreateFileMappingA), N(CreateFileMappingNumaW), N(CreateFileMappingW),
+    N(FindCloseChangeNotification), N(FindFirstChangeNotificationA), N(FindFirstChangeNotificationW),
+    N(FindNextChangeNotification), N(FlushViewOfFile), N(GetOverlappedResult), N(GetOverlappedResultEx),
+    N(MapViewOfFile), N(MapViewOfFileEx), N(MapViewOfFileExNuma), N(OpenFileMappingA), N(OpenFileMappingW),
+    N(ReadDirectoryChangesW), N(UnmapViewOfFile), N(UnmapViewOfFileEx),
+    { NULL, NULL }
+};
+#undef N
+USER_DLL(files_k32, "kernel32.dll", files_k32_more);

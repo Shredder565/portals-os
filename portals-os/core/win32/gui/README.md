@@ -12,12 +12,18 @@ unchanged. A PS/2 mouse driver lives in `core/drivers/input/`.
 
 | Path | What it is | Runs in |
 | --- | --- | --- |
-| `shared/w32.h` | Win32 types and constants (x64 layouts), the theme colours, system call numbers 0x1000-0x1096 and their argument structures | both |
+| `shared/w32.h` | Win32 types and constants (x64 layouts), the theme colours, system call numbers 0x1000-0x10D2 and their argument structures | both |
 | `kernel/kglue.h` | Everything taken from the rest of the core (kapi.h, plus the few things kapi.h does not have yet) | kernel |
-| `kernel/gfx.c` | Software drawing on 32-bit surfaces: fills, anti-aliased rounded rectangles/circles/lines, ellipses, blits, stretching, the 8x16 font in 1x-4x (2x/4x smoothed with EPX), proportional UI font, icons, mouse pointers | kernel |
+| `kernel/gfx.c` | Software drawing on 32-bit surfaces: fills, anti-aliased rounded rectangles/circles/lines, ellipses, blits, stretching, text (TrueType through font.c; the 8x16 bitmap font in 1x-4x, 2x/4x smoothed with EPX, as the fallback), icons, mouse pointers | kernel |
 | `kernel/wm.c` | Window manager and compositor: z-order, frames, title bar buttons, move/resize, focus, taskbar, Start menu, toasts, caret, pointer; the `gui-input` and `gui-compose` threads | kernel |
 | `kernel/win32k.c` | Window objects, classes, per-thread message queues, timers, painting (update regions), focus/activation, the user32 system calls | kernel |
 | `kernel/gdi.c` | DCs, pens, brushes, fonts, bitmaps, DIB sections, regions (rectangles), all drawing, the gdi32 system calls | kernel |
+| `font/ttf.c`, `font/ttf.h` | Our own TrueType reader and anti-aliased rasteriser (freestanding; also built on the host by `tests/gui/font/ttftest.c`) | kernel (+ host) |
+| `font/mkfonts.py` | The fonts shipped in `C:\PORTALS\FONTS`, copied from the build host's packages (permissive licences only) | build |
+| `kernel/font.c` | TrueType faces from `C:\PORTALS\FONTS`, face matching and substitutes, the glyph cache, text drawing/measuring (UTF-16, surrogate pairs, fallback), `NR_Font` | kernel |
+| `kernel/clipbrd.c` | The clipboard object (formats, owner, sequence number, delayed rendering, listeners/viewers, registered names) and the drag and drop broker between processes | kernel |
+| `user/clipbrd.c` | user32's clipboard API, RegisterWindowMessage, DragDetect, WM_DROPFILES / WM_PORTALS_DRAG glue | ring 3 |
+| `user/fonts.c` | EnumFontFamilies(Ex), AddFontResource(Ex), RemoveFontResource(Ex), GetKerningPairs, the FontSubstitutes registry key | ring 3 |
 | `user/user32.c` | user32.dll inside portals.dll: window procedures (ANSI/Unicode), the message loop, DefWindowProc, Create/DestroyWindow message sequence, dialog keys, wsprintf, RECT helpers | ring 3 |
 | `user/gdi32.c` | gdi32.dll (and msimg32 TransparentBlt): packs calls into system calls; DIB section pixels in the program's memory | ring 3 |
 | `user/controls.c` | Built-in classes BUTTON, STATIC (also SS_ICON / SS_BITMAP from resources), EDIT; MessageBox | ring 3 |
@@ -116,7 +122,9 @@ GDI objects go (kapi_on_thread_exit, plus a 2-second sweep as a safety net).
   ScrollWindow(Ex), caret functions.
 * **Controls**: BUTTON (push, default push, check box, 3-state, radio, group box),
   STATIC (text, rectangles, frames, etched lines, icon), EDIT (single and
-  multi-line, selection, clipboard within the process, password, read-only,
+  multi-line, selection, the system clipboard: Ctrl+C/X/V/A, Shift+Del/Ins,
+  Ctrl+Ins and the right-click menu Undo/Cut/Copy/Paste/Delete/Select all,
+  Unicode with surrogate pairs as one caret step, password, read-only,
   number, case styles, EM_* messages, WS_VSCROLL/WS_HSCROLL scroll bars,
   EM_LINESCROLL), MessageBox(A/W/Ex/Indirect) with icons and all standard
   button sets. **ListBox** (single, multiple and extended selection, sorted,
@@ -145,9 +153,13 @@ GDI objects go (kapi_on_thread_exit, plus a 2-second sweep as a safety net).
   BitBlt/StretchBlt (SRCCOPY and the common ROPs), StretchDIBits,
   SetDIBitsToDevice, GetDIBits/SetDIBits (8/16/24/32-bit sources), TextOut,
   ExtTextOut, DrawText (left/centre/right, vcenter, single line, word break,
-  calc rect, end ellipsis, & prefixes), GetTextExtentPoint32, GetTextMetrics,
+  calc rect, end ellipsis, & prefixes), GetTextExtentPoint32,
+  GetTextExtentExPoint, GetTextMetrics, GetCharWidth32, GetTextFace,
+  EnumFontFamilies(Ex), AddFontResource(Ex), GetKerningPairs,
   SetTextColor/SetBkColor/SetBkMode/SetTextAlign, viewport/window origins,
-  SaveDC/RestoreDC, GetDeviceCaps.
+  SaveDC/RestoreDC, GetDeviceCaps. Text is TrueType, anti-aliased and
+  Unicode (see "Text" below).
+* **Clipboard and drag and drop**: see the section below.
 * **Desktop**: wallpaper (gradient with two soft "portal" rings), title bars
   with icon, title and minimise/maximise/close (close turns red), drag to move,
   drag a border or corner to resize, double-click the title to maximise,
@@ -179,14 +191,142 @@ GDI objects go (kapi_on_thread_exit, plus a 2-second sweep as a safety net).
   procedure sets it), DefDlgProc with DWLP_MSGRESULT/DWLP_DLGPROC, modal loop
   with IsDialogMessage, EndDialog, MapDialogRect, GetDialogBaseUnits.
 
+* **OpenGL**: gdi32's `ChoosePixelFormat`, `DescribePixelFormat`, `SetPixelFormat`,
+  `GetPixelFormat` and `SwapBuffers` forward to `opengl32.dll` (`../opengl`,
+  see its README), which presents a frame with `SetDIBitsToDevice`; user32 has
+  `WindowFromDC` (`NR_ObjInfo` op 2) so the pixel format and the buffers can
+  belong to the window.
+
 Not yet: Alt/F10 keyboard access to menu bars, variable-height owner-drawn
 list items, multi-column list boxes, LB_DIR, hover effects on the standard
 scroll bars, owner-drawn
 menu items, the system menu, PNG icons, resource icons in title bars and the
-taskbar (the window manager draws its own), the system clipboard, cross-thread
+taskbar (the window manager draws its own), cross-thread
 SendMessage that waits for the result, non-rectangular regions, 24-bit DIB
-sections, TrueType text, keyboard layouts other than US, Unicode beyond ASCII
-in the font.
+sections, keyboard layouts other than US (so no typing of non-ASCII text:
+it comes in by the clipboard, drag and drop or the program), complex
+text (see "Text").
+
+## Text: TrueType fonts and Unicode
+
+**The rasteriser** (`font/ttf.c`, ours, about 600 lines, no FreeType): TrueType
+fonts with glyf outlines (`.ttf`, faces of a `.ttc`): cmap formats 4 and 12
+(the BMP and the supplementary planes), head/hhea/maxp/OS/2/post/name,
+hmtx, loca + glyf with composite glyphs (offsets, scale, x/y scale, 2x2,
+SCALED_COMPONENT_OFFSET), the kern table (format 0). Quadratic Beziers are
+flattened adaptively into lines and drawn by an exact-area coverage
+rasteriser (signed area accumulation as in font-rs / stb_truetype 2) into
+8-bit coverage: grayscale anti-aliasing, **no hinting**. Synthetic bold
+(the coverage widened by about em/24, at least 1 px; the advance grows like
+GDI's) and oblique (shear 0.2) for faces without those styles. Every read
+of the file is bounds-checked. Not supported: CFF (`OTTO`) outlines, hinting
+bytecode, GSUB/GPOS, colour and variable fonts.
+
+**Fonts** (`font/mkfonts.py`, called by `build.sh`; `C:\PORTALS\FONTS` in the
+images, about 1.5 MB): LiberationSans-Regular and -Bold (SIL OFL 1.1; the
+UI face), DejaVuSansMono (Bitstream Vera licence; monospace, and symbols
+such as U+2713), NotoSansCJKjp-Subset (SIL OFL 1.1; kana, CJK punctuation,
+full-width forms and about 1100 common kanji/hanzi of Noto Sans CJK JP,
+converted from CFF to TrueType quadratics with fontTools at build time,
+renamed as the OFL asks). Licence texts are copied next to them. They come
+from the build host's packages (`fonts-liberation2`, `fonts-dejavu-core`,
+`fonts-noto-cjk`, `python3-fonttools` for the subset); without them the
+GUI keeps its bitmap font. Liberation 1.x (GPL + font exception) is
+refused.
+
+**In the kernel** (`kernel/font.c`): the `gui-fonts` thread loads every
+`.ttf`/`.ttc` of `C:\PORTALS\FONTS` when the boot volume is there (the
+`desktop` command waits for it, up to 15 s); `AddFontResourceEx` adds more
+(`RemoveFontResourceEx` hides them). A `gfont` (a LOGFONT's face name,
+height, weight, italic) resolves to an instance - face, pixel size,
+synthetic bold/italic - cached in the request until the font set changes.
+Face names go through **font substitutes**: built-in defaults ("Segoe UI",
+"Segoe UI Variable", "Arial", "Tahoma", "MS Shell Dlg", "Microsoft Sans
+Serif", "Verdana", "Calibri", "Times New Roman"... -> Liberation Sans;
+"Courier New", "Consolas", "Lucida Console", "Cascadia Mono" -> DejaVu Sans
+Mono; "MS Gothic", "Meiryo", "Yu Gothic", "SimSun", "Microsoft YaHei" -> the
+CJK subset) plus `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontSubstitutes`
+(gdi32 fills in missing defaults and hands the key to the kernel when a
+program first creates a font; chains like "MS Shell Dlg" -> "Microsoft
+Sans Serif" -> Liberation Sans are followed) and `...\Fonts` gets one entry
+per loaded face. lfHeight < 0 is the em size in pixels, > 0 the cell
+height (usWinAscent + usWinDescent), 0 the UI size (13 px em). Metrics
+like GDI's: tmAscent/tmDescent from usWinAscent/usWinDescent,
+tmInternalLeading = height - em, integer advances round(advance x size /
+unitsPerEm) (FreeType gives the same for > 98 % of the glyphs we tested).
+Glyph bitmaps are cached (hash table, 6 MB, flushed when full). Text is
+blended with a slight gamma boost for dark text on light ground.
+
+**Unicode**: strings are UTF-16; surrogate pairs are one code point
+(drawing, measuring, `GetTextExtentExPoint`'s fit, the EDIT caret,
+DrawText's word wrap never splits them). A code point the face lacks is
+taken from the **fallback** faces (UI sans, then mono/symbols, then CJK,
+then any other); if none has it, the face's .notdef box is drawn.
+TextOut does not apply kerning (like GDI; `GetKerningPairs` reports the
+kern table). **No complex shaping** (Arabic joining, Indic reordering,
+ligatures need GSUB/GPOS) and **no bidirectional reordering** (right-to-left
+text is drawn in logical order) yet.
+
+The window manager's title bars, taskbar, Start menu, toasts and icon
+letters, the menus and every control draw with the same TrueType faces
+("Segoe UI" 13 px); the bitmap font remains the fallback.
+
+## Clipboard and drag and drop
+
+**The clipboard** is one kernel object (`kernel/clipbrd.c`, system call
+`NR_Clipboard`): formats with their bytes (copied out of the program that
+sets them), the owner window, the window/thread that has it open, a
+sequence number, registered format names (0xC100..., shared with
+`RegisterWindowMessage`), listeners and viewers. user32 (`user/clipbrd.c`):
+`OpenClipboard`, `CloseClipboard`, `EmptyClipboard`, `SetClipboardData`,
+`GetClipboardData` (a new HGLOBAL of the reader, valid until the clipboard
+changes), `IsClipboardFormatAvailable`, `EnumClipboardFormats`,
+`CountClipboardFormats`, `GetPriorityClipboardFormat`,
+`GetClipboardSequenceNumber`, `GetClipboardOwner`, `GetOpenClipboardWindow`,
+`RegisterClipboardFormat(A/W)`, `GetClipboardFormatName(A/W)`,
+`AddClipboardFormatListener` / `RemoveClipboardFormatListener`
+(WM_CLIPBOARDUPDATE), `SetClipboardViewer` / `ChangeClipboardChain`
+(WM_DRAWCLIPBOARD to every viewer; the chain is not walked). Formats are
+synthesized as on Windows: CF_UNICODETEXT <-> CF_TEXT <-> CF_OEMTEXT
+(through kernel32's code pages: the ANSI and OEM code pages are UTF-8 on
+Portals, so CF_TEXT of "Grüße ✓ 日本" is its UTF-8 bytes), CF_LOCALE, and
+CF_BITMAP <-> CF_DIB (a CF_BITMAP is stored as a 32-bit CF_DIB, so any
+process can read it, and comes back as a bitmap of the reader). Delayed
+rendering: `SetClipboardData(fmt, NULL)`; a reader in another thread makes
+the kernel send WM_RENDERFORMAT to the owner and wait (3 s) for its
+`SetClipboardData`; for the owner's own thread user32 sends it directly.
+WM_RENDERALLFORMATS goes to the owner before its window is destroyed,
+WM_DESTROYCLIPBOARD when the clipboard is emptied; delayed formats nobody
+rendered go with the owner's window. `GlobalAlloc` & co. are kernel32's
+(fixed memory: the handle is the pointer; `GlobalSize` is exact).
+
+**Drag and drop** (`../ole32/user/oledd.c`, `../shell32/user/drop.c`, the
+broker in `kernel/clipbrd.c`, system call `NR_DragDrop`): `DoDragDrop`
+runs a modal loop with the mouse captured by a hidden window, asks the
+IDropSource (`QueryContinueDrag`, `GiveFeedback`), finds the target under
+the pointer (the window or its nearest ancestor with a drop target, from
+`RegisterDragDrop`'s "OleDropTargetInterface" property) and calls
+`DragEnter`/`DragOver`/`DragLeave`/`Drop`. A target in the same process is
+called directly; for one in another process the source's HGLOBAL formats
+are copied to the kernel when the drag starts, the broker sends
+WM_PORTALS_DRAG to the target's thread and waits for its DROPEFFECT, and
+the target's ole32 hands its IDropTarget a data object that reads the
+formats back. A window with WS_EX_ACCEPTFILES (`DragAcceptFiles`) and no
+drop target gets **WM_DROPFILES** with an HDROP of its own process
+(`DragQueryFile(A/W)`, `DragQueryPoint`, `DragFinish`). The **drag image**
+is a label drawn by the window manager next to the pointer (the first
+file's name or the start of the text; accent-coloured while a target
+accepts). `DragDetect` waits for the pointer to leave the SM_CXDRAG box.
+The **OLE clipboard** (`OleSetClipboard`, `OleGetClipboard`,
+`OleFlushClipboard`, `OleIsCurrentClipboard`) puts an IDataObject's
+formats on the clipboard at once (no delayed rendering through a hidden
+window) and returns the same object to its own process, a copy of the
+clipboard to others. `SHCreateDataObject`, `SHCreateStdEnumFmtEtc` and
+`ReleaseStgMedium` are there for programs that build their own data.
+Not yet: bitmap drag images (IDragSourceHelper), IStream/IStorage/file
+media across processes (only HGLOBAL formats travel), dragging from the
+Open/Save dialog's list (comdlg32), the Explorer side (there is no
+file manager).
 
 ## Mouse
 
@@ -218,12 +358,17 @@ window manager). It checks pixels and log lines and prints PASS/FAIL.
 | `gres.c` + `gres.rc` | Resources (windres; `mkres.py` draws the icon and bitmap): string table, VERSIONINFO, icon and bitmap controls, the dialog template opened with DialogBoxParam, its menu bar: Options > Say hello -> WM_COMMAND, typing a name, ticking a box, OK -> EndDialog |
 | `gcontrols.c` + `gcontrols.rc` | ListBox (click, its scroll bar), ComboBox drop-down (ANSI strings), ScrollBar control, EDIT with WS_VSCROLL, progress bar, trackbar, up-down with buddy, tab control, list view (click, header sort), tree view (expand, select), status bar, tooltip; F2: a DIALOGEX with LISTBOX/COMBOBOX/SCROLLBAR/progress |
 | `gfiledlg.c` | GetSaveFileNameW (Documents in the navigation pane, a typed name, default extension, file written), the overwrite prompt, GetOpenFileNameA, TaskDialogIndirect, ChooseColor |
+| `gtext.c` | TrueType text: faces through the substitutes, real and synthetic bold/italic, underline/strike-out, Unicode (Latin-1, U+2713, CJK from the fallback face, a surrogate pair), DrawText wrapping, metrics, extents, GetKerningPairs, EnumFontFamiliesEx, AddFontResourceEx, the FontSubstitutes key; anti-aliasing checked on screen |
+| `gclip.c` | Started twice (A and B): EDIT Ctrl+A/C in A, Ctrl+V in B ("Grüße ✓ 日本 𝙰"), CF_UNICODETEXT <-> CF_TEXT/CF_OEMTEXT, CF_LOCALE, a registered format, CF_BITMAP <-> CF_DIB, delayed rendering across processes (WM_RENDERFORMAT), WM_CLIPBOARDUPDATE, OleSetClipboard / OleGetClipboard / OleFlushClipboard, the EDIT right-click menu (Select All, Cut, Paste) |
+| `gdrags.c`, `gdropt.c` | Two processes: a file list that drags with DoDragDrop (its own IDataObject/IDropSource) onto an OLE drop target and a DragAcceptFiles window in the other process (WM_DROPFILES), onto a target in its own process, and onto the desktop (cancelled); the drag image |
+| `font/ttftest.c`, `font/ttftest.py` | Host unit test of `font/ttf.c` (run first by `run.sh`): glyph indexes and advance widths against fontTools exactly, pixel advances against FreeType (Pillow), coverage sums and bitmap sizes against FreeType's, kerning pairs; `/tmp/ttftest-compare.png` shows ours next to FreeType's |
 
 At the end the driver measures idle cost (Ctrl+Alt+P prints composition
 statistics), closes the windows and shuts the machine down from the Start menu.
-Result without KVM: 99 checks pass (42 of them for the controls and common dialogs,
-`GUI_ONLY=controls,filedlg tests/gui/run.sh` runs only those; the 44 oldest also on 4 CPUs, `QEMU_EXTRA="-smp 4"`);
-build about 90 s, desktop run about 2 minutes. With only the clock window
+Result without KVM: 132 checks pass (42 of them for the controls and common dialogs,
+33 for text, the clipboard and drag and drop: `GUI_ONLY=fonts,clipboard,dragdrop tests/gui/run.sh`
+runs only those, in about 100 s; the 44 oldest also on 4 CPUs, `QEMU_EXTRA="-smp 4"`);
+build about 90 s, desktop run about 5 minutes. With only the clock window
 changing, 5 s cost 5 frames, 299 Kpixels and about 9 ms of GUI-thread work;
 with nothing changing, nothing is composed and both GUI threads sleep.
 
@@ -233,7 +378,9 @@ Used today, all in kapi.h v1: `fb_get`, `con_release_screen`, `input_wait` /
 `input_poll` / `input_push`, `kmalloc`/`kzalloc`/`kfree`, `kevent_*`,
 `kthread_create`, `spin_lock`, `tick_ms`, `filetime_now`, `irq_register_isa`,
 `ksyscall_register`, `user_ok`, `current_pid`/`current_tid`, `KAPI_DRIVER`,
-`USER_DLL` (user.h).
+`USER_DLL` (user.h). Not from kapi.h: `vfs_open` / `vfs_read` / `vfs_opendir` /
+`vfs_readdir` of `fs/vfs.h` (declared in `kernel/font.c`, so a change in
+progress in `fs/` cannot keep the GUI from compiling) to read the fonts.
 
 Wanted (proposed as KAPI v1.1; `tests/gui/hookup.py` implements them in the
 scratch copy, and the GUI uses them when kapi.h defines the macros):
@@ -293,7 +440,12 @@ already builds `drivers/*`, `win32/*/kernel` and `win32/*/user`).
 USB HID (xHCI) mouse/keyboard and tablet (absolute pointer), the rest of
 comctl32 (toolbar, rebar, date picker; the list view, tree view, status bar,
 progress bar... and the open/save, colour and font dialogs are in
-`../comctl32` and `../comdlg32`), a system clipboard, scalable TrueType text with anti-aliasing (and
-Unicode beyond ASCII), cross-thread SendMessage with replies, sharing window
+`../comctl32` and `../comdlg32`), cross-thread SendMessage with replies, sharing window
 surfaces with user mode to cut system calls, a GPU path (virtio-gpu, then real
-drivers) for composition.
+drivers) for composition. For text: complex shaping (GSUB/GPOS: Arabic
+joining, Indic, ligatures) and the Unicode bidirectional algorithm (Uniscribe
+`Script*` / `GetCharacterPlacement`), keyboard layouts and an input method
+for typing non-ASCII text, ClearType-like subpixel rendering (with the
+display's subpixel order) and light vertical hinting for crisper small text,
+CFF/OpenType outlines (the whole Noto CJK instead of a subset), and
+DirectWrite (dwrite.dll) on the same rasteriser and glyph cache.

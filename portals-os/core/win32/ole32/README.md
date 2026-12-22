@@ -15,10 +15,13 @@ The API-set names `api-ms-win-core-com-*` map to combase (`src/user/ldr.c`).
 | Folder | What it is |
 | --- | --- |
 | `ole32/com.h` | GUIDs, HRESULTs, IUnknown/IClassFactory, `DLLFN` (call another built-in DLL's function by name) |
+| `ole32/user/remote.c` | marshaling, proxies and stubs (IUnknown, IClassFactory, IDispatch, `PortalsRegisterProxyStub`), apartments' message ports, LocalServer32 |
 | `ole32/user/ole32.c` | ole32 / combase: apartments, CoCreateInstance(Ex), CoGetClassObject, CoRegisterClassObject, task memory, IMalloc, GUID strings, ProgIDs, a memory IStream, PROPVARIANT, error info, rpcrt4 UUIDs |
+| `ole32/user/oledd.c` | OLE drag and drop (DoDragDrop, RegisterDragDrop, drop targets in other processes), the OLE clipboard, our IDataObject / IEnumFORMATETC |
 | `ole32/user/oleaut32.c` | BSTR, VARIANT (+ VariantChangeType), SAFEARRAY, dates, the oleaut32 ordinal table |
 | `ole32/apps/regsvr32.c` | `regsvr32 [/u] [/s] [/i] dll` (built by `build.sh` into `\PORTALS\APPS`) |
 | `shell32/user/shell32.c` | known folders, ShellExecute(Ex), CommandLineToArgvW, SHFileOperation, SHCreateDirectoryEx, SHBrowseForFolder, item ID lists, SHGetFileInfo, stubs; shlwapi path helpers |
+| `shell32/user/drop.c` | DragAcceptFiles, DragQueryFile(A/W), DragQueryPoint, DragFinish (WM_DROPFILES), SHCreateDataObject |
 | `shell32/user/filedialog.c` | CLSID_FileOpenDialog / CLSID_FileSaveDialog (IFileDialog, IFileOpenDialog, IFileSaveDialog), IShellItem(Array), SHCreateItemFromParsingName |
 | `shell32/user/lstr.c` | kernel32 `lstr*` and `MulDiv` |
 | `comctl32/user/*.c` | progress, trackbar, up-down, status bar, tooltips, tab control, list view, tree view, image lists, window subclassing, TaskDialog(Indirect) |
@@ -34,21 +37,81 @@ bars are in `win32/gui/user/controls2.c` (see `win32/gui/README.md`).
   per-thread bookkeeping: STA or MTA, counts, `S_FALSE` for repeated calls,
   `RPC_E_CHANGED_MODE` when a thread asks for the other model,
   `CoGetApartmentType` (also the implicit MTA).
-* **There is no marshalling yet.** An interface pointer is used directly from
-  whatever thread has it: calls are not moved to the object's apartment
-  (no proxies/stubs, no `RPC`), `CoMarshalInterThreadInterfaceInStream` just
-  hands the same pointer over. Objects that are only called from the thread
-  that created them (the common case for STA programs) behave as on Windows.
+* **Marshaling** (`user/remote.c`): `CoMarshalInterface` /
+  `CoUnmarshalInterface`, `CoMarshalInterThreadInterfaceInStream` /
+  `CoGetInterfaceAndReleaseStream`, `CoReleaseMarshalData`. The stream gets an
+  object reference of our own (process, apartment, object id, IID); unmarshaled
+  in the object's own apartment it is the object itself, anywhere else a
+  **proxy**. Every apartment that exported an object has a message port
+  (`src/lpc.c`, `\COM\A-<pid>-<apartment>`) and a listener thread: an MTA runs
+  each incoming call on a worker thread; an **STA runs them on its own thread**
+  - when its message loop dispatches the note our hidden window
+  (`OleMainThreadWndClass`, a message-only window) gets, while the thread waits
+  in an outgoing call (so a server can call back the client that is calling
+  it), or in `CoWaitForMultipleHandles`. A GUI STA thread does not pump its
+  other window messages while it waits in an outgoing call yet.
+* **Proxies and stubs.** One proxy manager per remote object keeps the object's
+  identity (the same `IUnknown` pointer for every `QueryInterface`, the same
+  proxy when it is unmarshaled twice, the original object when a proxy travels
+  back to its server) and exactly one reference on the server per client
+  process; `QueryInterface` asks the server. Built in: `IUnknown`,
+  `IClassFactory` (`CreateInstance`, `LockServer`) and **`IDispatch`**:
+  `GetIDsOfNames` and `Invoke` with `VARIANT` arguments and results of type
+  `VT_EMPTY/NULL`, `VT_I1..I8`, `VT_UI1..UI8`, `VT_INT/UINT`, `VT_R4/R8`,
+  `VT_CY`, `VT_DATE`, `VT_BOOL`, `VT_ERROR`, `VT_BSTR`, `VT_DISPATCH`,
+  `VT_UNKNOWN` (interface pointers are marshaled in turn), `EXCEPINFO` for
+  `DISP_E_EXCEPTION`. Not yet: `VT_BYREF` arguments, `VT_ARRAY` (SAFEARRAYs),
+  `GetTypeInfo` (`E_NOTIMPL` across apartments).
+* **Other interfaces: a hand-written proxy/stub table, not NDR.** There is no
+  MIDL-generated proxy DLL support, no `rpcrt4` NDR engine and no type-library
+  marshaler. An interface is made remotable with `PortalsRegisterProxyStub`
+  (exported from ole32.dll / combase.dll, found with `GetProcAddress`):
+
+  ```c
+  typedef struct { BYTE *data; DWORD len, cap, pos; HRESULT err; } PORTALS_BUF;
+  typedef struct {
+      DWORD cbSize, methods;            /* vtable slots, IUnknown's 3 included */
+      const void *const *proxy_vtbl;    /* slots 3.. : your proxy functions (0..2 are replaced by ours) */
+      HRESULT (WINAPI *stub)(IUnknown *itf, DWORD method, PORTALS_BUF *in, PORTALS_BUF *out);
+  } PORTALS_PS;
+  HRESULT PortalsRegisterProxyStub(REFIID iid, const PORTALS_PS *ps);   /* in both processes */
+  HRESULT PortalsProxyCall(void *this_, DWORD method, PORTALS_BUF *in, PORTALS_BUF *out);
+  void PortalsBufInit / PortalsBufFree(PORTALS_BUF *);
+  void PortalsBufWrite / PortalsBufRead(PORTALS_BUF *, void *, DWORD);
+  void PortalsBufWriteBSTR(PORTALS_BUF *, BSTR);       BSTR PortalsBufReadBSTR(PORTALS_BUF *);
+  void PortalsBufWriteVariant(PORTALS_BUF *, const VARIANT *);   void PortalsBufReadVariant(PORTALS_BUF *, VARIANT *);
+  void PortalsBufWriteInterface(PORTALS_BUF *, REFIID, IUnknown *);
+  HRESULT PortalsBufReadInterface(PORTALS_BUF *, REFIID, void **);
+  ```
+
+  A proxy function packs its `[in]` arguments into a buffer, calls
+  `PortalsProxyCall(this, slot, &in, &out)` (the method's HRESULT comes back)
+  and unpacks the results; the stub function does the reverse on the server
+  and calls the real method. `IClassFactory` and `IDispatch` in `remote.c` are
+  written exactly this way and serve as the examples.
 * **Classes**: `CoCreateInstance(Ex)` / `CoGetClassObject` look in this order
   at classes registered by the process (`CoRegisterClassObject`, single and
-  multiple use), Portals' built-in classes (shell32's file dialogs), then
+  multiple use), Portals' built-in classes (shell32's file dialogs; other
+  folders register theirs with `BUILTIN_CLASS_PROVIDER(fn)` from `com.h`,
+  collected by the linker: `CLSID_MMDeviceEnumerator`, `CLSID_DirectSound(8)`), then
   **in-process servers from the registry**:
   `HKCR\CLSID\{clsid}\InprocServer32` (default value, `REG_EXPAND_SZ` too,
   `TreatAs` followed) -> `LoadLibrary` -> `DllGetClassObject` ->
   `IClassFactory::CreateInstance`. `ThreadingModel` is read and logged but not
-  enforced. `CoFreeUnusedLibraries` asks `DllCanUnloadNow`. `LocalServer32`
-  (out-of-process servers) and remote servers are **not** started:
-  `REGDB_E_CLASSNOTREG`.
+  enforced. `CoFreeUnusedLibraries` asks `DllCanUnloadNow`.
+* **Out-of-process servers**: `CoRegisterClassObject(CLSCTX_LOCAL_SERVER,
+  REGCLS_MULTIPLEUSE / REGCLS_SINGLEUSE [| REGCLS_SUSPENDED])` +
+  `CoResumeClassObjects` publish a class object on the port
+  `\COM\CLS-{clsid}`; `CoGetClassObject` / `CoCreateInstance(CLSCTX_LOCAL_SERVER)`
+  connect to it and, when nobody listens, start the program named by
+  `HKCR\CLSID\{clsid}\LocalServer32` with ` -Embedding` and wait (30 s) for it
+  to register. The class factory's calls run in the apartment that registered
+  it. When a client process ends, the kernel tells the server and the client's
+  references are dropped, so a server that leaves on its last `Release` also
+  leaves when its clients crash. `CoAddRefServerProcess` /
+  `CoReleaseServerProcess` count. Not yet: the running object table
+  (`GetRunningObjectTable`), `AppID` / `RunAs` / launch permissions (any user
+  may start a registered server; it runs with the client's token), DCOM.
 * `CoTaskMemAlloc/Realloc/Free` (the process heap), `CoGetMalloc` (IMalloc),
   `StringFromGUID2`, `StringFromCLSID/IID`, `CLSIDFromString` (also ProgIDs),
   `IIDFromString`, `CLSIDFromProgID`, `ProgIDFromCLSID`, `CoCreateGuid`
@@ -56,8 +119,14 @@ bars are in `win32/gui/user/controls2.c` (see `win32/gui/README.md`).
   `UuidToString`, `UuidFromString`), `CreateStreamOnHGlobal` /
   `SHCreateMemStream` (an IStream in memory), `PropVariantClear/Copy`,
   `Get/SetErrorInfo`, and stubs that succeed for security
-  (`CoInitializeSecurity`, `CoSetProxyBlanket`), drag and drop registration
-  and message filters. The OLE clipboard says it cannot open the clipboard.
+  (`CoInitializeSecurity`, `CoSetProxyBlanket`) and message filters.
+* **Drag and drop and the OLE clipboard** (`user/oledd.c`): `DoDragDrop`,
+  `RegisterDragDrop` / `RevokeDragDrop` (also between processes, through
+  the kernel's broker), `OleSetClipboard` / `OleGetClipboard` /
+  `OleFlushClipboard` / `OleIsCurrentClipboard` on the system clipboard,
+  `ReleaseStgMedium`, a data object of our own (`SHCreateDataObject`,
+  `SHCreateStdEnumFmtEtc`). How it works: `win32/gui/README.md`,
+  "Clipboard and drag and drop".
 * Messages: `[com] ...` lines in the kernel log (OutputDebugString) for every
   in-process server loaded and every class that was not found.
 
@@ -113,8 +182,10 @@ message box, so it can run from `STARTUP.TXT`.
   options incl. `FOS_PICKFOLDERS` and `FOS_ALLOWMULTISELECT`, folders, file
   name, title, OK label, default extension, `GetResult(s)` as `IShellItem`s).
   Events (`Advise`) and property stores are accepted but not used.
-* Stubs: `DragAcceptFiles` & co (no drag and drop between windows yet),
-  `Shell_NotifyIcon` (no notification area yet: logged once, returns TRUE),
+* Files dropped on windows (`user/drop.c`): `DragAcceptFiles`
+  (WS_EX_ACCEPTFILES -> WM_DROPFILES), `DragQueryFile(A/W)`,
+  `DragQueryPoint`, `DragFinish`, `SHCreateDataObject`.
+* Stubs: `Shell_NotifyIcon` (no notification area yet: logged once, returns TRUE),
   `SHChangeNotify`, `SHAddToRecentDocs`, the recycle bin.
 
 ## comctl32 (version 6 subset) and comdlg32
@@ -170,10 +241,22 @@ them without `InitCommonControls`).
   dialog (ANSI), TaskDialogIndirect and ChooseColor; screenshots
   `21-controls.png` ... `30-choosecolor.png`.
 
+* `tests/security/run.sh` (with the security and services tests): `comlsrv.exe`
+  (a LocalServer32 STA server with a message loop, `/RegServer`) and
+  `comlocal.exe`: `CoCreateInstance(CLSCTX_LOCAL_SERVER)` starts the server;
+  IDispatch calls with integers, 64-bit integers, doubles, booleans, Unicode
+  BSTRs; `DISP_E_EXCEPTION` with `EXCEPINFO`; a callback object of the client
+  that the server calls 21 times while the client waits; objects as results and
+  arguments in both directions (identity kept); a second client call reuses the
+  server; the server ends after the last `Release` (exit code 0) and after a
+  client that dies holding a reference; an STA object marshaled to an MTA
+  thread, called through `CoWaitForMultipleHandles` and through the message
+  loop.
+
 ## Next
 
-Out-of-process COM (LocalServer32, a small RPC over Portals' message ports,
-proxies/stubs for the common interfaces, `IDispatch` with type libraries),
+Type libraries and `IDispatch::GetTypeInfo`, `VT_BYREF` / SAFEARRAY arguments,
+the running object table, NDR-compatible proxies for MIDL interfaces,
 then the COM-based APIs programs ask for: DXGI/Direct3D (on the graphics
 drivers), WASAPI / MMDevice (`IAudioClient` over the audio driver that winmm
 uses), `IShellLink` / `IPersistFile` (shortcuts), WIC (images). There is no

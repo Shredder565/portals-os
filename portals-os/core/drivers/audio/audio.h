@@ -222,6 +222,14 @@ void  audio_stream_reset(audio_stream_t *s);        /* drop queued data, positio
 void  audio_stream_pause(audio_stream_t *s, int pause);
 void  audio_stream_volume(audio_stream_t *s, u32 lr, int set, u32 *out);   /* low word left, high right */
 void  audio_stream_start(audio_stream_t *s, int run);   /* input: capture on/off */
+/* An extra event set whenever the mixer took data from the stream (out) or
+ * captured into it (in) - WASAPI's event-driven mode. Returns the previous
+ * one (the caller holds the references). */
+#ifndef AUDIO_HOST
+kevent_t *audio_stream_set_event(audio_stream_t *s, kevent_t *ev);
+#endif
+/* Change the sample rate of an open stream (DirectSound SetFrequency). */
+int   audio_stream_set_rate(audio_stream_t *s, u32 rate);
 
 /* A generated tone (Beep, MessageBeep, sound test). wait = 1: returns when
  * it has been played. Returns 0, or -1 without any output. */

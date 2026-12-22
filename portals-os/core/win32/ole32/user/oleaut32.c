@@ -708,9 +708,10 @@ static const struct { u16 ord; const char *name; } oa_ordinals[] = {
     { 313, "VarBstrCat" }, { 314, "VarBstrCmp" }, { 411, "SafeArrayCreateVector" }, { 414, "SafeArrayCreateEx" },
 };
 const char *builtin_ordinal_name(const char *dll, u16 ord);
+const char *media_ordinal_name(const char *dll, u16 ord) __attribute__((weak));   /* win32/dsound: dsound.dll's ordinals */
 const char *builtin_ordinal_name(const char *dll, u16 ord)
 {
-    if (stricmp_(dll, "oleaut32.dll")) return NULL;
+    if (stricmp_(dll, "oleaut32.dll")) return media_ordinal_name ? media_ordinal_name(dll, ord) : NULL;
     for (size_t i = 0; i < sizeof oa_ordinals / sizeof oa_ordinals[0]; i++) if (oa_ordinals[i].ord == ord) return oa_ordinals[i].name;
     return NULL;
 }

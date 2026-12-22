@@ -125,6 +125,24 @@ void    comctl32_register_classes(void);
 #endif
 void    ctl_forget(HWND h);
 
+/* ---- clipbrd.c: the clipboard, drag and drop glue ---- */
+int     clip_put_text(HWND owner, const wchar *t, int n);       /* CF_UNICODETEXT on the system clipboard */
+wchar  *clip_get_text(HWND owner, int *n);                      /* proc_alloc'd text from the clipboard, NULL if none */
+void    clip_window_destroying(HWND h);                         /* WM_RENDERALLFORMATS for the owner */
+LRESULT clip_portals_drag(HWND h, WPARAM wp, LPARAM lp);        /* WM_PORTALS_DRAG -> ole32's hook */
+void    clip_fix_message(MSG *m);                               /* WM_DROPFILES token -> HDROP */
+extern LRESULT (*user_dd_hook)(HWND h, WPARAM wp, LPARAM lp);
+const char *clip_format_name(UINT f, char *buf, int n);
+void   *clip_galloc(size_t n);
+void   *clip_glock(void *h);
+void    clip_gunlock(void *h);
+size_t  clip_gsize(void *h);
+void    clip_gfree(void *h);
+int     WINAPI GetSystemMetrics(int i);
+void    WINAPI PostQuitMessage(int code);
+BOOL    WINAPI PostMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+int     pd_unit_widths(HDC dc, const wchar *t, int n, int *out);   /* gdi32.c: advance of each UTF-16 unit */
+
 /* ---- menu.c, image.c (resources) ---- */
 void    menu_nc_click(HWND h, LPARAM lp);                 /* DefWindowProc: WM_NCLBUTTONDOWN(HTMENU) */
 void    menu_class_registered(const void *wcx, int unicode);   /* RegisterClass*: remember lpszMenuName */

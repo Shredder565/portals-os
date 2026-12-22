@@ -37,5 +37,6 @@ int ng_stricmp(const char *a, const char *b)
 
 /* the user/kernel boundary of sock_sys.c: one process, plain memory */
 u32 current_pid(void) { return 1; }
+const char *ng_process_name(void) { return "test.exe"; }
 int copy_from_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n); return 0; }
 int copy_to_user(void *dst, const void *src, size_t n) { memcpy(dst, src, n); return 0; }

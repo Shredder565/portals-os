@@ -49,6 +49,8 @@ struct audio_stream {
     struct { u64 frame, bytes; } hist[HIST];
     int hn, hpos;
     kevent_t ev;
+    kevent_t *uev;                  /* a program's event (WASAPI SetEventHandle, DirectSound): set when the mixer took data / captured */
+    u64 uev_rd;
     /* generated tone */
     int tone, done, autofree;
     u32 tphase, tstep, tfreq;
@@ -244,7 +246,10 @@ static void mix_output(audio_dev_t *d, u64 now, int prefill)
         if (n > (u64)d->ring_frames - idx) n = (u64)d->ring_frames - idx;
         mix_chunk(d, (int)n);
     }
-    for (audio_stream_t *s = streams; s; s = s->next) if (s->dir == AUDIO_OUT) kevent_set(&s->ev);
+    for (audio_stream_t *s = streams; s; s = s->next) if (s->dir == AUDIO_OUT) {
+        kevent_set(&s->ev);
+        if (s->uev && s->rd != s->uev_rd) { s->uev_rd = s->rd; kevent_set(s->uev); }
+    }
 }
 
 static void capture(audio_dev_t *d, u64 now)
@@ -278,6 +283,7 @@ static void capture(audio_dev_t *d, u64 now)
                 s->wr += s->f.block;
             }
             kevent_set(&s->ev);
+            if (s->uev) kevent_set(s->uev);
         }
         cap_rd += n;
     }
@@ -568,6 +574,28 @@ void audio_stream_start(audio_stream_t *s, int run)
     s->running = run;
     spin_unlock_irqrestore(&mx, f);
     kevent_set(&wake);
+}
+
+kevent_t *audio_stream_set_event(audio_stream_t *s, kevent_t *ev)
+{
+    u64 f = spin_lock_irqsave(&mx);
+    kevent_t *old = s->uev;
+    s->uev = ev;
+    s->uev_rd = s->rd;
+    spin_unlock_irqrestore(&mx, f);
+    return old;
+}
+
+int audio_stream_set_rate(audio_stream_t *s, u32 rate)
+{
+    audio_dev_t *d = device();
+    if (rate < 1000 || rate > 192000 || s->tone) return -1;
+    u64 f = spin_lock_irqsave(&mx);
+    s->f.rate = rate;                                       /* keep the phase: no click when a game bends the pitch */
+    if (s->dir == AUDIO_OUT) s->rs.step = ((u64)rate << 32) / (d ? d->rate : 48000);
+    else s->rs.step = ((u64)(d ? d->rate : 48000) << 32) / rate;
+    spin_unlock_irqrestore(&mx, f);
+    return 0;
 }
 
 void audio_stream_volume(audio_stream_t *s, u32 lr, int set, u32 *out)

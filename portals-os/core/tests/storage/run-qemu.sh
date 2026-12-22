@@ -7,8 +7,10 @@
 # checksum and writes files. Afterwards the host checks the FAT32
 # partition with fsck.fat and mtools. Prints PASS/FAIL; exits 1 on failure.
 #
-#   ./run-qemu.sh [virtio] [ahci] [nvme] [polled]   (default: all four;
-#   "polled" = NVMe and AHCI with a kernel that offers no interrupts)
+#   ./run-qemu.sh [virtio] [ahci] [nvme] [polled] [win32]   (default: all;
+#   "polled" = NVMe and AHCI with a kernel that offers no interrupts;
+#   "win32" = run-win32.sh: the real kernel, Windows programs on exFAT D: and
+#   NTFS E:, change notices, memory-mapped files)
 # Needs: x86_64-w64-mingw32-gcc, qemu-system-x86_64, OVMF, mtools,
 #        dosfstools, python3; ntfs-3g for the NTFS partition (optional).
 set -uo pipefail
@@ -17,7 +19,7 @@ HERE=$(pwd); CORE=$(cd ../.. && pwd)
 W=${W:-/tmp/storage-build}
 OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
-MODES=${*:-virtio ahci nvme polled}
+MODES=${*:-virtio ahci nvme polled win32}
 rm -rf "$W"; mkdir -p "$W"
 fail=0
 
@@ -76,6 +78,7 @@ EOF
 # ---- 4. boot once per controller --------------------------------------------
 for mode in $MODES; do
     case $mode in
+        win32)  continue ;;
         virtio) DEV=(-device virtio-blk-pci,drive=d) ;;
         ahci)   DEV=(-device ahci,id=ahci -device ide-hd,drive=d,bus=ahci.0) ;;
         nvme)   DEV=(-device nvme,serial=portals1,drive=d) ;;
@@ -118,6 +121,8 @@ EOF
         echo "PASS $mode: host mtools reads Portals' files byte for byte (text + 1 MB)"
     else echo "FAIL $mode: mtools content check"; fail=1; fi
 done
+
+case " $MODES " in *" win32 "*) ./run-win32.sh || fail=1 ;; esac
 
 [ $fail = 0 ] && echo "== QEMU storage tests passed" || echo "== QEMU storage tests FAILED"
 exit $fail

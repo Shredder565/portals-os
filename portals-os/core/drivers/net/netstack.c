@@ -17,5 +17,6 @@
 #include "../../net/dhcp6.c"
 #include "../../net/dns.c"
 #include "../../net/sock.c"
+#include "../../net/fw.c"
 #include "../../net/nettest.c"
 #include "../../net/sock_sys.c"

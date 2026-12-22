@@ -1,0 +1,7 @@
+# Out-of-process COM (tests/security/run.sh): a LocalServer32 program and its client.
+ver
+comlsrv /RegServer
+comlocal
+comlocal sta
+comlocal kill
+shutdown

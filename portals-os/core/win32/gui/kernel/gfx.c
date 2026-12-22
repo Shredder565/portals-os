@@ -14,10 +14,11 @@
  */
 #include "gui.h"
 
-const gfont g_font_ui    = { 1, 0, 0, 0, 0, 0 };
-const gfont g_font_bold  = { 1, 1, 0, 0, 0, 0 };
-const gfont g_font_fixed = { 1, 0, 0, 0, 0, 1 };
-const gfont g_font_title = { 1, 0, 0, 0, 0, 0 };
+/* the window manager's fonts: Segoe UI 13 px (substituted by a shipped face), bold, Consolas */
+gfont g_font_ui    = { .scale = 1, .face = { 'S', 'e', 'g', 'o', 'e', ' ', 'U', 'I' } };
+gfont g_font_bold  = { .scale = 1, .bold = 1, .face = { 'S', 'e', 'g', 'o', 'e', ' ', 'U', 'I' } };
+gfont g_font_fixed = { .scale = 1, .fixed = 1, .face = { 'C', 'o', 'n', 's', 'o', 'l', 'a', 's' } };
+gfont g_font_title = { .scale = 1, .face = { 'S', 'e', 'g', 'o', 'e', ' ', 'U', 'I' } };
 
 static u8  glyph_l[95], glyph_w[95];      /* first inked column, inked width */
 static u16 g2[95][32];                    /* 16x32, bit 15 = left */
@@ -376,13 +377,31 @@ void g_stretch(surf_t *d, rect_t clip, rect_t dr, const surf_t *src, rect_t sr)
 }
 
 /* ---- text ------------------------------------------------------------- */
-static int gi(wchar ch) { return (ch >= 32 && ch < 127) ? ch - 32 : '?' - 32; }
+/* TrueType (font.c) when a face is loaded; the bitmap font otherwise (and
+ * for the few glyphs icons draw). */
+static int gi(u32 ch) { return (ch >= 32 && ch < 127) ? (int)ch - 32 : '?' - 32; }
 static int bold_off(const gfont *f) { return f->scale >= 3 ? 2 : 1; }
 
-int g_font_h(const gfont *f) { return 16 * f->scale; }
-int g_font_ascent(const gfont *f) { return 12 * f->scale; }
+int g_font_h(const gfont *f)
+{
+    finst *in = font_resolve(f);
+    if (in) { int h, a, d, e, av, mw; font_info(in, &h, &a, &d, &e, &av, &mw); return h; }
+    return 16 * f->scale;
+}
+int g_font_ascent(const gfont *f)
+{
+    finst *in = font_resolve(f);
+    if (in) { int h, a, d, e, av, mw; font_info(in, &h, &a, &d, &e, &av, &mw); return a; }
+    return 12 * f->scale;
+}
+void g_font_lines(const gfont *f, int *ul_y, int *ul_th, int *st_y)
+{
+    finst *in = font_resolve(f);
+    if (in) { font_lines(in, ul_y, ul_th, st_y); return; }
+    *ul_y = 13 * f->scale; *ul_th = f->scale; *st_y = 8 * f->scale;
+}
 
-int g_char_w(const gfont *f, wchar ch)
+static int bm_char_w(const gfont *f, u32 ch)
 {
     int w;
     if (f->fixed) w = 8 * f->scale;
@@ -392,11 +411,28 @@ int g_char_w(const gfont *f, wchar ch)
     return w + (f->bold ? bold_off(f) : 0);
 }
 
+int g_char_w(const gfont *f, u32 ch)
+{
+    finst *in = font_resolve(f);
+    if (in) return font_cp_w(in, ch);
+    if (ch >= 0xDC00 && ch < 0xE000) return 0;          /* the second half of a surrogate pair */
+    return bm_char_w(f, ch);
+}
+
 int g_text_w(const gfont *f, const wchar *s, int n)
 {
+    finst *in = font_resolve(f);
+    if (in) return font_text_w(in, s, n);
     int w = 0;
     for (int i = 0; i < n; i++) w += g_char_w(f, s[i]);
     return w;
+}
+
+void g_unit_widths(const gfont *f, const wchar *s, int n, int *out)
+{
+    finst *in = font_resolve(f);
+    if (in) { font_unit_widths(in, s, n, out); return; }
+    for (int i = 0; i < n; i++) out[i] = g_char_w(f, s[i]);
 }
 
 static u32 glyph_row(int g, int scale, int row)     /* bits, MSB = left, width 8*scale */
@@ -437,13 +473,19 @@ static void draw_glyph(surf_t *s, rect_t clip, int x, int y, int g, const gfont 
 int g_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, const gfont *f, u32 c)
 {
     int x0 = x;
-    for (int i = 0; i < n; i++) {
-        wchar ch = t[i];
-        if (ch != ' ' && ch != '\t' && x < clip.r && x + 8 * f->scale + 4 > clip.l) draw_glyph(s, clip, x, y, gi(ch), f, c);
-        x += g_char_w(f, ch);
-    }
-    if (f->underline) g_fill(s, clip, mkrect(x0, y + 13 * f->scale, x, y + 13 * f->scale + f->scale), c);
-    if (f->strike) g_fill(s, clip, mkrect(x0, y + 8 * f->scale, x, y + 8 * f->scale + f->scale), c);
+    finst *in = font_resolve(f);
+    if (in) x = font_text(s, clip, x, y, t, n, in, c);
+    else
+        for (int i = 0; i < n; i++) {
+            wchar ch = t[i];
+            if (ch >= 0xDC00 && ch < 0xE000) continue;
+            if (ch != ' ' && ch != '\t' && x < clip.r && x + 8 * f->scale + 4 > clip.l) draw_glyph(s, clip, x, y, gi(ch), f, c);
+            x += g_char_w(f, ch);
+        }
+    int ul, th, st;
+    g_font_lines(f, &ul, &th, &st);
+    if (f->underline) g_fill(s, clip, mkrect(x0, y + ul, x, y + ul + th), c);
+    if (f->strike) g_fill(s, clip, mkrect(x0, y + st, x, y + st + th), c);
     return x;
 }
 
@@ -470,11 +512,30 @@ static u32 name_color(const char *name)
     return pal[h % 8];
 }
 
+/* one letter centred in a box: TrueType bold when there is a face, else the bitmap font */
+static void icon_letter(surf_t *s, rect_t clip, int x, int y, int size, wchar ch, u32 col, int bold, int base_at)
+{
+    gfont f = g_font_bold;
+    f.bold = bold;
+    f.height = -(size * 62 / 100);
+    finst *in = font_resolve(&f);
+    if (in) {
+        int w = font_cp_w(in, ch), h, a, d, e, av, mw;
+        font_info(in, &h, &a, &d, &e, &av, &mw);
+        int capt = font_em(in) * 70 / 100;                /* about the cap height above the baseline */
+        int by = base_at ? y + base_at : y + (size + capt) / 2;
+        font_text(s, clip, x + (size - w) / 2, by - a, &ch, 1, in, col);
+        return;
+    }
+    f.scale = size >= 40 ? 2 : 1;
+    int w = bm_char_w(&f, ch) - (f.bold ? 1 : 0);
+    int yy = base_at ? y + size - 16 * f.scale + f.scale : y + (size - 16 * f.scale) / 2 + f.scale;
+    draw_glyph(s, clip, x + (size - w) / 2, yy, gi(ch), &f, col);
+}
+
 void g_icon(surf_t *s, rect_t clip, int x, int y, int size, int kind, const char *name)
 {
     float c = size / 2.0f;
-    gfont f = g_font_bold;
-    f.scale = size >= 40 ? 2 : 1;
     switch (kind) {
     case ICON_PORTALS: {
         int g = size / 12 + 1, t = (size - g) / 2;
@@ -495,9 +556,7 @@ void g_icon(surf_t *s, rect_t clip, int x, int y, int size, int kind, const char
             }
             return;
         }
-        wchar ch = kind == ICON_INFO ? 'i' : '?';
-        int w = g_char_w(&f, ch) - (f.bold ? 1 : 0);
-        draw_glyph(s, clip, x + (size - w) / 2, y + (size - g_font_h(&f)) / 2 + f.scale, gi(ch), &f, 0xFFFFFF);
+        icon_letter(s, clip, x, y, size, kind == ICON_INFO ? 'i' : '?', 0xFFFFFF, 1, 0);
         return;
     }
     case ICON_WARN: {
@@ -509,8 +568,7 @@ void g_icon(surf_t *s, rect_t clip, int x, int y, int size, int kind, const char
             pix_blend(s, clip, x + il, y + r, 0xF2B320, (int)((1 - (l - il)) * 256));
             pix_blend(s, clip, x + ir, y + r, 0xF2B320, (int)((rr - ir) * 256));
         }
-        int w = g_char_w(&f, '!') - 1;
-        draw_glyph(s, clip, x + (size - w) / 2, y + size - g_font_h(&f) + f.scale, gi('!'), &f, 0x231A13);
+        icon_letter(s, clip, x, y, size, '!', 0x231A13, 1, size - size / 8);
         return;
     }
     default: {
@@ -520,9 +578,7 @@ void g_icon(surf_t *s, rect_t clip, int x, int y, int size, int kind, const char
         g_fill(s, clip, mkrect(x, y + size / 2 - size / 5, x + size, y + size / 2), g_blend(col, 0xFFFFFF, 40));
         wchar ch = (name && *name) ? (wchar)(u8)*name : 'A';
         if (ch >= 'a' && ch <= 'z') ch = (wchar)(ch - 32);
-        if (size < 20) f.bold = 0;
-        int w = g_char_w(&f, ch);
-        draw_glyph(s, clip, x + (size - w) / 2 + 1, y + (size - g_font_h(&f)) / 2 + f.scale, gi(ch), &f, 0xFFFFFF);
+        icon_letter(s, clip, x, y, size, ch, 0xFFFFFF, size >= 20, 0);
         return;
     }
     }

@@ -34,6 +34,7 @@
  */
 #include "core.h"
 #include "cm_abi.h"
+#include "secutil.h"
 
 /* ---- the VFS (core/fs), if linked in --------------------------------------------- */
 typedef struct vfs_file vfs_file;
@@ -89,6 +90,7 @@ typedef struct cm_key {
     cm_value *vals; u32 nvals, vcap;         /* in the order they were created, like Windows */
     u64 last_write;
     int refs;                                /* open handles */
+    u8 *sd; u32 sdlen;                       /* explicit security descriptor (NULL: inherited from the parent) */
 } cm_key;
 #define CK_VOLATILE 1
 #define CK_DELETED  2
@@ -101,8 +103,10 @@ typedef struct cm_hive {
 } cm_hive;
 
 static cm_key *reg_root, *machine, *users, *hkcu, *hkcr_user, *hkcr_machine;
-static cm_hive hives[4] = { { "SYSTEM", 0, 0, 0, 0, 0, 0 }, { "SOFTWARE", 0, 0, 0, 0, 0, 0 },
-                            { "DEFAULT", 0, 0, 0, 0, 0, 0 }, { "NTUSER", 0, 0, 0, 0, 0, 0 } };
+#define NHIVES 5
+static cm_hive hives[NHIVES] = { { "SYSTEM", 0, 0, 0, 0, 0, 0 }, { "SOFTWARE", 0, 0, 0, 0, 0, 0 },
+                            { "DEFAULT", 0, 0, 0, 0, 0, 0 }, { "NTUSER", 0, 0, 0, 0, 0, 0 },
+                            { "SAM", 0, 0, 0, 0, 0, 0 } };       /* the account database (src/se.c): SYSTEM only */
 static int cm_ready, cm_files;               /* tree built; hives are backed by files */
 
 /* Sleeping locks: a flag taken with one atomic exchange, and an auto-reset
@@ -214,6 +218,7 @@ static void key_free(cm_key *k)
     kfree(k->vals);
     kfree(k->kids);
     kfree(k->name);
+    kfree(k->sd);
     kfree(k);
 }
 
@@ -329,7 +334,7 @@ static u32 crc32(const u8 *p, u64 n)
 
 static u64 ser_size(cm_key *k)
 {
-    u64 n = 2 + 2ull * k->nlen + 8 + 4 + 4;
+    u64 n = 2 + 2ull * k->nlen + 8 + 4 + k->sdlen + 4 + 4;
     for (u32 i = 0; i < k->nvals; i++) n += 2 + 2ull * k->vals[i].nlen + 4 + 4 + k->vals[i].size;
     for (u32 i = 0; i < k->nkids; i++) if (!(k->kids[i]->flags & CK_VOLATILE)) n += ser_size(k->kids[i]);
     return n;
@@ -340,7 +345,8 @@ static u8 *ser_key(u8 *p, cm_key *k)
     u32 nk = 0;
     for (u32 i = 0; i < k->nkids; i++) if (!(k->kids[i]->flags & CK_VOLATILE)) nk++;
     p = put(p, &k->nlen, 2); p = put(p, k->name, 2ull * k->nlen);
-    p = put(p, &k->last_write, 8); p = put(p, &k->nvals, 4); p = put(p, &nk, 4);
+    p = put(p, &k->last_write, 8); p = put(p, &k->sdlen, 4); if (k->sdlen) p = put(p, k->sd, k->sdlen);
+    p = put(p, &k->nvals, 4); p = put(p, &nk, 4);
     for (u32 i = 0; i < k->nvals; i++) {
         cm_value *v = &k->vals[i];
         p = put(p, &v->nlen, 2); p = put(p, v->name, 2ull * v->nlen);
@@ -350,7 +356,7 @@ static u8 *ser_key(u8 *p, cm_key *k)
     return p;
 }
 
-typedef struct { const u8 *p, *end; int bad; } rd_t;
+typedef struct { const u8 *p, *end; int bad; u32 ver; } rd_t;
 static const void *take(rd_t *r, u64 n)
 {
     if (r->bad || (u64)(r->end - r->p) < n) { r->bad = 1; return NULL; }
@@ -369,6 +375,12 @@ static void de_key(rd_t *r, cm_key *k, int depth)
     if (nl > MAX_NAME) { r->bad = 1; return; }
     take(r, 2ull * nl);
     const u8 *lw = take(r, 8);
+    if (r->ver >= 2) {                               /* version 2: the key's own security descriptor */
+        u32 sl = get32(r);
+        const u8 *sdp = sl <= 4096 ? take(r, sl) : NULL;
+        if (sl && (!sdp || r->bad)) { r->bad = 1; return; }
+        if (sl && !k->sd && se_sd_len(sdp, sl)) { k->sd = kmalloc(sl); if (k->sd) { memcpy(k->sd, sdp, sl); k->sdlen = sl; } }
+    }
     u32 nv = get32(r), nk = get32(r);
     if (r->bad) return;
     for (u32 i = 0; i < nv && !r->bad; i++) {
@@ -445,8 +457,8 @@ static int hive_try_load(cm_hive *h, const char *suffix)
     u32 magic, ver, len, crc;
     if (n >= HV_HEADER) {
         memcpy(&magic, b, 4); memcpy(&ver, b + 4, 4); memcpy(&len, b + 8, 4); memcpy(&crc, b + 12, 4);
-        if (magic == HV_MAGIC && ver == 1 && len <= n - HV_HEADER && crc32(b + HV_HEADER, len) == crc) {
-            rd_t r = { b + HV_HEADER, b + HV_HEADER + len, 0 };
+        if (magic == HV_MAGIC && (ver == 1 || ver == 2) && len <= n - HV_HEADER && crc32(b + HV_HEADER, len) == crc) {
+            rd_t r = { b + HV_HEADER, b + HV_HEADER + len, 0, ver };
             de_key(&r, h->root, 0);
             if (r.bad || r.p != r.end) hive_clear(h->root);
             else { ok = 1; memcpy(&h->seq, b + 16, 8); }
@@ -487,7 +499,7 @@ static int hive_save(cm_hive *h)
     ser_key(b + HV_HEADER, h->root);
     h->dirty = 0;
     cm_unlock();
-    u32 magic = HV_MAGIC, ver = 1, len = (u32)body, crc = crc32(b + HV_HEADER, body);
+    u32 magic = HV_MAGIC, ver = 2, len = (u32)body, crc = crc32(b + HV_HEADER, body);
     memcpy(b, &magic, 4); memcpy(b + 4, &ver, 4); memcpy(b + 8, &len, 4); memcpy(b + 12, &crc, 4); memcpy(b + 16, &seq, 8);
     char *pn = hive_path(h, ".NEW"), *po = hive_path(h, ".OLD"), *pf = hive_path(h, "");
     int e = (pn && po && pf) ? write_file(pn, b, HV_HEADER + body) : 8;
@@ -506,7 +518,7 @@ static int hive_save(cm_hive *h)
     return e ? -1 : 0;
 }
 
-static void save_all(void) { for (int i = 0; i < 4; i++) hive_save(&hives[i]); }
+static void save_all(void) { for (int i = 0; i < NHIVES; i++) hive_save(&hives[i]); }
 
 /* ---- default content ------------------------------------------------------------------ */
 static cm_key *dk(cm_key *root, const char *path)                   /* create path\like\this */
@@ -587,6 +599,7 @@ static void cpu_brand(char *out)
     memmove(out, s, strlen(s) + 1);
 }
 
+static void key_sddl(cm_key *k, const char *sddl);
 static void defaults(void)
 {
     cm_key *sw = hives[1].root, *sys = hives[0].root, *u = hives[3].root, *d;
@@ -620,6 +633,9 @@ static void defaults(void)
     };
     d = dk(sw, "Microsoft\\Windows NT\\CurrentVersion\\Fonts");
     for (unsigned i = 0; i < sizeof fonts / sizeof fonts[0]; i++) dsz_new(d, fonts[i][0], fonts[i][1]);
+    /* user32 in every program completes these two keys (the fonts it finds, the substitutes): users may write them */
+    key_sddl(dk(sw, "Microsoft\\Windows NT\\CurrentVersion\\Fonts"), "D:(A;CI;0x2001f;;;BU)");
+    key_sddl(dk(sw, "Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes"), "D:(A;CI;0x2001f;;;BU)");
     d = dk(sw, "Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes");
     dsz_new(d, "MS Shell Dlg", "Microsoft Sans Serif"); dsz_new(d, "MS Shell Dlg 2", "Tahoma");
     dsz_new(d, "Helv", "MS Sans Serif"); dsz_new(d, "Helvetica", "Arial"); dsz_new(d, "Times", "Times New Roman");
@@ -732,6 +748,61 @@ static void volatile_content(void)
     dsz(ve, "LOGONSERVER", "\\\\PORTALS");
 }
 
+/* ---- security ------------------------------------------------------------------------- */
+u32 se_check(const void *sd, u32 len, u32 desired, const se_mapping *m, u32 *granted) __attribute__((weak));   /* se.c: the caller's token */
+int se_current_user(char *name, u32 nmax, char *sid, u32 smax) __attribute__((weak));
+
+static void key_set_sd(cm_key *k, const u8 *sd, u32 len)
+{
+    u8 *n = len ? kmalloc(len) : NULL;
+    if (len && !n) return;
+    if (len) memcpy(n, sd, len);
+    kfree(k->sd);
+    k->sd = n; k->sdlen = len;
+    if (k->hive && !(k->flags & CK_VOLATILE)) { if (!k->hive->dirty) k->hive->changed_ms = tick_ms(); k->hive->dirty = 1; }
+}
+static void key_sddl(cm_key *k, const char *sddl)
+{
+    u8 buf[512];
+    u32 len = 0;
+    if (!k || se_sddl_to_sd(sddl, NULL, buf, sizeof buf, &len) || len > sizeof buf) return;
+    if (k->sd && k->sdlen == len && !memcmp(k->sd, buf, len)) return;
+    key_set_sd(k, buf, len);
+}
+/* The descriptor that applies to k: its ancestors' inheritable entries folded down to it
+ * (kmalloc'd, *len). cm_lock held. */
+#define KSD_MAX 2048
+static u8 *key_sd(cm_key *k, u32 *len)
+{
+    cm_key *chain[64];
+    int n = 0;
+    for (cm_key *a = k; a && n < 64; a = a->parent) chain[n++] = a;
+    u8 *cur = kmalloc(KSD_MAX), *nxt = kmalloc(KSD_MAX);
+    u32 cl = 0;
+    if (!cur || !nxt) { kfree(cur); kfree(nxt); *len = 0; return NULL; }
+    for (int i = n - 1; i >= 0; i--) {
+        cm_key *a = chain[i];
+        u32 nl = se_inherit(cl ? cur : NULL, cl, a->sd, a->sdlen, 1, nxt, KSD_MAX);
+        if (nl > KSD_MAX) break;
+        u8 *t = cur; cur = nxt; nxt = t; cl = nl;
+    }
+    kfree(nxt);
+    *len = cl;
+    return cur;
+}
+/* May the caller have `want` on k? *granted = what the handle gets. cm_lock held. */
+static u32 key_access(cm_key *k, u32 want, u32 *granted)
+{
+    want &= ~0x300u;                                  /* KEY_WOW64_* */
+    if (!want) want = SE_MAXIMUM_ALLOWED;
+    if (!se_check) { *granted = want & SE_MAXIMUM_ALLOWED ? 0xF003F : se_map_generic(want, &se_map_key); return 0; }
+    u32 len;
+    u8 *sd = key_sd(k, &len);
+    u32 e = se_check(sd, len, want, &se_map_key, granted);
+    kfree(sd);
+    return e ? CMST_ACCESS_DENIED : 0;
+}
+
 /* ---- building the tree at boot ------------------------------------------------------- */
 static cm_key *mkv(cm_key *parent, const char *name)               /* a volatile key outside the hives */
 {
@@ -745,10 +816,9 @@ static void cm_build(void)
     machine = mkv(reg_root, "MACHINE");
     users = mkv(reg_root, "USER");
     mkv(machine, "HARDWARE");
-    mkv(machine, "SAM");
-    mkv(machine, "SECURITY");
-    const char *mount[4][2] = { { "M", "SYSTEM" }, { "M", "SOFTWARE" }, { "U", ".DEFAULT" }, { "U", CM_USER_SID } };
-    for (int i = 0; i < 4; i++) {
+    key_sddl(mkv(machine, "SECURITY"), "O:SYG:SYD:P(A;CI;KA;;;SY)");
+    const char *mount[NHIVES][2] = { { "M", "SYSTEM" }, { "M", "SOFTWARE" }, { "U", ".DEFAULT" }, { "U", CM_USER_SID }, { "M", "SAM" } };
+    for (int i = 0; i < NHIVES; i++) {
         wchar w[64];
         u16 n = a2wn(mount[i][1], w, 64);
         cm_key *k = key_new(mount[i][0][0] == 'M' ? machine : users, w, n, 0);
@@ -761,13 +831,19 @@ static void cm_build(void)
     int loaded = 0;
     if (cm_files) {
         vfs_mkdir(CONFIG_DIR);
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < NHIVES; i++) {
             cm_hive *h = &hives[i];
             h->loaded_from_file = hive_try_load(h, "") || hive_try_load(h, ".NEW") || hive_try_load(h, ".OLD");
             h->dirty = !h->loaded_from_file;
-            loaded += h->loaded_from_file;
+            if (i < 4) loaded += h->loaded_from_file;
         }
-    } else for (int i = 0; i < 4; i++) hives[i].dirty = 0;
+    } else for (int i = 0; i < NHIVES; i++) hives[i].dirty = 0;
+    /* who may do what (lazy inheritance: a key without a descriptor of its own takes its parent's
+     * inheritable entries): HKLM is read-only for users, full for administrators and SYSTEM; SAM is
+     * for SYSTEM alone; a user's hive belongs to that user. */
+    key_sddl(reg_root, "O:SYG:SYD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)(A;CI;KR;;;AU)");
+    key_sddl(hives[4].root, "O:SYG:SYD:P(A;CI;KA;;;SY)");
+    key_sddl(hives[3].root, "O:" CM_USER_SID "G:SYD:P(A;CI;KA;;;" CM_USER_SID ")(A;CI;KA;;;SY)(A;CI;KA;;;BA)");
     defaults();
     volatile_content();
     hkcr_user = dk(hkcu, "Software\\Classes");
@@ -778,7 +854,7 @@ static void cm_build(void)
         fmt_snprintf(p, sizeof p, PROFILE_DIR "\\%s", shell_folders[i].rel);
         vfs_mkdir(p);
     }
-    if (!cm_files) for (int i = 0; i < 4; i++) hives[i].dirty = 0;
+    if (!cm_files) for (int i = 0; i < NHIVES; i++) hives[i].dirty = 0;
     kprintf("[registry] %s; user %s (%s)\n", !cm_files ? "no C: drive: in memory only" :
             loaded == 4 ? "hives loaded from " CONFIG_DIR : loaded ? "some hives loaded, missing ones created in " CONFIG_DIR :
             "first start: default hives created in " CONFIG_DIR, CM_USER_NAME, PROFILE_DIR);
@@ -821,6 +897,7 @@ static u32 walk(kref *r, const wchar *path, u32 len, int create, int is_volatile
             if (!n) {
                 if (!create) return CMST_NAME_NOT_FOUND;
                 if ((r->k->flags & CK_VOLATILE) && !is_volatile) return CMST_CHILD_MUST_BE_VOLATILE;
+                if (create == 2 && key_access(r->k, 4, &(u32){ 0 })) return CMST_ACCESS_DENIED;   /* KEY_CREATE_SUB_KEY */
                 n = key_new(r->k, c, cl, is_volatile);
                 if (!n) return CMST_NO_MEMORY;
                 *created = 1;
@@ -832,6 +909,11 @@ static u32 walk(kref *r, const wchar *path, u32 len, int create, int is_volatile
             if (!u && !m) {
                 if (!create) return CMST_NAME_NOT_FOUND;
                 cm_key *parent = r->k2 ? r->k2 : r->k;   /* new classes go to HKLM\Software\Classes */
+                if (create == 2 && key_access(parent, 4, &(u32){ 0 })) {
+                    /* ... or, for someone who may not write there, to the user's own Software\Classes */
+                    if (r->k && parent != r->k && !key_access(r->k, 4, &(u32){ 0 })) parent = r->k;
+                    else return CMST_ACCESS_DENIED;
+                }
                 cm_key *n = key_new(parent, c, cl, is_volatile);
                 if (!n) return CMST_NO_MEMORY;
                 *created = 1;
@@ -956,11 +1038,16 @@ static u64 sys_open(u64 uh, u64 access, u64 uoa, u64 options, u64 udisp, u64 cre
     if (oa.RootDirectory) {
         cm_handle *h = get_handle(oa.RootDirectory, &ref);
         if (!h) st = CMST_INVALID_HANDLE;
-        else { r = h->r; st = walk(&r, path ? path : (const wchar *)L"", len, create != 0, options & 1, &created); }
-    } else st = path ? walk_abs(&r, path, len, create != 0, options & 1, &created) : CMST_NAME_INVALID;
+        else { r = h->r; st = walk(&r, path ? path : (const wchar *)L"", len, create ? 2 : 0, options & 1, &created); }
+    } else st = path ? walk_abs(&r, path, len, create ? 2 : 0, options & 1, &created) : CMST_NAME_INVALID;
     u64 hv = 0;
+    u32 granted = 0;
     if (!st && kr_deleted(&r)) st = CMST_KEY_DELETED;
-    if (!st) { hv = new_handle(&r, (u32)access); if (!hv) st = CMST_NO_MEMORY; }
+    if (!st && created) {                             /* the creator gets what it asked for */
+        granted = se_map_generic((u32)access & ~0x300u, &se_map_key);
+        if (!granted || (granted & SE_MAXIMUM_ALLOWED)) granted = 0xF003F;
+    } else if (!st) st = key_access(kr_main(&r), (u32)access, &granted);
+    if (!st) { hv = new_handle(&r, granted); if (!hv) st = CMST_NO_MEMORY; }
     cm_unlock();
     if (ref) kobj_unref(ref);
     kfree(path);
@@ -1007,6 +1094,7 @@ static u64 sys_query_value(u64 uh, u64 uname, u64 cls, u64 ubuf, u64 len, u64 ur
     u8 *b = NULL; u32 need = 0, minimal = 0;
     if (!h) st = CMST_INVALID_HANDLE;
     else if (kr_deleted(&h->r)) st = CMST_KEY_DELETED;
+    else if (!(h->access & 1)) st = CMST_ACCESS_DENIED;        /* KEY_QUERY_VALUE */
     else {
         const wchar *nn = n ? n : (const wchar *)L"";
         cm_value *v = val_find(h->r.k, nn, (u16)nl);
@@ -1037,6 +1125,7 @@ static u64 sys_set_value(u64 uh, u64 uname, u64 type, u64 udata, u64 size, u64 a
     cm_handle *h = get_handle(uh, &ref);
     if (!h) st = CMST_INVALID_HANDLE;
     else if (kr_deleted(&h->r)) st = CMST_KEY_DELETED;
+    else if (!(h->access & 2)) st = CMST_ACCESS_DENIED;        /* KEY_SET_VALUE */
     else {
         cm_key *k = h->r.k ? h->r.k : h->r.k2;
         if (val_set(k, n ? n : (const wchar *)L"", (u16)nl, (u32)type, d, (u32)size)) st = CMST_NO_MEMORY;
@@ -1060,6 +1149,7 @@ static u64 sys_delete_value(u64 uh, u64 uname, u64 a3, u64 a4, u64 a5, u64 a6)
     const wchar *nn = n ? n : (const wchar *)L"";
     if (!h) st = CMST_INVALID_HANDLE;
     else if (kr_deleted(&h->r)) st = CMST_KEY_DELETED;
+    else if (!(h->access & 2)) st = CMST_ACCESS_DENIED;
     else if (h->r.k && !val_del(h->r.k, nn, (u16)nl)) notify(h->r.k, NF_LAST_SET);
     else if (h->r.merged && h->r.k2 && !val_del(h->r.k2, nn, (u16)nl)) notify(h->r.k2, NF_LAST_SET);
     else st = CMST_NAME_NOT_FOUND;
@@ -1078,6 +1168,7 @@ static u64 sys_delete_key(u64 uh, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
     cm_handle *h = get_handle(uh, &ref);
     if (!h) st = CMST_INVALID_HANDLE;
     else if (kr_deleted(&h->r)) st = CMST_KEY_DELETED;
+    else if (!(h->access & 0x10000)) st = CMST_ACCESS_DENIED;  /* DELETE */
     else {
         cm_key *k = h->r.k ? h->r.k : h->r.k2;
         if (!k->parent || !k->hive || k == k->hive->root || k == hkcr_user || k == hkcr_machine) st = CMST_ACCESS_DENIED;
@@ -1198,6 +1289,7 @@ static u64 sys_enum_key(u64 uh, u64 index, u64 cls, u64 ubuf, u64 len, u64 uret)
     cm_handle *h = get_handle(uh, &ref);
     if (!h) st = CMST_INVALID_HANDLE;
     else if (kr_deleted(&h->r)) st = CMST_KEY_DELETED;
+    else if (!(h->access & 8)) st = CMST_ACCESS_DENIED;        /* KEY_ENUMERATE_SUB_KEYS */
     else if (cls > 2) st = CMST_INVALID_INFO_CLASS;
     else {
         cm_key *c = nth_kid(&h->r, (u32)index);
@@ -1220,6 +1312,7 @@ static u64 sys_enum_value(u64 uh, u64 index, u64 cls, u64 ubuf, u64 len, u64 ure
     cm_handle *h = get_handle(uh, &ref);
     if (!h) st = CMST_INVALID_HANDLE;
     else if (kr_deleted(&h->r)) st = CMST_KEY_DELETED;
+    else if (!(h->access & 1)) st = CMST_ACCESS_DENIED;
     else {
         cm_value *v = nth_val(&h->r, (u32)index);
         if (!v) st = CMST_NO_MORE_ENTRIES;
@@ -1308,11 +1401,131 @@ static u64 sys_info(u64 op, u64 ubuf, u64 chars, u64 a4, u64 a5, u64 a6)
     const char *s = op == CMI_USER_NAME ? CM_USER_NAME : op == CMI_USER_SID ? CM_USER_SID :
                     op == CMI_PROFILE_DIR ? PROFILE_DIR : op == CMI_COMPUTER_NAME ? "PORTALS" : NULL;
     if (!s) return ~0ull;
+    char un[64], us[96], prof[96];
+    if (op <= CMI_PROFILE_DIR && se_current_user && !se_current_user(un, sizeof un, us, sizeof us)) {   /* the caller's token */
+        if (op == CMI_USER_NAME) s = un;
+        else if (op == CMI_USER_SID) s = us;
+        else if (strcmp(us, CM_USER_SID)) { fmt_snprintf(prof, sizeof prof, "C:\\Users\\%s", !strcmp(us, "S-1-5-18") ? "Public" : un); s = prof; }
+    }
     wchar w[128];
     u32 n = a2wn(s, w, 127);
     w[n] = 0;
     if (ubuf && chars > n && copy_to_user((void *)ubuf, w, 2ull * (n + 1))) return ~0ull;
     return n;
+}
+
+/* ---- for the rest of the kernel (se.c: accounts, file security, services) ------------------
+ * Paths are relative to \REGISTRY ("MACHINE\SAM\Users\x"); no access checks. */
+static cm_key *kpath(const char *path, int create)
+{
+    kref r = { reg_root, NULL, 0 };
+    wchar *w = kmalloc(MAX_PATH_CHARS * 2);
+    if (!w || !cm_ready) { kfree(w); return NULL; }
+    u32 n = (u32)utf8_to_utf16(path, strlen(path), w, MAX_PATH_CHARS);
+    int created;
+    u32 st = walk(&r, w, n, create, 0, &created);
+    kfree(w);
+    return st ? NULL : r.k;
+}
+int cm_kget(const char *path, const char *value, u32 *type, void *buf, u32 *size)
+{
+    wchar vn[260];
+    int r = -1;
+    cm_lock();
+    cm_key *k = kpath(path, 0);
+    cm_value *v = k ? val_find(k, vn, a2wn(value, vn, 259)) : NULL;
+    if (v) {
+        if (type) *type = v->type;
+        if (buf && *size >= v->size) { memcpy(buf, v->data, v->size); r = 0; } else r = buf ? -2 : 0;
+        *size = v->size;
+    }
+    cm_unlock();
+    return r;
+}
+int cm_kset(const char *path, const char *value, u32 type, const void *data, u32 size)
+{
+    wchar vn[260];
+    cm_lock();
+    cm_key *k = kpath(path, 1);
+    int r = k ? (value ? val_set(k, vn, a2wn(value, vn, 259), type, data, size) : 0) : -1;
+    if (k && value) notify(k, NF_LAST_SET);
+    cm_unlock();
+    return r;
+}
+int cm_kdel(const char *path, const char *value)           /* value NULL: the key (and what is below) */
+{
+    wchar vn[260];
+    int r = -1;
+    cm_lock();
+    cm_key *k = kpath(path, 0);
+    if (k && value) r = val_del(k, vn, a2wn(value, vn, 259));
+    else if (k && k->parent && k->hive && k != k->hive->root) {
+        for (;;) {
+            cm_key *x = k;
+            while (x->nkids) x = x->kids[0];
+            cm_key *pp = x->parent;
+            key_unlink(x);
+            notify(pp, NF_NAME);
+            if (x == k) break;
+        }
+        r = 0;
+    }
+    cm_unlock();
+    return r;
+}
+int cm_kenum(const char *path, u32 i, int values, char *name, u32 max)
+{
+    int r = -1;
+    cm_lock();
+    cm_key *k = kpath(path, 0);
+    if (k && !values && i < k->nkids) { name[utf16_to_utf8(k->kids[i]->name, k->kids[i]->nlen, name, max - 1)] = 0; r = 0; }
+    if (k && values && i < k->nvals) { name[utf16_to_utf8(k->vals[i].name, k->vals[i].nlen, name, max - 1)] = 0; r = 0; }
+    cm_unlock();
+    return r;
+}
+/* a key under \REGISTRY\USER for another account's token (kept in memory only for now) */
+void cm_user_key(const char *sid)
+{
+    char sddl[400];
+    wchar w[96];
+    cm_lock();
+    u16 n = a2wn(sid, w, 95);
+    cm_key *k = child(users, w, n);
+    if (!k) { k = key_new(users, w, n, 1); if (k) k->flags &= (u16)~CK_VOLATILE; }   /* no hive: lives until the restart */
+    fmt_snprintf(sddl, sizeof sddl, "O:%sG:SYD:P(A;CI;KA;;;%s)(A;CI;KA;;;SY)(A;CI;KA;;;BA)", sid, sid);
+    key_sddl(k, sddl);
+    if (k) { dk(k, "Software\\Classes"); dk(k, "Environment"); dk(k, "Volatile Environment"); }
+    cm_unlock();
+}
+/* GetSecurityInfo / SetSecurityInfo on a key handle of the caller: Windows error or 0 */
+u32 cm_key_security(u64 uh, int set, u32 info, u8 *sd, u32 *len, u32 max)
+{
+    kobj *ref;
+    u32 e = 0;
+    cm_lock();
+    cm_handle *h = get_handle(uh, &ref);
+    cm_key *k = h ? kr_main(&h->r) : NULL;
+    if (!h || kr_deleted(&h->r)) e = 6;
+    else {
+        u32 el, need = (info & (SE_INFO_OWNER)) ? SE_WRITE_OWNER : 0;
+        if (set && (info & SE_INFO_DACL)) need |= SE_WRITE_DAC;
+        if (!set) need = SE_READ_CONTROL;
+        u8 *eff = key_sd(k, &el);
+        if (!eff) e = 8;
+        else if ((h->access & need) != need && se_check && se_check(eff, el, need, &se_map_key, &(u32){ 0 })) e = 5;
+        else if (!set) { *len = el; if (el <= max) memcpy(sd, eff, el); else e = 122; }
+        else {
+            u8 *m = kmalloc(KSD_MAX);
+            u32 ml = m ? se_sd_merge(eff, el, sd, *len, info, m, KSD_MAX) : 0;
+            if (!ml || ml > KSD_MAX) e = 1338;                /* ERROR_INVALID_SECURITY_DESCR */
+            else { key_set_sd(k, m, ml); notify(k, NF_SECURITY); }
+            kfree(m);
+        }
+        kfree(eff);
+    }
+    cm_unlock();
+    if (ref) kobj_unref(ref);
+    return e;
 }
 
 /* ---- the shell: reg query|add|delete|flush --------------------------------------------- */
@@ -1562,7 +1775,7 @@ static void lazy_writer(void *arg)
     (void)arg;
     for (;;) {
         sleep_ms(500);
-        for (int i = 0; i < 4; i++) if (hives[i].dirty && !hives[i].failed && tick_ms() - hives[i].changed_ms >= 1000) hive_save(&hives[i]);
+        for (int i = 0; i < NHIVES; i++) if (hives[i].dirty && !hives[i].failed && tick_ms() - hives[i].changed_ms >= 1000) hive_save(&hives[i]);
     }
 }
 

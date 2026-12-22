@@ -51,6 +51,7 @@ const char *ng_strchr(const char *s, int c);
 const char *ng_strstr(const char *h, const char *n);
 unsigned long long ng_strtoul(const char *s, const char **end, int base);
 int  ng_stricmp(const char *a, const char *b);
+const char *ng_process_name(void);      /* the calling process's program name ("" in kernel threads) */
 
 #ifndef NET_HOST
 /* ---- DMA memory: contiguous, zeroed, below 4 GB (page_alloc) ----------- */

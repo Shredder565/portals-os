@@ -449,7 +449,8 @@ def core_copies(system):
     if not os.path.isfile(efi):
         return []
     files = [(efi, "/EFI/PortalsCore/BOOTX64.EFI")]
-    for sub, dest in (("apps", "/PORTALS/APPS"), ("system", "/PORTALS/SYSTEM")):
+    for sub, dest in (("apps", "/PORTALS/APPS"), ("system", "/PORTALS/SYSTEM"),
+                      ("fonts", "/PORTALS/FONTS")):
         top = os.path.join(system.core_dir, sub)
         for dirpath, dirs, names in os.walk(top):
             dirs.sort()

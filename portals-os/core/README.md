@@ -68,6 +68,43 @@ memory map, `ExitBootServices`). After that the machine is ours.
   a USB keyboard, mouse, hub, tablet and two sticks, types, moves the pointer on the
   desktop, reads/writes files and unplugs/re-plugs devices.
 
+### Laptops: ACPI, power, touchpads (`drivers/acpi`, `drivers/i2c`, `drivers/input`)
+
+- **AML interpreter** of our own (`aml*.c`, no ACPICA): DSDT + SSDTs into a namespace, byte code
+  run in place. Scope/Device/Method/Name/Alias/OperationRegion/Field/IndexField/BankField/Mutex/
+  Event/Processor/PowerResource/ThermalZone, If/Else/While/Break/Continue/Return, arithmetic and
+  logic, Buffer/Package/String operators, CreateXField, Index/RefOf/DerefOf/CondRefOf, Store/
+  CopyObject with implicit conversions, Notify, Acquire/Release (global lock), Sleep/Stall, Load/
+  LoadTable, Match, To*/Concatenate/Mid. `_OSI` answers like Windows 10/11, `_OS` "Microsoft
+  Windows NT", `_REV` 2. Regions: SystemMemory, SystemIO, PCI_Config, CMOS, EmbeddedControl;
+  SMBus/GPIO/GenericSerialBus read as zero (no handler yet). While loops are stopped after 10 s.
+  Resource templates (`_CRS`): IRQ, I/O, memory, address spaces, GPIO, I2C.
+- **Boot** (`acpi.c`): tables, `\_PIC(1)`, `_REG`, `\_SB._INI`, `_STA`/`_INI` of every device, `_PRT`
+  of every bridge (`irq_register_pci` now routes legacy PCI interrupts through it: link devices or
+  I/O APIC inputs), the SCI interrupt, fixed events and GPE blocks with `_Lxx`/`_Exx`, a worker
+  thread for methods and Notify. **Embedded controller** (`ec.c`): ECDT or PNP0C09, `_Qxx` queries.
+- **Power** (`power.c`, `power_sys.c`): battery (`_BIX`/`_BIF`/`_BST`), AC adapter (`_PSR`), lid,
+  power/sleep buttons, thermal zones (`_TMP`, `_CRT`). Win32: `GetSystemPowerStatus`,
+  `CallNtPowerInformation` (battery state, capabilities), `SetSuspendState`
+  (`win32/power/user`), `WM_POWERBROADCAST`; a battery in the taskbar tray. Power button, critical
+  battery or temperature: orderly shutdown (registry and files flushed, `\_PTS(5)`, `\_S5`, PM1).
+  Lid close: display off (`power lid nothing|off`). Sleep button / `power standby`: display off and
+  slow polling until a key, the mouse or the power button - **S3 is not implemented** (resume needs
+  a real-mode wake vector and every driver's re-initialisation). Settings are not saved yet.
+  Shell: `acpi [info|ns|eval|crs|prt|test|dump]`, `power`.
+- **Touchpads**: Synopsys DesignWare I2C (`drivers/i2c`: Intel LPSS as PCI functions or ACPI
+  devices, AMD; polled), HID over I2C (`drivers/input/i2c_hid*.c`: PNP0C50, `_DSM`, reset, report
+  descriptor, input by APIC interrupt or polling - a GpioInt needs a GPIO driver we do not have),
+  Windows Precision Touchpad (`ptp.c`: Input Mode 3; pointer with acceleration, tap, two-finger tap
+  = right click, three = middle, two-finger scrolling as `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`, click
+  pad button, palm rejection). `hidparse.c` is the report descriptor parser USB HID uses too.
+  Shell: `i2c [scan]`, `touchpad`. **Never run on real hardware**: QEMU has neither device.
+- **Tests**: `tests/acpi/run.sh` (host: interpreter against iasl-compiled ASL, events/EC/power/
+  `_PRT` against simulated registers; QEMU q35 and pc with `asl/fakebat.asl` loaded by
+  `-acpitable`: the battery's state comes from COM2, the event is a PCI hot-plug GPE; power button
+  by `system_powerdown`) and `tests/input/run.sh` (host: controller register model, a touchpad
+  model, gestures on Microsoft's sample PTP descriptor). Both are in `test.sh`'s extra tests.
+
 ### portals.dll: the Win32 API in user mode
 
 Every process gets `portals.dll` (built from `src/user/`, embedded in the kernel)
@@ -175,10 +212,8 @@ code. The kernel keeps running.
   `RegQueryValueEx`, `RegSetValueEx`, `RegGetValue`, `RegDeleteKey(Ex)`, `RegDeleteTree`,
   `RegDeleteValue`, `RegEnumKeyEx`, `RegEnumValue`, `RegQueryInfoKey`, `RegFlushKey`,
   `RegNotifyChangeKeyValue`, `RegOverridePredefKey`... (A and W; A = UTF-8), plus
-  `GetUserName`, process tokens (`OpenProcessToken`, `GetTokenInformation`: one user, an
-  elevated administrator), SIDs (`LookupAccountSid`, `ConvertSidToStringSid`...), privileges,
   `CryptGenRandom` / `RtlGenRandom` (ChaCha20 seeded from RDSEED/RDRAND and TSC jitter),
-  `IsTextUnicode`, event log and service manager stubs. The default environment of a process
+  `IsTextUnicode`. Tokens, SIDs, ACLs and services: "Users, security and services" below. The default environment of a process
   now has `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `SystemRoot`, `ProgramFiles`... too.
 - **Resources** (`src/user/rsrc.c`, `src/user/version.c`, `win32/gui/user/`): `FindResource(Ex)`,
   `LoadResource`, `LockResource`, `SizeofResource`, `EnumResource*`, `LoadString`; version.dll
@@ -195,10 +230,147 @@ code. The kernel keeps running.
   (`gmtime`/`localtime`/`mktime`/`strftime`, UTC), a libm on the x87 unit, `setjmp`/
   `longjmp`, introsort `qsort`.
 
+### Users, security and services
+
+Every process runs as someone, and what it opens is checked (`src/se.c`, `src/secutil.c`).
+
+- **Accounts.** The local account database is the registry hive `HKLM\SAM` (file
+  `C:\PORTALS\CONFIG\SAM`, readable by SYSTEM only): `SAM\Users\<name>` = RID, flags
+  (administrator, disabled) and the password as PBKDF2-HMAC-SHA256 (16 bytes of salt, 20000
+  rounds; SHA-256 of our own in `secutil.c`). The first start makes the administrator `User`
+  (`S-1-5-21-3623811015-3361044348-30300820-1001`, no password). `NetUserAdd` / `NetUserEnum` /
+  `NetUserDel` / `NetUserSetInfo` (netapi32), `LogonUserW`, shell `users`.
+- **Tokens.** A process has a primary access token (user SID, groups with attributes,
+  privileges, integrity level Medium/High/System, elevation type); a thread may impersonate
+  (`ImpersonateLoggedOnUser`, `ImpersonateSelf`, `SetThreadToken`, `RevertToSelf`). A child gets
+  a copy of its creator's token; `CreateProcessAsUserW` starts one with another token.
+  `OpenProcessToken`, `OpenThreadToken`, `GetTokenInformation` (user, groups, privileges, owner,
+  default DACL, type, statistics, elevation, elevation type, linked token, integrity level...),
+  `AdjustTokenPrivileges` (`ERROR_NOT_ALL_ASSIGNED`), `CheckTokenMembership`, `IsUserAnAdmin`,
+  `PrivilegeCheck`, `AccessCheck`.
+- **UAC.** An administrator's logon has two tokens: the full one (High, Administrators enabled,
+  all privileges) and the filtered one (Medium, Administrators deny-only, a few privileges).
+  The text shell is an elevated console (the kernel starts `STARTUP.TXT` and typed commands with
+  the full token: `whoami` shows it); programs started from the desktop get the filtered token
+  (`EnableLUA` in `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`).
+  `CreateProcess` of a program whose manifest says `requestedExecutionLevel
+  level="requireAdministrator"` fails with `ERROR_ELEVATION_REQUIRED` for a token that is not
+  elevated; `ShellExecute(Ex)` (and the `runas` verb) asks: **the consent prompt is the
+  kernel's own**, drawn by win32k (`win32/gui/kernel/wm.c` `wm_consent_prompt`) on a secure
+  desktop - a dimmed snapshot of the screen and the dialog, nothing else; while it is up no
+  program gets input or can draw. Administrators answer Yes or No (Enter on a fresh prompt is
+  No); standard users must type an administrator's name and password, which only the kernel
+  sees. Every decision is in the kernel log and the event log. Without a desktop the question
+  is asked on the text console. Shell: `runas [/user:NAME] [/limited|/elevated|/system|/service]
+  <program>`.
+- **Security descriptors** (`secutil.c`, shared by the kernel, portals.dll and host tests): SIDs,
+  ACLs with allow / deny ACEs and inheritance flags (OI, CI, NP, IO), self-relative descriptors,
+  SDDL in both directions, the access check with a generic mapping per object type, deny-only
+  groups, owner rights, `MAXIMUM_ALLOWED`, mandatory integrity labels (no write up; processes
+  also no read up), Windows' creation-time inheritance. advapi32: `InitializeSecurityDescriptor`,
+  `InitializeAcl`, `AddAccessAllowedAce(Ex)`, `AddAccessDeniedAce(Ex)`, `SetEntriesInAcl`,
+  `MakeSelfRelativeSD`, `ConvertStringSecurityDescriptorToSecurityDescriptor`,
+  `ConvertSecurityDescriptorToStringSecurityDescriptor`, `ConvertSidToStringSid`,
+  `ConvertStringSidToSid`, `LookupAccountSid/Name`, `Get/SetFileSecurity`, `Get/SetSecurityInfo`,
+  `Get/SetNamedSecurityInfo`, `Get/SetKernelObjectSecurity`, `RegGet/SetKeySecurity`.
+- **What is checked** (`ERROR_ACCESS_DENIED`): **processes and threads** (`OpenProcess`,
+  `OpenThread`; each handle carries the access it was granted: `TerminateProcess` needs
+  `PROCESS_TERMINATE`, waiting needs `SYNCHRONIZE`, `SetEvent` needs `EVENT_MODIFY_STATE`;
+  `SeDebugPrivilege` opens any process); **named events, mutexes, semaphores** (now a real
+  kernel name table: `CreateEvent` with a name and `lpSecurityAttributes`, `OpenEvent`,
+  `OpenMutex`, `OpenSemaphore`); **registry keys** (a descriptor per key, saved in the hive,
+  hive format 2; keys without one inherit from their parents: HKLM is read-only for users, a
+  user's hive belongs to that user, `HKLM\SAM` to SYSTEM; rights are checked per operation
+  against what the handle was opened for); **files** (`CreateFile`, delete, rename, copy,
+  `CreateDirectory`): NTFS volumes use the file's descriptor from `$Secure` (`fs/ntfs.c`); FAT,
+  exFAT and the RAM disk have none, so "Everyone: full control" applies unless a descriptor was
+  set for the path or a folder above it with `SetFileSecurity` / `SetNamedSecurityInfo` (kept
+  in `HKLM\SYSTEM\CurrentControlSet\Control\Portals\FileSecurity`, inherited like on NTFS; also
+  the way to change a file's ACL on NTFS, whose `$Secure` we do not write). On the system
+  volume a built-in policy stands in for the ACLs FAT cannot hold: `C:\PORTALS` and `C:\EFI`
+  (the kernel, programs, DLLs) are read-only for users - a service program that runs as SYSTEM
+  cannot be replaced by a standard user -, the hive folder `C:\PORTALS\CONFIG` is for
+  administrators, `C:\Users\User` for that user. Kernel threads (the shell) are trusted.
+- **Services.** `services.exe` (`win32/services/apps/services.c`, started by the kernel at boot
+  as SYSTEM) is the service control manager: database in
+  `HKLM\SYSTEM\CurrentControlSet\Services` (Type, Start auto/demand/disabled, ImagePath,
+  ObjectName LocalSystem or `NT AUTHORITY\LocalService`, DependOnService, FailureActions),
+  own-process services, auto-start at boot in dependency order, restart after a failure,
+  access checks by impersonating the caller (everyone may ask; administrators create, start,
+  stop, delete). advapi32 (`src/user/svcapi.c`): `OpenSCManager`, `CreateService`,
+  `OpenService`, `StartService`, `ControlService` (stop, pause, continue, interrogate),
+  `QueryServiceStatus(Ex)`, `DeleteService`, `ChangeServiceConfig(2)`,
+  `QueryServiceConfig(2)`, `EnumServicesStatus(Ex)`; in the service:
+  `StartServiceCtrlDispatcher`, `RegisterServiceCtrlHandler(Ex)`, `SetServiceStatus`.
+  `sc.exe` (`sc query|qc|start|stop|pause|continue|create|config|failure|qfailure|delete`) works
+  from the shell like on Windows.
+- **Message ports** (`src/lpc.c`, system calls in `src/se_abi.h`): named ports with requests
+  and replies between processes, the client's identity for the server (impersonation), a
+  notice when a client goes away. The service control manager and out-of-process COM
+  (`win32/ole32/README.md`) are built on them; programs of ours reach them through
+  `PortalsLpc*` in advapi32.
+- **Event log**: `RegisterEventSource` / `ReportEvent` append a line to
+  `C:\PORTALS\LOGS\events.log` (written by the kernel; readable by users, writable by
+  administrators); shell `eventlog [N | clear]`.
+- **Tests**: `tests/security/run.sh` (in `test.sh`'s extra tests): host unit tests of
+  `secutil.c` (SIDs, SDDL, ACLs, the access check, inheritance, SHA-256/PBKDF2 vectors), a disk
+  booted twice (`sectest`: tokens, accounts, a standard user denied a protected file / key /
+  event / process and let in after the ACL change, impersonation; `svctest` + `svcdemo`:
+  services with a dependency, controls, failure restart, `sc`; boot 2: auto-start order,
+  LocalService, accounts and ACLs survived), out-of-process COM (`comlocal` + `comlsrv`), and
+  the consent prompt on the desktop answered with the PS/2 mouse and keyboard (`uac-test.py`,
+  screenshots).
+
+Not there yet: SACL auditing, restricted tokens / AppContainers, per-user profiles and NTUSER
+hives for accounts other than `User` (their HKCU lives in memory until the restart), services
+that share a process (svchost), service accounts other than LocalSystem / LocalService,
+`CreateFile` / `RegCreateKeyEx` / `CreateProcess` honouring `lpSecurityAttributes` (new objects
+get the default or inherited descriptor), privileges beyond SeDebug / SeBackup / SeRestore /
+SeTakeOwnership / SeSecurity / SeImpersonate actually being consulted (shutdown, load driver,
+system time are not gated yet), window-message isolation between integrity levels (UIPI), and
+checks when a DLL or program file is mapped (execute access).
+
 ### Files
 
 Programs open files on the disks: `fs/vfs.h` (drive letters, Windows paths) over FAT12/16/32
-(read-write) and NTFS (read-only); the boot partition is `C:`, other volumes `D:`, `E:`...
+and exFAT (read-write) and NTFS (read-write within the `ntfs_write` setting, below); the boot
+partition is `C:`, other volumes `D:`, `E:`...
+
+- **exFAT** (`fs/exfat.c`, USB sticks and SD cards): boot region checksum, allocation bitmap,
+  up-case table, entry sets (File/Stream/Name entries with their checksum and name hash),
+  contiguous files without a FAT chain (NoFatChain; a file that cannot grow in place becomes a
+  chain), create/delete/rename/truncate/grow, valid data length, times with 10 ms and the UTC
+  offset field. Same write order as FAT (bitmap, chain links, data, entry sets; a set never
+  straddles a 4 KB block), VolumeDirty set while changes are unwritten.
+- **NTFS writing** (`fs/ntfs.c`; shell `ntfs_write [off|safe|full]`, default `safe`; put it in
+  `STARTUP.TXT` to choose at boot). No journal: the volume is marked dirty (`$Volume` and
+  `$MFTMirr`) before the first change and clean again after each complete sync, so Windows runs
+  chkdsk if Portals stops in between. A volume stays read-only (the `ntfs_write` command says
+  why) if it is dirty, hibernated (`hiberfil.sys` "hibr", fast startup), its `$LogFile` is not
+  clean, `$MFTMirr` differs, or `$MFT` has an attribute list. `safe`: file data in place and
+  resized (runs from `$Bitmap`, initialized size, resident and resident -> non-resident),
+  times/attributes, new MFT records (`$MFT` bitmap, `$MFT` grows), create/delete/rename in
+  folders whose index is only an `$INDEX_ROOT`. `full`: also the `$INDEX_ALLOCATION` B-tree
+  (leaf splits, root promotion; deletion with predecessor/successor, sibling rotation and
+  merge, and an index rebuild as the last resort). Refused per file: compressed, encrypted,
+  sparse, reparse points, `$ATTRIBUTE_LIST`, system files, hard links (rename).
+- **Folder change notices** (`fs/win32/files_sys.c`, fed by VFS hooks on create/delete/
+  rename/write/attributes/times): `ReadDirectoryChangesW` (synchronous, or with an
+  `OVERLAPPED` + event: the kernel fills the buffer and the `OVERLAPPED`, then sets the
+  event; subtree; `CancelIo`), `GetOverlappedResult(Ex)`, `FindFirstChangeNotification`/
+  `FindNextChangeNotification`/`FindCloseChangeNotification` (waitable handles).
+- **Memory-mapped files** (`fs/win32/section.c`, hooks in `src/mm.c`): `CreateFileMapping`
+  (file-backed, and pagefile-backed shared memory with names), `OpenFileMapping`,
+  `MapViewOfFile(Ex)`, `UnmapViewOfFile`, `FlushViewOfFile`. Pages come in on demand from the
+  file through the block cache; every view of a file (in any process) maps the same physical
+  pages; `FILE_MAP_COPY` is copy-on-write; dirty pages (page-table dirty bits) go back to the
+  file on flush, unmap, the last close and before a `ReadFile` of that file, and `WriteFile`
+  updates pages already mapped. `SEC_IMAGE` is left to the loader.
+- **Tests** (`tests/storage/`): `run-host.sh` (FAT, exFAT and NTFS on the build machine:
+  fsck.fat / fsck.exfat / ntfsfix, the independent `ntfscheck.py`, FUSE read-back, random
+  operations against a shadow model, power-cut replays for FAT and exFAT, NTFS volumes that
+  must stay read-only); `run-qemu.sh` (the disk drivers, then `run-win32.sh`: Windows programs
+  using change notices, mapped files and shared memory, writing exFAT `D:` and NTFS `E:`).
 
 - **Win32 API** (`src/user/files.c`): `CreateFileW/A` (dispositions, share modes,
   `FILE_FLAG_DELETE_ON_CLOSE`, directories with `FILE_FLAG_BACKUP_SEMANTICS`), `ReadFile`/
@@ -230,23 +402,26 @@ Programs open files on the disks: `fs/vfs.h` (drive letters, Windows paths) over
 
 ### The shell
 
-`dir [path]`, `cd`, `D:`, `type`, `copy`, `del`, `mkdir`, `rmdir`, `drives`,
+`dir [path]`, `cd`, `D:`, `type`, `copy`, `del`, `mkdir`, `rmdir`, `drives`, `ntfs_write`,
 `<name> [args]` (also a full path), `run`, **`start <name>`** (background), **`ps`**,
-**`kill <pid>`**, **Ctrl+C** (ends the foreground program, keyboard or serial), `echo`,
+**`kill <pid>`**, **Ctrl+C** (ends the foreground program, keyboard or serial), `whoami`, `runas`, `users`,
+`eventlog`, `sc ...` (sc.exe), `echo`,
 `ver`, `mem`, `cls`, `help`, `reboot`, `shutdown`.
 
 What it does **not** do yet (honestly):
 
-- DLLs: COM is in-process only (no out-of-process servers, no marshalling between
-  apartments, no type libraries; see `win32/ole32/README.md`), no side-by-side
-  manifests; the registry has one user and no
-  security (every program is the administrator), cannot load real Windows `regf` hives,
+- DLLs: COM has no type libraries and no NDR proxies (out-of-process servers and marshalling
+  work for IDispatch and hand-written proxies; see `win32/ole32/README.md`), no side-by-side
+  manifests; the registry cannot load real Windows `regf` hives,
   and `RegLoadKey`/`RegSaveKey` are refused;
   only one process heap (`HeapCreate` returns it). Missing imports of a program from a
   built-in DLL (or a DLL that is not found at start) become stubs that stop the
   program when called.
 - Files: no file locking (`LockFile` always succeeds), no overlapped (asynchronous)
-  I/O, no NTFS writing, no pipes or `NUL`/`CON` devices except `CONIN$`/`CONOUT$`.
+  I/O except `ReadDirectoryChangesW`, no I/O completion routines or ports, no pipes or
+  `NUL`/`CON` devices except `CONIN$`/`CONOUT$`. NTFS: no journal replay, no compressed/
+  encrypted/sparse writes, no attribute lists, no new security descriptors (new files reuse
+  the folder's security id), no 8.3 names for new files.
 - No AVX state (the kernel saves SSE with `fxsave`; XSAVE is not enabled, so programs
   see no AVX). One console shared by all programs (input goes to whoever reads).
 - If the firmware loads Portals above 4 GB (machines with much RAM), user space starts
@@ -296,13 +471,19 @@ implement next.
 | `src/syscall.c` | System call table, user-mode CPU exceptions |
 | `src/kuser.c` | KUSER_SHARED_DATA (0x7FFE0000): versions, CPUs, clocks updated by the timer |
 | `src/cm.c`, `src/cm_abi.h` | The registry: keys, values, hive files in `C:\PORTALS\CONFIG`, notifications, `reg` shell command; its system calls |
+| `src/se.c`, `src/se_abi.h` | Security: tokens, accounts (the SAM hive), UAC, access checks for processes, named objects and files, the event log; shell `whoami`, `runas`, `users`, `eventlog` |
+| `src/secutil.c`, `src/secutil.h` | SIDs, ACLs, security descriptors, SDDL, the access check, inheritance, SHA-256 / PBKDF2 (kernel + portals.dll + host tests) |
+| `src/lpc.c` | Message ports: requests and replies between processes (services, COM) |
+| `src/svc_abi.h` | The messages between advapi32's service functions and services.exe |
+| `win32/services/apps/` | `services.exe` (the service control manager) and `sc.exe` |
 | `src/smp.c` | Starting the other CPUs, TLB shootdown |
 | `src/pci.c` | PCI configuration space (ECAM / ports), enumeration, BARs, MSI |
 | `src/devices.c` | IRQ registration, driver table, block devices, file systems, input events, framebuffer |
 | `src/ulib_blob.S` | Embeds portals.dll in the kernel |
-| `src/user/` | portals.dll: `ntdll.c` (start-up, heap, SEH), `ldr.c` (DLL loader, PEB lists), `ntapi.c` (Nt*/Rtl*), `k32x.c` and `kernel32.c`, `ucrt.c` and `msvcrt.c`, `files.c` (Win32 files), `crtfile.c` (C runtime files), `advapi32.c` (registry, tokens, random numbers; ntdll Nt*Key), `rsrc.c` (resources, LoadString), `version.c` (version.dll), `sys.S` |
-| `fs/` | VFS (`vfs.h`), FAT, NTFS; `fs/win32/`: the kernel half of the Win32 file API, programs from disk, shell file commands |
+| `src/user/` | portals.dll: `ntdll.c` (start-up, heap, SEH), `ldr.c` (DLL loader, PEB lists), `ntapi.c` (Nt*/Rtl*), `k32x.c` and `kernel32.c`, `ucrt.c` and `msvcrt.c`, `files.c` (Win32 files), `crtfile.c` (C runtime files), `advapi32.c` (registry, random numbers; ntdll Nt*Key), `security.c` (tokens, SIDs, ACLs, SDDL, object security, netapi32 accounts, event log), `svcapi.c` (services), `rsrc.c` (resources, LoadString), `version.c` (version.dll), `sys.S` |
+| `fs/` | VFS (`vfs.h`), FAT, exFAT, NTFS (read-write); `fs/win32/`: the kernel half of the Win32 file API, change notices, sections (memory-mapped files), programs from disk, shell file commands |
 | `win32/ole32/`, `win32/shell32/`, `win32/comctl32/`, `win32/comdlg32/` | COM (ole32/combase, oleaut32, regsvr32), shell32 (known folders, ShellExecute, SHFileOperation, IFileDialog), the common controls, the common dialogs: see `win32/ole32/README.md`; tests in `tests/com/` and `tests/gui/` |
+| `win32/mmdevapi/`, `win32/dsound/`, `win32/mf/` | Sound + media milestone 2: MMDevAPI/WASAPI (+ avrt), DirectSound, a Media Foundation subset with our own MP3 and baseline JPEG decoders and AVI/WAV parsers: see `win32/mmdevapi/README.md` and `win32/mf/README.md`; tests in `tests/media/` |
 | `drivers/storage/` | virtio-blk, AHCI, NVMe, partitions, the block cache (`bcache.c`) |
 | `drivers/gpu/` | Display drivers: virtio-gpu (2D, cursor, EDID, hot-plug), Bochs/QEMU std VGA + VirtualBox (DISPI), VMware SVGA II; see its README (and the real-GPU plan) |
 | `src/acpi.c` | ACPI tables (FADT, MADT, MCFG, DSDT `\_S5`), ACPI power off and restart |

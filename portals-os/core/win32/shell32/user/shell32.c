@@ -14,7 +14,7 @@
  *     SHCreateDirectory(Ex)W/A, SHBrowseForFolderW/A (on comdlg32's dialog),
  *     item ID lists for paths (ILCreateFromPath, ILFree, ILClone...),
  *     SHGetFileInfoW (names and types), IsUserAnAdmin.
- *   Stubs: DragAcceptFiles and friends, Shell_NotifyIcon (no notification
+ *   Stubs: Shell_NotifyIcon (no notification
  *     area yet), SHChangeNotify, SHAddToRecentDocs, recycle bin.
  * The IFileDialog COM objects are in filedialog.c.
  */
@@ -471,7 +471,14 @@ static void expand_command(const wchar *tmpl, const wchar *file, const wchar *pa
     out[k] = 0;
     if (!used) { wcata(out, " \"", cch); wcat(out, file, cch); wcata(out, "\"", cch); }
 }
-static int run(wchar *cmdline, const wchar *dir, HANDLE *proc)
+/* elevate = 1: the "runas" verb. A program whose manifest asks for an administrator
+ * (CreateProcess fails with ERROR_ELEVATION_REQUIRED) goes the same way: the kernel shows the
+ * User Account Control prompt on the secure desktop and starts it elevated (src/se.c). */
+static int run_as(wchar *cmdline, const wchar *dir, HANDLE *proc, int elevate);
+static int run(wchar *cmdline, const wchar *dir, HANDLE *proc) { return run_as(cmdline, dir, proc, 0); }
+typedef BOOL (WINAPI *elevate_fn)(const wchar *, void *);
+typedef u32 (WINAPI *gle_fn)(void);
+static int run_as(wchar *cmdline, const wchar *dir, HANDLE *proc, int elevate)
 {
     DLLFN(cp, "kernel32.dll", "CreateProcessW", createproc_fn);
     DLLFN(ch, "kernel32.dll", "CloseHandle", closeh_fn);
@@ -483,7 +490,15 @@ static int run(wchar *cmdline, const wchar *dir, HANDLE *proc)
     memset(&pi, 0, sizeof pi);
     char a[600];
     w2a(cmdline, a, sizeof a);
-    if (!cp(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) { gui_log("[shell] ShellExecute: cannot start %s\n", a); return 0; }
+    DLLFN(el, "advapi32.dll", "PortalsCreateProcessElevated", elevate_fn);
+    DLLFN(gle, "kernel32.dll", "GetLastError", gle_fn);
+    int started = !elevate && cp(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi);
+    if (!started && el && (elevate || (gle && gle() == 740))) {
+        gui_log("[shell] ShellExecute: %s needs an administrator: asking\n", a);
+        started = el(cmdline, &pi);
+        if (!started) { gui_log("[shell] ShellExecute: elevation of %s refused or failed (error %u)\n", a, gle ? gle() : 0); return 0; }
+    }
+    if (!started) { gui_log("[shell] ShellExecute: cannot start %s\n", a); return 0; }
     gui_log("[shell] ShellExecute started %s (process %u)\n", a, pi.pid);
     if (ch) ch(pi.hThread);
     if (proc) *proc = pi.hProcess; else if (ch) ch(pi.hProcess);
@@ -505,7 +520,9 @@ static int shell_execute(const wchar *verb, const wchar *file, const wchar *para
         cmd[0] = 0;
         wcata(cmd, "\"", 1600); wcat(cmd, path, 1600); wcata(cmd, "\"", 1600);
         if (params && *params) { wcata(cmd, " ", 1600); wcat(cmd, params, 1600); }
-        return run(cmd, dir, proc) ? 42 : SE_ERR_FNF;
+        if (run_as(cmd, dir, proc, verb && !wicmp(verb, (const wchar *)L"runas"))) return 42;
+        DLLFN(gle, "kernel32.dll", "GetLastError", gle_fn);
+        return gle && gle() == 1223 ? 5 : SE_ERR_FNF;                 /* refused: SE_ERR_ACCESSDENIED, ERROR_CANCELLED */
     }
     int ok;
     if (cls && *cls) {                                             /* SEE_MASK_CLASSNAME */
@@ -772,12 +789,7 @@ static ULONG_PTR WINAPI SHGetFileInfoW(const wchar *path, DWORD fattr, SHFILEINF
     return 1;
 }
 
-/* ==== stubs: drag and drop, notification area, change notifications ====================================== */
-static void WINAPI DragAcceptFiles(HWND h, BOOL accept) { (void)h; (void)accept; }
-static UINT WINAPI DragQueryFileW(void *drop, UINT i, wchar *out, UINT n) { (void)drop; (void)i; if (out && n) out[0] = 0; return 0; }
-static UINT WINAPI DragQueryFileA(void *drop, UINT i, char *out, UINT n) { (void)drop; (void)i; if (out && n) out[0] = 0; return 0; }
-static BOOL WINAPI DragQueryPoint(void *drop, POINT *p) { (void)drop; if (p) p->x = p->y = 0; return FALSE; }
-static void WINAPI DragFinish(void *drop) { (void)drop; }
+/* ==== stubs: notification area, change notifications (drag and drop of files: drop.c) ====================== */
 static BOOL WINAPI Shell_NotifyIconW(DWORD msg, void *data)
 {
     static int said;
@@ -789,7 +801,8 @@ static void WINAPI SHChangeNotify(long ev, UINT flags, const void *a, const void
 static void WINAPI SHAddToRecentDocs(UINT flags, const void *pv) { (void)flags; (void)pv; }
 static HRESULT WINAPI SHEmptyRecycleBinW(HWND h, const wchar *root, DWORD flags) { (void)h; (void)root; (void)flags; return S_OK; }
 static HRESULT WINAPI SHQueryRecycleBinW(const wchar *root, void *info) { (void)root; if (info) memset((u8 *)info + 8, 0, 16); return S_OK; }
-static BOOL WINAPI IsUserAnAdmin(void) { return TRUE; }
+typedef BOOL (WINAPI *isadmin_fn)(void);
+static BOOL WINAPI IsUserAnAdmin(void) { DLLFN(f, "advpack.dll", "IsUserAnAdmin", isadmin_fn); return f ? f() : FALSE; }   /* src/user/security.c: the token */
 static HICON WINAPI ExtractIconW(HINSTANCE i, const wchar *f, UINT idx) { (void)i; (void)f; (void)idx; return NULL; }
 static UINT WINAPI ExtractIconExW(const wchar *f, int idx, HICON *l, HICON *s, UINT n) { (void)f; (void)idx; (void)n; if (l) *l = NULL; if (s) *s = NULL; return 0; }
 static int WINAPI ShellAboutW(HWND h, const wchar *app, const wchar *other, HICON icon)
@@ -853,8 +866,7 @@ static wchar *WINAPI StrStrIW(const wchar *h, const wchar *n)
 extern HRESULT WINAPI SHCreateItemFromParsingName(const wchar *path, void *bc, const IID *iid, void **out);
 #define E(n) { #n, (void *)n }
 static const export_t shell32_exports[] = {
-    E(CommandLineToArgvW), E(DragAcceptFiles), E(DragFinish), E(DragQueryFileA), E(DragQueryFileW), E(DragQueryPoint),
-    { "DragQueryFile", (void *)DragQueryFileA }, E(ExtractIconExW), E(ExtractIconW), { "ExtractIconA", (void *)ExtractIconW },
+    E(CommandLineToArgvW), E(ExtractIconExW), E(ExtractIconW), { "ExtractIconA", (void *)ExtractIconW },
     E(FindExecutableW), E(ILClone), E(ILCreateFromPathA), E(ILCreateFromPathW), { "ILCreateFromPath", (void *)ILCreateFromPathW },
     E(ILFindLastID), E(ILFree), E(ILGetSize), E(ILIsEqual), E(ILRemoveLastID), E(IsUserAnAdmin), E(SHAddToRecentDocs),
     E(SHBrowseForFolderA), E(SHBrowseForFolderW), { "SHBrowseForFolder", (void *)SHBrowseForFolderA }, E(SHChangeNotify),
