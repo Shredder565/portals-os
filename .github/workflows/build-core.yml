@@ -24,7 +24,7 @@ defaults:
 jobs:
   build-test-release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -33,7 +33,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             mingw-w64 g++-mingw-w64-x86-64 mtools qemu-system-x86 ovmf xorriso python3 \
-            gcc dosfstools ntfs-3g
+            gcc dosfstools ntfs-3g exfatprogs exfat-fuse acpica-tools openssl ca-certificates \
+            fonts-liberation2 fonts-dejavu-core fonts-noto-cjk python3-fonttools python3-pil \
+            python3-cryptography ffmpeg lame libegl1 libgl1-mesa-dri libegl-dev libgl-dev
 
       - name: Allow QEMU to use KVM (faster; test.sh falls back to emulation)
         run: |
@@ -65,7 +67,11 @@ jobs:
           install -d -m 755 "$dest/apps" "$dest/system"
           find core/out/apps -maxdepth 1 -type f \( -iname '*.exe' -o -iname '*.dll' \) \
             -exec install -m 644 -t "$dest/apps" {} +
-          find core/out/system -maxdepth 1 -type f -iname '*.dll' -exec install -m 644 -t "$dest/system" {} +
+          find core/out/system -maxdepth 1 -type f -exec install -m 644 -t "$dest/system" {} +
+          if ls core/out/fonts/* >/dev/null 2>&1; then
+            install -d -m 755 "$dest/fonts"
+            install -m 644 -t "$dest/fonts" core/out/fonts/*
+          fi
           install -m 644 core/tests/STARTUP.TXT "$dest/STARTUP.TXT"
           install -D -m 644 core/README.md "$root/usr/share/doc/portals-core/README.md"
           mkdir -p "$root/DEBIAN"
@@ -139,16 +145,20 @@ jobs:
           cat > notes.md <<EOF
           WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
 
-          Portals Core milestone 4, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
+          Portals Core milestone 5, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
           Boots on x86-64 UEFI with its own kernel (memory management, interrupts, APIC timer,
           SMP, PCI, PS/2 keyboard, framebuffer console, ACPI power off) and runs small 64-bit
           Windows console programs (under 2 MB) as processes in user mode: threads, waits,
           events/mutexes/semaphores, CreateProcess, TLS, structured exceptions and C++ exceptions.
-          Also: disks (virtio-blk, AHCI/SATA, NVMe; FAT32 read/write, NTFS read-only), networking
+          Also: disks (virtio-blk, AHCI/SATA, NVMe; FAT32/exFAT read/write, NTFS), networking
           (virtio-net, Intel e1000/e1000e, RTL8139; DHCP, DNS, TCP/IP, Winsock) and a Windows 11-style
           desktop for small GUI programs (type "desktop"). Milestone 4 adds real Windows DLL loading,
           files for programs, the registry, menus/dialogs/common controls, COM, Open/Save dialogs,
           USB (xHCI, EHCI, UHCI, OHCI), IPv6, HD Audio sound, and display drivers with resolution changes.
+          Milestone 5 adds TrueType text, the clipboard and drag and drop, exFAT and NTFS writing,
+          memory-mapped files, HTTPS (TLS 1.2/1.3, WinHTTP/WinINet) and a firewall, WASAPI/DirectSound
+          and MP3/Motion JPEG playback, users with access checks and an elevation prompt, services,
+          out-of-process COM, ACPI (battery, lid, power button), touchpads and software OpenGL.
 
           - portals-core.img: GPT disk image (FAT EFI system partition). Attach it as a disk.
           - portals-core.iso: UEFI-bootable ISO.
