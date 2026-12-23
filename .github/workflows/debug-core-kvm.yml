@@ -25,6 +25,7 @@ jobs:
         working-directory: portals-os/core
         run: |
           sed -i 's/ -s -Wl,-Map/ -Wl,-Map/' build.sh
+          sed -i 's/(0x18ull << 48)/(0x1Bull << 48)/' src/cpu.c; grep -c '0x1Bull << 48' src/cpu.c
           ./build.sh > /tmp/build.log 2>&1 || tail -20 /tmp/build.log
       - name: Probe
         working-directory: portals-os/core
@@ -99,4 +100,4 @@ jobs:
           cat /tmp/out.txt
           cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
           echo "::notice title=summary::$cpu $(grep -h PROBE /tmp/out.txt | tr '\n' ' ')"
-          echo "::notice title=detail::$(head -c 3500 /tmp/out.txt | tr '\n' '~')"
+          echo "::notice title=detail::$(head -c 600 /tmp/out.txt | tr '\n' '~')"
