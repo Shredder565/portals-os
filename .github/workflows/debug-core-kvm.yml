@@ -10,12 +10,16 @@ jobs:
   probe:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v4
       - name: Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends mingw-w64 g++-mingw-w64-x86-64 mtools qemu-system-x86 ovmf xorriso python3 gcc dosfstools >/dev/null
+          sudo apt-get install -y -qq --no-install-recommends mingw-w64 g++-mingw-w64-x86-64 mtools qemu-system-x86 ovmf xorriso python3 gcc dosfstools fonts-liberation2 fonts-dejavu-core fonts-noto-cjk python3-fonttools ca-certificates >/dev/null
           sudo chmod 666 /dev/kvm; grep -m1 "model name" /proc/cpuinfo
       - name: Build
         working-directory: portals-os/core
@@ -87,7 +91,12 @@ jobs:
           for label, cpu in [("host", "host"), ("host without x2apic", "host,-x2apic"), ("host without smap smep umip", "host,-smap,-smep,-umip"),
                   ("host without xsave", "host,-xsave"), ("host without rdrand rdseed", "host,-rdrand,-rdseed"), ("host without fsgsbase", "host,-fsgsbase"),
                   ("host without pku la57 pcid", "host,-pku,-la57,-pcid"), ("qemu64", "qemu64"), ("kvm64", "kvm64")]:
-              try: run(label, cpu)
+              try:
+                  if run(label, cpu) and label == "host" and run("host again", "host"): break
               except Exception as x: print("  probe error", x)
           PROBE_END
-          python3 /tmp/probe.py out/portals-core-test.img /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd out/BOOTX64.EFI
+          python3 /tmp/probe.py out/portals-core-test.img /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd out/BOOTX64.EFI > /tmp/out.txt 2>&1 || true
+          cat /tmp/out.txt
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)
+          echo "::notice title=summary::$cpu $(grep -h PROBE /tmp/out.txt | tr '\n' ' ')"
+          echo "::notice title=detail::$(head -c 3500 /tmp/out.txt | tr '\n' '~')"
