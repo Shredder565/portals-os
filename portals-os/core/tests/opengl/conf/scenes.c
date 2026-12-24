@@ -17,6 +17,7 @@
 int harness_init(int w, int h, int core);
 void harness_done(void);
 void harness_stats(void);
+int harness_jit_check(void);
 
 #define W 256
 #define H 256
@@ -872,5 +873,6 @@ int main(int argc, char **argv)
         fclose(f);
         harness_done();
     }
+    failures += harness_jit_check();
     return failures ? 1 : 0;
 }

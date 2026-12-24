@@ -36,6 +36,42 @@ call_on_stack:
     pop rbp
     ret
 
+/* int s3_save_and_enter(u64 *save_rsp, void (*enter)(void)): suspend.c.
+ * Saves what a call must keep, then calls enter(). 0: enter() returned;
+ * 1: the machine slept, and s3_wake_return(*save_rsp) brought us back here. */
+    .globl s3_save_and_enter, s3_wake_return
+s3_save_and_enter:
+    push rbx
+    push rbp
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+    pushfq
+    mov [rcx], rsp
+    mov rbx, rsp
+    and rsp, -16
+    sub rsp, 32
+    call rdx
+    mov rsp, rbx
+    xor eax, eax
+    jmp 1f
+s3_wake_return:
+    mov rsp, rcx
+    mov eax, 1
+1:  popfq
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rsi
+    pop rdi
+    pop rbp
+    pop rbx
+    ret
+
 /* void gdt_load(void *gdtr, u64 code_sel, u64 data_sel) */
     .globl gdt_load
 gdt_load:
@@ -78,8 +114,15 @@ isr_stub_table:
 isr_common:
     cld
     test byte ptr [rsp + 24], 3
-    jz 1f
-    swapgs
+    jnz 3f
+    /* An IRETQ to ring 3 that faults (a bad frame) arrives from ring 0 but with the
+     * user's GS already swapped in: swap back, so the panic can be printed. */
+    push rax
+    lea rax, [rip + frame_iretq]
+    cmp rax, [rsp + 24]
+    pop rax
+    jne 1f
+3:  swapgs
 1:  push rax
     push rbx
     push rcx
@@ -128,6 +171,8 @@ frame_return:
     test byte ptr [rsp + 8], 3
     jz 2f
     swapgs
+    .globl frame_iretq
+frame_iretq:
 2:  iretq
 
 /* SYSCALL: RCX = user RIP, R11 = user RFLAGS, interrupts off (SFMASK).

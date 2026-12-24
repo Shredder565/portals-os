@@ -94,6 +94,7 @@ static void btn_paint(HWND h, btn_t *b, wnd_info *wi)
     int type = wi->style & 0xF, en = !(wi->style & WS_DISABLED), W = wi->client_cx, H = wi->client_cy;
     int push = type == BS_PUSHBUTTON || type == BS_DEFPUSHBUTTON || type == BS_USERBUTTON;
     u32 txt = TH_CTRL_TEXT;
+    if (wi->exstyle & 0x2000) SYS(NtDCAttr, dc, DA_TEXTALIGN, 0x100);              /* WS_EX_RTLREADING: TA_RTLREADING */
     u32 bg = ctl_bg(h, dc, push ? WM_CTLCOLORBTN : WM_CTLCOLORSTATIC, push ? NULL : &txt);
     if (type != BS_GROUPBOX) pd_fill(dc, 0, 0, W, H, bg);   /* a group box leaves its inside alone (the controls in it show), like Windows */
     wchar t[256];
@@ -238,6 +239,8 @@ static LRESULT WINAPI StaticProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         HDC dc = BeginPaint(h, &ps);
         if (!dc || !info(h, &wi)) { EndPaint(h, &ps); return 0; }
         int type = wi.style & 0x1F, W = wi.client_cx, H = wi.client_cy;
+        if (wi.exstyle & 0x2000) SYS(NtDCAttr, dc, DA_TEXTALIGN, 0x100);           /* WS_EX_RTLREADING */
+        if ((wi.exstyle & 0x1000) && type == 0) type = 2;                          /* WS_EX_RIGHT */
         u32 txt;
         if (type == 4 || type == 5 || type == 6) pd_fill(dc, 0, 0, W, H, type == 4 ? 0x231A13 : type == 5 ? 0xA0948A : 0xFFFFFF);
         else if (type == 7 || type == 8 || type == 9) pd_frame(dc, 0, 0, W, H, type == 7 ? 0x231A13 : type == 8 ? 0xA0948A : 0xFFFFFF);
@@ -311,6 +314,8 @@ typedef struct {
     int cw[97];                 /* advances of ' '..'~', height, ascent */
     HWND hwnd;
     struct { u32 cp; int w; } wc[64];    /* advances of other code points (asked from the font when first seen) */
+    int *lay, lay_ls, lay_n, lay_w; u32 ver, lay_ver;     /* the last line laid out (ed_line): left, right edge and level of each unit */
+    int trail, side;            /* where directions meet, a place in the text has two on the screen: 1 the caret stands behind the character before it, 0 before the one after it. side: for the next ed_move */
 } edit_t;
 
 #define ES_MULTILINE 4
@@ -360,6 +365,7 @@ static void ed_metrics(HWND h, edit_t *e)
     memcpy(e->cw, w, sizeof e->cw);
     ReleaseDC(h, dc);
     e->hwnd = h;
+    e->ver++;                                   /* another font: lay out again */
     memset(e->wc, 0, sizeof e->wc);
 }
 
@@ -381,6 +387,43 @@ static int line_of(edit_t *e, int pos) { int n = 0; for (int i = 0; i < pos && i
 static int line_index(edit_t *e, int line) { int p = 0; for (int n = 0; n < line && p < e->len; p++) if (e->buf[p] == '\n') n++; return p; }
 static int line_count(edit_t *e) { return line_of(e, e->len) + 1; }
 
+/* A line with right-to-left letters or combining marks (or any line of a WS_EX_RTLREADING box) is
+ * laid out as a whole: [0..n) left edges, [n..2n) right edges, [2n..3n) levels. NULL: simple text. */
+#define ED_RTL(wi) (((wi)->exstyle & 0x2000) != 0)
+static const int *ed_line(edit_t *e, wnd_info *wi, int ls, int le)
+{
+    const int n = le - ls;
+    if (n <= 0 || n > 8192 || (wi->style & ES_PASSWORD)) return NULL;
+    if (e->lay && e->lay_ver == e->ver && e->lay_ls == ls && e->lay_n == n) return e->lay;
+    if (!ED_RTL(wi) && !w32_text_complex(e->buf + ls, n)) return NULL;
+    proc_free(e->lay);
+    if (!(e->lay = proc_alloc((size_t)n * 12))) return NULL;
+    HDC dc = GetDC(e->hwnd);
+    e->lay_w = pd_layout(dc, e->buf + ls, n, ED_RTL(wi) ? TL_RTL : 0, e->lay);
+    ReleaseDC(e->hwnd, dc);
+    if (e->lay_w < 0) { proc_free(e->lay); e->lay = NULL; return NULL; }
+    e->lay_ver = e->ver; e->lay_ls = ls; e->lay_n = n;
+    return e->lay;
+}
+static int text_x(edit_t *e, UINT style, int from, int to);
+static int ed_width(edit_t *e, wnd_info *wi, int ls, int le) { return ed_line(e, wi, ls, le) ? e->lay_w : text_x(e, wi->style, ls, le); }
+/* the caret at pos of the line [ls, le): the leading edge of the character there or (trail, and at the end) the trailing edge of the one before */
+static int ed_x(edit_t *e, wnd_info *wi, int ls, int le, int pos, int trail)
+{
+    const int *l = ed_line(e, wi, ls, le), n = le - ls, p = pos - ls;
+    if (!l) return text_x(e, wi->style, ls, pos);
+    if (p < n && (!trail || !p)) return l[2 * n + p] & 1 ? l[n + p] : l[p];
+    return l[2 * n + p - 1] & 1 ? l[p - 1] : l[n + p - 1];
+}
+/* ES_CENTER, ES_RIGHT, WS_EX_RIGHT: where a line that fits begins */
+static int ed_off(edit_t *e, wnd_info *wi, int ls, int le)
+{
+    const int al = wi->style & 3 ? (int)(wi->style & 3) : wi->exstyle & 0x1000 ? 2 : 0;
+    if (!al) return 0;
+    const int room = wi->client_cx - 8 - ed_width(e, wi, ls, le);
+    return room <= 0 ? 0 : al == 1 ? room / 2 : room;
+}
+
 static int text_x(edit_t *e, UINT style, int from, int to)
 {
     int x = 0;
@@ -391,8 +434,8 @@ static int text_x(edit_t *e, UINT style, int from, int to)
 static void ed_caret_xy(edit_t *e, wnd_info *wi, int *x, int *y)
 {
     int multi = (wi->style & ES_MULTILINE) != 0, lh = e->cw[95];
-    int ls = multi ? line_start(e, e->caret) : 0;
-    *x = 4 + text_x(e, wi->style, ls, e->caret) - e->scrollx;
+    int ls = multi ? line_start(e, e->caret) : 0, le = multi ? line_end(e, ls) : e->len;
+    *x = 4 + ed_off(e, wi, ls, le) + ed_x(e, wi, ls, le, e->caret, e->trail) - e->scrollx;
     *y = multi ? 2 + (line_of(e, e->caret) - e->topline) * lh : (wi->client_cy - lh) / 2;
 }
 
@@ -400,9 +443,10 @@ static void ed_update_caret(HWND h, edit_t *e, wnd_info *wi)
 {
     if (!e->focused) return;
     int cw = wi->client_cx - 8, lh = e->cw[95], multi = (wi->style & ES_MULTILINE) != 0;
-    int ls = multi ? line_start(e, e->caret) : 0;
-    int cx = text_x(e, wi->style, ls, e->caret);
+    int ls = multi ? line_start(e, e->caret) : 0, le = multi ? line_end(e, ls) : e->len;
+    int cx = ed_x(e, wi, ls, le, e->caret, e->trail);
     int ox = e->scrollx, ot = e->topline;
+    if (ed_off(e, wi, ls, le) > 0) { cx = 0; e->scrollx = 0; }
     if (cx - e->scrollx > cw) e->scrollx = cx - cw + cw / 4;
     if (cx < e->scrollx) e->scrollx = cx - cw / 4 > 0 ? cx - cw / 4 : 0;
     if (multi) {
@@ -452,8 +496,25 @@ static int ed_replace(HWND h, edit_t *e, wnd_info *wi, const wchar *t, int n, in
     e->len += n - (b - a);
     e->buf[e->len] = 0;
     e->caret = e->anchor = a + n;
+    e->trail = n > 0;                           /* behind what was typed */
+    e->ver++;
     proc_free(tmp);
     return 1;
+}
+
+/* is p inside a character: between the halves of a pair, or before a combining mark? */
+static int ed_inside(edit_t *e, int p)
+{
+    static const u16 r[][2] = { { 0x300, 0x36F }, { 0x483, 0x489 }, { 0x591, 0x5BD }, { 0x5BF, 0x5BF }, { 0x5C1, 0x5C2 }, { 0x5C4, 0x5C5 }, { 0x5C7, 0x5C7 }, { 0x610, 0x61A },
+        { 0x64B, 0x65F }, { 0x670, 0x670 }, { 0x6D6, 0x6DC }, { 0x6DF, 0x6E4 }, { 0x6E7, 0x6E8 }, { 0x6EA, 0x6ED }, { 0x8D3, 0x8E1 }, { 0x8E3, 0x8FF }, { 0x1AB0, 0x1AFF },
+        { 0x1DC0, 0x1DFF }, { 0x20D0, 0x20FF }, { 0xFB1E, 0xFB1E }, { 0xFE00, 0xFE0F }, { 0xFE20, 0xFE2F } };
+    if (p <= 0 || p >= e->len) return 0;
+    const wchar c = e->buf[p];
+    if (c < 0x300) return 0;
+    if (is_lo(c)) return is_hi(e->buf[p - 1]);
+    if (e->buf[p - 1] == '\n') return 0;
+    for (size_t i = 0; i < sizeof r / sizeof *r; i++) if (c >= r[i][0] && c <= r[i][1]) return 1;
+    return 0;
 }
 
 static int ed_pos_from_xy(edit_t *e, wnd_info *wi, int x, int y)
@@ -466,7 +527,19 @@ static int ed_pos_from_xy(edit_t *e, wnd_info *wi, int x, int y)
         ls = line_index(e, ln);
         le = line_end(e, ls);
     }
-    int tx = x - 4 + e->scrollx, best = ls, px = 0;
+    int tx = x - 4 + e->scrollx - ed_off(e, wi, ls, le), best = ls, px = 0;
+    if (ed_line(e, wi, ls, le)) {                                       /* the nearest place the caret can have */
+        int bd = 0x7FFFFFFF;
+        for (int p = ls; p <= le; p++) {
+            if (p > ls && p < le && ed_inside(e, p)) continue;
+            for (int t = 0; t < 2; t++) {
+                int d = ed_x(e, wi, ls, le, p, t) - tx;
+                if (d < 0) d = -d;
+                if (d < bd) { bd = d; best = p; e->side = t; }
+            }
+        }
+        return best;
+    }
     for (int p = ls; p <= le; p++) {
         if (px <= tx) best = p;
         if (p < le) {
@@ -491,7 +564,7 @@ static void ed_sync_scroll(HWND h, edit_t *e, wnd_info *wi)
     }
     if (wi->style & WS_HSCROLL) {
         int maxw = 0;
-        for (int p = 0; p < e->len; ) { int le = line_end(e, p), w = text_x(e, wi->style, p, le); if (w > maxw) maxw = w; p = le; while (p < e->len && (e->buf[p] == '\r' || e->buf[p] == '\n')) p++; }
+        for (int p = 0; p < e->len; ) { int le = line_end(e, p), w = ed_width(e, wi, p, le); if (w > maxw) maxw = w; p = le; while (p < e->len && (e->buf[p] == '\r' || e->buf[p] == '\n')) p++; }
         struct { UINT cb, mask; int mn, mx; UINT page; int pos, track; } si = { 28, 1 | 2 | 4 | 8, 0, maxw + 8, (UINT)wi->client_cx, e->scrollx, 0 };
         SetScrollInfo(h, 0, &si, TRUE);
     }
@@ -526,9 +599,28 @@ static void ed_paint(HWND h, edit_t *e, wnd_info *wi)
         int y = y0 + (ln - (multi ? e->topline : 0)) * lh;
         if (y > H) break;
         int le = multi ? line_end(e, pos) : e->len;
-        int x = 4 - e->scrollx;
+        int x = 4 + ed_off(e, wi, pos, le) - e->scrollx;
+        const int *l = ed_line(e, wi, pos, le);
+        if (l) {                                              /* laid out: the line, then its selected parts again in the other colour */
+            const int n = le - pos, fl = ED_RTL(wi) ? TL_RTL : 0;
+            pd_text_ex(dc, x, y, txt, e->buf + pos, n, fl);
+            for (int i = show_sel && smin > pos ? smin - pos : 0; show_sel && i < n && pos + i < smax; ) {
+                int a = l[i], b = l[n + i], j = i + 1;
+                for (; j < n && pos + j < smax && (l[j] == b || l[n + j] == a); j++) { if (l[j] < a) a = l[j]; if (l[n + j] > b) b = l[n + j]; }
+                if (b > a) {
+                    RECT part = { x + a, y, x + b, y + lh };
+                    pd_fill(dc, x + a, y, x + b, y + lh, e->focused ? TH_ACCENT : 0xD8CCC0);
+                    SYS(NtClip, dc, 1, 0, 0, &part);
+                    pd_text_ex(dc, x, y, e->focused ? 0xFFFFFF : txt, e->buf + pos, n, fl);
+                    SYS(NtClip, dc, 0, 0);
+                    SYS(NtClip, dc, 1, 0, 0, &clip);
+                }
+                i = j;
+            }
+            x += e->lay_w;
+        }
         /* draw runs of characters with the same selection state */
-        int i = pos;
+        int i = l ? le : pos;
         while (i < le) {
             int sel = show_sel && i >= smin && i < smax, n = 0, x0 = x;
             while (i < le && n < 255 && (show_sel && i >= smin && i < smax) == sel) {
@@ -573,19 +665,38 @@ static void ed_paste(HWND h, edit_t *e, wnd_info *wi)
     proc_free(t);
 }
 
-static int ed_prev(edit_t *e, int p)        /* one character back: CR LF and surrogate pairs are one step */
+static int ed_prev1(edit_t *e, int p)       /* one character back: CR LF and surrogate pairs are one step */
 {
     if (p <= 0) return 0;
     if (p >= 2 && e->buf[p - 1] == '\n' && e->buf[p - 2] == '\r') return p - 2;
     if (p >= 2 && is_lo(e->buf[p - 1]) && is_hi(e->buf[p - 2])) return p - 2;
     return p - 1;
 }
-static int ed_next(edit_t *e, int p)
+static int ed_prev(edit_t *e, int p) { do p = ed_prev1(e, p); while (ed_inside(e, p)); return p; }      /* with its combining marks */
+static int ed_next1(edit_t *e, int p)
 {
     if (p >= e->len) return e->len;
     if (e->buf[p] == '\r' && p + 1 < e->len && e->buf[p + 1] == '\n') return p + 2;
     if (is_hi(e->buf[p]) && p + 1 < e->len && is_lo(e->buf[p + 1])) return p + 2;
     return p + 1;
+}
+static int ed_next(edit_t *e, int p) { do p = ed_next1(e, p); while (ed_inside(e, p)); return p; }
+
+/* the Left and Right keys move over the character that stands there, whatever its direction */
+static int ed_arrow(edit_t *e, wnd_info *wi, int pos, int right)
+{
+    const int multi = (wi->style & ES_MULTILINE) != 0, ls = multi ? line_start(e, pos) : 0, le = multi ? line_end(e, ls) : e->len, n = le - ls;
+    const int *l = ed_line(e, wi, ls, le);
+    if (!l) return right ? ed_next(e, pos) : ed_prev(e, pos);
+    const int x = ed_x(e, wi, ls, le, pos, e->trail);
+    int g = -1;
+    for (int i = 0; i < n; i++) {
+        if (l[i] >= l[n + i]) continue;
+        if (right ? l[i] >= x && (g < 0 || l[i] < l[g]) : l[n + i] <= x && (g < 0 || l[n + i] > l[n + g])) g = i;
+    }
+    if (g < 0) { e->side = e->trail; return !multi ? pos : right != ED_RTL(wi) ? ed_next(e, le) : ls > 0 ? ed_prev(e, ls) : pos; }      /* the edge of the line */
+    e->side = (l[2 * n + g] & 1) != right;                                    /* it stays with the character it went over */
+    return e->side ? ed_next(e, ls + g) : ls + g;
 }
 
 /* the right-click menu: Undo, Cut, Copy, Paste, Delete, Select all (like Windows' EDIT) */
@@ -603,6 +714,7 @@ static void ed_move(HWND h, edit_t *e, wnd_info *wi, int pos, int extend)
     if (pos > e->len) pos = e->len;
     int had_sel = e->caret != e->anchor;
     e->caret = pos;
+    e->trail = e->side; e->side = 0;
     if (!extend) e->anchor = pos;
     if (had_sel || extend) inval(h);
     ed_update_caret(h, e, wi);
@@ -650,7 +762,7 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (cs && cs->lpszName && !IS_INTRES(cs->lpszName)) { ed_replace(h, e, &wi, cs->lpszName, wlen(cs->lpszName), 0); e->caret = e->anchor = 0; }
         return TRUE;
     }
-    case WM_NCDESTROY: proc_free(e->buf); e->buf = NULL; return 0;
+    case WM_NCDESTROY: proc_free(e->buf); proc_free(e->lay); e->buf = NULL; e->lay = NULL; return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: ed_paint(h, e, &wi); return 0;
     case WM_SETFOCUS:
@@ -671,7 +783,7 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN:
         if (GetFocus() != h) SetFocus(h);
         ed_move(h, e, &wi, ed_pos_from_xy(e, &wi, (short)(lp & 0xFFFF), (short)(lp >> 16)), shift);
-        e->selecting = 1;
+        e->selecting = 1; e->side = 0;
         SetCapture(h);
         inval(h);
         return 0;
@@ -679,7 +791,7 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int a = e->caret, b = e->caret;
         while (a > 0 && e->buf[a - 1] > ' ') a--;
         while (b < e->len && e->buf[b] > ' ') b++;
-        e->anchor = a; e->caret = b;
+        e->anchor = a; e->caret = b; e->trail = 1;
         inval(h);
         ed_update_caret(h, e, &wi);
         return 0;
@@ -687,7 +799,7 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSEMOVE:
         if (e->selecting && (wp & MK_LBUTTON)) {
             int pos = ed_pos_from_xy(e, &wi, (short)(lp & 0xFFFF), (short)(lp >> 16));
-            if (pos != e->caret) { e->caret = pos; inval(h); ed_update_caret(h, e, &wi); }
+            if (pos != e->caret || e->side != e->trail) { e->caret = pos; e->trail = e->side; inval(h); ed_update_caret(h, e, &wi); }
         }
         return 0;
     case WM_LBUTTONUP: if (e->selecting) { e->selecting = 0; ReleaseCapture(); } return 0;
@@ -707,8 +819,8 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN: {
         int ext = shift;
         switch (wp) {
-        case VK_LEFT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmin(e) : ed_prev(e, e->caret), ext); return 0;
-        case VK_RIGHT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmax(e) : ed_next(e, e->caret), ext); return 0;
+        case VK_LEFT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmin(e) : ed_arrow(e, &wi, e->caret, 0), ext); return 0;
+        case VK_RIGHT: ed_move(h, e, &wi, (!ext && e->caret != e->anchor) ? ed_selmax(e) : ed_arrow(e, &wi, e->caret, 1), ext); return 0;
         case VK_HOME: ed_move(h, e, &wi, (ctrl || !multi) ? 0 : line_start(e, e->caret), ext); return 0;
         case VK_END: ed_move(h, e, &wi, (ctrl || !multi) ? e->len : line_end(e, e->caret), ext); return 0;
         case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT:
@@ -755,7 +867,7 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (c == 8) {
             if (e->caret == e->anchor) {
                 if (!e->caret) return 0;
-                e->anchor = ed_prev(e, e->caret);
+                e->anchor = ed_prev1(e, e->caret);           /* one code point: a mark goes before its base */
             }
             ed_replace(h, e, &wi, NULL, 0, 0);
             ed_changed(h, e, &wi);
@@ -803,7 +915,7 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         else {
             if (b < 0 || b > e->len) b = e->len;
             if (a > e->len) a = e->len;
-            e->anchor = a; e->caret = b;
+            e->anchor = a; e->caret = b; e->trail = 0;
         }
         inval(h);
         ed_update_caret(h, e, &wi);
@@ -822,6 +934,15 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case 0x00C1: { int ls = (int)wp == -1 ? line_start(e, e->caret) : line_start(e, (int)wp); return line_end(e, ls) - ls; }   /* EM_LINELENGTH */
     case 0x00C9: return line_of(e, (int)wp == -1 ? e->caret : (int)wp);   /* EM_LINEFROMCHAR */
     case 0x00CE: return e->topline;                      /* EM_GETFIRSTVISIBLELINE */
+    case 0x00D6: {                                       /* EM_POSFROMCHAR */
+        const int p = (int)wp;
+        if (p < 0 || p > e->len) return -1;
+        const int ls = multi ? line_start(e, p) : 0, le = multi ? line_end(e, ls) : e->len;
+        const int x = 4 + ed_off(e, &wi, ls, le) + ed_x(e, &wi, ls, le, p < le ? p : le, 0) - e->scrollx;
+        const int y = multi ? 2 + (line_of(e, p) - e->topline) * e->cw[95] : (wi.client_cy - e->cw[95]) / 2;
+        return (LRESULT)(u32)((u32)(u16)x | (u32)(u16)y << 16);
+    }
+    case 0x00D7: { const int p = ed_pos_from_xy(e, &wi, (short)(lp & 0xFFFF), (short)(lp >> 16)); e->side = 0; return (LRESULT)(u32)((u32)(u16)p | (u32)(u16)line_of(e, p) << 16); }   /* EM_CHARFROMPOS */
     case 0x00B8: return e->modified;                     /* EM_GETMODIFY */
     case 0x00B9: e->modified = (int)wp; return 0;        /* EM_SETMODIFY */
     case 0x00B7: ed_update_caret(h, e, &wi); return 0;   /* EM_SCROLLCARET */

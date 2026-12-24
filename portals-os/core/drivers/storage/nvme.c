@@ -18,7 +18,7 @@
 #define R_ASQ  0x28
 #define R_ACQ  0x30
 
-typedef struct { u32 *sq; volatile u32 *cq; u16 tail, head, phase, qid; } nqueue;
+typedef struct { u32 *sq; volatile u32 *cq; u16 tail, head, phase, qid; u64 sq_phys, cq_phys; } nqueue;
 
 typedef struct {
     volatile u8 *regs;
@@ -30,6 +30,10 @@ typedef struct {
     u32 max_bytes;                                 /* MDTS limit, at most BOUNCE */
     kevent_t ev;
     int irq;                                       /* vector, -1 = polled */
+    int has_msix;
+    u32 timeout;                                   /* ms for "ready" */
+    char name[8];
+    pm_dev_t pm;
 } nctrl;
 
 typedef struct { blkdev blk; nctrl *c; u32 nsid; } nns;
@@ -107,6 +111,7 @@ static int queue_alloc(nqueue *q, u16 qid, u64 *sq_phys, u64 *cq_phys)
 {
     q->sq = sg_dma_alloc(QD * 64, sq_phys);
     q->cq = sg_dma_alloc(QD * 16, cq_phys);
+    q->sq_phys = *sq_phys; q->cq_phys = *cq_phys;
     q->qid = qid; q->phase = 1;
     return q->sq && q->cq ? 0 : -1;
 }
@@ -117,6 +122,57 @@ static int identify(nctrl *c, u32 cns, u32 nsid)
     set_prps(c, cmd, 4096);
     cmd[10] = cns;
     return submit(c, &c->admin, cmd);
+}
+
+/* Controller off, admin queues empty, controller on. */
+static int nv_enable(nctrl *c)
+{
+    reg_w32(c->regs, R_CC, 0);                                  /* disable, wait until not ready */
+    if (!sg_wait(!(reg_r32(c->regs, R_CSTS) & 1), c->timeout)) return -1;
+    nqueue *qs[2] = { &c->admin, &c->io };
+    for (int i = 0; i < 2; i++) {
+        qs[i]->tail = qs[i]->head = 0; qs[i]->phase = 1;
+        memset(qs[i]->sq, 0, QD * 64); memset((void *)qs[i]->cq, 0, QD * 16);
+    }
+    reg_w32(c->regs, R_AQA, (QD - 1) << 16 | (QD - 1));
+    reg_w64(c->regs, R_ASQ, c->admin.sq_phys);
+    reg_w64(c->regs, R_ACQ, c->admin.cq_phys);
+    reg_w32(c->regs, R_CC, 1 | 6u << 16 | 4u << 20);            /* enable; 64-byte SQ, 16-byte CQ entries; 4 KB pages */
+    return sg_wait(reg_r32(c->regs, R_CSTS) & 1, c->timeout) ? 0 : -1;
+}
+static void nv_irq_mask(nctrl *c)
+{
+    if (c->irq < 0) reg_w32(c->regs, 0x0C, 0xFFFFFFFF);
+    else if (!c->has_msix) reg_w32(c->regs, 0x10, 1);
+}
+static int nv_io_queues(nctrl *c)
+{
+    u32 cmd[16] = { 0x05 };                                      /* create I/O completion queue 1 */
+    cmd[6] = (u32)c->io.cq_phys; cmd[7] = (u32)(c->io.cq_phys >> 32);
+    cmd[10] = (QD - 1) << 16 | 1;
+    cmd[11] = c->irq >= 0 ? 1 | 2 : 1;                           /* contiguous; interrupts on vector 0 */
+    if (submit(c, &c->admin, cmd)) return -1;
+    u32 cmd2[16] = { 0x01 };                                     /* create I/O submission queue 1 -> CQ 1 */
+    cmd2[6] = (u32)c->io.sq_phys; cmd2[7] = (u32)(c->io.sq_phys >> 32);
+    cmd2[10] = (QD - 1) << 16 | 1; cmd2[11] = 1u << 16 | 1;
+    return submit(c, &c->admin, cmd2);
+}
+
+/* S3 (kapi.h): the VFS holds the disks still, so no command is on its way.
+ * A normal shutdown (CC.SHN) writes the drive's cache out. */
+static int nv_pm_suspend(void *ctx)
+{
+    nctrl *c = ctx;
+    reg_w32(c->regs, R_CC, (reg_r32(c->regs, R_CC) & ~(3u << 14)) | 1u << 14);
+    if (!sg_wait(((reg_r32(c->regs, R_CSTS) >> 2) & 3) == 2, 10000)) return -1;
+    return 0;
+}
+static int nv_pm_resume(void *ctx)
+{
+    nctrl *c = ctx;
+    if (nv_enable(c)) return -1;
+    nv_irq_mask(c);
+    return nv_io_queues(c);
 }
 
 static int unit;
@@ -133,29 +189,22 @@ static int nvme_probe(pci_dev_t *pd)
     c->regs = map_mmio(bar, size < 0x2000 ? 0x2000 : size);
     u64 cap = reg_r64(c->regs, R_CAP);
     c->dstrd = (cap >> 32) & 0xF;
-    u32 timeout = (u32)((cap >> 24) & 0xFF) * 500 + 500;
+    c->timeout = (u32)((cap >> 24) & 0xFF) * 500 + 500;
     int ctrl = unit++;
 
-    reg_w32(c->regs, R_CC, 0);                                  /* disable, wait until not ready */
-    if (!sg_wait(!(reg_r32(c->regs, R_CSTS) & 1), timeout)) goto fail;
     u64 asq, acq, isq, icq;
     if (queue_alloc(&c->admin, 0, &asq, &acq) || queue_alloc(&c->io, 1, &isq, &icq)) goto fail;
     c->bounce = sg_dma_alloc(BOUNCE, &c->bounce_phys);
     u64 *prp = sg_dma_alloc(4096, &c->prp_list_phys);
     if (!c->bounce || !prp) goto fail;
     for (int i = 1; i < BOUNCE / 4096; i++) prp[i - 1] = c->bounce_phys + (u64)i * 4096;
-    reg_w32(c->regs, R_AQA, (QD - 1) << 16 | (QD - 1));
-    reg_w64(c->regs, R_ASQ, asq);
-    reg_w64(c->regs, R_ACQ, acq);
-    reg_w32(c->regs, R_CC, 1 | 6u << 16 | 4u << 20);            /* enable; 64-byte SQ, 16-byte CQ entries; 4 KB pages */
-    if (!sg_wait(reg_r32(c->regs, R_CSTS) & 1, timeout)) goto fail;
+    if (nv_enable(c)) goto fail;
     /* Interrupts: MSI-X (all entries -> one vector), else MSI (unmask
      * vector 0 with INTMC), else polled (mask all with INTMS). */
     kevent_init(&c->ev, 0, 0);
-    int has_msix = sg_pci_cap(pd, 0x11, 0) != 0;
+    int has_msix = c->has_msix = sg_pci_cap(pd, 0x11, 0) != 0;
     c->irq = sg_irq_setup(pd, nv_irq, c);
-    if (c->irq < 0) reg_w32(c->regs, 0x0C, 0xFFFFFFFF);
-    else if (!has_msix) reg_w32(c->regs, 0x10, 1);
+    nv_irq_mask(c);
 
     if (identify(c, 1, 0)) goto fail;                            /* controller */
     char model[41];
@@ -168,15 +217,10 @@ static int nvme_probe(pci_dev_t *pd)
     sg_log("[storage] NVMe at %02x:%02x.%x: \"%s\", %s\n", pd->bus, pd->dev, pd->fn, model,
            c->irq < 0 ? "polled" : has_msix ? "MSI-X" : "MSI");
 
-    u32 cmd[16] = { 0x05 };                                      /* create I/O completion queue 1 */
-    cmd[6] = (u32)icq; cmd[7] = (u32)(icq >> 32);
-    cmd[10] = (QD - 1) << 16 | 1;
-    cmd[11] = c->irq >= 0 ? 1 | 2 : 1;                           /* contiguous; interrupts on vector 0 */
-    if (submit(c, &c->admin, cmd)) goto fail;
-    u32 cmd2[16] = { 0x01 };                                     /* create I/O submission queue 1 -> CQ 1 */
-    cmd2[6] = (u32)isq; cmd2[7] = (u32)(isq >> 32);
-    cmd2[10] = (QD - 1) << 16 | 1; cmd2[11] = 1u << 16 | 1;
-    if (submit(c, &c->admin, cmd2)) goto fail;
+    if (nv_io_queues(c)) goto fail;
+    fmt_snprintf(c->name, sizeof c->name, "nvme%d", ctrl);
+    c->pm = (pm_dev_t){ .name = c->name, .pci = pd, .order = PM_STORAGE, .suspend = nv_pm_suspend, .resume = nv_pm_resume, .ctx = c };
+    pm_register(&c->pm);
 
     if (identify(c, 2, 0)) goto fail;                            /* active namespace list */
     u32 nsids[16];

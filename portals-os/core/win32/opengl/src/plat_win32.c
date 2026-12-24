@@ -60,6 +60,9 @@ void plat_parallel(plat_task_fn fn, void *ctx, int n)
     for (int i = 1; i < p; i++) WaitForSingleObject(sem_done, INFINITE);
 }
 void plat_pool_shutdown(void) { }
+void *plat_exec_alloc(size_t n) { return VirtualAlloc(NULL, n, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); }
+void plat_exec_ready(void *p, size_t n) { FlushInstructionCache(GetCurrentProcess(), p, n); }
+void plat_exec_free(void *p, size_t n) { (void)n; if (p) VirtualFree(p, 0, MEM_RELEASE); }
 void plat_lock(plat_mutex *m) { while (InterlockedExchange(&m->v, 1)) Sleep(0); }
 void plat_unlock(plat_mutex *m) { InterlockedExchange(&m->v, 0); }
 #endif

@@ -323,4 +323,7 @@ void bc_drop(blkdev *d)
     sg_unlock(&bc_lk);
 }
 
+/* S3: nobody uses the cache (or the disks through it) until it is let go. */
+void bc_hold(int on) { if (on) sg_lock(&bc_lk); else sg_unlock(&bc_lk); }
+
 u32 bc_dirty_count(void) { return n_dirty; }

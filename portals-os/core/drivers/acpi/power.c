@@ -15,10 +15,12 @@
  * bumps `generation` and is reported through power_os_changed (kernel:
  * WM_POWERBROADCAST, tray icon).
  *
- * Policy: power button -> orderly shutdown (S5); sleep button -> standby
- * (modern-standby-lite: display off, CPUs idle in hlt, slow polling; a key,
- * the mouse or a button wakes it); lid close -> nothing or display off
- * (configurable); critical battery or temperature -> shutdown.
+ * Policy: power button -> orderly shutdown (S5); sleep button -> suspend to
+ * RAM (S3, sleep.c), or if something in the machine cannot come back from
+ * it, standby (modern-standby-lite: display off, CPUs idle in hlt, slow
+ * polling; a key, the mouse or a button wakes it); lid close -> nothing,
+ * display off or sleep (configurable); critical battery or temperature ->
+ * shutdown.
  */
 #include "aml_int.h"
 #include "acpi.h"
@@ -183,7 +185,8 @@ static int read_lid(void)
 
 static void apply_lid(int open)
 {
-    if (S.lid_action != POWER_LID_DISPLAY_OFF || S.standby) return;
+    if (S.lid_action == POWER_LID_NOTHING || S.standby) return;
+    if (S.lid_action == POWER_LID_SLEEP && !open && power_os_sleep("lid closed", 0)) return;
     if (!open && !S.display_off) { S.display_off = 1; power_os_display(0); }
     else if (open && S.display_off) { S.display_off = 0; power_os_display(1); }
 }
@@ -256,7 +259,7 @@ void power_standby(int enter)
         S.generation++;
     } else if (!enter && S.standby) {
         S.standby = 0;
-        if (S.display_off && !(S.lid_open == 0 && S.lid_action == POWER_LID_DISPLAY_OFF)) { S.display_off = 0; power_os_display(1); }
+        if (S.display_off && !(S.lid_open == 0 && S.lid_action != POWER_LID_NOTHING)) { S.display_off = 0; power_os_display(1); }
         S.generation++;
     }
 }
@@ -266,7 +269,10 @@ void power_fixed_event(int event)
     if (event == ACPI_EV_POWER_BUTTON) {
         if (S.standby) power_standby(0);                     /* the button wakes a sleeping machine first */
         else power_os_shutdown("power button");
-    } else if (event == ACPI_EV_SLEEP_BUTTON) power_standby(!S.standby);
+    } else if (event == ACPI_EV_SLEEP_BUTTON) {
+        if (S.standby) power_standby(0);
+        else if (!power_os_sleep("sleep button", 0)) power_standby(1);
+    }
 }
 
 void power_notify(aml_node *dev, u32 value, void *ctx)

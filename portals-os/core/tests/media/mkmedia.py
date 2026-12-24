@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""mkmedia.py OUT.AVI [SECONDS] - the test video for mplay.exe (tests/media/run.sh):
+"""mkmedia.py OUT.AVI|OUT.MP4 [SECONDS] - the test video for mplay.exe (tests/media/run.sh):
 320x240 Motion JPEG at 15 fps with MP3 sound (44.1 kHz stereo, 128 kbit/s),
-made with Pillow + ffmpeg (libmp3lame).
+made with Pillow + ffmpeg (libmp3lame). OUT.MP4: the same as H.264 (High
+profile, CABAC, B-frames, libx264) + AAC-LC in an MP4 file.
 
 Picture: a colour gradient that moves, a big frame number, and the timecode:
 16 squares of 16x16 pixels along the bottom edge, white = 1, the frame
@@ -49,6 +50,13 @@ w.writeframes(bytes(frames)); w.close()
 v = os.path.join(tmp, "v.avi")
 a = os.path.join(tmp, "a.mp3")
 ff = ["ffmpeg", "-loglevel", "error", "-y"]
+if out.upper().endswith(".MP4"):
+    subprocess.check_call(ff + ["-framerate", str(FPS), "-i", os.path.join(tmp, "f%04d.png"), "-i", wav, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "high",
+                                "-x264-params", "keyint=30:bframes=3:ref=3:crf=20", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out])
+    for x in os.listdir(tmp):
+        os.unlink(os.path.join(tmp, x))
+    os.rmdir(tmp)
+    sys.exit(0)
 # video and sound separately, then muxed without re-encoding (encoding both in one
 # run makes ffmpeg drop the second frame to line up with the MP3's encoder delay)
 subprocess.check_call(ff + ["-framerate", str(FPS), "-i", os.path.join(tmp, "f%04d.png"), "-c:v", "mjpeg", "-q:v", "3",

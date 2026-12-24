@@ -58,8 +58,27 @@ static void enqueue(thread_t *t)
     ready_mask |= 1u << p;
 }
 
+static thread_t *volatile frozen_for;            /* S3: only this thread runs, on CPU 0 (sched_freeze) */
+
+static thread_t *dequeue_frozen(void)
+{
+    if (this_cpu()->id) return NULL;
+    for (int p = 0; p < 32; p++) {
+        thread_t *prev = NULL;
+        for (thread_t *t = runq_head[p]; t; prev = t, t = t->next_run) {
+            if (t != frozen_for) continue;
+            if (prev) prev->next_run = t->next_run; else runq_head[p] = t->next_run;
+            if (runq_tail[p] == t) runq_tail[p] = prev;
+            if (!runq_head[p]) ready_mask &= ~(1u << p);
+            return t;
+        }
+    }
+    return NULL;
+}
+
 static thread_t *dequeue(void)
 {
+    if (frozen_for) return dequeue_frozen();
     if (!ready_mask) return NULL;
     int p = 31 - __builtin_clz(ready_mask);
     thread_t *t = runq_head[p];
@@ -132,7 +151,7 @@ void sched_tick(intr_frame *f)
     if (t != c->idle) {
         t->cpu_ms++;
         if (--t->quantum <= 0) c->need_resched = 1;
-    }
+    } else c->idle_ticks++;
 }
 
 /* Before returning to ring 3: end the thread if asked to, switch if the
@@ -160,6 +179,33 @@ void user_return_work(intr_frame *f)
          * between swapgs and iretq */
         return;
     }
+}
+
+/* ---- freezing (suspend.c) ---- */
+int sched_freeze(void)
+{
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    frozen_for = current_thread();
+    for (int i = 0; i < n_cpus; i++)
+        if (cpus[i].online && &cpus[i] != this_cpu()) lapic_send_ipi(cpus[i].apic_id, VEC_RESCHED);   /* leave user mode */
+    spin_unlock_irqrestore(&sched_lock, fl);
+    for (u64 end = tick_ms() + 3000; ; ) {
+        int busy = this_cpu()->id != 0;                          /* (yielding brings us to CPU 0) */
+        for (int i = 1; i < n_cpus; i++) if (cpus[i].online && cpus[i].current != cpus[i].idle) busy = 1;
+        if (!busy) return 0;
+        if (tick_ms() > end) return -1;
+        sleep_ms(2);
+    }
+}
+
+void sched_thaw(void)
+{
+    u64 fl = spin_lock_irqsave(&sched_lock);
+    frozen_for = NULL;
+    this_cpu()->need_resched = 1;
+    for (int i = 0; i < n_cpus; i++)
+        if (cpus[i].online && &cpus[i] != this_cpu()) lapic_send_ipi(cpus[i].apic_id, VEC_RESCHED);
+    spin_unlock_irqrestore(&sched_lock, fl);
 }
 
 void kthread_yield(void)
@@ -346,6 +392,19 @@ void sched_start_ap(void)
 {
     make_idle(this_cpu(), "idle");
     idle_loop(NULL);
+}
+
+/* The same after S3: the idle thread is there, its loop starts over. */
+void sched_restart_ap(void)
+{
+    percpu_t *c = this_cpu();
+    c->current = c->idle;
+    c->idle->state = T_RUNNING;
+    c->kstack_top = c->idle->kstack_top;
+    cpu_set_rsp0(c->idle->kstack_top);
+    c->need_resched = 0;
+    idle_loop(NULL);
+    for (;;) ;
 }
 
 /* The boot CPU: become idle forever. */

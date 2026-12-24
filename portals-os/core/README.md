@@ -88,10 +88,26 @@ memory map, `ExitBootServices`). After that the machine is ours.
   `CallNtPowerInformation` (battery state, capabilities), `SetSuspendState`
   (`win32/power/user`), `WM_POWERBROADCAST`; a battery in the taskbar tray. Power button, critical
   battery or temperature: orderly shutdown (registry and files flushed, `\_PTS(5)`, `\_S5`, PM1).
-  Lid close: display off (`power lid nothing|off`). Sleep button / `power standby`: display off and
-  slow polling until a key, the mouse or the power button - **S3 is not implemented** (resume needs
-  a real-mode wake vector and every driver's re-initialisation). Settings are not saved yet.
+  Lid close: display off (`power lid nothing|off|sleep`). Settings are not saved yet.
   Shell: `acpi [info|ns|eval|crs|prt|test|dump]`, `power`.
+- **Suspend to RAM (S3)** (`drivers/acpi/sleep.c`, `src/suspend.c`): the sleep button, `power sleep
+  [seconds]` (the RTC alarm wakes it), Start menu > Sleep, `SetSuspendState` (returns after waking),
+  lid close if chosen. Programs get `PBT_APMSUSPEND`, then `PBT_APMRESUMEAUTOMATIC` (and
+  `PBT_APMRESUMESUSPEND` if a person woke it). Registry and files are written, NTFS volumes marked
+  clean; threads are frozen where they wait; the drivers stop their devices; the other CPUs stop;
+  `\_PTS(3)`, wake vector in the FACS, PM1. The SMP trampoline is also the wake vector: real mode ->
+  long mode -> `cpu_load` (GDT, IDT, TSS, MSRs as at boot), then MTRR/PAT, local and I/O APIC, clocks,
+  PCI configuration space (BARs, MSI, MSI-X tables), `\_WAK(3)`, CPUs (INIT-SIPI-SIPI), devices.
+  Drivers register with `pm_register` (kapi.h): virtio-blk, AHCI, NVMe, Bochs/std VGA, virtio-gpu,
+  VMware SVGA, HDA, xHCI/EHCI/UHCI/OHCI (USB devices are detached and enumerated anew), PS/2,
+  e1000(e), virtio-net, RTL8139, RTL8168 (untested, as the rest of it). `power s3` says whether it is
+  possible; **if a device in use cannot come back it is refused** with a message that names it, and
+  the machine goes to standby instead (display off, slow polling until a key, the mouse or the power
+  button; also `power standby`): the firmware's framebuffer without a driver of ours (GOP: nobody
+  would set its mode again), Intel graphics, I2C controllers and touchpads, Intel Wi-Fi, files open on
+  a USB disk or Portals running from one, no `\_S3`. `power s3 dry` does everything but fall asleep.
+  Not done: `_PRW` wake-up by USB or network, D-states and `_PSx`, hibernation (S4). **Tested in QEMU
+  only.** On real PCs the firmware's own quirks (video BIOS, SMM, embedded controllers) come on top.
 - **Touchpads**: Synopsys DesignWare I2C (`drivers/i2c`: Intel LPSS as PCI functions or ACPI
   devices, AMD; polled), HID over I2C (`drivers/input/i2c_hid*.c`: PNP0C50, `_DSM`, reset, report
   descriptor, input by APIC interrupt or polling - a GpioInt needs a GPIO driver we do not have),
@@ -102,8 +118,52 @@ memory map, `ExitBootServices`). After that the machine is ours.
 - **Tests**: `tests/acpi/run.sh` (host: interpreter against iasl-compiled ASL, events/EC/power/
   `_PRT` against simulated registers; QEMU q35 and pc with `asl/fakebat.asl` loaded by
   `-acpitable`: the battery's state comes from COM2, the event is a PCI hot-plug GPE; power button
-  by `system_powerdown`) and `tests/input/run.sh` (host: controller register model, a touchpad
+  by `system_powerdown`; `s3.sh`: S3 on q35, pc and VMware SVGA with every device above in use, 1, 2 and
+  4 CPUs, woken by the monitor, a key and the RTC alarm, and three machines that must refuse) and `tests/input/run.sh` (host: controller register model, a touchpad
   model, gestures on Microsoft's sample PTP descriptor). Both are in `test.sh`'s extra tests.
+
+### Wi-Fi (milestone 1: `net/wifi`, `drivers/net/wifi`, `win32/wlanapi`)
+
+**No real Wi-Fi card has run any of this.** No emulator imitates one, so everything above the
+last hardware layer is tested on the build machine against a simulated radio, and the hardware
+layer against a model of the card written by the same hand. Details, limits and the list of
+what is tested how: `net/wifi/README.md`; the Intel driver: `drivers/net/wifi/iwl/README.md`.
+
+- **The 802.11 station stack** (`net/wifi`, ours - no hostap / mac80211 parts): management and
+  data frames, information elements (SSID, rates, DS, RSN, RSNX, HT / VHT / HE), scanning with a
+  BSS table and world-safe regulatory rules (2.4 GHz 1-11 active; 5 GHz passive until an access
+  point is heard; DFS channels passive only), the station state machine (open or SAE
+  authentication, association, 4-way and group key handshakes, reconnect with back-off, beacon
+  loss, basic roaming, power save), WPA2-PSK and WPA3-SAE (group 19, hunting-and-pecking and
+  hash-to-element, on `net/tls`'s P-256, hashes and AES), CCMP-128 with replay counters,
+  management frame protection (BIP-CMAC-128), 802.11 <-> Ethernet conversion (the TCP/IP stack
+  and DHCP run unchanged on `wlan0`), A-MSDU receive, block ack sessions with an A-MPDU
+  reordering buffer. **WEP and WPA1/TKIP networks are refused** (insecure; there is no such
+  code); WPA-Enterprise and GCMP are not there.
+- **Drivers** (`wifi_ops` in `net/wifi/ieee80211.h`): a virtual adapter with three simulated
+  access points for QEMU (`wifi sim`), and an **Intel driver for AX200 / AX201 / AX210 / AX211**
+  (`drivers/net/wifi/iwl`: firmware file loader, boot handshake, command queue, NVM, UMAC scan,
+  PHY / MAC contexts, station, TX / RX) - **UNTESTED ON HARDWARE**; it needs Intel's firmware
+  file, which **we do not ship**: the user copies `iwlwifi-*.ucode` to `C:\PORTALS\FIRMWARE`
+  (where to get it and its licence: the driver's README). 7260 / 8265 / 9260 cards are
+  recognised by PCI ID and reported as not supported yet.
+- **Windows side**: `wlanapi.dll` (`WlanOpenHandle`, `WlanEnumInterfaces`, `WlanScan`,
+  `WlanGetAvailableNetworkList`, `WlanConnect` with a profile XML, `WlanDisconnect`,
+  `WlanQueryInterface`, `WlanRegisterNotification`, `WlanGetProfile` / `WlanSetProfile` /
+  `WlanDeleteProfile` / `WlanGetProfileList`); saved networks in the registry, joined
+  automatically when in range (also after boot); the passphrase is stored encrypted with a
+  machine key - **obfuscation, not protection, until DPAPI exists** (the key lies next to it in
+  the SYSTEM-only SAM hive). Shell: `wifi scan | connect <ssid> [passphrase] | status | forget
+  <ssid> | disconnect | saved | sim | debug`. No tray flyout yet (the desktop owns the
+  taskbar; what it needs is in wlanapi.dll and `HKLM\SOFTWARE\Portals\Wlan\Status`).
+- **Tests**: `tests/net/wifi/run.sh` (in `test.sh`'s extra tests): published vectors (IEEE
+  802.11 Annex J incl. the SAE vector, RFCs 3610 / 3394 / 4493), cross-checks against Python's
+  `cryptography` and wpa_supplicant's `wpa_passphrase`, fuzzing of every parser and of the
+  station in every state under AddressSanitizer, the station against simulated access points
+  (open / WPA2 / WPA3 + PMF, wrong passphrase, DHCP, ping, a TCP transfer on a lossy,
+  reordering, replaying radio, group rekey, deauth -> reconnect, roaming, block ack), the
+  Intel driver on a register-level model of three cards, and two QEMU boots with the virtual
+  adapter (`wifi` commands, a mingw program on wlanapi.dll, reconnection after reboot).
 
 ### portals.dll: the Win32 API in user mode
 
@@ -321,14 +381,122 @@ Every process runs as someone, and what it opens is checked (`src/se.c`, `src/se
   the consent prompt on the desktop answered with the PS/2 mouse and keyboard (`uac-test.py`,
   screenshots).
 
-Not there yet: SACL auditing, restricted tokens / AppContainers, per-user profiles and NTUSER
-hives for accounts other than `User` (their HKCU lives in memory until the restart), services
-that share a process (svchost), service accounts other than LocalSystem / LocalService,
-`CreateFile` / `RegCreateKeyEx` / `CreateProcess` honouring `lpSecurityAttributes` (new objects
-get the default or inherited descriptor), privileges beyond SeDebug / SeBackup / SeRestore /
-SeTakeOwnership / SeSecurity / SeImpersonate actually being consulted (shutdown, load driver,
-system time are not gated yet), window-message isolation between integrity levels (UIPI), and
-checks when a DLL or program file is mapped (execute access).
+#### Logon, sessions and profiles (`win32/logon`, `src/se.c`)
+
+- **winlogon is the kernel's.** `win32/logon/kernel/logon.c` is a kernel thread and a state machine
+  drawn by win32k on the **secure desktop** (`wm.c` `wm_secure_enter`): while a logon screen (or
+  the consent prompt) is up it is the only thing composed, it gets every key and mouse event,
+  and programs can neither read the screen (`GetDC(NULL)` / `GetPixel` / `BitBlt` from the screen
+  fail) nor draw on it, nor insert input (`SendInput` returns 0; events a program queued earlier
+  carry `KMOD_INJECTED` and are dropped; Ctrl+Alt+Del and Win+L are taken from real devices
+  only), nor use the clipboard, nor see keys (`GetAsyncKeyState` is cleared). Passwords are typed
+  into the kernel and checked there against `HKLM\SAM` (PBKDF2-HMAC-SHA256); they never reach a
+  program or the log.
+- **Screens** (Windows 11 layout, the fall theme): *lock* (wallpaper, clock, date; a key or click
+  goes on), *sign-in* (blurred wallpaper, the user's picture and name, password box with masked
+  input and a "show" eye, Caps Lock hint, the other accounts as tiles bottom left, the power
+  button with Shut down / Restart bottom right; an account without a password has a "Sign in"
+  button: one click), *first boot without accounts* ("create your account": the first one is the
+  administrator; only with `C:\PORTALS\OOBE.TXT` or after `users reset`), *Ctrl+Alt+Del* (Lock,
+  Switch user, Sign out, Change a password, Task Manager, power), "Welcome" / "Signing out".
+  **Win+L** and `LockWorkStation` lock; `ExitWindowsEx(EWX_LOGOFF)` signs out.
+- **A wrong password costs time**: the next attempt for that account waits 1 s, then 2, 4, 8, 16
+  and 30 s (`se.c` `pw_verify`; one table for the logon screen, the console, `LogonUser`, `runas`
+  and the credential prompt, so a program cannot guess faster than a person); the screen counts
+  the seconds down and takes no attempt before. Every failure is in the event log.
+- **A logon** makes a logon session and its tokens (an administrator: the filtered Medium token
+  and the linked full one), loads the profile and starts the shell program of
+  `Winlogon\Shell` (default `explorer.exe`) with the user's token. **One interactive session at
+  a time**: signing out - or signing in as someone else from the lock screen ("Switch user") -
+  ends every process of the session and writes the hives.
+- **Automatic logon**: `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`
+  `AutoAdminLogon = "1"` + `DefaultUserName` (+ `DefaultPassword`), or a machine whose only
+  account has no password. The built-in first account `User` is set up like that, which is why
+  the test images and a fresh install go straight to the desktop as before.
+- **Profiles**: `C:\Users\<name>` is made at the first logon (Desktop, Documents, Downloads,
+  Pictures, Music, Videos, AppData\Roaming, AppData\Local, AppData\Local\Temp; owner = the user,
+  DACL user + SYSTEM + administrators); `HKEY_CURRENT_USER` is the hive file `NTUSER.DAT` in it
+  (copied from `C:\Users\Default\NTUSER.DAT`), mounted as `HKEY_USERS\<SID>` at logon and
+  written at sign-out and shutdown. Each process gets its user's `USERPROFILE`, `APPDATA`,
+  `LOCALAPPDATA`, `TEMP`/`TMP`, `USERNAME`, `USERDOMAIN`, `HOMEDRIVE`/`HOMEPATH`;
+  `SHGetKnownFolderPath` / `SHGetFolderPathW` / `GetUserProfileDirectory` follow the token.
+  `C:\Users\Public` and `C:\ProgramData` are for everyone. On FAT / exFAT / the RAM disk the
+  folder descriptors live in the registry (`...\Control\Portals\FileSecurity`), as before.
+- **The text console** stays what the tests need: an elevated administrator's console on the
+  screen and the serial port that runs `STARTUP.TXT`. `secure_console on` (value
+  `Winlogon\SecureConsole`) puts it behind the accounts once any account has a password:
+  `login:` / `password:` (not echoed), administrators only, the same growing delay, the
+  programs it starts get that administrator's full token, `logout` or 15 idle minutes close it.
+  While the desktop is shown the console takes no commands at all.
+
+#### What else is checked now
+
+- **Files**: listing a folder needs `FILE_LIST_DIRECTORY`, `GetFileAttributes` / `FindFirstFile`
+  of one name `FILE_READ_ATTRIBUTES` (or list access to the parent), every path the traverse
+  right on the folders above unless the token has `SeChangeNotifyPrivilege`; deleting needs
+  `DELETE` or `FILE_DELETE_CHILD` on the folder; **running a program or loading a DLL needs
+  `FILE_EXECUTE`** (image mapping, `fs/win32/section.c`).
+- **Sections**: named file mappings have descriptors (`CreateFileMapping` with
+  `lpSecurityAttributes`, `OpenFileMapping` checked per access; `Global\` names need
+  `SeCreateGlobalPrivilege`); mapping a file needs the matching file access.
+- **`lpSecurityAttributes`** is honoured by `CreateFile`, `CreateDirectory`, `RegCreateKeyEx`,
+  `CreateFileMapping`, `CreateProcess` (the process's DACL), named events / mutexes /
+  semaphores, and ports (`PortalsLpcCreateEx` takes SDDL). Threads use their process's
+  descriptor; there are no named pipes yet.
+- **Port names** (`src/lpc.c`): `\PORTALS\...`, `\RPC Control\...`, `\BaseNamedObjects\...` can
+  be created by SYSTEM or an elevated administrator only; a name listed in
+  `HKLM\SYSTEM\CurrentControlSet\Control\Portals\PortOwners` (name = SID) only by that account
+  or SYSTEM - the service control manager reserves `\RPC Control\<service>` for the account of
+  every service it registers. All other ports (COM class and apartment ports) are **per user**:
+  a client finds the machine-wide port or its own user's, never another user's, and may name
+  the SID the server must run as. Refusals are audited.
+- **COM** (`win32/ole32/user/remote.c`): the access permission is the port's descriptor and is
+  checked again per call; default = the same user + SYSTEM + administrators; a class's AppID
+  `AccessPermission` / `LaunchPermission` (SDDL) and `CoInitializeSecurity` change it;
+  `CoImpersonateClient`, `CoQueryClientBlanket`.
+- **Privileges**: shutdown / restart (`ExitWindowsEx`, `InitiateSystemShutdown`,
+  `NtShutdownSystem`: `SeShutdownPrivilege` enabled), the clock (`SetSystemTime`:
+  `SeSystemtimePrivilege`), drivers (`NtLoadDriver`: `SeLoadDriverPrivilege`), other users'
+  processes (`SeDebugPrivilege`), real-time priority, symbolic links, `Global\` objects.
+- **UIPI** (`win32/gui/kernel/uipi.c`): a process cannot `PostMessage` / `SendMessage` to a
+  window of a higher integrity level (except a short list of harmless notifications and what
+  the window opted into with `ChangeWindowMessageFilter(Ex)`), read or change its text, move,
+  show or destroy it, hook its threads, or `SendInput` while it has the focus.
+- **Clipboard**: for the programs of the interactive logon session (and the same user's
+  programs under another logon); other users' programs and services are refused; emptied when
+  the session changes; closed while a secure desktop is up.
+- **Auditing** (`C:\PORTALS\LOGS\events.log`, `eventlog`): logons, failed logons (screen,
+  console, `LogonUser`, unlock), lock / unlock, sign-out, password changes, refused shutdowns
+  and clock changes, refused port names, refused elevation, what programs tried against the
+  secure desktop.
+- **Tests**: `tests/security/run.sh` part 5 = `tests/logon/run.sh` (`SEC_ONLY=logon`):
+  `logontest.exe` as the elevated shell and as the standard users alice and bob (two boots),
+  then the screens over the PS/2 keyboard and mouse on a disk booted three times
+  (`logon-test.py`; screenshots `logon-*.png`).
+
+Not there yet, frankly:
+
+- **NTFS ACL changes go to the registry overlay**, not to `$Secure` (we do not write it): another
+  system that mounts the volume does not see them, and the overlay is keyed by path (a renamed
+  folder is followed, a volume mounted under another letter is not).
+- **FAT has no ACLs**: the descriptors of `C:\Users\...` on the EFI system partition are our
+  registry's. Anyone who boots another system reads everything; there is no disk encryption,
+  and the SAM hashes (PBKDF2, 20000 rounds) can be attacked offline.
+- The text console is open unless `secure_console` is on; `STARTUP.TXT` always runs elevated
+  before anyone signs in (it is writable by administrators only - on our system).
+- One interactive session: no fast user switching, no remote sessions; "Switch user" signs
+  the other user out. No password policy, expiry or account lockout beyond the delay; no
+  picture passwords / PINs; the on-screen clock is UTC.
+- UIPI is by integrity level only: windows of the *same* level in another logon (a `runas`
+  program of another user on the desktop) are not isolated from each other, and a window's
+  pixels can be read through its own DC by other programs of the session. No separate window
+  stations or desktops as objects (`CreateDesktop`), no `WH_*` hooks at all.
+- No SACL auditing (object access), restricted tokens / AppContainers, service SIDs or
+  service accounts beyond LocalSystem / LocalService, svchost. COM launch permission is the
+  class's policy checked in the client (the server runs as the caller), not a boundary;
+  an elevated administrator can still create any unreserved well-known port name.
+- Privileges beyond those listed are held but not consulted (`SeBackup` / `SeRestore` /
+  `SeTakeOwnership` / `SeSecurity` / `SeImpersonate` are).
 
 ### Files
 
@@ -343,11 +511,23 @@ partition is `C:`, other volumes `D:`, `E:`...
   offset field. Same write order as FAT (bitmap, chain links, data, entry sets; a set never
   straddles a 4 KB block), VolumeDirty set while changes are unwritten.
 - **NTFS writing** (`fs/ntfs.c`; shell `ntfs_write [off|safe|full]`, default `safe`; put it in
-  `STARTUP.TXT` to choose at boot). No journal: the volume is marked dirty (`$Volume` and
-  `$MFTMirr`) before the first change and clean again after each complete sync, so Windows runs
-  chkdsk if Portals stops in between. A volume stays read-only (the `ntfs_write` command says
-  why) if it is dirty, hibernated (`hiberfil.sys` "hibr", fast startup), its `$LogFile` is not
-  clean, `$MFTMirr` differs, or `$MFT` has an attribute list. `safe`: file data in place and
+  `STARTUP.TXT` to choose at boot). **Crash safety** (`fs/ntfs_journal.c`): every operation is
+  atomic. Metadata changes are kept in memory, gathered into a commit, written to a journal of our
+  own (checksummed physical redo blocks) and only then in place; at the next mount an interrupted
+  commit is finished and the volume is clean and read-write again. File data is on the disk before
+  the commit that makes it visible; overwriting in place is not atomic (as in Windows); freed
+  clusters are not reused before the freeing is committed. **We do not write real `$LogFile`
+  records**: Windows would replay them, and without a Windows to test against a mistake would damage
+  good volumes. Instead `$LogFile` is emptied (all 0xFF: the state after formatting, and what ntfs-3g
+  leaves) and our journal lies in its body, never where Windows looks for restart pages, and only
+  while the volume's dirty flag (`$Volume`, `$MFTMirr`) is set: if Windows meets the volume first it
+  starts a new log and runs chkdsk, and our journal is void. After each sync the flag is clear and
+  the log empty again. Recovery writes nothing if the volume changed since (restart pages, the
+  `$Volume` record, or any sector that is neither the old nor the new one): read-only then. A volume
+  stays read-only (the `ntfs_write` command says why) if it is dirty and not by us, hibernated
+  (`hiberfil.sys` "hibr", fast startup), its `$LogFile` is not clean (a log written by Windows is
+  never replayed) or under about 150 KB, `$MFTMirr` differs, or `$MFT` has an attribute list. Limit: an
+  operation that changes more metadata than the journal holds (a 2 MB log: about 1.7 MB) is refused. `safe`: file data in place and
   resized (runs from `$Bitmap`, initialized size, resident and resident -> non-resident),
   times/attributes, new MFT records (`$MFT` bitmap, `$MFT` grows), create/delete/rename in
   folders whose index is only an `$INDEX_ROOT`. `full`: also the `$INDEX_ALLOCATION` B-tree
@@ -368,8 +548,8 @@ partition is `C:`, other volumes `D:`, `E:`...
   updates pages already mapped. `SEC_IMAGE` is left to the loader.
 - **Tests** (`tests/storage/`): `run-host.sh` (FAT, exFAT and NTFS on the build machine:
   fsck.fat / fsck.exfat / ntfsfix, the independent `ntfscheck.py`, FUSE read-back, random
-  operations against a shadow model, power-cut replays for FAT and exFAT, NTFS volumes that
-  must stay read-only); `run-qemu.sh` (the disk drivers, then `run-win32.sh`: Windows programs
+  operations against a shadow model, power-cut replays for FAT, exFAT and NTFS - every write, torn
+  and reordered writes, a second cut during the recovery -, NTFS volumes that must stay read-only); `run-qemu.sh` (the disk drivers, then `run-win32.sh`: Windows programs
   using change notices, mapped files and shared memory, writing exFAT `D:` and NTFS `E:`).
 
 - **Win32 API** (`src/user/files.c`): `CreateFileW/A` (dispositions, share modes,
@@ -419,7 +599,7 @@ What it does **not** do yet (honestly):
   program when called.
 - Files: no file locking (`LockFile` always succeeds), no overlapped (asynchronous)
   I/O except `ReadDirectoryChangesW`, no I/O completion routines or ports, no pipes or
-  `NUL`/`CON` devices except `CONIN$`/`CONOUT$`. NTFS: no journal replay, no compressed/
+  `NUL`/`CON` devices except `CONIN$`/`CONOUT$`. NTFS: no replay of Windows' journal, no compressed/
   encrypted/sparse writes, no attribute lists, no new security descriptors (new files reuse
   the folder's security id), no 8.3 names for new files.
 - No AVX state (the kernel saves SSE with `fxsave`; XSAVE is not enabled, so programs
@@ -476,14 +656,19 @@ implement next.
 | `src/lpc.c` | Message ports: requests and replies between processes (services, COM) |
 | `src/svc_abi.h` | The messages between advapi32's service functions and services.exe |
 | `win32/services/apps/` | `services.exe` (the service control manager) and `sc.exe` |
+| `apps/` | **The Portals desktop**, Win32 programs of ours (C, mingw-w64, each under 2 MB): `explorer/` (explorer.exe: the file manager, and as the first instance the shell: desktop icons, taskbar with pinning, Start menu from the Start Menu folders' `.lnk` files, Alt+Tab, Win+E / Win+I / Win+R, Ctrl+Shift+Esc), `settings/`, `taskmgr/`, `notepad/`, `terminal/` (the console window; `cmd/` is its command interpreter), `run/` (Win+R); `common/` is their drawing, theme and icon code. Tests in `tests/desktop/` (`run.sh`: two boots driven by mouse and keyboard, the disk read back with mtools) |
 | `src/smp.c` | Starting the other CPUs, TLB shootdown |
+| `src/suspend.c` | Suspend to RAM: driver order, freezing, CPU / PCI / MTRR state, the way back from the wake vector |
 | `src/pci.c` | PCI configuration space (ECAM / ports), enumeration, BARs, MSI |
 | `src/devices.c` | IRQ registration, driver table, block devices, file systems, input events, framebuffer |
 | `src/ulib_blob.S` | Embeds portals.dll in the kernel |
 | `src/user/` | portals.dll: `ntdll.c` (start-up, heap, SEH), `ldr.c` (DLL loader, PEB lists), `ntapi.c` (Nt*/Rtl*), `k32x.c` and `kernel32.c`, `ucrt.c` and `msvcrt.c`, `files.c` (Win32 files), `crtfile.c` (C runtime files), `advapi32.c` (registry, random numbers; ntdll Nt*Key), `security.c` (tokens, SIDs, ACLs, SDDL, object security, netapi32 accounts, event log), `svcapi.c` (services), `rsrc.c` (resources, LoadString), `version.c` (version.dll), `sys.S` |
 | `fs/` | VFS (`vfs.h`), FAT, exFAT, NTFS (read-write); `fs/win32/`: the kernel half of the Win32 file API, change notices, sections (memory-mapped files), programs from disk, shell file commands |
 | `win32/ole32/`, `win32/shell32/`, `win32/comctl32/`, `win32/comdlg32/` | COM (ole32/combase, oleaut32, regsvr32), shell32 (known folders, ShellExecute, SHFileOperation, IFileDialog), the common controls, the common dialogs: see `win32/ole32/README.md`; tests in `tests/com/` and `tests/gui/` |
-| `win32/mmdevapi/`, `win32/dsound/`, `win32/mf/` | Sound + media milestone 2: MMDevAPI/WASAPI (+ avrt), DirectSound, a Media Foundation subset with our own MP3 and baseline JPEG decoders and AVI/WAV parsers: see `win32/mmdevapi/README.md` and `win32/mf/README.md`; tests in `tests/media/` |
+| `win32/mmdevapi/`, `win32/dsound/`, `win32/mf/` | Sound + media milestone 2: MMDevAPI/WASAPI (+ avrt), DirectSound, a Media Foundation subset with our own MP3, baseline JPEG, H.264 (Baseline/Main/High 4:2:0, progressive) and AAC-LC decoders and AVI/WAV/MP4 parsers: see `win32/mmdevapi/README.md` and `win32/mf/README.md`; tests in `tests/media/` |
+| `win32/xaudio2/`, `win32/xinput/` | XAudio2 (2_9, 2_8, 2_7 through COM) with the reverb and volume meter effects, X3DAudio; XInput (no pad driver: every slot is "not connected"): `win32/xaudio2/README.md` |
+| `win32/usp10/` | Uniscribe on the kernel's text layout (bidirectional algorithm, OpenType shaping for Arabic, Hebrew and marks: `win32/gui/README.md`, "Complex text") |
+| `net/wifi/`, `drivers/net/wifi/`, `win32/wlanapi/` | Wi-Fi: the 802.11 station stack and supplicant; the kernel service (`wifi` command, saved networks), the virtual test adapter and the Intel driver (`iwl/`, untested on hardware); wlanapi.dll. `tests/net/wifi/` |
 | `drivers/storage/` | virtio-blk, AHCI, NVMe, partitions, the block cache (`bcache.c`) |
 | `drivers/gpu/` | Display drivers: virtio-gpu (2D, cursor, EDID, hot-plug), Bochs/QEMU std VGA + VirtualBox (DISPI), VMware SVGA II; see its README (and the real-GPU plan) |
 | `src/acpi.c` | ACPI tables (FADT, MADT, MCFG, DSDT `\_S5`), ACPI power off and restart |

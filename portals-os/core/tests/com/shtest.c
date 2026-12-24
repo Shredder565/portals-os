@@ -160,7 +160,8 @@ int main(void)
     DWORD_PTR gi = SHGetFileInfoW(docs, 0, &fi, sizeof fi, SHGFI_TYPENAME | SHGFI_DISPLAYNAME);
     check("SHGetFileInfoW type name of a folder", gi && !wcscmp(fi.szTypeName, L"File folder") && !wcscmp(fi.szDisplayName, L"Documents"), u8(fi.szTypeName));
     NOTIFYICONDATAW nid = { sizeof nid };
-    check("Shell_NotifyIconW (stub) returns TRUE", Shell_NotifyIconW(NIM_ADD, &nid), NULL);
+    /* the notification area is real now (win32/gui/kernel/shell.c): an icon needs a window to notify, as on Windows */
+    check("Shell_NotifyIconW without a window is refused", !Shell_NotifyIconW(NIM_ADD, &nid), NULL);
     check("IsUserAnAdmin", IsUserAnAdmin(), NULL);
     CoTaskMemFree(docs);
     CoUninitialize();

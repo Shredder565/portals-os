@@ -32,9 +32,9 @@ print(f"   {rel['tag_name']}: {asset['name']}")
 urllib.request.urlretrieve(asset["browser_download_url"], f"{sys.argv[1]}/{asset['name']}")
 PY
 
-echo "2/3 Installing it (this also adds Firefox and the Qt libraries it needs)"
+echo "2/3 Installing it (this also adds the Qt libraries it needs)"
 apt-get update
-apt-get install -y firefox-esr "$dir"/portals_*_all.deb
+apt-get install -y "$dir"/portals_*_all.deb
 rm -rf "$dir"
 
 echo "3/3 Applying the look to $user"

@@ -7,6 +7,38 @@
 #include "gui.h"
 
 static display_mode_t saved_mode;           /* "registry" settings (CDS_UPDATEREGISTRY) */
+/* ... kept in the registry like Windows' DefaultSettings.XResolution / YResolution, so the
+ * desktop comes back in that mode after a restart (display_load_saved, called by gui_desktop). */
+int cm_kget(const char *path, const char *value, u32 *type, void *buf, u32 *size);
+int cm_kset(const char *path, const char *value, u32 type, const void *data, u32 size);
+#define VIDEO_KEY "MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Video\\Portals\\0000"
+static volatile int save_pending;
+
+void display_load_saved(void)
+{
+    u32 w = 0, h = 0, sz = 4, type = 0;
+    if (cm_kget(VIDEO_KEY, "DefaultSettings.XResolution", &type, &w, &sz) || type != 4) return;
+    sz = 4;
+    if (cm_kget(VIDEO_KEY, "DefaultSettings.YResolution", &type, &h, &sz) || type != 4) return;
+    if (w < 640 || h < 480 || w > 8192 || h > 8192) return;
+    W32_LOCK();
+    saved_mode.width = (u16)w; saved_mode.height = (u16)h; saved_mode.refresh = 0;
+    if (!g_user_mode_set && !g_gui_active) {
+        display_t *d = display_primary();
+        display_mode_t m[GPU_MODES_MAX];
+        int n = d && d->get_modes ? d->get_modes(d, m, GPU_MODES_MAX) : 0, ok = 0;
+        for (int k = 0; k < n; k++) if (m[k].width == w && m[k].height == h) ok = 1;
+        if (ok && d && (d->caps & DCAP_MODESET)) { g_desktop_w = (int)w; g_desktop_h = (int)h; kg_log("[gui] display: saved mode %ux%u (registry)\n", w, h); }
+    }
+    W32_UNLOCK();
+}
+static void save_mode_now(void)
+{
+    u32 w = saved_mode.width, h = saved_mode.height;
+    cm_kset(VIDEO_KEY, "DefaultSettings.XResolution", 4, &w, 4);
+    cm_kset(VIDEO_KEY, "DefaultSettings.YResolution", 4, &h, 4);
+    kg_log("[gui] display: mode %ux%u saved in the registry\n", w, h);
+}
 
 static display_t *dev(int i) { return display_get(i); }
 static int primary_index(void)
@@ -42,7 +74,7 @@ static int change(int i, u32 w, u32 h, u32 hz, u32 flags)
     int r = wm_set_display_mode((int)w, (int)h, (int)(hz == 1 ? 0 : hz));
     if (r == 0) {
         g_user_mode_set = 1;
-        if (flags & DSPF_SAVE) { saved_mode.width = (u16)w; saved_mode.height = (u16)h; saved_mode.refresh = (u16)hz; }
+        if (flags & DSPF_SAVE) { saved_mode.width = (u16)w; saved_mode.height = (u16)h; saved_mode.refresh = (u16)hz; save_pending = 1; }
     }
     return r;
 }
@@ -58,7 +90,10 @@ static u64 k_Display(int op, int i, u64 arg, void *out)
     if (op == DSP_SET) {
         W32_LOCK();
         r = (u64)(s64)change(i, (u32)(arg & 0xFFFF), (u32)(arg >> 16 & 0xFFFF), (u32)(arg >> 32 & 0xFFFF), (u32)(arg >> 48));
+        int save = save_pending;
+        save_pending = 0;
         W32_UNLOCK();
+        if (save) save_mode_now();                    /* the registry takes a sleeping lock: not under w32_lock */
         return r;
     }
     if (op == DSP_DEVICE) {

@@ -43,6 +43,16 @@
 int uvm_view_set(process_t *p, u64 va, u64 frame, int flags);         /* src/mm.c */
 int uvm_view_harvest(process_t *p, u64 va, u64 n, u8 *dirty);
 u32 winfile_handle_path(u64 h, char *path, u32 size, u32 *access);   /* files_sys.c */
+/* src/se.c: named sections have a security descriptor (lpSecurityAttributes, or the creator + SYSTEM +
+ * administrators); opening one is an access check and the handle carries what was granted
+ * (SECTION_QUERY 1, MAP_WRITE 2, MAP_READ 4, MAP_EXECUTE 8). */
+typedef struct { u32 read, write, execute, all; } se_mapping_;
+extern const se_mapping_ se_map_section;
+u32 se_check(const void *sd, u32 len, u32 desired, const se_mapping_ *m, u32 *granted) __attribute__((weak));
+u8 *se_new_object_sd(u32 *len, int everyone) __attribute__((weak));
+int se_priv_enabled(u32 luid) __attribute__((weak));
+u32 se_sd_merge(const void *old, u32 oldlen, const void *nsd, u32 nlen, u32 info, void *out, u32 max);
+#define SECTION_ALL 0xF001Fu
 
 #define FILE_MAP_COPY    0x01
 #define FILE_MAP_WRITE   0x02
@@ -70,6 +80,7 @@ typedef struct section {
     u32 prot;                          /* PAGE_* */
     char name[128];                    /* "" = unnamed */
     struct section *next;              /* named sections */
+    u8 *sd; u32 sdlen;                 /* named: who may open it (NULL: no check) */
 } section_t;
 
 typedef struct view {
@@ -242,6 +253,7 @@ static void sec_destroy(kobj_ext *x)
     for (section_t **pp = &named; *pp; pp = &(*pp)->next) if (*pp == sc) { *pp = sc->next; break; }
     if (sc->seg) seg_unref(sc->seg);
     sg_unlock(&sec_lk);
+    kfree(sc->sd);
     kfree(sc);
 }
 
@@ -273,9 +285,9 @@ static section_t *find_named(const char *name)
     return NULL;
 }
 
-static u32 new_handle(section_t *sc, u64 uout)
+static u32 new_handle(section_t *sc, u64 uout, u32 access)
 {
-    u64 h = handle_add(current_process(), &sc->x.h);
+    u64 h = handle_add_access(current_process(), &sc->x.h, access);
     kobj_unref(&sc->x.h);
     if (!h) return 4;
     if (copy_to_user((void *)uout, &h, 8)) { handle_close(current_process(), h); return ERROR_NOACCESS; }
@@ -298,6 +310,7 @@ static u64 sys_section_create(ARGS)
     u64 hfile = a1 == ~0ull ? 0 : a1, size = a3;
     u32 prot = (u32)a2;
     char *name = NULL, *path = NULL;
+    int global = 0;
     if (!prot_ok(prot)) return ERROR_INVALID_PARAMETER;
     if (prot & SEC_IMAGE) return ERROR_NOT_SUPPORTED;               /* the loader maps images */
     if (size > MAX_SECTION) return ERROR_NOT_ENOUGH_MEMORY;
@@ -308,6 +321,7 @@ static u64 sys_section_create(ARGS)
         int n = strncpy_from_user(tmp, (const char *)a4, 256);
         if (n < 0) { kfree(tmp); return ERROR_NOACCESS; }
         if (n >= 127 || !n) { kfree(tmp); return n ? ERROR_INVALID_PARAMETER : 0; }
+        if (!strncmp(tmp, "Global\\", 7)) global = 1;
         name = kmalloc(128);
         if (name) strcpy(name, plain_name(tmp));
         kfree(tmp);
@@ -324,12 +338,18 @@ static u64 sys_section_create(ARGS)
 
     sg_lock(&sec_lk);
     section_t *sc = name && name[0] ? find_named(name) : NULL;
-    if (sc) {                                                       /* it exists: another handle to it */
+    if (sc) {                                                       /* it exists: another handle to it, if its descriptor allows */
+        u32 want = 0x5 | (prot_writes(prot) ? 0x2 : 0) | ((prot & 0xF0) ? 0x8 : 0), granted = SECTION_ALL;
+        if (se_check && sc->sd) e = se_check(sc->sd, sc->sdlen, want, &se_map_section, &granted);
         sg_unlock(&sec_lk);
         kfree(name); kfree(path);
-        e = new_handle(sc, a5);
+        if (e) { kobj_unref(&sc->x.h); return ERROR_ACCESS_DENIED; }
+        e = new_handle(sc, a5, granted);
         return e ? e : ERROR_ALREADY_EXISTS;
     }
+    /* a new name in Global\: SeCreateGlobalPrivilege (services and administrators have it; a standard
+     * user's programs share memory under Local\ or a plain name) */
+    if (name && name[0] && global && se_priv_enabled && !se_priv_enabled(30)) { sg_unlock(&sec_lk); kfree(name); kfree(path); return ERROR_ACCESS_DENIED; }
     segment_t *s = path ? seg_of_path(path) : NULL;
     int fresh = 0;
     if (path) {
@@ -374,24 +394,36 @@ static u64 sys_section_create(ARGS)
     sc->x.destroy = sec_destroy;
     sc->x.h.refs = 1;
     sc->seg = s; sc->size = size; sc->prot = prot;
-    if (name && name[0]) { strcpy(sc->name, name); sc->next = named; named = sc; }
+    if (name && name[0]) {
+        strcpy(sc->name, name); sc->next = named; named = sc;
+        if (se_new_object_sd) sc->sd = se_new_object_sd(&sc->sdlen, 0);   /* lpSecurityAttributes, or the default */
+    }
     sg_unlock(&sec_lk);
     kfree(name); kfree(path);
-    return new_handle(sc, a5);
+    return new_handle(sc, a5, SECTION_ALL);
 }
 
 /* (name, access, u64 *handle) */
 static u64 sys_section_open(ARGS)
 {
-    (void)a2; (void)a4; (void)a5; (void)a6;
+    (void)a4; (void)a5; (void)a6;
     char tmp[256];
     int n = a1 ? strncpy_from_user(tmp, (const char *)a1, sizeof tmp) : -1;
     if (n < 0) return a1 ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+    /* FILE_MAP_* are the section rights, except FILE_MAP_COPY (query + read) and FILE_MAP_EXECUTE */
+    u32 want = (u32)a2 & 0x1F000Eu, granted = SECTION_ALL, e = 0;
+    if ((u32)a2 & FILE_MAP_COPY) want |= 0x5;
+    if ((u32)a2 & FILE_MAP_EXECUTE) want |= 0x8;
+    if ((u32)a2 & 0xF0000000u) want |= (u32)a2 & 0xF0000000u;
+    if ((u32)a2 & 0x02000000u) want |= 0x02000000u;
+    if (!want) want = 0x02000000u;                                  /* MAXIMUM_ALLOWED */
     sg_lock(&sec_lk);
     section_t *sc = find_named(plain_name(tmp));
+    if (sc && se_check && sc->sd) e = se_check(sc->sd, sc->sdlen, want, &se_map_section, &granted);
     sg_unlock(&sec_lk);
     if (!sc) return ERROR_FILE_NOT_FOUND;
-    return new_handle(sc, a3);
+    if (e) { kobj_unref(&sc->x.h); return ERROR_ACCESS_DENIED; }
+    return new_handle(sc, a3, granted);
 }
 
 /* (section, FILE_MAP_*, offset, size, u64 *base: in = wanted address or 0, out = the view) */
@@ -402,9 +434,11 @@ static u64 sys_map_view(ARGS)
     if (copy_from_user(&want, (void *)a5, 8)) return ERROR_NOACCESS;
     section_t *sc = sec_get(a1);
     if (!sc) return ERROR_INVALID_HANDLE;
-    u32 acc = (u32)a2, e = 0;
+    u32 acc = (u32)a2, e = 0, hacc = handle_access(current_process(), a1);
     u64 off = a3, size = a4;
     int exec = !!(acc & FILE_MAP_EXECUTE), write = !!(acc & FILE_MAP_WRITE), copy = (acc & 0x1F) == FILE_MAP_COPY;
+    /* what the handle was opened for */
+    if ((write && !(hacc & 0x2)) || (!write && !(hacc & 0x4)) || (exec && !(hacc & 0x8))) { kobj_unref(&sc->x.h); return ERROR_ACCESS_DENIED; }
     if ((sc->prot & 0xFF) == 0x08 || (sc->prot & 0xFF) == 0x80) { if (write) { copy = 1; write = 0; } }   /* PAGE_WRITECOPY sections */
     else if (write && !prot_writes(sc->prot)) e = ERROR_ACCESS_DENIED;
     if (exec && !(sc->prot & 0xF0)) e = ERROR_ACCESS_DENIED;
@@ -475,6 +509,26 @@ static u64 sys_flush_view(ARGS)
         u64 from = (a1 - v->base) / PG, to = a2 ? (a1 - v->base + a2 + PG - 1) / PG : v->size / PG;
         if (to > v->size / PG) to = v->size / PG;
         e = seg_writeback(v->seg, v->off / PG + from, v->off / PG + to);
+    }
+    sg_unlock(&sec_lk);
+    return e;
+}
+
+/* se.c Get/SetKernelObjectSecurity on a section handle: 0 / a Windows error, ~0 = not a section */
+u32 section_security(kobj *o, int set, u32 info, u8 *sd, u32 *len, u32 max, u32 hacc)
+{
+    if (o->type != OBJ_EXT || ((kobj_ext *)o)->destroy != sec_destroy) return ~0u;
+    section_t *sc = (section_t *)o;
+    u32 need = !set ? 0x20000u : ((info & 4) ? 0x40000u : 0) | ((info & 3) ? 0x80000u : 0), e = 0;
+    sg_lock(&sec_lk);
+    if (!sc->sd) e = ERROR_INVALID_HANDLE;                          /* unnamed sections have no descriptor */
+    else if ((hacc & need) != need && se_check && se_check(sc->sd, sc->sdlen, need, &se_map_section, &(u32){ 0 })) e = ERROR_ACCESS_DENIED;
+    else if (!set) { if (sc->sdlen <= max) { memcpy(sd, sc->sd, sc->sdlen); *len = sc->sdlen; } else e = 122; }
+    else {
+        u8 *m = kmalloc(2048);
+        u32 ml = m ? se_sd_merge(sc->sd, sc->sdlen, sd, *len, info, m, 2048) : 0;
+        if (!ml || ml > 2048) { kfree(m); e = 1338; }
+        else { kfree(sc->sd); sc->sd = m; sc->sdlen = ml; }
     }
     sg_unlock(&sec_lk);
     return e;

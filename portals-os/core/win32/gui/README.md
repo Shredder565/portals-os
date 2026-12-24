@@ -12,13 +12,16 @@ unchanged. A PS/2 mouse driver lives in `core/drivers/input/`.
 
 | Path | What it is | Runs in |
 | --- | --- | --- |
-| `shared/w32.h` | Win32 types and constants (x64 layouts), the theme colours, system call numbers 0x1000-0x10D2 and their argument structures | both |
+| `shared/w32.h` | Win32 types and constants (x64 layouts), the theme colours, system call numbers 0x1000-0x10D4 and their argument structures | both |
 | `kernel/kglue.h` | Everything taken from the rest of the core (kapi.h, plus the few things kapi.h does not have yet) | kernel |
 | `kernel/gfx.c` | Software drawing on 32-bit surfaces: fills, anti-aliased rounded rectangles/circles/lines, ellipses, blits, stretching, text (TrueType through font.c; the 8x16 bitmap font in 1x-4x, 2x/4x smoothed with EPX, as the fallback), icons, mouse pointers | kernel |
 | `kernel/wm.c` | Window manager and compositor: z-order, frames, title bar buttons, move/resize, focus, taskbar, Start menu, toasts, caret, pointer; the `gui-input` and `gui-compose` threads | kernel |
 | `kernel/win32k.c` | Window objects, classes, per-thread message queues, timers, painting (update regions), focus/activation, the user32 system calls | kernel |
 | `kernel/gdi.c` | DCs, pens, brushes, fonts, bitmaps, DIB sections, regions (rectangles), all drawing, the gdi32 system calls | kernel |
 | `font/ttf.c`, `font/ttf.h` | Our own TrueType reader and anti-aliased rasteriser (freestanding; also built on the host by `tests/gui/font/ttftest.c`) | kernel (+ host) |
+| `font/bidi.c`, `font/uctab.h`, `font/mkuctab.py` | The Unicode Bidirectional Algorithm (UAX #9) and the character properties it, joining and composition need (Unicode 15.1, generated from Debian's `unicode-data`) | kernel (+ host) |
+| `font/shape.c`, `font/shape.h` | Our own OpenType shaping (GSUB, GPOS, GDEF) for Arabic, Hebrew and combining marks | kernel (+ host) |
+| `kernel/textlay.h` | Laying out a line that needs either (part of font.c): levels, runs, faces, glyph positions, caret edges; `NR_TextLayout` | kernel |
 | `font/mkfonts.py` | The fonts shipped in `C:\PORTALS\FONTS`, copied from the build host's packages (permissive licences only) | build |
 | `kernel/font.c` | TrueType faces from `C:\PORTALS\FONTS`, face matching and substitutes, the glyph cache, text drawing/measuring (UTF-16, surrogate pairs, fallback), `NR_Font` | kernel |
 | `kernel/clipbrd.c` | The clipboard object (formats, owner, sequence number, delayed rendering, listeners/viewers, registered names) and the drag and drop broker between processes | kernel |
@@ -50,6 +53,27 @@ Start menu, a toast, the caret and the pointer - but only the rectangles that
 changed, at most ~60 times a second, and never halfway through a repaint. Then
 it copies just those rectangles to the GOP framebuffer. With nothing changing,
 both GUI threads sleep (kevent waits): no CPU use apart from the timer tick.
+
+**Shared window surfaces** (graphics milestone 2, `kernel/share.c`). A window
+can own two *present buffers* of its client area's size: kernel pages that are
+also mapped into the owning process. opengl32.dll, d3d9.dll and d3d11.dll
+render straight into the one that is not shown and *flip*
+(`NR_Surface` behind gdi32's `GdiSurfaceCreate` / `GdiSurfaceFlip` /
+`GdiSurfaceFree`): the compositor then reads the client area of that window
+from the buffer instead of the window's surface (`share_compose`, called from
+`compose_rect`) - `SwapBuffers` / `Present` copy nothing. Rules: only a
+top-level window without child windows that is not layered is composed this
+way; otherwise the flip copies the buffer into the window's surface in the
+kernel (what `SetDIBitsToDevice` did before). The window's own surface keeps
+the last *copied* frame (that is what `BitBlt` from the window DC reads); the
+shown buffer is copied into it when the buffer is freed or the window gains a
+child. The rounded bottom corners come from the surface, so a flip copies
+those two 12x12 pixel squares. The pages belong to share.c, never to the
+process (they are mapped as view pages: `VirtualFree` and process exit do not
+free them); `GdiSurfaceFree` unmaps (with TLB shoot-down) and frees one; the
+buffers of a destroyed window stay mapped until the program frees them or its
+process ends, so a program that renders one more frame after `DestroyWindow`
+does not fault.
 
 **Display drivers** (graphics milestone 1, `core/drivers/gpu/README.md`). The
 screen is `display_primary()` of the kapi.h displays: virtio-gpu, QEMU std
@@ -220,15 +244,17 @@ rasteriser (signed area accumulation as in font-rs / stb_truetype 2) into
 (the coverage widened by about em/24, at least 1 px; the advance grows like
 GDI's) and oblique (shear 0.2) for faces without those styles. Every read
 of the file is bounds-checked. Not supported: CFF (`OTTO`) outlines, hinting
-bytecode, GSUB/GPOS, colour and variable fonts.
+bytecode, colour and variable fonts.
 
 **Fonts** (`font/mkfonts.py`, called by `build.sh`; `C:\PORTALS\FONTS` in the
-images, about 1.5 MB): LiberationSans-Regular and -Bold (SIL OFL 1.1; the
+images, about 1.6 MB): LiberationSans-Regular and -Bold (SIL OFL 1.1; the
 UI face), DejaVuSansMono (Bitstream Vera licence; monospace, and symbols
 such as U+2713), NotoSansCJKjp-Subset (SIL OFL 1.1; kana, CJK punctuation,
 full-width forms and about 1100 common kanji/hanzi of Noto Sans CJK JP,
 converted from CFF to TrueType quadratics with fontTools at build time,
-renamed as the OFL asks). Licence texts are copied next to them. They come
+renamed as the OFL asks), DejaVuSans-ArabicHebrew (70 KB, Bitstream Vera
+licence: Arabic, Hebrew, ASCII and marks of DejaVu Sans with its layout
+tables, a subset made at build time). Licence texts are copied next to them. They come
 from the build host's packages (`fonts-liberation2`, `fonts-dejavu-core`,
 `fonts-noto-cjk`, `python3-fonttools` for the subset); without them the
 GUI keeps its bitmap font. Liberation 1.x (GPL + font exception) is
@@ -263,9 +289,36 @@ DrawText's word wrap never splits them). A code point the face lacks is
 taken from the **fallback** faces (UI sans, then mono/symbols, then CJK,
 then any other); if none has it, the face's .notdef box is drawn.
 TextOut does not apply kerning (like GDI; `GetKerningPairs` reports the
-kern table). **No complex shaping** (Arabic joining, Indic reordering,
-ligatures need GSUB/GPOS) and **no bidirectional reordering** (right-to-left
-text is drawn in logical order) yet.
+kern table).
+
+**Complex text** (`font/bidi.c`, `font/shape.c`, `kernel/textlay.h`): a line
+with right-to-left letters, combining marks or direction controls leaves the
+direct path (`w32_text_complex` in `shared/w32.h` decides) and is laid out as a
+whole: bidirectional levels, runs of one level, face and script, shaping,
+reordering, positions. `TextOut`, `ExtTextOut`, `DrawText`,
+`GetTextExtentPoint32`, `GetTextExtentExPoint`, the controls, menus, title
+bars and the taskbar all go through it; the last 12 layouts are cached.
+- Bidi: the complete UAX #9 with isolates and paired brackets; all 770,241
+  cases of Unicode's `BidiTest.txt` and 91,707 of `BidiCharacterTest.txt`.
+- Shaping: joining forms, lam-alef, contextual and required ligatures, cursive
+  attachment, mark-to-base/ligature/mark, canonical composition; every lookup
+  type of GSUB and GPOS. `tests/gui/font/shapetest.py` compares glyphs,
+  clusters and positions with HarfBuzz (no difference in about 5,000 texts in
+  DejaVu Sans, Liberation Sans, our subset and Amiri) and feeds it damaged
+  tables under AddressSanitizer.
+- A right-to-left paragraph: `ETO_RTLREADING`, `TA_RTLREADING`,
+  `DT_RTLREADING`, `WS_EX_RTLREADING` (title bars, BUTTON, STATIC, EDIT,
+  ListBox, ComboBox). Without them the base direction is left to right, as on
+  Windows. `ExtTextOut` takes `lpDx` and `ETO_GLYPH_INDEX`.
+- EDIT: the caret, hit testing and selection follow the layout; Left and Right
+  move over the character that stands there; Delete takes a letter with its
+  marks, Backspace the last mark. `ES_RIGHT`, `ES_CENTER`, `WS_EX_RIGHT`,
+  `EM_POSFROMCHAR` and `EM_CHARFROMPOS` work.
+- `usp10.dll` (Uniscribe) is in `win32/usp10`.
+- Not done: scripts that need reordering (Devanagari and the other Indic ones,
+  Khmer, Myanmar, Thai/Lao mark handling), `WS_EX_LAYOUTRTL` mirroring,
+  kerning and optional ligatures for Latin, vertical text, national digits,
+  Arabic in fonts without GSUB, language-specific forms (`locl` of Urdu...).
 
 The window manager's title bars, taskbar, Start menu, toasts and icon
 letters, the menus and every control draw with the same TrueType faces
@@ -325,8 +378,8 @@ clipboard to others. `SHCreateDataObject`, `SHCreateStdEnumFmtEtc` and
 `ReleaseStgMedium` are there for programs that build their own data.
 Not yet: bitmap drag images (IDragSourceHelper), IStream/IStorage/file
 media across processes (only HGLOBAL formats travel), dragging from the
-Open/Save dialog's list (comdlg32), the Explorer side (there is no
-file manager).
+Open/Save dialog's list (comdlg32). The file manager that drags and
+accepts files is `core/apps/explorer`.
 
 ## Mouse
 
@@ -396,7 +449,9 @@ scratch copy, and the GUI uses them when kapi.h defines the macros):
    then `kglue.h` declares `process_create`, `kobj_unref`, `sys_reset` itself.
 4. Later: an app list for the Start menu (today `fs_list_dir`/`fs_find` of the
    RAM disk, declared in `kglue.h`), a way to map kernel pages into a process
-   (to share window surfaces with user mode for faster drawing), and the
+   (`kapi_map_user(phys, pages)` / `kapi_unmap_user`: share.c shares window
+   surfaces with user mode through `uvm_alloc(MEM_MAPPED)` + `uvm_view_set` +
+   `uvm_free` of src/mm.c, declared in `kglue.h` until then), and the
    mouse/keyboard events of a USB HID driver in the same input queue.
 
 ## Integration (core-side changes)
@@ -442,9 +497,8 @@ comctl32 (toolbar, rebar, date picker; the list view, tree view, status bar,
 progress bar... and the open/save, colour and font dialogs are in
 `../comctl32` and `../comdlg32`), cross-thread SendMessage with replies, sharing window
 surfaces with user mode to cut system calls, a GPU path (virtio-gpu, then real
-drivers) for composition. For text: complex shaping (GSUB/GPOS: Arabic
-joining, Indic, ligatures) and the Unicode bidirectional algorithm (Uniscribe
-`Script*` / `GetCharacterPlacement`), keyboard layouts and an input method
+drivers) for composition. For text: the scripts that need
+reordering (Indic, Khmer, Myanmar), `GetCharacterPlacement`, keyboard layouts and an input method
 for typing non-ASCII text, ClearType-like subpixel rendering (with the
 display's subpixel order) and light vertical hinting for crisper small text,
 CFF/OpenType outlines (the whole Noto CJK instead of a subset), and

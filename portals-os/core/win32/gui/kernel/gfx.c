@@ -470,17 +470,18 @@ static void draw_glyph(surf_t *s, rect_t clip, int x, int y, int g, const gfont 
     }
 }
 
-int g_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, const gfont *f, u32 c)
+int g_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, const gfont *f, u32 c) { return g_text_ex(s, clip, x, y, t, n, f, c, 0, NULL); }
+int g_text_ex(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, const gfont *f, u32 c, int flags, const int *dx)
 {
     int x0 = x;
     finst *in = font_resolve(f);
-    if (in) x = font_text(s, clip, x, y, t, n, in, c);
+    if (in) x = font_text(s, clip, x, y, t, n, in, c, flags, dx);
     else
         for (int i = 0; i < n; i++) {
             wchar ch = t[i];
             if (ch >= 0xDC00 && ch < 0xE000) continue;
             if (ch != ' ' && ch != '\t' && x < clip.r && x + 8 * f->scale + 4 > clip.l) draw_glyph(s, clip, x, y, gi(ch), f, c);
-            x += g_char_w(f, ch);
+            x += dx ? dx[i] : g_char_w(f, ch);
         }
     int ul, th, st;
     g_font_lines(f, &ul, &th, &st);
@@ -524,7 +525,7 @@ static void icon_letter(surf_t *s, rect_t clip, int x, int y, int size, wchar ch
         font_info(in, &h, &a, &d, &e, &av, &mw);
         int capt = font_em(in) * 70 / 100;                /* about the cap height above the baseline */
         int by = base_at ? y + base_at : y + (size + capt) / 2;
-        font_text(s, clip, x + (size - w) / 2, by - a, &ch, 1, in, col);
+        font_text(s, clip, x + (size - w) / 2, by - a, &ch, 1, in, col, 0, NULL);
         return;
     }
     f.scale = size >= 40 ? 2 : 1;

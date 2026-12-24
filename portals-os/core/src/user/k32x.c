@@ -412,7 +412,15 @@ static void ft_to_st(u64 ft, SYSTEMTIME *st)
     st->wSecond = (u16)(rem / 1000 % 60); st->wMilliseconds = (u16)(rem % 1000);
 }
 static void WINAPI GetSystemTime(SYSTEMTIME *st) { ft_to_st(filetime_now(), st); }
-static void WINAPI GetLocalTime(SYSTEMTIME *st) { ft_to_st(filetime_now(), st); }   /* the time zone is UTC */
+/* The time zone: KUSER_SHARED_DATA.TimeZoneBias (100 ns units, UTC = local + bias), set by
+ * SetTimeZoneInformation (Settings) through win32k's shell call and loaded from the registry
+ * (HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation) when the desktop starts. No daylight saving. */
+static s64 tz_bias(void)
+{
+    const volatile u32 *k = (const volatile u32 *)0x7FFE0020;
+    for (;;) { u32 hi = k[1], lo = k[0]; if (hi == k[2]) return (s64)((u64)hi << 32 | lo); }
+}
+static void WINAPI GetLocalTime(SYSTEMTIME *st) { ft_to_st(filetime_now() - (u64)tz_bias(), st); }
 static void WINAPI GetSystemTimeAsFileTime(u64 *ft) { *ft = filetime_now(); }
 static void WINAPI GetSystemTimePreciseAsFileTime(u64 *ft)
 {
@@ -446,22 +454,56 @@ static BOOL WINAPI SystemTimeToFileTime(const SYSTEMTIME *st, u64 *ft)
     *ft = (u64)(((((days * 24 + st->wHour) * 60 + st->wMinute) * 60 + st->wSecond) * 1000 + st->wMilliseconds) * 10000);
     return TRUE;
 }
-static BOOL WINAPI FileTimeToLocalFileTime(const u64 *a, u64 *b) { *b = *a; return TRUE; }
-static BOOL WINAPI LocalFileTimeToFileTime(const u64 *a, u64 *b) { *b = *a; return TRUE; }
-static BOOL WINAPI SystemTimeToTzSpecificLocalTime(void *tz, const SYSTEMTIME *u, SYSTEMTIME *l) { (void)tz; *l = *u; return TRUE; }
-static BOOL WINAPI TzSpecificLocalTimeToSystemTime(void *tz, const SYSTEMTIME *l, SYSTEMTIME *u) { (void)tz; *u = *l; return TRUE; }
-static BOOL WINAPI SetLocalTime(const SYSTEMTIME *st) { (void)st; set_err(1314); return FALSE; }   /* ERROR_PRIVILEGE_NOT_HELD */
+static BOOL WINAPI FileTimeToLocalFileTime(const u64 *a, u64 *b) { *b = *a - (u64)tz_bias(); return TRUE; }
+static BOOL WINAPI LocalFileTimeToFileTime(const u64 *a, u64 *b) { *b = *a + (u64)tz_bias(); return TRUE; }
+static BOOL WINAPI SystemTimeToFileTime(const SYSTEMTIME *st, u64 *ft);
+static BOOL tz_shift(const s32 *tz, const SYSTEMTIME *in, SYSTEMTIME *out, int to_local)
+{
+    u64 ft;
+    s64 bias = tz ? (s64)*tz * 600000000ll : tz_bias();                  /* TIME_ZONE_INFORMATION.Bias (minutes) comes first */
+    if (!SystemTimeToFileTime(in, &ft)) return FALSE;
+    ft_to_st(to_local ? ft - (u64)bias : ft + (u64)bias, out);
+    return TRUE;
+}
+static BOOL WINAPI SystemTimeToTzSpecificLocalTime(void *tz, const SYSTEMTIME *u, SYSTEMTIME *l) { return tz_shift(tz, u, l, 1); }
+static BOOL WINAPI TzSpecificLocalTimeToSystemTime(void *tz, const SYSTEMTIME *l, SYSTEMTIME *u) { return tz_shift(tz, l, u, 0); }
+/* SetSystemTime / SetLocalTime (the time zone is UTC): SeSystemtimePrivilege, checked in the kernel (src/se.c) */
+USER_SYSCALL(k32_se_priv, 0x1B12);
+static BOOL set_time(const SYSTEMTIME *st, int local)
+{
+    u64 ft = 0;
+    if (!st || !SystemTimeToFileTime(st, &ft)) { set_err(87); return FALSE; }
+    if (local) ft += (u64)tz_bias();
+    u64 e = k32_se_priv(2 /* SEP_SET_TIME */, ft);
+    if (e) { set_err((u32)e); return FALSE; }
+    return TRUE;
+}
+static BOOL WINAPI SetLocalTime(const SYSTEMTIME *st) { return set_time(st, 1); }
+static BOOL WINAPI SetSystemTime(const SYSTEMTIME *st) { return set_time(st, 0); }
 static long WINAPI CompareFileTime(const u64 *a, const u64 *b) { return *a < *b ? -1 : *a > *b; }
 
 typedef struct { s32 Bias; wchar StdName[32]; SYSTEMTIME StdDate; s32 StdBias; wchar DayName[32]; SYSTEMTIME DayDate; s32 DayBias; } TZI;
 typedef struct { TZI tzi; wchar KeyName[128]; u8 DynamicDaylightTimeDisabled, pad[3]; } DTZI;
 static void wset(wchar *d, const char *s) { while ((*d++ = (u8)*s++)) ; }
+USER_SYSCALL(k32_shell, 0x1024);                           /* win32k NR_Shell: SH_TIMEZONE = 13 */
+typedef long (WINAPI *tz_regget_fn)(void *, const wchar *, const wchar *, u32, u32 *, void *, u32 *);
 static DWORD WINAPI GetTimeZoneInformation(TZI *tz)
 {
     memset(tz, 0, sizeof *tz);
+    tz->Bias = (s32)(tz_bias() / 600000000ll);
     wset(tz->StdName, "Coordinated Universal Time");
-    wset(tz->DayName, "Coordinated Universal Time");
+    static tz_regget_fn rg;
+    if (!rg) rg = (tz_regget_fn)find_export(find_dll("advapi32.dll"), "RegGetValueW");
+    u32 cb = sizeof tz->StdName - 2;
+    if (rg) rg((void *)(s64)(s32)0x80000002, (const wchar *)L"SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation", (const wchar *)L"StandardName", 2, NULL, tz->StdName, &cb);
+    memcpy(tz->DayName, tz->StdName, sizeof tz->DayName);
     return 0;                                              /* TIME_ZONE_ID_UNKNOWN: no daylight saving */
+}
+static BOOL WINAPI SetTimeZoneInformation(const TZI *tz)
+{
+    if (!tz) { set_err(87); return FALSE; }
+    if (!k32_shell(13, (u64)(s64)tz->Bias, (u64)tz->StdName, 0, 0)) { set_err(87); return FALSE; }
+    return TRUE;
 }
 static DWORD WINAPI GetDynamicTimeZoneInformation(DTZI *d)
 {
@@ -472,19 +514,27 @@ static DWORD WINAPI GetDynamicTimeZoneInformation(DTZI *d)
 }
 static BOOL WINAPI GetSystemTimes(u64 *idle, u64 *kern, u64 *user)
 {
-    u64 up = tick_ms() * 10000 * sys_proc_info(0);
-    if (idle) *idle = up / 2;
-    if (kern) *kern = up / 2 + up / 8;
-    if (user) *user = up / 8;
+    u64 up = tick_ms() * 10000 * sys_proc_info(0), id = sys_proc_info(4) * 10000;   /* idle ticks of all CPUs (sched.c) */
+    if (id > up) id = up;
+    if (idle) *idle = id;
+    if (kern) *kern = id;                              /* kernel time includes idle time, as on Windows */
+    if (user) *user = up - id;
     return TRUE;
 }
 static BOOL WINAPI GetProcessTimes(void *h, u64 *c, u64 *e, u64 *k, u64 *u)
 {
-    (void)h;
-    if (c) *c = filetime_now() - tick_ms() * 10000;
+    u64 boot = filetime_now() - tick_ms() * 10000, cpu = 0, start = 0;
+    u32 pid = h == (void *)~0ull ? (u32)*(u64 *)(teb() + 0x40) : (u32)sys_get_id((u64)h);
+    kproc_info *ki = proc_alloc(128 * sizeof *ki);     /* the process list with CPU times (SYS_PROC_INFO 5) */
+    if (ki) {
+        int n = (int)sys_proc_info(5, ki, 128);
+        for (int i = 0; i < n && i < 128; i++) if (ki[i].pid == pid) { cpu = ki[i].cpu_ms; start = ki[i].start_ms; }
+        proc_free(ki);
+    }
+    if (c) *c = boot + start * 10000;
     if (e) *e = 0;
     if (k) *k = 0;
-    if (u) *u = 0;
+    if (u) *u = cpu * 10000;
     return TRUE;
 }
 static BOOL WINAPI GetThreadTimes(void *h, u64 *c, u64 *e, u64 *k, u64 *u) { return GetProcessTimes(h, c, e, k, u); }
@@ -1208,8 +1258,17 @@ static void WINAPI FatalAppExitA(u32 a, const char *msg) { (void)a; proc_flush_s
 static void WINAPI FatalAppExitW(u32 a, const wchar *msg) { (void)a; proc_flush_stdout(); kprintf("\n[portals] %s: %ls\n", cur->name, msg); cur->exiting = 1; sys_exit_process(255); }
 
 /* ==== processes and threads ============================================================== */
-static u32 WINAPI GetPriorityClass(void *h) { (void)h; return 0x20; }       /* NORMAL_PRIORITY_CLASS */
-static BOOL WINAPI SetPriorityClass(void *h, u32 c) { (void)h; (void)c; return TRUE; }
+/* The priority class is kept for this process only (the scheduler has thread priorities 1..15).
+ * REALTIME_PRIORITY_CLASS needs SeIncreaseBasePriorityPrivilege; without it the class becomes HIGH, like on Windows. */
+static u32 prio_class = 0x20;                                                 /* NORMAL_PRIORITY_CLASS */
+static u32 WINAPI GetPriorityClass(void *h) { return h == (void *)~0ull ? prio_class : 0x20; }
+static BOOL WINAPI SetPriorityClass(void *h, u32 c)
+{
+    if (c != 0x20 && c != 0x40 && c != 0x80 && c != 0x100 && c != 0x4000 && c != 0x8000 && c != 0x100000 && c != 0x200000) { set_err(87); return FALSE; }
+    if (c == 0x100 && k32_se_priv(4 /* SEP_HELD */, 14)) c = 0x80;            /* no SeIncreaseBasePriorityPrivilege: HIGH_PRIORITY_CLASS */
+    if (h == (void *)~0ull && c < 0x100000) prio_class = c;
+    return TRUE;
+}
 static BOOL WINAPI ProcessIdToSessionId(u32 pid, u32 *s) { (void)pid; *s = 1; return TRUE; }
 static u32 WINAPI WTSGetActiveConsoleSessionId(void) { return 1; }
 typedef struct { u16 Group; u8 Number, Reserved; } PROCNUM;
@@ -1252,7 +1311,7 @@ const export_t k32x_exports[] = {
     E(GetSystemTime), E(GetLocalTime), E(GetSystemTimeAsFileTime), E(GetSystemTimePreciseAsFileTime),
     E(FileTimeToSystemTime), E(SystemTimeToFileTime), E(FileTimeToLocalFileTime), E(LocalFileTimeToFileTime),
     E(SystemTimeToTzSpecificLocalTime), E(TzSpecificLocalTimeToSystemTime), E(SetLocalTime),
-    { "SetSystemTime", (void *)SetLocalTime }, E(CompareFileTime), E(GetTimeZoneInformation), E(GetDynamicTimeZoneInformation),
+    E(SetSystemTime), E(SetTimeZoneInformation), E(CompareFileTime), E(GetTimeZoneInformation), E(GetDynamicTimeZoneInformation),
     E(GetSystemTimes), E(GetProcessTimes), E(GetThreadTimes), E(QueryThreadCycleTime), E(QueryProcessCycleTime),
     E(QueryUnbiasedInterruptTime), E(QueryInterruptTime), E(QueryInterruptTimePrecise), E(GetSystemTimeAdjustment),
     E(LocalReAlloc), E(LocalSize), E(LocalLock), E(LocalUnlock), E(LocalFlags), E(LocalHandle),

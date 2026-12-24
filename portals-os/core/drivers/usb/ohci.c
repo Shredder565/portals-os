@@ -570,25 +570,18 @@ static int o_port_reset(usb_hc *hc, int port)
     return (v & PS_LSDA) ? USB_SPEED_LOW : USB_SPEED_FULL;
 }
 
+static void o_stop(usb_hc *hc);
+static int o_start(usb_hc *hc);
+
 static const usb_hc_ops ohci_ops = {
     o_port_status, o_port_reset, o_dev_add, o_ep0_mps, o_configure, o_hub_set,
-    o_control, o_bulk, o_intr_start, o_dev_gone, o_dev_remove,
+    o_control, o_bulk, o_intr_start, o_dev_gone, o_dev_remove, o_stop, o_start,
 };
 
 /* ---- set-up ------------------------------------------------------------------------- */
-static int ohci_probe(pci_dev_t *pd)
+/* Off the firmware, reset, running on our lists (interrupts still off), ports powered. */
+static int o_reset(ohc *o)
 {
-    if (pd->class_code != 0x0C || pd->subclass != 0x03 || pd->prog_if != 0x10) return -1;
-    if (!pd->bar[0] || (pd->bar_flags[0] & PCI_BAR_IO)) return -1;
-    ehci_before_companion(pd);
-    ohc *o = kzalloc(sizeof *o);
-    if (!o) return -1;
-    o->pci = pd;
-    pci_enable(pd, 1);
-    o->r = pci_map_bar(pd, 0);
-    if (!o->r) { kfree(o); return -1; }
-    kmutex_init(&o->list_lock);
-    u32 rev = r32(o, HcRevision) & 0xFF;
     u32 ctl = r32(o, HcControl);
     if (ctl & CTL_IR) {                                     /* an SMM driver owns it: ask for it */
         w32(o, HcInterruptEnable, INT_OC);
@@ -598,24 +591,6 @@ static int ohci_probe(pci_dev_t *pd)
         if (i == 100) { klog("usb", "ohci: firmware (SMM) did not let go of the controller; taking it\n"); w32(o, HcControl, r32(o, HcControl) & ~CTL_IR); }
         else klog("usb", "ohci: taken over from the firmware (SMM)\n");
     }
-    /* the HCCA and the list heads */
-    {
-        u64 mem = page_alloc(2);
-        if (!mem) { kfree(o); return -1; }
-        o->hcca = (u32 *)mem;
-        for (int k = 0; k < NSKEL + 2; k++) {
-            oed_t *ed = (oed_t *)(mem + PAGE_SIZE + 32 * (u64)k);
-            ed->info = ED_SKIP;
-            if (k < NSKEL) o->skel[k] = ed;
-        }
-        o->ctl_head = (oed_t *)(mem + PAGE_SIZE + 32 * NSKEL);
-        o->bulk_head = (oed_t *)(mem + PAGE_SIZE + 32 * (NSKEL + 1));
-        for (int k = 1; k < NSKEL; k++) o->skel[k]->next = phys(o->skel[k - 1]);
-        for (int f = 0; f < 32; f++) {
-            int k = f ? __builtin_ctz((u32)f) : NSKEL - 1;
-            o->hcca[f] = phys(o->skel[k < NSKEL ? k : NSKEL - 1]);
-        }
-    }
     w32(o, HcInterruptDisable, 0xFFFFFFFFu);
     u32 fi = r32(o, HcFmInterval) & 0x3FFF;
     if (fi < 11000 || fi > 13000) fi = 11999;
@@ -624,7 +599,7 @@ static int ohci_probe(pci_dev_t *pd)
     w32(o, HcCommandStatus, CS_HCR);
     int i = 0;
     for (; i < 1000 && (r32(o, HcCommandStatus) & CS_HCR); i++) udelay(10);
-    if (i == 1000) { klog("usb", "ohci: controller reset failed\n"); kfree(o); return -1; }
+    if (i == 1000) { klog("usb", "ohci: controller reset failed\n"); return -1; }
     /* the controller is suspended now and must go operational within 2 ms */
 
     w32(o, HcHCCA, phys(o->hcca));
@@ -648,6 +623,59 @@ static int ohci_probe(pci_dev_t *pd)
     }
     u32 potpgt = (rha >> 24) * 2;
     sleep_ms(potpgt < 20 ? 20 : potpgt);
+    return 0;
+}
+
+/* ---- S3 (usb.c) ---- */
+static void o_stop(usb_hc *hc)
+{
+    ohc *o = hc->priv;
+    w32(o, HcInterruptDisable, 0xFFFFFFFFu);
+    w32(o, HcControl, 0);                                   /* USB reset state: no lists, no DMA */
+    sleep_ms(2);
+}
+static int o_start(usb_hc *hc)
+{
+    ohc *o = hc->priv;
+    if (o_reset(o)) return -1;
+    w32(o, HcInterruptStatus, 0xFFFFFFFFu);
+    w32(o, HcInterruptEnable, INT_MIE | INT_WDH | INT_UE | INT_RHSC);
+    sleep_ms(100);
+    return 0;
+}
+
+static int ohci_probe(pci_dev_t *pd)
+{
+    if (pd->class_code != 0x0C || pd->subclass != 0x03 || pd->prog_if != 0x10) return -1;
+    if (!pd->bar[0] || (pd->bar_flags[0] & PCI_BAR_IO)) return -1;
+    ehci_before_companion(pd);
+    ohc *o = kzalloc(sizeof *o);
+    if (!o) return -1;
+    o->pci = pd;
+    pci_enable(pd, 1);
+    o->r = pci_map_bar(pd, 0);
+    if (!o->r) { kfree(o); return -1; }
+    kmutex_init(&o->list_lock);
+    u32 rev = r32(o, HcRevision) & 0xFF;
+    /* the HCCA and the list heads */
+    {
+        u64 mem = page_alloc(2);
+        if (!mem) { kfree(o); return -1; }
+        o->hcca = (u32 *)mem;
+        for (int k = 0; k < NSKEL + 2; k++) {
+            oed_t *ed = (oed_t *)(mem + PAGE_SIZE + 32 * (u64)k);
+            ed->info = ED_SKIP;
+            if (k < NSKEL) o->skel[k] = ed;
+        }
+        o->ctl_head = (oed_t *)(mem + PAGE_SIZE + 32 * NSKEL);
+        o->bulk_head = (oed_t *)(mem + PAGE_SIZE + 32 * (NSKEL + 1));
+        for (int k = 1; k < NSKEL; k++) o->skel[k]->next = phys(o->skel[k - 1]);
+        for (int f = 0; f < 32; f++) {
+            int k = f ? __builtin_ctz((u32)f) : NSKEL - 1;
+            o->hcca[f] = phys(o->skel[k < NSKEL ? k : NSKEL - 1]);
+        }
+    }
+    if (o_reset(o)) { kfree(o); return -1; }
 
     char name[16];
     fmt_snprintf(name, sizeof name, "ohci%d", n_ohci++);
@@ -656,6 +684,7 @@ static int ohci_probe(pci_dev_t *pd)
     int vec = irq_register_pci(pd, ohci_irq, o);
     w32(o, HcInterruptStatus, 0xFFFFFFFFu);
     w32(o, HcInterruptEnable, INT_MIE | INT_WDH | INT_UE | INT_RHSC);
+    usb_pm_register(o->hc, pd);
     fmt_snprintf(o->hc->info, sizeof o->hc->info, "PCI %02x:%02x.%x, OHCI %u.%u, %d ports, %s",
                  pd->bus, pd->dev, pd->fn, rev >> 4, rev & 15, o->nports,
                  vec < 0 ? "no interrupt (polled while busy)" : pci_find_cap(pd, 0x05) ? "MSI" : "INTx");

@@ -640,6 +640,7 @@ static void lb_paint(HWND h, lb_t *l, wnd_info *wi)
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
     if (!dc) return;
+    if (wi->exstyle & 0x2000) SYS(NtDCAttr, dc, DA_TEXTALIGN, 0x100);              /* WS_EX_RTLREADING: TA_RTLREADING */
     int W = wi->client_cx, H = wi->client_cy;
     u32 bg = (wi->style & WS_DISABLED) ? 0xF8F5F2 : 0xFFFFFF;
     if (!l->combo) bg = parent_bg(h, dc, WM_CTLCOLORLISTBOX, bg);
@@ -953,6 +954,7 @@ static void cb_paint(HWND h, cb_t *c, wnd_info *wi)
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
     if (!dc) return;
+    if (wi->exstyle & 0x2000) SYS(NtDCAttr, dc, DA_TEXTALIGN, 0x100);              /* WS_EX_RTLREADING: TA_RTLREADING */
     int W = wi->client_cx, H = c->field_h, type = cb_type(wi->style), en = !(wi->style & WS_DISABLED);
     u32 bg = parent_bg(h, dc, WM_CTLCOLORSTATIC, TH_FACE);
     pd_fill(dc, 0, 0, W, wi->client_cy, bg);

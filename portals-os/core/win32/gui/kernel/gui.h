@@ -81,7 +81,9 @@ finst *font_resolve(const gfont *f);             /* NULL: no TrueType font, use 
 int    font_cp_w(finst *in, u32 cp);
 int    font_text_w(finst *in, const wchar *s, int n);
 void   font_unit_widths(finst *in, const wchar *s, int n, int *out);
-int    font_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, finst *in, u32 c);
+int    font_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, finst *in, u32 c, int flags, const int *dx);   /* TL_RTL */
+int    font_glyphs(surf_t *s, rect_t clip, int x, int y, const u16 *g, int n, finst *in, u32 c, const int *adv, const int *off);
+u64    gdi_glyph_out(const tl_args *a);                                     /* gdi.c: NR_TextLayout, TL_GLYPHOUT */
 void   font_info(finst *in, int *height, int *asc, int *desc, int *ext, int *avg, int *maxw);
 void   font_lines(finst *in, int *ul, int *ul_th, int *st);
 int    font_em(finst *in);
@@ -98,6 +100,7 @@ void   clip_window_destroyed(wnd_tag_t w);
 void   clip_thread_exit(u32 tid, u32 pid);
 
 int  g_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, const gfont *f, u32 c);
+int  g_text_ex(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, const gfont *f, u32 c, int flags, const int *dx);   /* TL_RTL; advances */
 int  g_text_a(surf_t *s, rect_t clip, int x, int y, const char *t, const gfont *f, u32 c);
 int  g_text_w_a(const gfont *f, const char *t);
 void g_icon(surf_t *s, rect_t clip, int x, int y, int size, int kind, const char *name);
@@ -154,6 +157,12 @@ typedef struct wnd {
     int     menu_h, menu_hot;      /* menu bar (NR_MenuBar): height (0 = none), highlighted item (-1 = none) */
     wchar  *menu_items;            /* its items: "File\0Edit\0\0" */
     int     sb[2][6];              /* standard scroll bars (SB_HORZ, SB_VERT): SBI_* (NR_ScrollBar) */
+    /* shell.c: the shell interface */
+    int     shell_listed;          /* the shell hook windows were told about it (HSHELL_WINDOWCREATED) */
+    u32     lw_key; u8 lw_alpha, lw_flags;   /* SetLayeredWindowAttributes: colour key, alpha, LWA_* */
+    u8      corner;                /* DWMWA_WINDOW_CORNER_PREFERENCE: 0 default, 1 square, 2 round, 3 small round */
+    u32     ring;                  /* DWMWA_BORDER_COLOR | 0x80000000 when set */
+    struct wshare *share;          /* share.c: present buffers shared with the process (OpenGL / Direct3D), or NULL */
 } wnd;
 
 #define WND_MAGIC 0x574E4421u
@@ -197,6 +206,11 @@ void wm_kick(void);                /* something to compose: wake the compositor 
 void wm_dirty(rect_t r);           /* screen rectangle must be composed again */
 void wm_dirty_window(wnd *w);
 void wm_dirty_surface(wnd *top, rect_t r);   /* r in top-level surface coords */
+/* share.c: shared window surfaces */
+int  share_compose(wnd *w, surf_t *src, rect_t *client);   /* 1: compose w's client area (screen rect *client) from *src */
+void share_window_gone(wnd *w);
+void share_process_gone(u32 pid);
+void share_syscalls_register(void);
 void wm_window_added(wnd *w);
 void wm_window_removed(wnd *w);
 void wm_window_changed(wnd *w);    /* title, icon, state: taskbar and frame */
@@ -223,6 +237,28 @@ void wm_work_area(rect_t *r);
 void wm_stats(void);
 extern wnd *g_ztop;
 surf_t *wm_screen_surface(void);
+
+/* ==== shell.c: the shell interface (hook windows, taskman, work area, hot keys, tray) ==== */
+int  shell_active(void);                     /* a shell program's taskbar exists: the built-in taskbar and Start menu are off */
+wnd *shell_desktop_window(void);             /* SetShellWindow: stays at the bottom of the z-order */
+wnd *shell_taskman_window(void);
+int  shell_work_area(rect_t *r, int W, int H);   /* 1 if the shell decides the work area */
+void shell_window_update(wnd *w, int redraw);    /* a top-level window's state changed */
+void shell_window_activated(wnd *w);
+void shell_window_gone(wnd *w);
+void shell_thread_exit(u32 tid);
+void shell_notify(int code, HWND h);
+int  shell_hotkey(UINT vk, UINT mods, int repeat);
+int  shell_win_key(void);
+void shell_syscalls_register(void);
+extern u32 g_theme_accent;                  /* wm.c: the accent colour and dark mode the shell program set (SH_THEME) */
+extern int g_theme_dark;
+void wm_set_theme(u32 accent, int dark);
+void shell_load_settings(void);              /* the desktop starts: the time zone from the registry (no lock held) */
+void display_load_saved(void);               /* display.c: the saved display mode (CDS_UPDATEREGISTRY) for the desktop (no lock held) */
+void wm_shell_changed(void);                 /* wm.c: the shell came or went: z-order, taskbar, repaint */
+void wm_request_power(int what);             /* wm.c: 1 shut down, 2 restart, 3 back to the console (done by the input thread) */
+extern u64 g_last_input_ms;
 
 /* ==== gdi32.c ============================================================ */
 HDC   gdi_window_dc(wnd *w, int client, const rect_t *clip_client);   /* window/client DC */

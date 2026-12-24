@@ -48,6 +48,35 @@ static HWND listeners[MAXLISTEN], viewers[MAXLISTEN];
 static wchar *regnames[MAXREG];    /* RegisterClipboardFormat / RegisterWindowMessage: id 0xC100 + i */
 #define CB_MAX_FORMAT (64u << 20)
 
+/* Who may use the clipboard (see README "Users, security and services"): the programs of the interactive
+ * logon session, and nobody while a secure desktop is up (the logon / lock / Ctrl+Alt+Del screens, the
+ * consent prompt). When another user signs in the clipboard starts empty. w32_lock is not held. */
+int se_session_member(u32 *session) __attribute__((weak));    /* src/se.c */
+int uipi_secure_blocks(const char *what);                     /* uipi.c */
+u32 current_pid(void);
+static u32 cb_session;
+static void free_all(void);
+static int cb_denied(void)
+{
+    u32 sess = 0;
+    if (!current_pid()) return 0;
+    if (uipi_secure_blocks("use the clipboard")) return 1;
+    int member = se_session_member ? se_session_member(&sess) : 1;
+    W32_LOCK();
+    if (sess != cb_session) {                                 /* someone else signed in (or the user signed out) */
+        if (cb_session && cb.fmts) kg_log("[gui] clipboard: emptied, the session changed\n");
+        if (cb_session) { free_all(); cb.owner = NULL; cb.seq++; }
+        cb_session = sess;
+    }
+    W32_UNLOCK();
+    if (!member) {
+        static u32 logged;
+        if (logged++ < 8) kg_log("[gui] clipboard: process %u is not in the interactive logon session: refused\n", current_pid());
+        return 1;
+    }
+    return 0;
+}
+
 static void notify_change(void)
 {
     cb.seq++;
@@ -207,6 +236,7 @@ static u64 k_Clipboard(int op, u64 a, u64 b, u64 c, u64 d)
         if (copy_to_user((void *)b, name, (size_t)(len + 1) * 2) != 0) return 0;
         return (u64)len;
     }
+    if (cb_denied()) return 0;
     W32_LOCK();
     switch (op) {
     case CB_OPEN: {
@@ -234,7 +264,7 @@ static u64 k_Clipboard(int op, u64 a, u64 b, u64 c, u64 d)
         r = 1;
         break;
     }
-    case CB_SET: r = cb_set((UINT)a, (const u8 *)b, c); break;
+    case CB_SET: r = cb_set((UINT)a, (const u8 *)b, c); if (r) { extern void uipi_clip_written(void); uipi_clip_written(); } break;
     case CB_GET: r = cb_get((UINT)a, (u8 *)b, c); break;
     case CB_HAS: r = find_fmt((UINT)a) != NULL; break;
     case CB_DELAYED: { cfmt *f = find_fmt((UINT)a); r = f && f->delayed; break; }

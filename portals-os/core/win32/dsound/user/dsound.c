@@ -860,11 +860,13 @@ USER_DLL(dsound, "dsound.dll", dsound_exports);
 /* Programs built with Microsoft's dsound.lib import these by ordinal (the
  * loader asks through oleaut32's builtin_ordinal_name). */
 const char *media_ordinal_name(const char *dll, u16 ord);
+const char *xinput_ordinal_name(const char *dll, u16 ord) __attribute__((weak));       /* win32/xinput */
 const char *media_ordinal_name(const char *dll, u16 ord)
 {
     static const char *const t[] = { NULL, "DirectSoundCreate", "DirectSoundEnumerateA", "DirectSoundEnumerateW", "DllCanUnloadNow",
         "DllGetClassObject", "DirectSoundCaptureCreate", "DirectSoundCaptureEnumerateA", "DirectSoundCaptureEnumerateW", "GetDeviceID",
         "DirectSoundFullDuplexCreate", "DirectSoundCreate8", "DirectSoundCaptureCreate8" };
-    if (stricmp_(dll, "dsound.dll") || ord >= sizeof t / sizeof t[0]) return NULL;
+    if (stricmp_(dll, "dsound.dll")) return xinput_ordinal_name ? xinput_ordinal_name(dll, ord) : NULL;
+    if (ord >= sizeof t / sizeof t[0]) return NULL;
     return t[ord];
 }

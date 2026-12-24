@@ -46,9 +46,10 @@ typedef struct {
     volatile u32 irq_is;         /* port interrupt status the handler saw */
     kevent_t ev;
     int irq;                     /* vector, -1 = polled */
+    u64 mem_phys;                /* command list, FIS area */
 } aport;
 
-typedef struct { volatile u8 *hba; aport *port[32]; } actrl;
+typedef struct { volatile u8 *hba; aport *port[32]; int irq; pm_dev_t pm; } actrl;
 
 static int ata_cmd(aport *a, u8 cmd, u64 lba, u32 count, u32 bytes, int write)
 {
@@ -138,6 +139,77 @@ static void ah_irq(int vector, void *ctx)
     storage_irqs++;
 }
 
+/* Give a stopped port its memory and start receiving; waits for the device's
+ * first register FIS (the signature). */
+static void port_start(aport *a)
+{
+    volatile u8 *p = a->port;
+    port_stop(p);
+    reg_w64(p, P_CLB, a->mem_phys);
+    reg_w64(p, P_FB, a->mem_phys + 1024);
+    reg_w32(p, P_SERR, 0xFFFFFFFF);
+    reg_w32(p, P_IS, 0xFFFFFFFF);
+    reg_w32(p, P_IE, a->irq >= 0 ? IE_BITS : 0);
+    /* With FIS receive on, the device's first register FIS arrives and
+     * sets the signature (and clears BSY). */
+    reg_w32(p, P_CMD, reg_r32(p, P_CMD) | CMD_FRE);
+    if (!sg_wait(!(reg_r32(p, P_TFD) & 0x88) && reg_r32(p, P_SIG) != 0xFFFFFFFF, 500)) {
+        reg_w32(p, P_SCTL, (reg_r32(p, P_SCTL) & ~0xFu) | 1);     /* no FIS yet: COMRESET the link */
+        sleep_ms(2);
+        reg_w32(p, P_SCTL, reg_r32(p, P_SCTL) & ~0xFu);
+        sg_wait(!(reg_r32(p, P_TFD) & 0x88) && reg_r32(p, P_SIG) != 0xFFFFFFFF, 1000);
+        reg_w32(p, P_SERR, 0xFFFFFFFF);
+    }
+}
+
+/* Take the controller from the firmware and reset it: AHCI mode, interrupts off. */
+static int hba_reset(volatile u8 *hba)
+{
+    if (reg_r32(hba, CAP2) & 1) {                               /* take it over from the firmware */
+        reg_w32(hba, BOHC, reg_r32(hba, BOHC) | 2);
+        sg_wait(!(reg_r32(hba, BOHC) & 1), 1000);
+    }
+    reg_w32(hba, GHC, GHC_AE);
+    reg_w32(hba, GHC, GHC_AE | GHC_HR);                         /* HBA reset */
+    if (!sg_wait(!(reg_r32(hba, GHC) & GHC_HR), 1000)) { sg_log("[storage] AHCI: reset failed\n"); return -1; }
+    reg_w32(hba, GHC, GHC_AE);                                  /* AHCI mode, interrupts off for now */
+    return 0;
+}
+
+/* S3 (kapi.h): the VFS holds the disks still, so no command is on its way. */
+static int ah_pm_suspend(void *ctx)
+{
+    actrl *c = ctx;
+    for (int n = 0; n < 32; n++) {
+        aport *a = c->port[n];
+        if (!a) continue;
+        if (ah_flush(&a->blk)) return -1;
+        ata_cmd(a, 0xE0, 0, 0, 0, 0);                           /* STANDBY IMMEDIATE: heads parked (SSDs ignore it) */
+    }
+    reg_w32(c->hba, GHC, GHC_AE);                               /* interrupts off */
+    for (int n = 0; n < 32; n++) if (c->port[n]) port_stop(c->port[n]->port);
+    return 0;
+}
+static int ah_pm_resume(void *ctx)
+{
+    actrl *c = ctx;
+    int bad = 0;
+    if (hba_reset(c->hba)) return -1;
+    for (int n = 0; n < 32; n++) if (c->port[n]) reg_w32(c->port[n]->port, P_CMD, reg_r32(c->port[n]->port, P_CMD) | 6);   /* spin up, power on */
+    if (c->irq >= 0) reg_w32(c->hba, GHC, GHC_AE | GHC_IE);
+    for (int n = 0; n < 32; n++) {
+        aport *a = c->port[n];
+        if (!a) continue;
+        volatile u8 *p = a->port;
+        sg_wait((reg_r32(p, P_SSTS) & 0xF) == 3, 10000);          /* a disk may take seconds to spin up */
+        port_start(a);
+        sg_wait(!(reg_r32(p, P_TFD) & 0x88), 10000);
+        reg_w32(p, P_CMD, reg_r32(p, P_CMD) | CMD_ST);
+        if (reg_r32(p, P_SIG) != 0x00000101 || ata_cmd(a, 0xEC, 0, 0, 512, 0)) { sg_log("[storage] %s: no answer after waking\n", a->blk.name); bad = 1; }
+    }
+    return bad ? -1 : 0;
+}
+
 static void port_init(actrl *ctl, volatile u8 *hba, int n, int irq)
 {
     volatile u8 *p = hba + 0x100 + n * 0x80;
@@ -151,25 +223,11 @@ static void port_init(actrl *ctl, volatile u8 *hba, int n, int irq)
     a->port = p;
     a->cl = (u32 *)mem;
     a->table = mem + 2048; a->table_phys = mem_phys + 2048;
-    port_stop(p);
-    reg_w64(p, P_CLB, mem_phys);
-    reg_w64(p, P_FB, mem_phys + 1024);
-    reg_w32(p, P_SERR, 0xFFFFFFFF);
-    reg_w32(p, P_IS, 0xFFFFFFFF);
+    a->mem_phys = mem_phys;
     a->irq = irq;
     kevent_init(&a->ev, 0, 0);
     ctl->port[n] = a;
-    reg_w32(p, P_IE, irq >= 0 ? IE_BITS : 0);
-    /* With FIS receive on, the device's first register FIS arrives and
-     * sets the signature (and clears BSY). */
-    reg_w32(p, P_CMD, reg_r32(p, P_CMD) | CMD_FRE);
-    if (!sg_wait(!(reg_r32(p, P_TFD) & 0x88) && reg_r32(p, P_SIG) != 0xFFFFFFFF, 500)) {
-        reg_w32(p, P_SCTL, (reg_r32(p, P_SCTL) & ~0xFu) | 1);     /* no FIS yet: COMRESET the link */
-        sleep_ms(2);
-        reg_w32(p, P_SCTL, reg_r32(p, P_SCTL) & ~0xFu);
-        sg_wait(!(reg_r32(p, P_TFD) & 0x88) && reg_r32(p, P_SIG) != 0xFFFFFFFF, 1000);
-        reg_w32(p, P_SERR, 0xFFFFFFFF);
-    }
+    port_start(a);
     if (reg_r32(p, P_SIG) != 0x00000101) { ctl->port[n] = NULL; reg_w32(p, P_IE, 0); port_stop(p); return; }   /* not a SATA disk (e.g. ATAPI) */
     reg_w32(p, P_CMD, reg_r32(p, P_CMD) | CMD_ST);
 
@@ -177,7 +235,7 @@ static void port_init(actrl *ctl, volatile u8 *hba, int n, int irq)
     if (ata_cmd(a, 0xEC, 0, 0, 512, 0)) { ctl->port[n] = NULL; reg_w32(p, P_IE, 0); return; }   /* IDENTIFY DEVICE */
     u16 *id = (u16 *)a->bounce;
     u64 sectors = id[100] | (u64)id[101] << 16 | (u64)id[102] << 32 | (u64)id[103] << 48;
-    if (!(id[83] & (1 << 10)) || !sectors) { sg_log("[storage] %s: no LBA48, skipped\n", a->blk.name); return; }
+    if (!(id[83] & (1 << 10)) || !sectors) { sg_log("[storage] %s: no LBA48, skipped\n", a->blk.name); ctl->port[n] = NULL; return; }
     u32 ss = 512;
     if ((id[106] & 0xC000) == 0x4000 && (id[106] & (1 << 12))) ss = (id[117] | (u32)id[118] << 16) * 2;
     char model[41];
@@ -201,18 +259,13 @@ static int ahci_probe(pci_dev_t *pd)
     pci_enable(pd, 1);
     pci_write16(pd, 4, pci_read16(pd, 4) | 0x400);           /* legacy INTx off: MSI or polling */
     volatile u8 *hba = map_mmio(abar, 0x1100);
-    if (reg_r32(hba, CAP2) & 1) {                               /* take it over from the firmware */
-        reg_w32(hba, BOHC, reg_r32(hba, BOHC) | 2);
-        sg_wait(!(reg_r32(hba, BOHC) & 1), 1000);
-    }
-    reg_w32(hba, GHC, GHC_AE);
-    reg_w32(hba, GHC, GHC_AE | GHC_HR);                         /* HBA reset */
-    if (!sg_wait(!(reg_r32(hba, GHC) & GHC_HR), 1000)) { sg_log("[storage] AHCI: reset failed\n"); return -1; }
-    reg_w32(hba, GHC, GHC_AE);                                  /* AHCI mode, interrupts off for now */
+    if (hba_reset(hba)) return -1;
     actrl *ctl = sg_malloc(sizeof *ctl);
     if (!ctl) return -1;
     ctl->hba = hba;
-    int irq = sg_irq_setup(pd, ah_irq, ctl);
+    int irq = ctl->irq = sg_irq_setup(pd, ah_irq, ctl);
+    ctl->pm = (pm_dev_t){ .name = "ahci", .pci = pd, .order = PM_STORAGE, .suspend = ah_pm_suspend, .resume = ah_pm_resume, .ctx = ctl };
+    pm_register(&ctl->pm);
     if (irq >= 0) reg_w32(hba, GHC, GHC_AE | GHC_IE);
     u32 pi = reg_r32(hba, PI);
     sg_log("[storage] AHCI at %02x:%02x.%x, %d ports\n", pd->bus, pd->dev, pd->fn, (reg_r32(hba, CAP) & 31) + 1);

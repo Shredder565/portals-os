@@ -201,6 +201,7 @@ static void run_startup(void)
     kfree(text);
 }
 
+void se_console_gate(void);
 static void shell_thread(void *arg)
 {
     (void)arg;
@@ -215,6 +216,7 @@ static void shell_thread(void *arg)
     con_puts("\nType \"help\" for commands.\n");
     for (;;) {
         char line[256];
+        se_console_gate();              /* "secure_console on": an administrator signs in first */
         con_puts("portals> ");
         if (con_readline(line, sizeof line) < 0) continue;
         shell_exec(line);

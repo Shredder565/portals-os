@@ -230,8 +230,50 @@ NTSTATUS WINAPI NtQuerySystemInformation(u32 cls, void *buf, u32 len, u32 *ret)
         if (ret) *ret = need;
         if (len < need) return STATUS_INFO_LENGTH_MISMATCH;
         memset(buf, 0, need);
-        u64 up = tick_ms() * 10000;
-        for (u32 i = 0; i < n; i++) { *(u64 *)((u8 *)buf + i * 48 + 8) = up; }   /* KernelTime (incl. idle) */
+        u64 up = tick_ms() * 10000, shared = sys_proc_info(4) * 10000 / (n ? n : 1);
+        for (u32 i = 0; i < n; i++) {
+            u64 idle = sys_proc_info(6, (u64)i);           /* this processor's own idle time (ms) */
+            idle = idle == (u64)-1 ? shared : idle * 10000;
+            if (idle > up) idle = up;
+            *(u64 *)((u8 *)buf + i * 48 + 0) = idle;       /* IdleTime */
+            *(u64 *)((u8 *)buf + i * 48 + 8) = idle;       /* KernelTime (incl. idle) */
+            *(u64 *)((u8 *)buf + i * 48 + 16) = up - idle; /* UserTime */
+        }
+        return STATUS_SUCCESS;
+    }
+    case 5: {                                              /* SystemProcessInformation: one entry per process, no thread array */
+        kproc_info *k = proc_alloc(256 * sizeof *k);
+        if (!k) return STATUS_INFO_LENGTH_MISMATCH;
+        long long c = (long long)sys_proc_info(5, k, 256);
+        int n = c < 0 ? 0 : c > 256 ? 256 : (int)c;
+        u32 need = 0;
+        for (int i = 0; i < n; i++) need += 0x100 + ((((u32)strlen(k[i].name) + 1) * 2 + 7) & ~7u);
+        if (ret) *ret = need;
+        if (len < need || !buf) { proc_free(k); return STATUS_INFO_LENGTH_MISMATCH; }
+        memset(buf, 0, need);
+        u8 *e = buf;
+        u64 boot = filetime_now() - tick_ms() * 10000;
+        for (int i = 0; i < n; i++) {
+            u32 nl = (u32)strlen(k[i].name), size = 0x100 + (((nl + 1) * 2 + 7) & ~7u);
+            *(u32 *)(e + 0x00) = i == n - 1 ? 0 : size;    /* NextEntryOffset */
+            *(u32 *)(e + 0x04) = 0;                        /* NumberOfThreads in the array that follows: none */
+            *(u64 *)(e + 0x20) = boot + k[i].start_ms * 10000;   /* CreateTime */
+            *(u64 *)(e + 0x28) = k[i].cpu_ms * 10000;      /* UserTime */
+            wchar *nm = (wchar *)(e + 0x100);
+            size_t wl = utf8_to_utf16(k[i].name, nl, nm, nl);
+            *(u16 *)(e + 0x38) = (u16)(wl * 2); *(u16 *)(e + 0x3A) = (u16)(wl * 2 + 2); *(u64 *)(e + 0x40) = (u64)nm;   /* ImageName */
+            *(u32 *)(e + 0x48) = k[i].prio;                /* BasePriority */
+            *(u64 *)(e + 0x50) = k[i].pid;                 /* UniqueProcessId */
+            *(u64 *)(e + 0x58) = k[i].parent_pid;          /* InheritedFromUniqueProcessId */
+            *(u32 *)(e + 0x60) = (u32)k[i].handles;        /* HandleCount */
+            *(u64 *)(e + 0x80) = k[i].commit_pages << 12;  /* VirtualSize */
+            *(u64 *)(e + 0x90) = k[i].ws_pages << 12;      /* PeakWorkingSetSize */
+            *(u64 *)(e + 0x98) = k[i].ws_pages << 12;      /* WorkingSetSize */
+            *(u64 *)(e + 0xB8) = k[i].commit_pages << 12;  /* PagefileUsage */
+            *(u64 *)(e + 0xC8) = k[i].commit_pages << 12;  /* PrivatePageCount */
+            e += size;
+        }
+        proc_free(k);
         return STATUS_SUCCESS;
     }
     case 35: { u8 kd[2] = { 0, 1 }; return put_info(buf, len, ret, kd, 2); }   /* SystemKernelDebuggerInformation */

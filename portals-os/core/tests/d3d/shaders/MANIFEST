@@ -1,0 +1,26 @@
+# NAME KIND(asm|hlsl) FILE [PROFILE ENTRY]  -> gen/blobs.h (tools/mkshaders.sh, needs Wine's d3dcompiler_47 on the build host)
+t_vs11        asm t_vs11.asm
+t_vs20_math   asm t_vs20_math.asm
+t_vs20_flow   asm t_vs20_flow.asm
+t_vs30        asm t_vs30.asm
+t_ps11        asm t_ps11.asm
+t_ps14        asm t_ps14.asm
+t_ps20        asm t_ps20.asm
+t_ps30        asm t_ps30.asm
+phong9_vs3    hlsl phong9_vs.hlsl vs_3_0 main
+phong9_ps3    hlsl phong9_ps.hlsl ps_3_0 main
+phong9_vs2    hlsl phong9_vs.hlsl vs_2_0 main
+phong9_ps2    hlsl phong9_ps.hlsl ps_2_0 main
+t11_vs4       hlsl t11_vs.hlsl vs_4_0 main
+t11_ps4       hlsl t11_ps.hlsl ps_4_0 main
+t11_vs5       hlsl t11_vs.hlsl vs_5_0 main
+t11_ps5       hlsl t11_ps.hlsl ps_5_0 main
+d11_color_vs  hlsl d11_color_vs.hlsl vs_4_0 main
+d11_color_ps  hlsl d11_color_ps.hlsl ps_4_0 main
+d11_tex_vs    hlsl d11_tex_vs.hlsl vs_4_0 main
+d11_tex_ps    hlsl d11_tex_ps.hlsl ps_4_0 main
+d11_phong_vs  hlsl d11_phong_vs.hlsl vs_5_0 main
+d11_phong_ps  hlsl d11_phong_ps.hlsl ps_5_0 main
+d11_inst_vs   hlsl d11_inst_vs.hlsl vs_4_0 main
+d11_inst_ps   hlsl d11_inst_ps.hlsl ps_4_0 main
+demo9_ps      hlsl demo9_ps.hlsl ps_2_0 main

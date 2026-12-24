@@ -1,0 +1,17 @@
+# tests/logon/run.sh, part 1, boot 1: access checks, privileges, UIPI, port names, COM permissions.
+ver
+users add alice alice-pw1
+users add bob bob-pw1
+logontest setup
+runas /user:alice /bg logontest squat
+start logontest hold
+start logontest comsrv a
+start logontest comsrv b
+logontest wait
+runas /user:alice logontest user
+runas /user:bob logontest other
+runas /user:alice logontest comcli
+logontest admin
+logontest quit
+eventlog 30
+logontest shutdown

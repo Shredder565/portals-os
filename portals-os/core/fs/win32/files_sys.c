@@ -79,6 +79,13 @@ static void watch_drop(wf_obj *o);
 /* src/se.c: may the calling program do this? (0 or ERROR_ACCESS_DENIED; kernel callers always may) */
 u32 se_file_access(const char *full, u32 wf_access, u32 disp, u32 flags) __attribute__((weak));
 u32 se_file_op(const char *full, int op) __attribute__((weak));
+u32 se_file_list(const char *dir) __attribute__((weak));                    /* FILE_LIST_DIRECTORY (FindFirstFile) */
+u32 se_file_stat(const char *full) __attribute__((weak));                   /* FILE_READ_ATTRIBUTES, or list on the folder */
+u32 se_file_execute(const char *full) __attribute__((weak));                /* FILE_EXECUTE (programs and DLLs) */
+u32 se_file_rename(const char *from, const char *to) __attribute__((weak));
+void se_file_created(const char *full, int is_dir) __attribute__((weak));   /* lpSecurityAttributes of the new file */
+void se_file_deleted(const char *full) __attribute__((weak));
+void se_file_renamed(const char *from, const char *to) __attribute__((weak));
 
 static wf_obj *open_list;
 static sg_lock_t list_lk;
@@ -166,7 +173,7 @@ static void wf_destroy(kobj_ext *x)
     if (o->w) watch_drop(o);
     if (o->f) vfs_close(o->f);
     if (o->d) vfs_closedir(o->d);
-    if (del) { if (o->kind == K_DIR) vfs_rmdir(o->path); else vfs_delete(o->path); }
+    if (del) { if (o->kind == K_DIR) vfs_rmdir(o->path); else vfs_delete(o->path); if (se_file_deleted) se_file_deleted(o->path); }
     kfree(o->path);
     kfree(o);
 }
@@ -301,8 +308,12 @@ static u64 sys_open(ARGS)
     if (!full) return ERROR_NOT_ENOUGH_MEMORY;
     u32 e = user_path(a1, full);
     wf_obj *o = NULL;
+    vfs_info *vi = e ? NULL : kmalloc(sizeof *vi);
+    int existed = vi && vfs_stat(full, vi) == 0;
+    kfree(vi);
     if (!e && se_file_access) e = se_file_access(full, (u32)a2 | ((u32)a5 & WF_F_DELETE_ON_CLOSE ? WF_A_DELETE : 0), (u32)a4, (u32)a5);
     if (!e) e = open_obj(full, (u32)a2, (u32)a3, (u32)a4, (u32)a5, &o);
+    if (o && !existed && se_file_created) se_file_created(full, 0);         /* a new file: its descriptor (lpSecurityAttributes) */
     kfree(full);
     if (o) {
         u64 h = new_handle(o);
@@ -422,6 +433,7 @@ static u64 sys_stat(ARGS)
     vfs_info *vi = kmalloc(sizeof *vi);
     u64 e = full && vi ? user_path(a1, full) : ERROR_NOT_ENOUGH_MEMORY;
     if (!e) e = (u64)vfs_stat(full, vi);
+    if (!e && se_file_stat) e = se_file_stat(full);
     if (!e) { if (!vi->name[0]) strcpy(vi->name, full); e = info_to_user(a2, vi, full); }
     kfree(full); kfree(vi);
     return e;
@@ -494,7 +506,8 @@ static u64 sys_find_first(ARGS)
                 if (dl == 2) dl = 3;                              /* keep the root's '\' */
                 o->path[dl] = 0;
                 o->dots = dl > 3 ? 2 : 0;
-                int ve = vfs_opendir(o->path, &o->d);
+                int ve = se_file_list ? (int)se_file_list(o->path) : 0;   /* may the caller list this folder? */
+                if (!ve) ve = vfs_opendir(o->path, &o->d);
                 if (ve) e = ve == VFS_E_FILE_NOT_FOUND ? VFS_E_PATH_NOT_FOUND : (u64)ve;
                 else {
                     e = find_next(o, vi);
@@ -546,6 +559,8 @@ static u64 path_op(u64 upath, int op)
             e = (u64)vfs_rmdir(full);
             if (e == VFS_E_INVALID_NAME) e = ERROR_DIRECTORY;    /* not a directory */
         } else e = (u64)vfs_delete(full);
+        if (!e && op == 0 && se_file_created) se_file_created(full, 1);
+        if (!e && op != 0 && se_file_deleted) se_file_deleted(full);
     }
     kfree(full);
     return e;
@@ -560,8 +575,11 @@ static u64 sys_rename(ARGS)
     char *from = kmalloc(VFS_PATH_MAX), *to = kmalloc(VFS_PATH_MAX);
     u64 e = from && to ? user_path(a1, from) : ERROR_NOT_ENOUGH_MEMORY;
     if (!e) e = user_path(a2, to);
-    if (!e && se_file_op) e = se_file_op(from, 3);
-    if (!e && se_file_access) e = se_file_access(to, WF_A_WRITE, VFS_OPEN_ALWAYS, 0);
+    if (!e && se_file_rename) e = se_file_rename(from, to);
+    else {
+        if (!e && se_file_op) e = se_file_op(from, 3);
+        if (!e && se_file_access) e = se_file_access(to, WF_A_WRITE, VFS_OPEN_ALWAYS, 0);
+    }
     if (!e && (is_open_path(from) || (!same_path(from, to) && is_open_path(to)))) e = ERROR_SHARING_VIOLATION;
     if (!e) {
         e = (u64)vfs_rename(from, to, (a3 & MOVEFILE_REPLACE_EXISTING) != 0);
@@ -571,6 +589,7 @@ static u64 sys_rename(ARGS)
             else if (!(e = copy_file(from, to, !(a3 & MOVEFILE_REPLACE_EXISTING)))) e = (u64)vfs_delete(from);
         }
         if (e == VFS_E_FILE_EXISTS) e = VFS_E_ALREADY_EXISTS;
+        if (!e && se_file_renamed) se_file_renamed(from, to);
     }
     kfree(from); kfree(to);
     return e;
@@ -584,7 +603,11 @@ static u64 sys_copy(ARGS)
     if (!e) e = user_path(a2, to);
     if (!e && se_file_access) e = se_file_access(from, WF_A_READ, VFS_OPEN_EXISTING, 0);
     if (!e && se_file_access) e = se_file_access(to, WF_A_WRITE, a3 ? VFS_CREATE_NEW : VFS_CREATE_ALWAYS, 0);
+    vfs_info *cvi = e ? NULL : kmalloc(sizeof *cvi);
+    int existed = cvi && vfs_stat(to, cvi) == 0;
+    kfree(cvi);
     if (!e) e = copy_file(from, to, a3 != 0);
+    if (!e && !existed && se_file_created) se_file_created(to, 0);
     kfree(from); kfree(to);
     return e;
 }
@@ -980,8 +1003,8 @@ int winfile_find_program(const char *cwd, const char *prog, char *full, u32 full
     strcpy(name, prog);
     if (n < 4 || stricmp_(name + n - 4, ".exe")) strcat(name, ".exe");
     int has_dir = strchr(name, '\\') || strchr(name, '/') || strchr(name, ':');
-    const char *dirs[2] = { cwd, "C:\\PORTALS\\APPS" };
-    for (int i = 0; i < (has_dir ? 1 : 2); i++) {
+    const char *dirs[3] = { cwd, "C:\\PORTALS\\APPS", "C:\\PORTALS\\SYSTEM" };     /* SYSTEM: the shell's own programs (explorer.exe) */
+    for (int i = 0; i < (has_dir ? 1 : 3); i++) {
         if (vfs_full_path(dirs[i], name, cand, sizeof cand)) continue;
         vfs_info vi;
         if (vfs_stat(cand, &vi) || (vi.attr & VFS_ATTR_DIRECTORY)) continue;
@@ -989,6 +1012,7 @@ int winfile_find_program(const char *cwd, const char *prog, char *full, u32 full
         if (slash && (size_t)(slash + 1 - cand) + strlen(vi.name) < sizeof cand) strcpy(slash + 1, vi.name);
         if (strlen(cand) >= fullsize) continue;
         strcpy(full, cand);
+        if (se_file_execute && se_file_execute(cand)) return 5;    /* no FILE_EXECUTE for the caller: access denied */
         if (vi.size > MAX_APP_SIZE) return 8;
         vfs_file *f;
         if (vfs_open(cand, VFS_READ, VFS_OPEN_EXISTING, 0, &f)) continue;
@@ -1015,6 +1039,7 @@ int kfile_read_all(const char *path, u8 **buf, u64 *size, u64 max)
     int e = vfs_full_path(cwd_of(), path, full, VFS_PATH_MAX);
     vfs_file *f = NULL;
     vfs_info vi;
+    if (!e && se_file_execute && !vfs_stat(full, &vi) && !(vi.attr & VFS_ATTR_DIRECTORY) && se_file_execute(full)) { kfree(full); return 5; }   /* a DLL the caller may not execute */
     if (!e) e = vfs_open(full, VFS_READ, VFS_OPEN_EXISTING, 0, &f);
     kfree(full);
     if (e) return e == VFS_E_ACCESS_DENIED ? 2 : e;            /* a directory */

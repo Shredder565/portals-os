@@ -23,7 +23,8 @@ done
 # exception handling walks through its frames too. Embedded in the core.
 UFLAGS=(-std=gnu11 -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib -DPORTALS_USER_BUILD
         -fno-stack-protector -fno-stack-check -mno-stack-arg-probe
-        -fno-tree-loop-distribute-patterns -fno-strict-aliasing -fno-math-errno)
+        -fno-tree-loop-distribute-patterns -fno-strict-aliasing -fno-math-errno
+        -DPORTALS_H264="${PORTALS_H264:-1}")     # PORTALS_H264=0 ./build.sh: without the H.264 and AAC decoders (patents: win32/mf/README.md)
 echo "== building portals.dll (user mode)"
 rm -rf "$OUT/obj"; mkdir -p "$OUT/obj"
 # compile_group KIND DIR FLAGS...: compile every .c under DIR into objects
@@ -168,9 +169,51 @@ if python3 win32/opengl/tools/mkexports.py win32/opengl/src "$GLO" $WGL_EXPORTS 
         -Wl,--out-implib,"$GLO/libglu32.a" "$GLO/libopengl32.a" 2>>"$GLO/errors.txt"; then :
 elif [ "${STRICT_EXTERNAL:-0}" = 1 ]; then cat "$GLO/errors.txt"; exit 1
 else echo "   ! win32/opengl does not compile right now; left out ($(grep -m1 -o 'error: .*' "$GLO/errors.txt" | cut -c1-90))"; rm -f "$OUT/system/opengl32.dll" "$OUT/system/glu32.dll"; fi
+# ---- 3c'. Direct3D (win32/d3d9, win32/d3d11, win32/dxgi): d3d9.dll, d3d11.dll and dxgi.dll in C:\PORTALS\SYSTEM ----
+# Front ends on the same pipeline as opengl32.dll (win32/opengl/src: shader IR, driver interface, software
+# rasteriser with its JIT). Each DLL links its own copy of that pipeline for now.
+D3DO="$OUT/obj/d3d"; mkdir -p "$D3DO"
+PGLCORE=(win32/opengl/src/sw_drv.c win32/opengl/src/sw_exec.c win32/opengl/src/sw_jit.c win32/opengl/src/sw_tex.c win32/opengl/src/glsl_pp.c
+         win32/opengl/src/glsl_parse.c win32/opengl/src/glsl_gen.c win32/opengl/src/ir_build.c win32/opengl/src/pgl_util.c win32/opengl/src/plat_win32.c)
+D3DFLAGS=(-std=gnu11 -O3 -msse2 -fno-math-errno -fno-strict-aliasing -fno-trapping-math -Wall -Wno-clobbered -Wno-attributes -Iwin32/opengl/src -Iwin32/d3d9 -Iwin32/d3d11 -Iwin32/dxgi)
+d3d_dll() {     # NAME SOURCES... -- LIBS...
+    local name=$1; shift
+    local srcs=() libs=()
+    while [ $# -gt 0 ] && [ "$1" != "--" ]; do srcs+=("$1"); shift; done
+    [ $# -gt 0 ] && shift
+    libs=("$@")
+    if "$CC" "${D3DFLAGS[@]}" -shared -static-libgcc -s -o "$OUT/system/$name.dll" "${srcs[@]}" -Wl,--out-implib,"$D3DO/lib$name.a" -L"$D3DO" "${libs[@]}" 2>"$D3DO/$name-errors.txt"; then :
+    elif [ "${STRICT_EXTERNAL:-0}" = 1 ]; then cat "$D3DO/$name-errors.txt"; exit 1
+    else echo "   ! $name.dll does not compile right now; left out ($(grep -m1 -o 'error: .*' "$D3DO/$name-errors.txt" | cut -c1-90))"; rm -f "$OUT/system/$name.dll"; fi
+}
+[ -f win32/d3d9/d3d9.def ] && d3d_dll d3d9 win32/d3d9/*.c "${PGLCORE[@]}" win32/d3d9/d3d9.def -- -lgdi32 -luser32 -ldxguid -luuid
+# d3d11.dll holds the device, the context and the DXGI objects (win32/dxgi/dxgi_impl.c); dxgi.dll's entry points forward to it
+[ -f win32/d3d11/d3d11.def ] && d3d_dll d3d11 win32/d3d11/*.c win32/dxgi/dxgi_impl.c "${PGLCORE[@]}" win32/d3d11/d3d11.def -- -lgdi32 -luser32 -ldxguid -luuid
+[ -f win32/dxgi/dxgi.def ] && d3d_dll dxgi win32/dxgi/dxgi_dll.c win32/dxgi/dxgi.def -- -ldxguid -luuid
 for f in "$OUT"/apps/*.dll "$OUT"/system/*.dll; do echo "   $(basename "$f"): $(stat -c %s "$f") bytes"; done
 # TLS trust anchors (crypt32 Root store): Mozilla's CA list -> C:\PORTALS\SYSTEM\certs.pem
 net/tls/mkroots.sh "$OUT/system/certs.pem" || true
+
+# ---- 3d. the Portals desktop (apps/): Win32 programs of ours, plain mingw-w64 ------------
+# explorer.exe (the file manager; started first it is also the shell: desktop icons, taskbar,
+# Start menu, Alt+Tab) goes to C:\PORTALS\SYSTEM (the "desktop" command starts it: registry
+# Winlogon\Shell); settings.exe, taskmgr.exe, notepad.exe, terminal.exe (the console window),
+# run.exe (Win+R) and cmd.exe (the terminal's command interpreter) to C:\PORTALS\APPS.
+# Each links apps/common (drawing, theme, icons). No third-party libraries.
+echo "== building the desktop programs (apps/)"
+APFLAGS=(-O2 -s -Wall -Wextra -fno-math-errno -Iapps/common)
+APLIBS=(-lshell32 -lshlwapi -lole32 -luuid -lcomctl32 -lcomdlg32 -lnetapi32 -lpowrprof -liphlpapi -ladvapi32 -lgdi32 -luser32)
+rm -f "$OUT/system/explorer.exe"
+for p in explorer settings taskmgr notepad terminal run; do
+    ls apps/$p/*.c >/dev/null 2>&1 || continue
+    dest="$OUT/apps/$p.exe"; [ "$p" = explorer ] && dest="$OUT/system/$p.exe"
+    "$CC" "${APFLAGS[@]}" -mwindows -o "$dest" apps/$p/*.c apps/common/*.c "${APLIBS[@]}"
+    size=$(stat -c %s "$dest")
+    [ "$size" -lt $((2 * 1024 * 1024)) ] || { echo "   $p.exe is $size bytes: over the 2 MB limit"; exit 1; }
+    echo "   $p.exe: $size bytes"
+done
+"$CC" -O2 -s -Wall -Wextra -o "$OUT/apps/cmd.exe" apps/terminal/cmd/cmd.c
+echo "   cmd.exe: $(stat -c %s "$OUT/apps/cmd.exe") bytes"
 
 # ---- 4. FAT file system with the core, the programs and STARTUP.TXT --------
 # make_fat IMAGE STARTUP_FILE [EXTRA_APP...]
@@ -185,6 +228,7 @@ make_fat() {
     mcopy -i "$img" "$OUT"/apps/*.exe ::/PORTALS/APPS/
     if ls "$OUT"/apps/*.dll >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/apps/*.dll ::/PORTALS/APPS/; fi
     if ls "$OUT"/system/*.dll >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/system/*.dll ::/PORTALS/SYSTEM/; fi
+    if ls "$OUT"/system/*.exe >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/system/*.exe ::/PORTALS/SYSTEM/; fi   # explorer.exe
     if [ -f "$OUT/system/certs.pem" ]; then mcopy -i "$img" "$OUT/system/certs.pem" ::/PORTALS/SYSTEM/; fi
     mcopy -i "$img" "$startup" ::/PORTALS/STARTUP.TXT
     for extra in "$@"; do mcopy -i "$img" "$extra" ::/PORTALS/APPS/; done

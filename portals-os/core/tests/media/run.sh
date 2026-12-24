@@ -13,6 +13,9 @@
 #      ffmpeg with timecodes in the picture and beeps in the sound: a
 #      screenshot of a frame (QMP screendump), the audio frequency, and A/V
 #      sync within +-80 ms.
+#   4. QEMU boot 3: WASAPI capture; boot 4: the same player with an MP4 file
+#      (H.264 High profile with B-frames + AAC-LC), and mfmp4.exe: the source
+#      reader's formats, seeking and the refusal of interlaced / 10-bit video.
 # Work files, WAVs, screenshots and serial logs: $W (default /tmp/media-test).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -57,7 +60,7 @@ lc() {      # lc N TEXT DESCRIPTION: a line in boot N's serial log
     if grep -qF -- "$2" "$W/clean$1.log"; then echo "PASS $3"; else echo "FAIL $3 (no \"$2\")"; rc=1; fi
 }
 
-ONLY=${MEDIA_ONLY:-1,2,3}
+ONLY=${MEDIA_ONLY:-1,2,3,4}
 if [[ ,$ONLY, == *,1,* ]]; then
 echo "== media boot 1: intel-hda + hda-duplex -> $W/out1.wav"
 mkimg "$W/boot1.img" "$here/STARTUP-MEDIA1.TXT"
@@ -79,31 +82,48 @@ if [ -s "$W/out1.wav" ]; then python3 "$here/analyze.py" "$W/out1.wav" --expect 
 else echo "FAIL media boot 1: no WAV written"; rc=1; fi
 fi
 
+# player_boot N FILE STARTUP PNG WHAT EXTRA...: mplay.exe plays FILE; screenshots, the recorded sound, A/V sync
+player_boot() {
+    local n=$1 file=$2 st=$3 png=$4 what=$5; shift 5
+    mkimg "$W/boot$n.img" "$st" "$file" "$@"
+    cp "$OVMF_VARS" "$W/vars$n.fd"
+    local start; start=$(date +%s)
+    timeout --kill-after=10 ${MEDIA_TIMEOUT:-900} python3 "$here/player-test.py" --log "$W/serial$n.log" --shot "$W/$png" \
+        --timeout ${MEDIA_TIMEOUT:-900} --qemu "-machine q35 -m 256M -drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE \
+        -drive if=pflash,format=raw,file=$W/vars$n.fd -drive format=raw,file=$W/boot$n.img -display none -net none -no-reboot \
+        -audiodev wav,id=a,path=$W/out$n.wav,out.frequency=48000 -device intel-hda -device hda-duplex,audiodev=a ${QEMU_EXTRA:-}" > "$W/player$n.txt" 2>&1
+    echo "   boot $n: QEMU ran $(( $(date +%s) - start ))s"
+    sed 's/^/   /' "$W/player$n.txt"
+    tr -d '\r' < "$W/serial$n.log" > "$W/clean$n.log"
+    lc $n "mplay: 320x240 at 15/1 fps (stride 1280), audio 44100 Hz 2 ch" "Media Foundation: source reader on the $what"
+    lc $n "RESULT mplay OK" "player: frames shown in a window (DIB section), sound through WASAPI, timecodes read back from the window"
+    grep "RESULT mplay" "$W/clean$n.log" | sed 's/^/   /'
+    local tc lags
+    tc=$(grep -m1 -o "SCREEN timecode=[0-9]*" "$W/player$n.txt" | cut -d= -f2)
+    lags=$(grep -o "SCREEN lag frames=[-0-9,]*" "$W/player$n.txt" | cut -d= -f2)
+    if [ -n "$tc" ] && [ "$tc" -ge 30 ] && [ "$tc" -le 45 ]; then echo "PASS screenshot $W/$png shows frame $tc (asked at frame 30)"
+    else echo "FAIL screenshot timecode \"$tc\" (expected 30..45)"; rc=1; fi
+    if [ -n "$lags" ] && ! tr ',' '\n' <<<"$lags" | grep -qvE '^-?[01]$'; then
+        echo "PASS the screen shows the frame the player presented last (5 screendumps, lag in frames: $lags)"
+    else echo "FAIL screen lags behind the player (frames: $lags)"; rc=1; fi
+    if [ -s "$W/out$n.wav" ]; then python3 "$here/analyze.py" "$W/out$n.wav" --expect player --log "$W/clean$n.log" || rc=1
+    else echo "FAIL media boot $n: no WAV written"; rc=1; fi
+}
+
 if [[ ,$ONLY, == *,2,* ]]; then
 echo "== media boot 2: the player: TEST.AVI (MJPEG 320x240 15 fps + MP3) -> $W/out2.wav, $W/player.png"
 python3 "$here/mkmedia.py" "$W/TEST.AVI" 5 || { echo "FAIL media: mkmedia.py"; exit 1; }
-mkimg "$W/boot2.img" "$here/STARTUP-MEDIA2.TXT" "$W/TEST.AVI"
-cp "$OVMF_VARS" "$W/vars2.fd"
-start=$(date +%s)
-timeout --kill-after=10 ${MEDIA_TIMEOUT:-900} python3 "$here/player-test.py" --log "$W/serial2.log" --shot "$W/player.png" \
-    --timeout ${MEDIA_TIMEOUT:-900} --qemu "-machine q35 -m 256M -drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE \
-    -drive if=pflash,format=raw,file=$W/vars2.fd -drive format=raw,file=$W/boot2.img -display none -net none -no-reboot \
-    -audiodev wav,id=a,path=$W/out2.wav,out.frequency=48000 -device intel-hda -device hda-duplex,audiodev=a ${QEMU_EXTRA:-}" > "$W/player.txt" 2>&1
-echo "   boot 2: QEMU ran $(( $(date +%s) - start ))s"
-cat "$W/player.txt" | sed 's/^/   /'
-tr -d '\r' < "$W/serial2.log" > "$W/clean2.log"
-lc 2 "mplay: 320x240 at 15/1 fps (stride 1280), audio 44100 Hz 2 ch" "Media Foundation: source reader on the AVI, MJPEG -> RGB32, MP3 -> PCM"
-lc 2 "RESULT mplay OK" "player: frames shown in a window (DIB section), sound through WASAPI, timecodes read back from the window"
-grep "RESULT mplay" "$W/clean2.log" | sed 's/^/   /'
-tc=$(grep -m1 -o "SCREEN timecode=[0-9]*" "$W/player.txt" | cut -d= -f2)
-lags=$(grep -o "SCREEN lag frames=[-0-9,]*" "$W/player.txt" | cut -d= -f2)
-if [ -n "$tc" ] && [ "$tc" -ge 30 ] && [ "$tc" -le 45 ]; then echo "PASS screenshot $W/player.png shows frame $tc (asked at frame 30)"
-else echo "FAIL screenshot timecode \"$tc\" (expected 30..45)"; rc=1; fi
-if [ -n "$lags" ] && ! tr ',' '\n' <<<"$lags" | grep -qvE '^-?[01]$'; then
-    echo "PASS the screen shows the frame the player presented last (5 screendumps, lag in frames: $lags)"
-else echo "FAIL screen lags behind the player (frames: $lags)"; rc=1; fi
-if [ -s "$W/out2.wav" ]; then python3 "$here/analyze.py" "$W/out2.wav" --expect player --log "$W/clean2.log" || rc=1
-else echo "FAIL media boot 2: no WAV written"; rc=1; fi
+player_boot 2 "$W/TEST.AVI" "$here/STARTUP-MEDIA2.TXT" player.png "AVI, MJPEG -> RGB32, MP3 -> PCM"
+fi
+
+if [[ ,$ONLY, == *,4,* ]]; then
+echo "== media boot 4: TEST.MP4 (H.264 High 320x240 15 fps + AAC-LC): the source reader's API, then the player -> $W/out4.wav, $W/player4.png"
+python3 "$here/mkmedia.py" "$W/TEST.MP4" 5 || { echo "FAIL media: mkmedia.py"; exit 1; }
+ffmpeg -loglevel error -y -f lavfi -i testsrc2=s=64x64:r=25:d=0.4 -c:v libx264 -x264-params interlaced=1 "$W/INTER.MP4" &&
+ffmpeg -loglevel error -y -f lavfi -i testsrc2=s=64x64:r=25:d=0.4 -c:v libx264 -pix_fmt yuv420p10le "$W/TENBIT.MP4" || { echo "FAIL media: ffmpeg"; exit 1; }
+player_boot 4 "$W/TEST.MP4" "$here/STARTUP-MEDIA4.TXT" player4.png "MP4, H.264 -> RGB32, AAC -> PCM" "$W/INTER.MP4" "$W/TENBIT.MP4"
+lc 4 "RESULT mfmp4 OK" "source reader on MP4: native types, H.264 -> NV12 and RGB32, AAC -> PCM and float, seeking, Annex B samples, interlaced and 10-bit refused"
+grep "mfmp4" "$W/clean4.log" | sed 's/^/   /'
 fi
 
 if [[ ,$ONLY, == *,3,* ]]; then

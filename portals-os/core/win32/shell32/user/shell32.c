@@ -14,7 +14,7 @@
  *     SHCreateDirectory(Ex)W/A, SHBrowseForFolderW/A (on comdlg32's dialog),
  *     item ID lists for paths (ILCreateFromPath, ILFree, ILClone...),
  *     SHGetFileInfoW (names and types), IsUserAnAdmin.
- *   Stubs: Shell_NotifyIcon (no notification
+ *   Stubs (Shell_NotifyIcon is in ../../gui/user/shellapi.c): (no notification
  *     area yet), SHChangeNotify, SHAddToRecentDocs, recycle bin.
  * The IFileDialog COM objects are in filedialog.c.
  */
@@ -41,6 +41,20 @@ static void wcata(wchar *d, const char *s, int n) { int i = wlen(d); for (; *s &
 static DWORD attr(const wchar *p) { DLLFN(f, "kernel32.dll", "GetFileAttributesW", getattr_fn); return f ? f(p) : 0xFFFFFFFF; }
 static int is_dir(const wchar *p) { DWORD a = attr(p); return a != 0xFFFFFFFF && (a & 0x10); }
 
+/* %USERPROFILE% at the start of a folder's path is the profile of the user this process runs as (its token:
+ * CM_SYS_INFO), not whatever the environment block inherited from another user says. */
+USER_SYSCALL(sh_cm_info, 0x1A0A);
+static void user_profile_first(wchar *s, int cch)
+{
+    static const char var[] = "%USERPROFILE%";
+    wchar prof[128], rest[1040];
+    for (int i = 0; i < 13; i++) if ((s[i] | 0x20) != (wchar)(var[i] | 0x20) && s[i] != (wchar)var[i]) return;
+    u32 n = (u32)sh_cm_info((u64)2 /* CMI_PROFILE_DIR */, (u64)prof, (u64)128);
+    if (!n || n >= 128) return;
+    wcpy(rest, s + 13, 1040);
+    wcpy(s, prof, cch);
+    wcat(s, rest, cch);
+}
 static int reg_str(HKEY root, const char *sub, const wchar *name, wchar *out, int cch)
 {
     DLLFN(ro, "advapi32.dll", "RegOpenKeyExW", regopen_fn);
@@ -58,6 +72,7 @@ static int reg_str(HKEY root, const char *sub, const wchar *name, wchar *out, in
     rc(k);
     if (e || (type != 1 && type != 2)) return 0;
     tmp[cb / 2] = 0;
+    if (type == 2) user_profile_first(tmp, 1040);
     if (type == 2 && ex) { if (!ex(tmp, out, (u32)cch)) wcpy(out, tmp, cch); }
     else wcpy(out, tmp, cch);
     return 1;
@@ -112,6 +127,7 @@ static HRESULT folder_path(int csidl, wchar *out)
         if (!ok && folders[i].fixed) {
             wchar f[260];
             a2w(folders[i].fixed, f, 260);
+            user_profile_first(f, 260);
             DLLFN(ex, "kernel32.dll", "ExpandEnvironmentStringsW", expand_fn);
             if (!ex || !ex(f, out, 260)) wcpy(out, f, 260);
             ok = 1;
@@ -514,7 +530,13 @@ static int shell_execute(const wchar *verb, const wchar *file, const wchar *para
     int is_url = !found && !e && file[1] != ':' && ext_of(file) == NULL;
     for (const wchar *q = file; *q; q++) if (*q == ':' && q - file > 1) is_url = 1;
     if (!found && !is_url) { set_err(2); return SE_ERR_FNF; }
-    if (found && is_dir(path)) { set_err(1155); return SE_ERR_NOASSOC; }       /* no Explorer to open folders yet */
+    if (found && is_dir(path)) {                                   /* a folder: in the file manager (core/shell/files) */
+        cmd[0] = 0;
+        wcata(cmd, "explorer.exe \"", 1600); wcat(cmd, path, 1600); wcata(cmd, "\"", 1600);
+        if (run(cmd, dir, proc)) return 42;
+        set_err(1155);
+        return SE_ERR_NOASSOC;
+    }
     int is_exe = e && (!wicmp(e, (const wchar *)L".exe") || !wicmp(e, (const wchar *)L".com"));
     if (is_exe && (!verb || !*verb || !wicmp(verb, (const wchar *)L"open") || !wicmp(verb, (const wchar *)L"runas"))) {
         cmd[0] = 0;
@@ -790,13 +812,7 @@ static ULONG_PTR WINAPI SHGetFileInfoW(const wchar *path, DWORD fattr, SHFILEINF
 }
 
 /* ==== stubs: notification area, change notifications (drag and drop of files: drop.c) ====================== */
-static BOOL WINAPI Shell_NotifyIconW(DWORD msg, void *data)
-{
-    static int said;
-    (void)data;
-    if (!said) { said = 1; gui_log("[shell] Shell_NotifyIcon(%u): there is no notification area yet; the icon is not shown\n", msg); }
-    return TRUE;
-}
+/* Shell_NotifyIcon and SHAppBarMessage: ../../gui/user/shellapi.c (the notification area lives in win32k) */
 static void WINAPI SHChangeNotify(long ev, UINT flags, const void *a, const void *b) { (void)ev; (void)flags; (void)a; (void)b; }
 static void WINAPI SHAddToRecentDocs(UINT flags, const void *pv) { (void)flags; (void)pv; }
 static HRESULT WINAPI SHEmptyRecycleBinW(HWND h, const wchar *root, DWORD flags) { (void)h; (void)root; (void)flags; return S_OK; }
@@ -878,7 +894,7 @@ static const export_t shell32_exports[] = {
     E(SHGetSpecialFolderLocation), E(SHGetSpecialFolderPathA), E(SHGetSpecialFolderPathW), E(SHGetStockIconInfo),
     E(SHParseDisplayName), E(SHQueryRecycleBinW), E(SetCurrentProcessExplicitAppUserModelID), E(ShellAboutW),
     E(ShellExecuteA), E(ShellExecuteExA), E(ShellExecuteExW), E(ShellExecuteW), { "ShellExecuteEx", (void *)ShellExecuteExA },
-    E(Shell_NotifyIconW), { "Shell_NotifyIconA", (void *)Shell_NotifyIconW }, { "Shell_NotifyIcon", (void *)Shell_NotifyIconW },
+
     { NULL, NULL }
 };
 USER_DLL(shell32, "shell32.dll", shell32_exports);

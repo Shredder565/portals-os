@@ -63,6 +63,16 @@ void acpi_set_facs(u64 phys)
     if (!memcmp(f, "FACS", 4)) facs_lock = (volatile u32 *)(uintptr_t)(f + 16);
 }
 
+/* The firmware jumps there after S3 (16-bit real mode); 0 = none. */
+int acpi_set_wake_vector(u32 phys)
+{
+    if (!facs_lock) return -1;
+    volatile u8 *f = (volatile u8 *)facs_lock - 16;
+    *(volatile u32 *)(f + 12) = phys;
+    if (*(volatile u32 *)(f + 4) >= 32) *(volatile u64 *)(f + 24) = 0;   /* X_Firmware_Waking_Vector: we want the 16-bit one */
+    return 0;
+}
+
 const void *aml_os_find_table(const char sig[4], const char *oem, const char *oem_table)
 {
     for (int i = 0; i < n_tables; i++) {

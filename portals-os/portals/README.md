@@ -40,8 +40,8 @@ just tries again later when offline. What it found is kept in
 Dimensions is the Portals web browser and the default one (`text/html`,
 `http`/`https` links, the taskbar and Start pins; `x-www-browser`). It is the
 Linux version of the Windows browser in `dimensions/windows` (formerly
-Kestrel): Python, PySide6 and QtWebEngine (Chromium). `firefox-esr` stays
-installed as a fallback for now.
+Kestrel): Python, PySide6 and QtWebEngine (Chromium). Firefox is no longer
+installed.
 
 - Tabs (Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+L, Ctrl+Shift+N private window,
   middle-click closes a tab), address bar searching with Brave Search,

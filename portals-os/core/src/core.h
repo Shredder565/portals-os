@@ -75,6 +75,7 @@ typedef struct percpu {                      /* GS base in kernel mode */
     u8 *tss;
     u64 ticks;
     int online;
+    u64 idle_ticks;                          /* ticks spent in the idle thread (GetSystemTimes, task managers) */
 } percpu_t;
 extern percpu_t cpus[MAX_CPUS];
 extern int n_cpus;
@@ -188,6 +189,25 @@ void kbd_irq(void);
 void kbd_poll(void);
 extern int kbd_use_irq;
 
+/* ---- suspend.c (S3), and its parts in cpu.c, timer.c, smp.c, sched.c, mm.c ---- */
+int  s3_blocked(char *buf, size_t size);
+int  s3_run(int (*prepare)(void), void (*enter)(void), void (*woke)(int slept), void (*awake)(int slept), char *buf, size_t size);
+u32  s3_wake_vector(void);                   /* physical, below 1 MB, 16-bit code */
+void cpu_match_boot(void);
+u64  rtc_seconds(void);
+u8   cmos_read(u8 r);
+void cmos_write(u8 r, u8 v);
+void mm_load_pat(void);
+void timer_suspend(void);                    /* interrupts off */
+void timer_resume(void);
+extern int low_memory_ok;                    /* smp.c: 0x8000 is ours */
+void smp_park(void);                         /* the other CPUs stop until ... */
+void smp_unpark(void);                       /* ... they start as after a reset */
+int  sched_freeze(void);                     /* only the calling thread runs, on CPU 0; -1: a CPU is stuck */
+void sched_thaw(void);
+void sched_restart_ap(void) __attribute__((noreturn));
+void serial_init(void);
+
 /* ---- fmt.c / libc.c ---- */
 typedef void (*fmt_out_fn)(void *ctx, char c);
 int fmt_vformat(fmt_out_fn out, void *ctx, const char *fmt, va_list ap);
@@ -286,6 +306,7 @@ typedef struct thread {
     u64    user_start, user_arg, user_rdx, user_rsp;   /* user thread start */
     u64    cpu_ms;                           /* time used (ticks) */
     struct token *imp_token;                 /* impersonation token (se.c), NULL = the process token */
+    u8    *create_sd; u32 create_sdlen;      /* se.c: the descriptor (lpSecurityAttributes) for the object this thread creates next */
 } thread_t;
 
 void   sched_init(void);
@@ -338,6 +359,7 @@ typedef struct process {
     u32    exit_code;
     struct process *next;
     struct process *parent;
+    u32    parent_pid;                       /* the process that created it (0: the kernel) */
     u64    start_ms;
     int    foreground;
     spinlock_t lock;
@@ -366,6 +388,14 @@ kobj *handle_get(process_t *p, u64 h, int type);   /* type 0 = any; adds no refe
 int  handle_close(process_t *p, u64 h);
 void handles_close_all(process_t *p);
 void process_list(void);                     /* shell "ps" */
+/* A snapshot of the processes for task managers (toolhelp, NtQuerySystemInformation(SystemProcessInformation),
+ * GetProcessMemoryInfo): SYS_PROC_INFO op 5. Sizes in pages. Returns the number of processes (maybe > max). */
+/* (kproc_info is in ntdefs.h: portals.dll reads the same structure) */
+struct kproc_info;
+int  process_snapshot(struct kproc_info *out, int max);
+void uvm_usage(struct process *p, u64 *ws_pages, u64 *commit_pages);   /* mm.c (p->lock taken inside) */
+/* called after a process was created: (creator's pid or 0 for the kernel, new pid); one hook (the console host) */
+extern void (*process_created_hook)(u32 creator_pid, u32 pid);
 
 /* ---- syscall.c ---- */
 void syscall_init(void);

@@ -60,6 +60,7 @@ typedef struct {
     volatile rx_desc *rx; volatile tx_desc *tx;
     u8 *rxbuf, *txbuf; u64 rxbuf_phys, txbuf_phys;
     u32 rx_next, tx_next;
+    u64 rx_phys, tx_phys;
 } e1000;
 
 static u32 rd(e1000 *e, u32 r) { return ng_rd32(e->regs + r); }
@@ -126,6 +127,54 @@ static void e1000_irq(int vector, void *ctx)
     if (rd(e, ICR)) netdrv_irq(vector, ctx);                                /* reading clears the causes */
 }
 
+static void e1000_reset(e1000 *e)
+{
+    wr(e, IMC, 0xFFFFFFFF);
+    wr(e, CTRL, rd(e, CTRL) | (1u << 26));                                  /* reset */
+    udelay(10000);
+    for (int i = 0; i < 1000 && (rd(e, CTRL) & (1u << 26)); i++) udelay(100);
+    wr(e, IMC, 0xFFFFFFFF);
+    (void)rd(e, ICR);
+    wr(e, CTRL, (rd(e, CTRL) | (1u << 6) | (1u << 5)) & ~((1u << 3) | (1u << 31)));   /* link up, auto speed; no PHY reset */
+}
+
+/* Empty rings, receiver and transmitter on. */
+static void e1000_rings(e1000 *e)
+{
+    for (int i = 0; i < 128; i++) wr(e, MTA + 4 * i, 0);
+    for (int i = 0; i < NRX; i++) { e->rx[i].addr = e->rxbuf_phys + (u64)i * BUFSZ; e->rx[i].status = 0; }
+    for (int i = 0; i < NTX; i++) { e->tx[i].addr = e->txbuf_phys + (u64)i * BUFSZ; e->tx[i].status = 1; }   /* free */
+    e->rx_next = e->tx_next = 0;
+    wr(e, RDBAL, (u32)e->rx_phys); wr(e, RDBAH, (u32)(e->rx_phys >> 32));
+    wr(e, RDLEN, NRX * sizeof(rx_desc));
+    wr(e, RDH, 0); wr(e, RDT, NRX - 1);
+    wr(e, RCTL, (1u << 1) | (1u << 15) | (1u << 26));                       /* enable, broadcast, strip CRC; 2 KB buffers */
+    wr(e, TDBAL, (u32)e->tx_phys); wr(e, TDBAH, (u32)(e->tx_phys >> 32));
+    wr(e, TDLEN, NTX * sizeof(tx_desc));
+    wr(e, TDH, 0); wr(e, TDT, 0);
+    wr(e, TIPG, 10 | 8 << 10 | 6 << 20);
+    wr(e, TCTL, (1u << 1) | (1u << 3) | (0x0F << 4) | (0x40 << 12));        /* enable, pad short frames, collision settings */
+}
+static void e1000_irq_on(e1000 *e) { wr(e, IMS, (1u << 7) | (1u << 4) | (1u << 6) | (1u << 2)); }   /* RX timer, RX min threshold, overrun, link */
+
+static void e1000_pm_stop(netif *nif)
+{
+    e1000 *e = nif->drv;
+    wr(e, IMC, 0xFFFFFFFF);
+    wr(e, RCTL, 0); wr(e, TCTL, 0);
+    (void)rd(e, ICR);
+}
+static int e1000_pm_start(netif *nif)
+{
+    e1000 *e = nif->drv;
+    e1000_reset(e);
+    wr(e, RAL0, (u32)nif->mac[0] | (u32)nif->mac[1] << 8 | (u32)nif->mac[2] << 16 | (u32)nif->mac[3] << 24);
+    wr(e, RAH0, (u32)nif->mac[4] | (u32)nif->mac[5] << 8 | (1u << 31));
+    e1000_rings(e);
+    if (nif->flags & NETIF_IRQ) e1000_irq_on(e);
+    return 0;
+}
+
 int e1000_start(pci_dev_t *pci)
 {
     if (!pci->bar[0] || (pci->bar_flags[0] & PCI_BAR_IO)) return -1;
@@ -136,13 +185,7 @@ int e1000_start(pci_dev_t *pci)
     e->regs = pci_map_bar(pci, 0);
     if (!e->regs) return -1;
 
-    wr(e, IMC, 0xFFFFFFFF);
-    wr(e, CTRL, rd(e, CTRL) | (1u << 26));                                  /* reset */
-    udelay(10000);
-    for (int i = 0; i < 1000 && (rd(e, CTRL) & (1u << 26)); i++) udelay(100);
-    wr(e, IMC, 0xFFFFFFFF);
-    (void)rd(e, ICR);
-    wr(e, CTRL, (rd(e, CTRL) | (1u << 6) | (1u << 5)) & ~((1u << 3) | (1u << 31)));   /* link up, auto speed; no PHY reset */
+    e1000_reset(e);
 
     netif *nif = netdrv_new_if(e->is_82574 ? "e1000e (82574L)" : "e1000 (82540EM)", e);
     if (!nif) return -1;
@@ -155,36 +198,24 @@ int e1000_start(pci_dev_t *pci)
         wr(e, RAL0, (u32)nif->mac[0] | (u32)nif->mac[1] << 8 | (u32)nif->mac[2] << 16 | (u32)nif->mac[3] << 24);
         wr(e, RAH0, (u32)nif->mac[4] | (u32)nif->mac[5] << 8 | (1u << 31));
     }
-    for (int i = 0; i < 128; i++) wr(e, MTA + 4 * i, 0);
 
-    u64 rx_phys, tx_phys;
-    e->rx = ng_dma_alloc(NRX * sizeof(rx_desc), &rx_phys);
-    e->tx = ng_dma_alloc(NTX * sizeof(tx_desc), &tx_phys);
+    e->rx = ng_dma_alloc(NRX * sizeof(rx_desc), &e->rx_phys);
+    e->tx = ng_dma_alloc(NTX * sizeof(tx_desc), &e->tx_phys);
     e->rxbuf = ng_dma_alloc((size_t)NRX * BUFSZ, &e->rxbuf_phys);
     e->txbuf = ng_dma_alloc((size_t)NTX * BUFSZ, &e->txbuf_phys);
     if (!e->rx || !e->tx || !e->rxbuf || !e->txbuf) return -1;
-    for (int i = 0; i < NRX; i++) e->rx[i].addr = e->rxbuf_phys + (u64)i * BUFSZ;
-    for (int i = 0; i < NTX; i++) { e->tx[i].addr = e->txbuf_phys + (u64)i * BUFSZ; e->tx[i].status = 1; }   /* free */
-
-    wr(e, RDBAL, (u32)rx_phys); wr(e, RDBAH, (u32)(rx_phys >> 32));
-    wr(e, RDLEN, NRX * sizeof(rx_desc));
-    wr(e, RDH, 0); wr(e, RDT, NRX - 1);
-    wr(e, RCTL, (1u << 1) | (1u << 15) | (1u << 26));                       /* enable, broadcast, strip CRC; 2 KB buffers */
-    wr(e, TDBAL, (u32)tx_phys); wr(e, TDBAH, (u32)(tx_phys >> 32));
-    wr(e, TDLEN, NTX * sizeof(tx_desc));
-    wr(e, TDH, 0); wr(e, TDT, 0);
-    wr(e, TIPG, 10 | 8 << 10 | 6 << 20);
-    wr(e, TCTL, (1u << 1) | (1u << 3) | (0x0F << 4) | (0x40 << 12));        /* enable, pad short frames, collision settings */
+    e1000_rings(e);
 
     nif->tx = e1000_tx;
     nif->poll = e1000_poll;
     nif->set_rx_filter = e1000_set_rx_filter;
     if (ng_irq_pci(pci, e1000_irq, nif, 0)) {                               /* MSI or INTx; never MSI-X here */
         nif->flags |= NETIF_IRQ;
-        wr(e, IMS, (1u << 7) | (1u << 4) | (1u << 6) | (1u << 2));          /* RX timer, RX min threshold, overrun, link */
+        e1000_irq_on(e);
     }
     kprintf("[net] %s: link %s\n", nif->name, (rd(e, STATUS) & 2) ? "up" : "down (yet)");
     pci->driver_data = nif;
+    netdrv_pm(nif, pci, e1000_pm_stop, e1000_pm_start);
     netdrv_register(nif);
     return 0;
 }

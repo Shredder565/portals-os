@@ -66,6 +66,10 @@ static void set_ksystem_time(u32 off, u64 v)
     U32(off + 4) = (u32)(v >> 32);                 /* High1Time */
 }
 
+/* The time zone (SetTimeZoneInformation; win32/gui/kernel/shell.c loads it from the registry):
+ * TimeZoneBias at 0x20, in 100 ns units (UTC = local time + bias). */
+void kuser_set_timezone_bias(s64 bias_100ns) { if (kuser_page) set_ksystem_time(0x20, (u64)bias_100ns); }
+
 void kuser_tick(void)
 {
     if (!kuser_page) return;

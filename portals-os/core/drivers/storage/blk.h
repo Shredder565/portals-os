@@ -55,6 +55,7 @@ int  bc_write(blkdev *d, u64 off, const void *buf, u32 len, int flags);
 int  bc_flush(blkdev *d);          /* all dirty blocks of d (NULL = every device), class by class, + device flush */
 void bc_drop(blkdev *d);           /* flush and forget d's blocks (unmount) */
 u32  bc_dirty_count(void);
+void bc_hold(int on);              /* S3: lock everybody out / let them in again (same thread) */
 extern u64 bc_hits, bc_misses, bc_writes_out, bc_direct;
 
 /* part.c */

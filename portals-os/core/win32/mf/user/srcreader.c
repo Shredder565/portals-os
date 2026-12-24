@@ -3,17 +3,19 @@
  * (IMFSourceReader, synchronous mode) for the formats Portals decodes
  * itself:
  *
- *   containers  AVI (also OpenDML), WAV, MP3 files (ID3v2 skipped)
+ *   containers  MP4/MOV/M4A (mp4.c, also fragmented), AVI (also OpenDML),
+ *               WAV, MP3 files (ID3v2 skipped)
  *   audio       PCM 8/16/24/32-bit and float (as they are, or converted to
- *               16-bit PCM / 32-bit float), MP3 (mp3dec.c) -> PCM or float
- *   video       Motion JPEG (jpegdec.c) -> RGB32 / ARGB32, top-down
- *               (MF_MT_DEFAULT_STRIDE = width * 4); other video codecs only
- *               as their compressed samples (their native type).
+ *               16-bit PCM / 32-bit float), MP3 (mp3dec.c) and AAC-LC
+ *               (aacdec.c) -> PCM or float
+ *   video       H.264 (h264dec.c), Motion JPEG (jpegdec.c) -> RGB32 /
+ *               ARGB32, top-down (MF_MT_DEFAULT_STRIDE = width * 4); H.264
+ *               also -> NV12; other video codecs only as their compressed
+ *               samples (their native type).
  *
- * H.264, HEVC, AV1, VP9 are not decoded: such decoders are large and want
- * the GPU's video engine (DXVA / D3D11 video), which Portals' display
- * drivers do not offer yet; SetCurrentMediaType(RGB32) on such a stream
- * answers MF_E_TOPO_CODEC_NOT_FOUND and logs it. MP4/MKV/ASF containers:
+ * HEVC, AV1, VP9 are not decoded; SetCurrentMediaType(RGB32) on such a
+ * stream (or on interlaced or 10-bit H.264) answers
+ * MF_E_TOPO_CODEC_NOT_FOUND and logs it. MKV/ASF containers:
  * MF_E_UNSUPPORTED_BYTESTREAM_TYPE.
  *
  * MFCreateSourceReaderFromURL takes a path or a file:/// URL. ReadSample
@@ -36,8 +38,8 @@
 DEFINE_GUID_(MF_SOURCE_READER_ASYNC_CALLBACK_, 0x1e3dbeac, 0xbb43, 0x4c35, 0xb5, 0x07, 0xcd, 0x64, 0x44, 0x64, 0xc9, 0x65);
 #define FCC(a, b, c, d) ((u32)(a) | (u32)(b) << 8 | (u32)(c) << 16 | (u32)(d) << 24)
 
-enum { K_AVI = 1, K_WAV, K_MP3 };
-enum { C_PCM = 1, C_MP3, C_MJPEG, C_OTHER };
+enum { K_AVI = 1, K_WAV, K_MP3, K_MP4 };
+enum { C_PCM = 1, C_MP3, C_MJPEG, C_H264, C_AAC, C_OTHER };
 
 /* ---- the file, through kernel32, with a 64 KB read cache ---- */
 #define CACHE 65536
@@ -65,7 +67,7 @@ static int file_read(void *ctx, u64 off, void *buf, u32 n)
 
 typedef struct srs {
     int type, codec, selected;
-    int out_native, out_float, out_rgb, out_argb;
+    int out_native, out_float, out_rgb, out_argb, out_nv12;
     /* audio */
     u32 rate, channels, bits, block, avgbytes;
     int src_float;
@@ -82,7 +84,25 @@ typedef struct srs {
     u32 handler;
     u8 *vbuf; u32 vcap;
     avi_stream_t *as;
+    mp4_track_t *mt;
+#if PORTALS_H264
+    h264dec_t *h264; int nl;               /* the decoder; bytes in a NAL length prefix (0: Annex B, in AVI) */
+    h264_info_t vi;
+    s64 last_ts;                           /* the time of the picture delivered last, -1 none */
+    u32 shown;                             /* pictures delivered (time stamps in AVI) */
+    aacdec_t *aac; u32 mask;
+    float *fpcm;
+    u64 skip, total;                       /* AAC: frames still to drop (encoder delay, seeking), frames until the end */
+#endif
 } srs;
+/* the compressed samples of a video (or MP4 audio) stream */
+static u32 smp_count(const srs *s) { return s->mt ? s->mt->nsamples : s->as->nchunks; }
+static void smp_get(const srs *s, u32 i, u64 *off, u32 *size)
+{
+    if (s->mt) { *off = s->mt->samples[i].off; *size = s->mt->samples[i].size; }
+    else { *off = s->as->chunks[i].off; *size = s->as->chunks[i].size; }
+}
+static s64 frame_time(const srs *s, u32 i) { return s->mt ? s->mt->samples[i].pts : (s64)((u64)i * s->vscale * 10000000ull / s->vrate); }
 
 typedef struct sr {
     const void *vtbl;
@@ -92,24 +112,26 @@ typedef struct sr {
     int kind, n;
     avi_t avi;
     wav_t wav;
-    srs s[AVI_MAX_STREAMS];
+    mp4_t mp4;
+    srs s[MP4_MAX_TRACKS];
     s64 duration;
 } sr;
 
 /* ---- reading compressed / PCM bytes of an audio stream ---- */
 static u32 src_bytes(sr *r, srs *s, u8 *buf, u32 max)
 {
-    if (r->kind == K_AVI) {
+    if (r->kind == K_AVI || r->kind == K_MP4) {
         u32 done = 0;
-        while (done < max && s->chunk < s->as->nchunks) {
-            avi_chunk_t *c = &s->as->chunks[s->chunk];
-            u32 left = c->size - s->chunk_off, k = max - done < left ? max - done : left;
+        while (done < max && s->chunk < smp_count(s)) {
+            u64 off; u32 size;
+            smp_get(s, s->chunk, &off, &size);
+            u32 left = size - s->chunk_off, k = max - done < left ? max - done : left;
             if (k) {
-                int got = file_read(&r->f, c->off + s->chunk_off, buf + done, k);
-                if (got <= 0) { s->chunk = s->as->nchunks; break; }
+                int got = file_read(&r->f, off + s->chunk_off, buf + done, k);
+                if (got <= 0) { s->chunk = smp_count(s); break; }
                 done += (u32)got; s->chunk_off += (u32)got;
             }
-            if (s->chunk_off >= c->size) { s->chunk++; s->chunk_off = 0; }
+            if (s->chunk_off >= size) { s->chunk++; s->chunk_off = 0; }
         }
         return done;
     }
@@ -166,6 +188,39 @@ static float sample_to_float(const u8 *p, u32 bits, int is_float)
     }
 }
 
+/* a compressed sample into s->vbuf; its size (0: nothing) */
+static u32 load_sample(sr *r, srs *s, u32 i)
+{
+    u64 off; u32 size;
+    smp_get(s, i, &off, &size);
+    if (size > 0x08000000u) return 0;
+    if (s->vcap < size + 16) {
+        if (s->vbuf) proc_free(s->vbuf);
+        s->vcap = size + 65536; s->vbuf = proc_alloc(s->vcap);
+        if (!s->vbuf) { s->vcap = 0; return 0; }
+    }
+    int got = size ? file_read(&r->f, off, s->vbuf, size) : 0;
+    return got > 0 ? (u32)got : 0;
+}
+
+#if PORTALS_H264
+/* the next AAC frames, without what the edit list cuts off, into d (16-bit or float); returns the frames, 0 at the end */
+static u32 aac_next(sr *r, srs *s, u8 *d)
+{
+    while (s->chunk < s->mt->nsamples && s->frames_out < s->total) {
+        u32 n = load_sample(r, s, s->chunk++), from = 0, k = 1024;
+        aac_decode(s->aac, s->vbuf ? s->vbuf : (const u8 *)"", n, s->fpcm);           /* a damaged frame: silence, the clock goes on */
+        if (s->skip) { from = s->skip < 1024 ? (u32)s->skip : 1024; s->skip -= from; k -= from; if (!k) continue; }
+        if (k > s->total - s->frames_out) k = (u32)(s->total - s->frames_out);
+        const float *f = s->fpcm + from * s->channels;
+        if (s->out_float) memcpy(d, f, k * s->channels * 4);
+        else for (u32 i = 0; i < k * s->channels; i++) { float v = f[i] * 32768.0f; int x = (int)(v < 0 ? v - 0.5f : v + 0.5f); ((s16 *)(void *)d)[i] = (s16)(x > 32767 ? 32767 : x < -32768 ? -32768 : x); }
+        return k;
+    }
+    return 0;
+}
+#endif
+
 /* an audio sample of about 0.1 s; NULL at the end */
 static HRESULT read_audio(sr *r, srs *s, mfobj **out, s64 *ts)
 {
@@ -189,6 +244,23 @@ static HRESULT read_audio(sr *r, srs *s, mfobj **out, s64 *ts)
             frames += (u32)n;
         }
         mf_buffer_setlen(buf, frames * s->channels * ob);
+#if PORTALS_H264
+    } else if (s->codec == C_AAC && !s->out_native) {
+        hr = mf_new_buffer((want + 1024) * s->channels * ob, &buf);
+        if (FAILED(hr)) return hr;
+        u8 *d = mf_buffer_data(buf);
+        const u64 start = s->frames_out;
+        while (frames < want) { u32 n = aac_next(r, s, d + frames * s->channels * ob); if (!n) break; frames += n; s->frames_out += n; }
+        s->frames_out = start;
+        mf_buffer_setlen(buf, frames * s->channels * ob);
+#endif
+    } else if (s->out_native && s->mt) {                          /* one compressed frame of an MP4 file */
+        u32 n = 0;
+        while (s->chunk < s->mt->nsamples && !(n = load_sample(r, s, s->chunk))) s->chunk++;
+        hr = mf_new_buffer(n ? n : 1, &buf);
+        if (FAILED(hr)) return hr;
+        if (n) { memcpy(mf_buffer_data(buf), s->vbuf, n); *ts = s->mt->samples[s->chunk++].pts; frames = 1024; }
+        mf_buffer_setlen(buf, n);
     } else if (s->out_native) {                                  /* the stream's own bytes (PCM as it is, or MP3 frames) */
         u32 bytes = s->codec == C_PCM ? want * s->block : 4096;
         hr = mf_new_buffer(bytes, &buf);
@@ -226,52 +298,137 @@ static HRESULT read_audio(sr *r, srs *s, mfobj **out, s64 *ts)
     return S_OK;
 }
 
+#if PORTALS_H264
+/* the next picture of an H.264 stream in presentation order: 1, 0 at the end, or an H264_E_ error */
+static int h264_next(sr *r, srs *s, h264_pic_t *p)
+{
+    for (;;) {
+        while (h264_output(s->h264, p, s->frame >= smp_count(s))) {
+            if (!s->mt) p->pts = (s64)((u64)s->shown++ * s->vscale * 10000000ull / s->vrate);
+            if (p->pts < 0) continue;                              /* before the start of the edit list */
+            if (s->mt && s->mt->end && p->pts >= s->mt->end) continue;
+            if (p->width != s->width || p->height != s->height) continue;    /* (a change of size in the middle is not supported) */
+            return 1;
+        }
+        if (s->frame >= smp_count(s)) return 0;
+        u32 i = s->frame++, n = load_sample(r, s, i);
+        if (!n) continue;
+        int e = h264_decode(s->h264, s->vbuf, n, s->nl, s->mt ? s->mt->samples[i].pts : 0);
+        if (e == H264_E_UNSUPPORTED || e == H264_E_MEMORY) return e;     /* damaged data (H264_E_DATA) is concealed */
+    }
+}
+/* one sample as Annex B: start codes instead of lengths, the parameter sets in front of key frames */
+static HRESULT h264_native(srs *s, u32 n, int key, void **buf)
+{
+    static const u8 sc[4] = { 0, 0, 0, 1 };
+    const u8 *c = s->mt ? s->mt->config : NULL;
+    const u32 cn = c ? s->mt->config_size : 0;
+    u8 *o = NULL;
+    for (int pass = 0; pass < 2; pass++) {                          /* count, then write */
+        u32 k = 0, at = 6;
+#define OUT(p, l) do { if (o) { memcpy(o + k, sc, 4); memcpy(o + k + 4, p, l); } k += 4 + (l); } while (0)
+        if (key && cn > 7)
+            for (int g = 0; g < 2; g++) {
+                u32 cnt = g ? (at < cn ? c[at++] : 0) : c[5] & 31u;
+                while (cnt-- && at + 2 <= cn) { u32 l = (u32)c[at] << 8 | c[at + 1]; at += 2; if (l > cn - at) { at = cn; break; } OUT(c + at, l); at += l; }
+            }
+        for (at = 0; at + (u32)s->nl <= n; ) {
+            u32 l = 0;
+            for (int i = 0; i < s->nl; i++) l = l << 8 | s->vbuf[at + (u32)i];
+            at += (u32)s->nl;
+            if (l > n - at) l = n - at;
+            OUT(s->vbuf + at, l);
+            at += l;
+        }
+#undef OUT
+        if (!pass) { HRESULT hr = mf_new_buffer(k ? k : 1, buf); if (FAILED(hr)) return hr; o = mf_buffer_data(*buf); }
+        else mf_buffer_setlen(*buf, k);
+    }
+    return S_OK;
+}
+#endif
+
 static int warned_jpeg;
 static HRESULT read_video(sr *r, srs *s, mfobj **out, s64 *ts)
 {
     *out = NULL;
-    *ts = (s64)((u64)s->frame * s->vscale * 10000000ull / s->vrate);
-    if (s->frame >= s->as->nchunks) { s->eos = 1; return S_OK; }
-    avi_chunk_t *c = &s->as->chunks[s->frame];
-    u32 size = c->size;
-    /* an empty chunk repeats the previous frame: deliver the last non-empty one again */
-    u32 fi = s->frame;
-    while (!size && fi > 0) { fi--; size = s->as->chunks[fi].size; c = &s->as->chunks[fi]; }
     void *buf = NULL;
     HRESULT hr;
+    s64 dur = (s64)((u64)s->vscale * 10000000ull / s->vrate);
+#if PORTALS_H264
+    if (s->codec == C_H264 && (s->out_rgb || s->out_nv12)) {
+        h264_pic_t p;
+        *ts = s->last_ts < 0 ? 0 : s->last_ts + dur;
+        int e = h264_next(r, s, &p);
+        if (e < 0) { m_log("[mf] H.264: this stream cannot be decoded (%s)\n", e == H264_E_MEMORY ? "out of memory" : "interlaced or another unsupported feature"); s->eos = 1; return e == H264_E_MEMORY ? E_OUTOFMEMORY : MF_E_INVALID_STREAM_DATA; }
+        if (!e) { s->eos = 1; return S_OK; }
+        const u32 w = (u32)s->width, h = (u32)s->height, st = s->out_nv12 ? (w + 1) & ~1u : w * 4, sz = s->out_nv12 ? st * (h + (h + 1) / 2) : st * h;
+        hr = mf_new_buffer(sz, &buf);
+        if (FAILED(hr)) return hr;
+        u8 *d = mf_buffer_data(buf);
+        if (s->out_nv12) {
+            for (u32 y = 0; y < h; y++, d += st) memcpy(d, p.y + y * (u32)p.ystride, w);
+            for (u32 y = 0; y < (h + 1) / 2; y++, d += st) {
+                const u8 *u = p.u + y * (u32)p.cstride, *v = p.v + y * (u32)p.cstride;
+                for (u32 x = 0; x < (w + 1) / 2; x++) { d[2 * x] = u[x]; d[2 * x + 1] = v[x]; }
+            }
+        } else yuv420_to_bgrx(&p, d, (int)st);
+        mf_buffer_setlen(buf, sz);
+        *ts = s->last_ts = p.pts;
+        goto have;
+    }
+#endif
+    if (s->frame >= smp_count(s)) { *ts = s->mt ? s->mt->duration : frame_time(s, s->frame); s->eos = 1; return S_OK; }
+    *ts = frame_time(s, s->frame);
     if (s->out_rgb) {
-        u32 stride = (u32)s->width * 4;
+        /* an empty chunk repeats the previous frame: deliver the last non-empty one again */
+        u32 fi = s->frame, size, stride = (u32)s->width * 4;
+        u64 off;
+        for (smp_get(s, fi, &off, &size); !size && fi > 0; ) { fi--; smp_get(s, fi, &off, &size); }
         hr = mf_new_buffer(stride * (u32)s->height, &buf);
         if (FAILED(hr)) return hr;
         u8 *d = mf_buffer_data(buf);
         memset(d, 0, stride * (u32)s->height);
         if (size) {
-            if (s->vcap < size + 16) { if (s->vbuf) proc_free(s->vbuf); s->vcap = size + 65536; s->vbuf = proc_alloc(s->vcap); if (!s->vbuf) { s->vcap = 0; COM_RELEASE(buf); return E_OUTOFMEMORY; } }
-            int got = file_read(&r->f, c->off, s->vbuf, size);
+            u32 got = load_sample(r, s, fi);
             jpeg_info_t ji;
-            int e = got > 0 ? jpeg_decode(s->vbuf, got, d, (int)stride, s->width, s->height, &ji) : -1;
+            int e = got ? jpeg_decode(s->vbuf, (int)got, d, (int)stride, s->width, s->height, &ji) : -1;
             if (e && !warned_jpeg) { warned_jpeg = 1; m_log("[mf] frame %u: JPEG decode error %d (shown black)\n", s->frame, e); }
         }
         mf_buffer_setlen(buf, stride * (u32)s->height);
     } else {
-        hr = mf_new_buffer(size ? size : 1, &buf);
-        if (FAILED(hr)) return hr;
-        int got = size ? file_read(&r->f, c->off, mf_buffer_data(buf), size) : 0;
-        mf_buffer_setlen(buf, got > 0 ? (u32)got : 0);
+        u32 n = load_sample(r, s, s->frame);
+#if PORTALS_H264
+        if (s->codec == C_H264 && s->nl) { hr = h264_native(s, n, s->mt && s->mt->samples[s->frame].key, &buf); if (FAILED(hr)) return hr; }
+        else
+#endif
+        {
+            hr = mf_new_buffer(n ? n : 1, &buf);
+            if (FAILED(hr)) return hr;
+            if (n) memcpy(mf_buffer_data(buf), s->vbuf, n);
+            mf_buffer_setlen(buf, n);
+        }
     }
+    s->frame++;
+#if PORTALS_H264
+have:;
+#endif
     mfobj *smp;
     hr = mf_new_sample(&smp);
     if (FAILED(hr)) { COM_RELEASE(buf); return hr; }
-    mf_sample_add(smp, buf, *ts, (s64)((u64)s->vscale * 10000000ull / s->vrate));
+    mf_sample_add(smp, buf, *ts, dur);
     COM_RELEASE(buf);
-    s->frame++;
     *out = smp;
     return S_OK;
 }
 
 static s64 next_time(srs *s)
 {
-    if (s->type == 'v') return (s64)((u64)s->frame * s->vscale * 10000000ull / s->vrate);
+#if PORTALS_H264
+    if (s->codec == C_H264 && (s->out_rgb || s->out_nv12)) return s->last_ts < 0 ? 0 : s->last_ts + (s64)((u64)s->vscale * 10000000ull / s->vrate);
+#endif
+    if (s->type == 'v' && s->mt && s->frame >= s->mt->nsamples) return s->mt->duration;
+    if (s->type == 'v') return frame_time(s, s->frame);
     return (s64)(s->frames_out * 10000000ull / s->rate);
 }
 
@@ -289,6 +446,21 @@ static HRESULT make_type(srs *s, int native, mfobj **out)
             mf_set_guid(t, &MF_MT_SUBTYPE_, &MFAudioFormat_MP3_);
             mf_set_u32(t, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND_, s->avgbytes);
             mf_set_u32(t, &MF_MT_AUDIO_BLOCK_ALIGNMENT_, 1);
+#if PORTALS_H264
+        } else if (s->codec == C_AAC && (native || s->out_native)) {
+            /* raw AAC: MF_MT_USER_DATA is HEAACWAVEINFO from wPayloadType on, then the AudioSpecificConfig */
+            u8 ud[12 + 64];
+            u32 n = s->mt->config_size < 64 ? s->mt->config_size : 64;
+            memset(ud, 0, 12); ud[2] = 0xFE;                          /* payload 0 (raw), profile level 0xFE: not given */
+            memcpy(ud + 12, s->mt->config, n);
+            mf_set_guid(t, &MF_MT_SUBTYPE_, &MFAudioFormat_AAC_);
+            mf_set_u32(t, &MF_MT_AUDIO_BITS_PER_SAMPLE_, 16);
+            mf_set_u32(t, &MF_MT_AUDIO_BLOCK_ALIGNMENT_, 1);
+            mf_set_u32(t, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND_, s->avgbytes);
+            mf_set_u32(t, &MF_MT_AAC_PAYLOAD_TYPE_, 0);
+            mf_set_u32(t, &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION_, 0xFE);
+            mf_set_blob(t, &MF_MT_USER_DATA_, ud, 12 + n);
+#endif
         } else {
             int fl = native || s->out_native ? s->src_float : s->out_float;
             u32 bits = native || s->out_native ? s->bits : s->out_float ? 32 : 16;
@@ -298,9 +470,41 @@ static HRESULT make_type(srs *s, int native, mfobj **out)
             mf_set_u32(t, &MF_MT_AUDIO_BLOCK_ALIGNMENT_, block);
             mf_set_u32(t, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND_, block * s->rate);
             mf_set_u32(t, &MF_MT_ALL_SAMPLES_INDEPENDENT_, 1);
+#if PORTALS_H264
+            if (s->codec == C_AAC && s->mask) mf_set_u32(t, &MF_MT_AUDIO_CHANNEL_MASK_, s->mask);
+#endif
         }
     } else {
+        int indep = 1;
         mf_set_guid(t, &MF_MT_MAJOR_TYPE_, &MFMediaType_Video_);
+#if PORTALS_H264
+        if (s->codec == C_H264) {
+            const int hd = s->vi.matrix == 1 || (s->vi.matrix != 5 && s->vi.matrix != 6 && s->height >= 720);
+            mf_set_u32(t, &MF_MT_YUV_MATRIX_, hd ? 1 : 2);                  /* BT.709, BT.601 */
+            mf_set_u32(t, &MF_MT_VIDEO_NOMINAL_RANGE_, !native && s->out_rgb ? 1 : s->vi.full_range ? 1 : 2);
+        }
+        if (!native && s->out_nv12) {
+            const u32 st = ((u32)s->width + 1) & ~1u;
+            mf_set_guid(t, &MF_MT_SUBTYPE_, &MFVideoFormat_NV12_);
+            mf_set_u32(t, &MF_MT_DEFAULT_STRIDE_, st);
+            mf_set_u32(t, &MF_MT_SAMPLE_SIZE_, st * ((u32)s->height + ((u32)s->height + 1) / 2));
+            mf_set_u32(t, &MF_MT_FIXED_SIZE_SAMPLES_, 1);
+        } else if (s->codec == C_H264 && (native || !s->out_rgb)) {
+            mf_set_guid(t, &MF_MT_SUBTYPE_, &MFVideoFormat_H264_);
+            mf_set_u32(t, &MF_MT_MPEG2_PROFILE_, (u32)s->vi.profile);
+            mf_set_u32(t, &MF_MT_MPEG2_LEVEL_, (u32)s->vi.level);
+            void *b = NULL;                                                /* the parameter sets, with start codes */
+            if (s->mt && SUCCEEDED(h264_native(s, 0, 1, &b))) {
+                const u8 *p = mf_buffer_data(b);
+                const u8 *c = s->mt->config;
+                u32 n = 0, at = 6;
+                for (int g = 0; g < 2; g++) { u32 cnt = g ? (at < s->mt->config_size ? c[at++] : 0) : c[5] & 31u; while (cnt-- && at + 2 <= s->mt->config_size) { u32 l = (u32)c[at] << 8 | c[at + 1]; at += 2; if (l > s->mt->config_size - at) { at = s->mt->config_size; break; } n += 4 + l; at += l; } }
+                if (n) mf_set_blob(t, &MF_MT_MPEG_SEQUENCE_HEADER_, p, n);
+            }
+            COM_RELEASE(b);
+            indep = 0;
+        } else
+#endif
         if (!native && s->out_rgb) {
             mf_set_guid(t, &MF_MT_SUBTYPE_, s->out_argb ? &MFVideoFormat_ARGB32_ : &MFVideoFormat_RGB32_);
             mf_set_u32(t, &MF_MT_DEFAULT_STRIDE_, (u32)s->width * 4);
@@ -313,19 +517,61 @@ static HRESULT make_type(srs *s, int native, mfobj **out)
         }
         mf_set_u64(t, &MF_MT_FRAME_SIZE_, (u64)(u32)s->width << 32 | (u32)s->height);
         mf_set_u64(t, &MF_MT_FRAME_RATE_, (u64)s->vrate << 32 | s->vscale);
-        mf_set_u64(t, &MF_MT_PIXEL_ASPECT_RATIO_, 1ull << 32 | 1);
+        u64 par = 1ull << 32 | 1;
+#if PORTALS_H264
+        if (s->codec == C_H264 && s->vi.sar_w > 0 && s->vi.sar_h > 0) par = (u64)(u32)s->vi.sar_w << 32 | (u32)s->vi.sar_h;
+#endif
+        mf_set_u64(t, &MF_MT_PIXEL_ASPECT_RATIO_, par);
         mf_set_u32(t, &MF_MT_INTERLACE_MODE_, 2);                 /* MFVideoInterlace_Progressive */
-        mf_set_u32(t, &MF_MT_ALL_SAMPLES_INDEPENDENT_, 1);
+        mf_set_u32(t, &MF_MT_ALL_SAMPLES_INDEPENDENT_, (u32)indep);
     }
     *out = t;
     return S_OK;
 }
 
 /* ---- seeking ---- */
+#if PORTALS_H264
+/* AAC from sample k on, so that the first frame delivered is frame 'at' of the time line */
+static void aac_start(srs *s, u32 k, u64 at)
+{
+    s64 p = s->mt->nsamples ? s->mt->samples[k].pts : 0, f = (p < 0 ? -1 : 1) * (s64)(((u64)(p < 0 ? -p : p) * s->rate + 5000000) / 10000000);
+    aac_reset(s->aac);
+    s->chunk = k; s->chunk_off = 0;
+    if ((s64)at >= f) { s->skip = at - (u64)f; s->frames_out = at; }
+    else { s->skip = 0; s->frames_out = (u64)f; }                    /* the sound begins later than that */
+}
+#endif
 static void seek_stream(sr *r, srs *s, s64 t)
 {
     s->eos = 0;
     if (t < 0) t = 0;
+#if PORTALS_H264
+    if (s->codec == C_H264) {                                      /* from the last key frame at or before t */
+        u32 k = 0;
+        if (s->mt) { for (u32 i = 0; i < s->mt->nsamples; i++) if (s->mt->samples[i].key && s->mt->samples[i].pts <= t) k = i; }
+        else t = 0;                                                /* AVI: from the start (no key frame table) */
+        s->frame = k; s->shown = 0; s->last_ts = k ? s->mt->samples[k].pts - 1 : -1;
+        if (s->h264) h264_reset(s->h264);
+        return;
+    }
+    if (s->codec == C_AAC) {
+        const u64 at = (u64)(t / 10000000) * s->rate + (u64)(t % 10000000) * s->rate / 10000000;
+        u32 k = 0;
+        while (k + 1 < s->mt->nsamples && s->mt->samples[k + 1].pts <= t) k++;
+        if (k) k--;                                                /* one frame earlier: its overlap */
+        aac_start(s, k, at);
+        return;
+    }
+#endif
+    if (s->mt) {
+        u32 k = 0;
+        while (k + 1 < s->mt->nsamples && s->mt->samples[k + 1].pts <= t) k++;
+        if (s->type == 'v') { s->frame = k; return; }
+        s->chunk = k; s->chunk_off = 0; s->qlen = 0;
+        if (s->mp3) mp3_reset(s->mp3);
+        s->frames_out = (u64)(t / 10000000) * s->rate + (u64)(t % 10000000) * s->rate / 10000000;
+        return;
+    }
     if (s->type == 'v') { s->frame = (u32)((u64)t * s->vrate / ((u64)s->vscale * 10000000ull)); return; }
     if (s->mp3) mp3_reset(s->mp3);
     s->qlen = 0;
@@ -363,8 +609,14 @@ static u32 WINAPI sr_release(sr *r)
         if (s->q) proc_free(s->q);
         if (s->pcm) proc_free(s->pcm);
         if (s->vbuf) proc_free(s->vbuf);
+#if PORTALS_H264
+        h264_free(s->h264);
+        aac_free(s->aac);
+        if (s->fpcm) proc_free(s->fpcm);
+#endif
     }
     if (r->kind == K_AVI) avi_close(&r->avi);
+    if (r->kind == K_MP4) mp4_close(&r->mp4);
     if (r->f.cache) proc_free(r->f.cache);
     m_close(r->f.h);
     proc_free(r);
@@ -426,6 +678,8 @@ static HRESULT WINAPI sr_setcurrent(sr *r, u32 idx, u32 *reserved, void *type)
         else if ((mf_attr_u32(type, &MF_MT_AUDIO_SAMPLES_PER_SECOND_, &v) && v != s->rate) ||
                  (mf_attr_u32(type, &MF_MT_AUDIO_NUM_CHANNELS_, &v) && v != s->channels)) hr = MF_E_INVALIDMEDIATYPE;   /* no resampling here */
         else if (guid_eq(&sub, &MFAudioFormat_MP3_)) { if (s->codec == C_MP3) s->out_native = 1; else hr = MF_E_INVALIDMEDIATYPE; }
+        else if (guid_eq(&sub, &MFAudioFormat_AAC_)) { if (s->codec == C_AAC) s->out_native = 1; else hr = MF_E_INVALIDMEDIATYPE; }
+        else if (s->codec == C_OTHER) { m_log("[mf] no decoder for this audio stream (format 0x%x)\n", s->handler); hr = MF_E_TOPO_CODEC_NOT_FOUND; }
         else if (guid_eq(&sub, &MFAudioFormat_PCM_)) {
             if (mf_attr_u32(type, &MF_MT_AUDIO_BITS_PER_SAMPLE_, &v) && v != 16 && !(s->codec == C_PCM && !s->src_float && v == s->bits)) hr = MF_E_INVALIDMEDIATYPE;
             else { s->out_float = 0; s->out_native = s->codec == C_PCM && !s->src_float && s->bits == 16; }
@@ -436,16 +690,19 @@ static HRESULT WINAPI sr_setcurrent(sr *r, u32 idx, u32 *reserved, void *type)
         u64 fs;
         if (!guid_eq(&major, &MFMediaType_Video_)) hr = MF_E_INVALIDMEDIATYPE;
         else if (mf_attr_u64(type, &MF_MT_FRAME_SIZE_, &fs) && fs != ((u64)(u32)s->width << 32 | (u32)s->height)) hr = MF_E_INVALIDMEDIATYPE;   /* no scaling */
-        else if (guid_eq(&sub, &MFVideoFormat_RGB32_) || guid_eq(&sub, &MFVideoFormat_ARGB32_)) {
-            if (s->codec != C_MJPEG) {
+        else if (guid_eq(&sub, &MFVideoFormat_RGB32_) || guid_eq(&sub, &MFVideoFormat_ARGB32_) || guid_eq(&sub, &MFVideoFormat_NV12_)) {
+            const int nv = guid_eq(&sub, &MFVideoFormat_NV12_);
+            if (s->codec == C_MJPEG && nv) hr = MF_E_INVALIDMEDIATYPE;
+            else if (s->codec != C_MJPEG && s->codec != C_H264) {
                 char fc[5] = { (char)s->handler, (char)(s->handler >> 8), (char)(s->handler >> 16), (char)(s->handler >> 24), 0 };
-                m_log("[mf] no decoder for '%s' video (Portals decodes Motion JPEG; H.264/HEVC/AV1 need a GPU video decoder, not there yet)\n", fc);
+                m_log("[mf] no decoder for '%s' video (Portals decodes H.264, progressive 8-bit 4:2:0, and Motion JPEG)\n", fc);
                 hr = MF_E_TOPO_CODEC_NOT_FOUND;
-            } else { s->out_rgb = 1; s->out_argb = guid_eq(&sub, &MFVideoFormat_ARGB32_); }
+            } else { s->out_nv12 = nv; s->out_rgb = !nv; s->out_argb = guid_eq(&sub, &MFVideoFormat_ARGB32_); }
         } else {
             GUID nat = MFVideoFormat_MJPG_;
-            if (s->codec != C_MJPEG) nat.Data1 = s->handler;
-            if (guid_eq(&sub, &nat)) s->out_rgb = 0; else hr = MF_E_INVALIDMEDIATYPE;
+            if (s->codec == C_H264) nat = MFVideoFormat_H264_;
+            else if (s->codec != C_MJPEG) nat.Data1 = s->handler;
+            if (guid_eq(&sub, &nat)) s->out_rgb = s->out_nv12 = 0; else hr = MF_E_INVALIDMEDIATYPE;
         }
     }
     uunlock(&r->lk);
@@ -514,7 +771,7 @@ static HRESULT WINAPI sr_presattr(sr *r, u32 idx, const GUID *key, PROPVARIANT_M
         if (guid_eq(key, &MF_PD_DURATION_)) { pv->vt = VT_UI8_; pv->v.uh = (u64)r->duration; return S_OK; }
         if (guid_eq(key, &MF_PD_MIME_TYPE_)) {
             pv->vt = VT_LPWSTR_;
-            pv->v.pwsz = m_wdup(r->kind == K_AVI ? "video/avi" : r->kind == K_WAV ? "audio/wav" : "audio/mpeg");
+            pv->v.pwsz = m_wdup(r->kind == K_MP4 ? (stream_index(r, FIRST_VIDEO) >= 0 ? "video/mp4" : "audio/mp4") : r->kind == K_AVI ? "video/avi" : r->kind == K_WAV ? "audio/wav" : "audio/mpeg");
             return S_OK;
         }
         return MF_E_ATTRIBUTENOTFOUND;
@@ -555,6 +812,83 @@ static void setup_audio(srs *s, u16 tag, u32 ch, u32 rate, u32 bits, u32 block, 
     if (!s->channels) s->channels = 2;
 }
 
+static int is_h264(u32 f)
+{
+    static const u32 t[] = { FCC('H', '2', '6', '4'), FCC('h', '2', '6', '4'), FCC('X', '2', '6', '4'), FCC('x', '2', '6', '4'), FCC('a', 'v', 'c', '1'), FCC('A', 'V', 'C', '1') };
+    for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) if (f == t[i]) return 1;
+    return 0;
+}
+/* an H.264 stream: find out from its parameter sets whether we can decode it */
+static void setup_h264(sr *r, srs *s)
+{
+    (void)r;
+    s->handler = FCC('H', '2', '6', '4');
+    s->codec = C_OTHER;
+#if PORTALS_H264
+    s->last_ts = -1;
+    if (!(s->h264 = h264_new(0))) return;
+    int e;
+    if (s->mt) e = s->mt->config ? h264_avcc(s->h264, s->mt->config, s->mt->config_size) : H264_E_DATA;
+    else { u32 n = smp_count(s) ? load_sample(r, s, 0) : 0; e = n ? h264_annexb(s->h264, s->vbuf, n, 0) : H264_E_DATA; if (e > 0) e = 0; }
+    if (e >= 0 && !h264_info(s->h264, &s->vi)) {
+        s->codec = C_H264; s->nl = e;
+        s->width = s->vi.width; s->height = s->vi.height;
+        h264_reset(s->h264);
+        return;
+    }
+    m_log("[mf] H.264 stream: %s\n", e == H264_E_UNSUPPORTED ? "interlaced, more than 8 bits, not 4:2:0 or another feature Portals does not decode" : "no usable parameter sets");
+    h264_free(s->h264); s->h264 = NULL;
+#endif
+}
+/* the tracks of an MP4 / MOV file */
+static void setup_mp4(sr *r)
+{
+    int have_v = 0, have_a = 0;
+    r->kind = K_MP4; r->n = r->mp4.ntracks; r->duration = r->mp4.duration;
+    for (int i = 0; i < r->n; i++) {
+        mp4_track_t *t = &r->mp4.t[i];
+        srs *s = &r->s[i];
+        s->mt = t; s->type = t->type;
+        u64 bytes = 0;
+        for (u32 k = 0; k < t->nsamples; k++) bytes += t->samples[k].size;
+        s->avgbytes = t->duration > 0 ? (u32)(bytes * 1000 / ((u64)t->duration / 10000 + 1)) : 0;
+        if (t->type == 'v') {
+            s->width = t->width; s->height = t->height; s->handler = t->codec; s->codec = is_mjpeg(t->codec) ? C_MJPEG : C_OTHER;
+            /* the frame rate: the average, as a rounded fraction if it is close to n or n / 1.001 */
+            s64 d = t->nsamples > 1 ? t->samples[t->nsamples - 1].dts - t->samples[0].dts : 0;
+            s->vrate = 25; s->vscale = 1;
+            if (d > 0) {
+                u64 mfps = ((u64)(t->nsamples - 1) * 10000000000ull + (u64)d / 2) / (u64)d, n = (mfps + 500) / 1000;   /* 1/1000 frames per second */
+                s64 e1 = (s64)mfps - (s64)n * 1000, e2 = (s64)mfps - (s64)(n * 1000000 / 1001);
+                if (mfps < 1 || mfps > 1000000) mfps = 25000;
+                if (n && e1 <= 5 && e1 >= -5) { s->vrate = (u32)n; s->vscale = 1; }
+                else if (n && e2 <= 5 && e2 >= -5) { s->vrate = (u32)n * 1000; s->vscale = 1001; }
+                else { s->vrate = (u32)mfps; s->vscale = 1000; }
+            }
+            if (t->codec == FCC('a', 'v', 'c', '1') || t->codec == FCC('a', 'v', 'c', '3')) setup_h264(r, s);
+            if (!have_v) { s->selected = 1; have_v = 1; }
+        } else {
+            s->codec = C_OTHER; s->handler = t->codec;
+            s->rate = t->rate ? t->rate : 44100; s->channels = t->channels ? t->channels : 2;
+            if (t->codec == FCC('m', 'p', '4', 'a') && (t->oti == 0x6B || t->oti == 0x69)) {
+                s->codec = C_MP3; s->mp3 = mp3_new(); s->pcm = proc_alloc(sizeof(s16) * 1152 * 2);
+                if (!s->mp3 || !s->pcm || s->channels > 2) s->codec = C_OTHER;
+            }
+#if PORTALS_H264
+            else if (t->codec == FCC('m', 'p', '4', 'a') && t->config && (s->aac = aac_new(t->config, t->config_size))) {
+                aac_format(s->aac, &s->rate, &s->channels, &s->mask);
+                s->fpcm = proc_alloc(sizeof(float) * 1024 * AAC_MAXCH);
+                s->codec = s->fpcm ? C_AAC : C_OTHER;
+                s->total = t->end ? ((u64)t->end * s->rate + 5000000) / 10000000 : ~0ull;
+                aac_start(s, 0, 0);
+            } else m_log("[mf] MP4 audio track: no decoder (Portals decodes AAC-LC and MP3)\n");
+#endif
+            s->out_native = s->codec == C_OTHER;
+            if (!have_a) { s->selected = 1; have_a = 1; }
+        }
+    }
+}
+
 static HRESULT open_reader(const wchar *path, sr **out)
 {
     DLLFN(cf, "kernel32.dll", "CreateFileW", k_CreateFileW);
@@ -575,7 +909,14 @@ static HRESULT open_reader(const wchar *path, sr **out)
     u8 hd[16];
     memset(hd, 0, sizeof hd);
     file_read(&r->f, 0, hd, 16);
-    if (!memcmp(hd, "RIFF", 4) && !memcmp(hd + 8, "AVI ", 4)) {
+    static const char mp4_first[6][5] = { "ftyp", "moov", "mdat", "wide", "free", "skip" };
+    int maybe = 0;
+    for (int i = 0; i < 6; i++) maybe |= !memcmp(hd + 4, mp4_first[i], 4);
+    if (maybe) {
+        int e = mp4_open(&r->mp4, file_read, &r->f, r->f.size);
+        if (e) { sr_release(r); return e == -2 ? E_OUTOFMEMORY : MF_E_INVALID_FILE_FORMAT; }
+        setup_mp4(r);
+    } else if (!memcmp(hd, "RIFF", 4) && !memcmp(hd + 8, "AVI ", 4)) {
         if (avi_open(&r->avi, file_read, &r->f, r->f.size)) { sr_release(r); return MF_E_INVALID_FILE_FORMAT; }
         r->kind = K_AVI;
         int have_v = 0, have_a = 0;
@@ -589,6 +930,7 @@ static HRESULT open_reader(const wchar *path, sr **out)
                 s->codec = is_mjpeg(a->compression) || is_mjpeg(a->handler) ? C_MJPEG : C_OTHER;
                 s->width = a->width; s->height = a->height < 0 ? -a->height : a->height;
                 s->vrate = a->rate; s->vscale = a->scale;
+                if (is_h264(a->compression) || is_h264(a->handler)) setup_h264(r, s);
                 if (!have_v) { s->selected = 1; have_v = 1; }
                 s64 d = (s64)((u64)a->nchunks * a->scale * 10000000ull / a->rate);
                 if (d > r->duration) r->duration = d;
@@ -620,7 +962,7 @@ static HRESULT open_reader(const wchar *path, sr **out)
         int k = n > 0 ? mp3_sync(b, n, &mh) : -1;
         if (k < 0) {
             if (b) proc_free(b);
-            m_log("[mf] not a format Portals can read (AVI with MJPEG/MP3/PCM, WAV, MP3)\n");
+            m_log("[mf] not a format Portals can read (MP4/MOV, AVI, WAV, MP3)\n");
             sr_release(r);
             return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         }

@@ -186,6 +186,12 @@ static u64 sys_set_entries(u64 tstart, u64 edisp, u64 eret, u64 a4, u64 a5, u64 
 }
 
 /* ---- console -------------------------------------------------------------------------- */
+/* Console windows (win32/conhost/kernel): a process attached to a console
+ * session writes to and reads from that session's host program (console.exe)
+ * instead of the kernel console. Each returns 0 when the process has none. */
+int conhost_write(const char *buf, u64 n) __attribute__((weak));
+int conhost_readline(char *buf, int size, int *len) __attribute__((weak));
+int conhost_console(u64 op, u64 arg, int v[4], u64 *ret) __attribute__((weak));
 static u64 sys_write(u64 fd, u64 buf, u64 len, u64 a4, u64 a5, u64 a6)
 {
     (void)fd; (void)a4; (void)a5; (void)a6;
@@ -194,7 +200,7 @@ static u64 sys_write(u64 fd, u64 buf, u64 len, u64 a4, u64 a5, u64 a6)
     for (u64 done = 0; done < len; ) {                     /* copy first: con_write holds a lock */
         u64 n = len - done < sizeof tmp ? len - done : sizeof tmp;
         if (copy_from_user(tmp, (const char *)buf + done, n) < 0) return ERR;
-        con_write(tmp, n);
+        if (!conhost_write || !conhost_write(tmp, n)) con_write(tmp, n);   /* a console window's session (win32/conhost), else the kernel console */
         done += n;
     }
     return len;
@@ -206,7 +212,8 @@ static u64 sys_readline(u64 buf, u64 size, u64 a3, u64 a4, u64 a5, u64 a6)
     char tmp[260];
     if (size > sizeof tmp) size = sizeof tmp;
     if (!size || !user_ok((void *)buf, size, 1)) return ERR;
-    int n = con_readline(tmp, (int)size);
+    int n;
+    if (!conhost_readline || !conhost_readline(tmp, (int)size, &n)) n = con_readline(tmp, (int)size);
     if (n < 0) return ERR;
     copy_to_user((void *)buf, tmp, (size_t)n + 1);
     return (u64)n;
@@ -215,6 +222,12 @@ static u64 sys_readline(u64 buf, u64 size, u64 a3, u64 a4, u64 a5, u64 a6)
 static u64 sys_console(u64 op, u64 arg, u64 out, u64 a4, u64 a5, u64 a6)
 {
     (void)a4; (void)a5; (void)a6;
+    int cv[4];
+    u64 cr = 0;
+    if (conhost_console && conhost_console(op, arg, cv, &cr)) {
+        if (op == 2) return copy_to_user((void *)out, cv, sizeof cv) < 0 ? ERR : 0;
+        return cr;
+    }
     switch (op) {
     case 0: con_set_attr((u8)arg); return 0;
     case 1: return con_get_attr();
@@ -277,12 +290,24 @@ static u64 sys_sleep(u64 ms, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 }
 static u64 sys_proc_info(u64 op, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 {
-    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    (void)a4; (void)a5; (void)a6;
     switch (op) {
     case 0: return (u64)n_cpus;
     case 1: return this_cpu()->id;
     case 2: return mm_total_pages();
     case 3: return mm_free_pages();
+    case 4: { u64 idle = 0; for (int i = 0; i < n_cpus; i++) idle += cpus[i].idle_ticks; return idle; }   /* idle ms, all CPUs (GetSystemTimes) */
+    case 6: return a2 < (u64)n_cpus ? cpus[a2].idle_ticks : ERR;   /* (6, cpu) -> idle ms of one CPU (per-processor graphs) */
+    case 5: {                                              /* (5, kproc_info *out, max) -> number of processes: task managers */
+        if (a3 > 512) a3 = 512;
+        kproc_info *k = a3 ? kmalloc(a3 * sizeof *k) : NULL;
+        if (a3 && !k) return ERR;
+        int n = process_snapshot(k, (int)a3);
+        u64 r = (u64)n;
+        if (k && copy_to_user((void *)a2, k, (size_t)(n < (int)a3 ? n : (int)a3) * sizeof *k) < 0) r = ERR;
+        kfree(k);
+        return r;
+    }
     }
     return ERR;
 }

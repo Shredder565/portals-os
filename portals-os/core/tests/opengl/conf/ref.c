@@ -30,3 +30,4 @@ int harness_init(int w, int h, int core)
 }
 void harness_done(void) { eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT); eglDestroyContext(dpy, ectx); eglDestroySurface(dpy, surf); eglTerminate(dpy); }
 void harness_stats(void) { }
+int harness_jit_check(void) { return 0; }

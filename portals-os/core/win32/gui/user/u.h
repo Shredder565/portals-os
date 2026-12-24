@@ -143,6 +143,10 @@ void    WINAPI PostQuitMessage(int code);
 BOOL    WINAPI PostMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 int     pd_unit_widths(HDC dc, const wchar *t, int n, int *out);   /* gdi32.c: advance of each UTF-16 unit */
 
+/* ---- shellapi.c ---- */
+u64     NtShell(u64, u64, u64, u64, u64, u64);
+int     spi_set_work_area(const void *rc);
+
 /* ---- menu.c, image.c (resources) ---- */
 void    menu_nc_click(HWND h, LPARAM lp);                 /* DefWindowProc: WM_NCLBUTTONDOWN(HTMENU) */
 void    menu_class_registered(const void *wcx, int unicode);   /* RegisterClass*: remember lpszMenuName */
@@ -175,6 +179,9 @@ void pd_circle(HDC dc, float cx, float cy, float rad, u32 c);
 void pd_line(HDC dc, float x0, float y0, float x1, float y1, u32 c);
 void pd_icon(HDC dc, int x, int y, int size, int kind, const char *name);
 void pd_text(HDC dc, int x, int y, u32 c, const wchar *t, int n);
+void pd_text_ex(HDC dc, int x, int y, u32 c, const wchar *t, int n, int flags);          /* TL_RTL */
+int pd_layout(HDC dc, const wchar *t, int n, int flags, int *out);                      /* TL_CARETS: out[3][n]: left, right, level; the width, -1 without a TrueType font */
+u64 NtTextLayout(u64, u64, u64, u64, u64, u64);
 const int *pd_widths(HDC dc);     /* [0..94] advances of ' '..'~', [95] height, [96] ascent */
 
 #define WM_MOUSELEAVE 0x02A3

@@ -302,14 +302,18 @@ static LONG WINAPI RegOpenKeyA(HKEY h, const char *sub, HKEY *out)
     if (!sub || !*sub) { *out = h; return ERROR_SUCCESS; }
     return RegOpenKeyExA(h, sub, 0, 0x2000000, out);
 }
+int  se_sa_push(const void *sa);                           /* security.c */
+void se_sa_pop(void);
 static LONG WINAPI RegCreateKeyExW(HKEY h, const wchar *sub, DWORD res, wchar *cls, DWORD opts, DWORD sam, void *sa,
                                    HKEY *out, DWORD *disp)
 {
-    (void)res; (void)cls; (void)sa;
+    (void)res; (void)cls;
     if (!out) return ERROR_INVALID_PARAMETER;
     *out = NULL;
     u32 d = 2;
+    int pushed = se_sa_push(sa);                          /* lpSecurityAttributes: the new key's descriptor */
     LONG e = open_sub(h, sub, opts, sam, (HANDLE *)out, 1, &d);
+    if (pushed) se_sa_pop();
     if (!e && disp) *disp = d;
     return e;
 }

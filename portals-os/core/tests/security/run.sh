@@ -9,8 +9,15 @@
 #      dependency order, LocalService, accounts and ACLs still there);
 #   3. a disk with the COM tests (comlocal.exe + comlsrv.exe: LocalServer32,
 #      IDispatch across processes, callbacks, server exit; STA marshaling);
-#   4. the User Account Control prompt on the desktop (uac-test.py, screenshots).
-# Work files and logs: $W (default /tmp/sec-test). SEC_ONLY=sec|com|uac runs one part.
+#   4. the User Account Control prompt on the desktop (uac-test.py, screenshots);
+#   5. logon and the hardened access checks (tests/logon/run.sh, work files in $W/logon): the
+#      sign-in / lock / Ctrl+Alt+Del screens answered over the PS/2 keyboard and mouse (a wrong
+#      password and its growing delay, lock and unlock, sign out, a second user with their own
+#      profile, HKCU and Desktop that survive a restart, a program that cannot read the logon
+#      screen, type into it or use the clipboard meanwhile), the text console behind the accounts
+#      (secure_console), and as standard users: folder listing, sections, execute access,
+#      lpSecurityAttributes, port names, COM launch / access permissions, privileges, UIPI.
+# Work files and logs: $W (default /tmp/sec-test). SEC_ONLY=sec|com|uac|logon runs one part.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 core=$(cd "$here/../.." && pwd)
@@ -125,6 +132,9 @@ if [ -z "$only" ] || [ "$only" = uac ]; then
     cp "$OVMF_VARS" "$W/vars.fd"
     python3 "$here/uac-test.py" --img "$W/uac.img" --code "$OVMF_CODE" --vars "$W/vars.fd" --log "$W/serial-uac.log" --out "$W" --gui "$core/tests/gui/gui-test.py" || rc=1
 fi
+if [ -z "$only" ] || [ "$only" = logon ]; then
+    W="$W/logon" "$core/tests/logon/run.sh" "$O" || rc=1
+fi
 pkill -f "qemu-system-x86_64.*$W/" 2>/dev/null
-[ $rc = 0 ] && echo "== security, services, COM: all passed" || echo "== security, services, COM: FAILED (logs in $W)"
+[ $rc = 0 ] && echo "== security, services, COM, logon: all passed" || echo "== security, services, COM, logon: FAILED (logs in $W)"
 exit $rc

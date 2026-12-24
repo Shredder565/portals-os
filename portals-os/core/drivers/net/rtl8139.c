@@ -84,6 +84,30 @@ static void rtl_irq(int vector, void *ctx)
     netdrv_irq(vector, ctx);
 }
 
+static void rtl_hw_start(rtl *r)
+{
+    r->rx_off = r->tx_next = 0;
+    outb(r->io + 0x52, 0);                                         /* CONFIG1: power on */
+    outb(r->io + 0x37, 0x10);                                      /* reset */
+    for (int i = 0; i < 100000 && (inb(r->io + 0x37) & 0x10); i++) udelay(1);
+    outl(r->io + 0x30, (u32)r->rx_phys);
+    outw(r->io + 0x3C, 0);                                         /* interrupts: off until registered */
+    outl(r->io + 0x44, 0x0E | (1u << 7));                          /* broadcast, multicast (MAR filter), our MAC; WRAP */
+    for (int i = 0; i < 8; i++) outb((u16)(r->io + 0x08 + i), 0);   /* no multicast group until the stack says */
+    outl(r->io + 0x40, 0x03000700);                                /* TCR: standard IFG, max DMA burst */
+    outb(r->io + 0x37, 0x0C);                                      /* receiver + transmitter on */
+}
+static void rtl_irq_on(rtl *r) { outw(r->io + 0x3C, 0x0001 | 0x0010); }   /* receive OK, receive overflow */
+
+static void rtl_pm_stop(netif *nif) { rtl *r = nif->drv; outw(r->io + 0x3C, 0); outb(r->io + 0x37, 0); }
+static int rtl_pm_start(netif *nif)
+{
+    rtl *r = nif->drv;
+    rtl_hw_start(r);
+    if (nif->flags & NETIF_IRQ) rtl_irq_on(r);
+    return 0;
+}
+
 int rtl8139_start(pci_dev_t *pci)
 {
     if (!(pci->bar_flags[0] & PCI_BAR_IO)) return -1;
@@ -94,16 +118,7 @@ int rtl8139_start(pci_dev_t *pci)
     r->rx = ng_dma_alloc(RXSZ + 16 + 1536, &r->rx_phys);
     r->tx = ng_dma_alloc(4 * TXSZ, &r->tx_phys);
     if (!r->rx || !r->tx || (r->rx_phys >> 32) || (r->tx_phys >> 32)) return -1;
-
-    outb(r->io + 0x52, 0);                                         /* CONFIG1: power on */
-    outb(r->io + 0x37, 0x10);                                      /* reset */
-    for (int i = 0; i < 100000 && (inb(r->io + 0x37) & 0x10); i++) udelay(1);
-    outl(r->io + 0x30, (u32)r->rx_phys);
-    outw(r->io + 0x3C, 0);                                         /* interrupts: off until registered */
-    outl(r->io + 0x44, 0x0E | (1u << 7));                          /* broadcast, multicast (MAR filter), our MAC; WRAP */
-    for (int i = 0; i < 8; i++) outb((u16)(r->io + 0x08 + i), 0);   /* no multicast group until the stack says */
-    outl(r->io + 0x40, 0x03000700);                                /* TCR: standard IFG, max DMA burst */
-    outb(r->io + 0x37, 0x0C);                                      /* receiver + transmitter on */
+    rtl_hw_start(r);
 
     netif *nif = netdrv_new_if("rtl8139", r);
     if (!nif) return -1;
@@ -113,9 +128,10 @@ int rtl8139_start(pci_dev_t *pci)
     nif->set_rx_filter = rtl_set_rx_filter;
     if (ng_irq_pci(pci, rtl_irq, nif, 0)) {
         nif->flags |= NETIF_IRQ;
-        outw(r->io + 0x3C, 0x0001 | 0x0010);                       /* receive OK, receive overflow */
+        rtl_irq_on(r);
     }
     pci->driver_data = nif;
+    netdrv_pm(nif, pci, rtl_pm_stop, rtl_pm_start);
     netdrv_register(nif);
     return 0;
 }

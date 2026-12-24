@@ -220,6 +220,35 @@ typedef struct driver {
     int (*init)(void);
     int (*probe)(pci_dev_t *dev);
 } driver_t;
+
+/* KAPI v1.4: suspend to RAM (src/suspend.c). In S3 a device loses its state,
+ * as after a reset; its driver registers how it gets it back. PCI
+ * configuration space (BARs, command, MSI/MSI-X with their tables) is
+ * restored for everybody before resume(). A driver that owns a PCI device
+ * and registers nothing keeps the machine from sleeping. All in thread
+ * context, 0 = ok; any may be NULL. "Frozen": no other thread runs, and none
+ * is inside a driver except where it waits. */
+typedef struct pm_dev {
+    const char *name;
+    pci_dev_t *pci;                 /* NULL: not a PCI device */
+    int  order;                     /* PM_*: resumed in this order, suspended the other way round */
+    const char *(*blocked)(void *ctx);  /* why it cannot sleep now, or NULL */
+    int  (*quiesce)(void *ctx);     /* threads run: finish, take nothing new */
+    int  (*suspend)(void *ctx);     /* frozen: stop DMA and interrupts */
+    int  (*resume)(void *ctx);      /* frozen: program the device again */
+    void (*thaw)(void *ctx);        /* threads run again (also after a refusal) */
+    void *ctx;
+    int  stage;                     /* suspend.c's */
+    struct pm_dev *next;
+} pm_dev_t;
+#define PM_STORAGE 10
+#define PM_DISPLAY 20
+#define PM_INPUT   30
+#define PM_USB     40
+#define PM_AUDIO   50
+#define PM_NET     60
+#define PM_FILES   15               /* the file systems: quiesced after the USB sticks went, before the disks */
+void pm_register(pm_dev_t *p);      /* p stays */
 #define KAPI_DRIVER(d) \
     __attribute__((used, section(".kdrv$m"))) static driver_t *const kapi_drv_##d = &(d)
 
@@ -303,6 +332,7 @@ void con_release_screen(int release);
 #define KMOD_CTRL  2
 #define KMOD_ALT   4
 #define KMOD_CAPS  8
+#define KMOD_INJECTED 0x80              /* made by a program (SendInput), not by a device: never reaches a secure desktop */
 typedef struct input_event {
     u8  type;                       /* INPUT_KEY or INPUT_MOUSE */
     u8  pressed;                    /* key: 1 down, 0 up; mouse: flags (INPUT_MOUSE_ABSOLUTE) */

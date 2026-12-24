@@ -3,17 +3,27 @@
  * with a pixel format, the message pump, timing, and the "GLTEST ..." lines
  * tests/opengl/gl-test.py reads on the serial console.
  *
- *   NAME.exe [FRAMES [HOLD_SECONDS]]
+ *   NAME.exe [FRAMES [HOLD_SECONDS [base]]]
  * renders FRAMES frames as fast as it can (swap interval 0), prints the
  * frame rate, keeps the last frame on screen for HOLD_SECONDS (the test
  * takes its screenshot then) and exits. Without arguments it runs until the
- * window is closed, with vertical sync.
+ * window is closed, with vertical sync. "base" turns off what graphics
+ * milestone 2 added to the software backend (PGL_JIT=0: the IR interpreter,
+ * PGL_HIZ=0: no hierarchical depth, PGL_SHARE=0: SwapBuffers copies,
+ * PGL_TEXFIX=0 / PGL_ZFIX=0: texture filtering and depth in float) and
+ * reports as NAME-base: the before / after of the frame rates, measured in
+ * the same boot.
  */
+#ifdef GLTEST_HOST
+#include "gltest_host.h"
+#else
 #include <windows.h>
 #include <GL/gl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string.h>
+#include <stdarg.h>
 
 static HWND g_wnd;
 static HDC g_dc;
@@ -47,6 +57,13 @@ static double gt_time(void) { static LARGE_INTEGER f; LARGE_INTEGER c; if (!f.Qu
 static HDC gt_window(const char *name, const char *title)
 {
     g_name = name;
+    if (strstr(GetCommandLineA(), " base")) {        /* before the first GL call: opengl32.dll reads these when it starts its driver */
+        static char base_name[32];
+        snprintf(base_name, sizeof base_name, "%s-base", name);
+        g_name = base_name;
+        SetEnvironmentVariableA("PGL_JIT", "0"); SetEnvironmentVariableA("PGL_HIZ", "0"); SetEnvironmentVariableA("PGL_SHARE", "0"); SetEnvironmentVariableA("PGL_TEXFIX", "0"); SetEnvironmentVariableA("PGL_ZFIX", "0");
+        _putenv("PGL_JIT=0"); _putenv("PGL_HIZ=0"); _putenv("PGL_SHARE=0"); _putenv("PGL_TEXFIX=0"); _putenv("PGL_ZFIX=0");
+    }
     WNDCLASSA wc;
     memset(&wc, 0, sizeof wc);
     wc.style = CS_OWNDC; wc.lpfnWndProc = gt_proc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "PortalsGLTest";
@@ -84,7 +101,7 @@ static int gt_run(int argc, char **argv, void (*draw)(int frame, double t), void
     g_w = rc.right; g_h = rc.bottom;
     if (resized) resized(g_w, g_h);
     g_resized = 0;
-    double t0 = gt_time(), tm = 0;
+    double t0 = gt_time(), tm = 0, best = 1e9;
     int measured = 0, f = 0, w0 = g_w, h0 = g_h;
     for (; !g_quit && (!frames || f < frames); f++) {
         gt_pump();
@@ -92,7 +109,7 @@ static int gt_run(int argc, char **argv, void (*draw)(int frame, double t), void
         double t = gt_time();
         draw(f, frames ? f * 0.05 : t - t0);
         SwapBuffers(g_dc);
-        if (f >= 2 && g_w == w0 && g_h == h0) { tm += gt_time() - t; measured++; }      /* the first frames compile shaders and build mipmaps */
+        if (f >= 2 && g_w == w0 && g_h == h0) { double dt = gt_time() - t; tm += dt; measured++; if (dt < best) best = dt; }      /* the first frames compile shaders and build mipmaps */
         if (frames && (f % 10) == 9) gt_log("frame %d", f + 1);
         /* half way: a smaller window, to check that the buffers follow */
         if (frames && f == frames * 3 / 4) {
@@ -105,10 +122,15 @@ static int gt_run(int argc, char **argv, void (*draw)(int frame, double t), void
     GLint vp[4];
     glGetIntegerv(GL_VIEWPORT, vp);
     if (frames) {
-        gt_log("done frames=%d fps=%.2f ms=%.1f size=%dx%d final=%dx%d viewport=%dx%d glerror=0x%04X", measured, measured && tm > 0 ? measured / tm : 0.0,
-               measured ? tm * 1000.0 / measured : 0.0, w0, h0, g_w, g_h, (int)vp[2], (int)vp[3], err);
+        /* best: the fastest frame - on a build host whose CPUs are shared, the mean says more about the neighbours than about us */
+        gt_log("done frames=%d fps=%.2f ms=%.1f size=%dx%d final=%dx%d viewport=%dx%d glerror=0x%04X best_ms=%.1f", measured, measured && tm > 0 ? measured / tm : 0.0,
+               measured ? tm * 1000.0 / measured : 0.0, w0, h0, g_w, g_h, (int)vp[2], (int)vp[3], err, measured ? best * 1000.0 : 0.0);
+        /* how the frames reached the compositor (Portals: gdi32's GdiSurfaceStats; elsewhere there is no such export) */
+        DWORD (WINAPI *stats)(int) = (DWORD (WINAPI *)(int))(void *)GetProcAddress(GetModuleHandleA("gdi32.dll"), "GdiSurfaceStats");
+        if (stats) gt_log("present flips=%lu copies=%lu", (unsigned long)stats(0), (unsigned long)stats(1));
         double end = gt_time() + hold;
         while (!g_quit && gt_time() < end) { gt_pump(); Sleep(50); }
     }
     return 0;
 }
+#endif

@@ -199,6 +199,34 @@ if command -v mkntfs >/dev/null; then
             if [ "$sum" = "$(md5sum < "$W/ntfs-$f.img")" ]; then echo "PASS ntfs refuse: $why: not one byte of the image changed"
             else echo "FAIL ntfs refuse: $why: the image was modified"; fail=1; fi
         done
+        # power cuts while writing NTFS (test_ntfscut.c), and volumes others touched after one
+        echo "== ntfs: power cuts, recovery"
+        gcc -D_GNU_SOURCE -std=gnu11 -O2 -g -Wall -Wextra -DKG_HOST -I"$CORE/drivers/storage" -o "$W/test_ntfscut" test_ntfscut.c host_glue.c \
+            "$CORE/drivers/storage/blk.c" "$CORE/drivers/storage/part.c" "$CORE/drivers/storage/bcache.c" \
+            "$CORE"/fs/*.c || exit 1
+        for t in "safe 4096 1" "full 4096 1" "full 512 2"; do
+            set -- $t
+            d="$W/cut-$1-$2"; mkdir -p "$d"; truncate -s 16M "$d/v.img"
+            mkntfs -F -Q -q -c "$2" -L CUTS "$d/v.img" >/dev/null 2>&1
+            ntfs-3g "$d/v.img" "$mnt" 2>/dev/null && mkdir "$mnt/Dir"; umount "$mnt" 2>/dev/null || fusermount -u "$mnt"
+            "$W/test_ntfscut" "$d/v.img" "$d" "$1" "$3" | grep -vE "^\[(storage|vfs|ntfs)\]" | sed "s/^\(PASS\|FAIL\) /\1 ntfs cuts $1-$2: /; s/^\([^PF]\)/   \1/"
+            [ "${PIPESTATUS[0]}" = 0 ] || fail=1
+        done
+        p="$W/cut-full-4096/pending.img"
+        for t in "3g:changed by ntfs-3g after our power cut" "win:Windows' restart page in \$LogFile after our power cut" "jnl:our journal damaged"; do
+            f=${t%%:*}; why=${t#*:}; c="$W/pending-$f.img"
+            cp "$p" "$c" || { fail=1; break; }
+            case $f in
+                3g) ntfs-3g "$c" "$mnt" 2>/dev/null && { for i in 1 2 3 4 5; do echo "foreign $i" > "$mnt/Dir/foreign$i.txt"; done; umount "$mnt" 2>/dev/null || fusermount -u "$mnt"; } ;;
+                win) python3 ntfsprep.py logfile "$c" ;;
+                jnl) python3 ntfsprep.py journal "$c" ;;
+            esac
+            sum=$(md5sum < "$c")
+            "$W/test_host" ntfsro "$c" "$why" nofiles | grep -E "^(PASS|FAIL)" | sed "s/^\(PASS\|FAIL\) /\1 ntfs refuse: /"
+            [ "${PIPESTATUS[0]}" = 0 ] || fail=1
+            if [ "$sum" = "$(md5sum < "$c")" ]; then echo "PASS ntfs refuse: $why: not one byte of the image changed"
+            else echo "FAIL ntfs refuse: $why: the image was modified"; fail=1; fi
+        done
     else
         echo "SKIP ntfs: cannot mount with ntfs-3g (FUSE) here"
     fi

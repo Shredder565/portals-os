@@ -95,6 +95,7 @@ typedef struct hda_ctl {
     int vector, msi;
     int powered;
     audio_dev_t dev;
+    pm_dev_t pm;
 } hda_ctl_t;
 
 static int n_ctl;
@@ -191,8 +192,9 @@ static u32 hda_send(void *ctx, u32 cmd)
 
 static int rings_init(hda_ctl_t *h)
 {
-    u64 page = page_alloc(1);
+    u64 page = h->corb ? (u64)(uintptr_t)h->corb : page_alloc(1);   /* (there already: after S3) */
     if (!page) return -1;
+    memset((void *)(uintptr_t)page, 0, PAGE_SIZE);
     h->corb = (u32 *)(uintptr_t)page;
     h->rirb = (u32 *)(uintptr_t)(page + 2048);
     w8(h, CORBCTL, 0);
@@ -396,6 +398,47 @@ static void hda_describe(audio_dev_t *d, const char *what, void (*out)(void *, c
 }
 
 /* ---- probe ------------------------------------------------------------------------------- */
+/* Stop everything, reset the controller; the codecs that answer, as a bit mask (< 0: it is stuck). */
+static int hda_reset(hda_ctl_t *h)
+{
+    w32(h, INTCTL, 0);
+    for (int i = 0; i < h->nsd; i++) w32(h, SD(i) + SD_CTL, r32(h, SD(i) + SD_CTL) & 0x00FFFFFDu);
+    w8(h, CORBCTL, 0); w8(h, RIRBCTL, 0);
+    w32(h, GCTL, r32(h, GCTL) & ~1u);
+    if (wait32(h, GCTL, 1, 0, 100)) klog("hda", "hda%d: reset did not assert\n", h->index);
+    udelay(200);
+    w32(h, GCTL, r32(h, GCTL) | 1);
+    if (wait32(h, GCTL, 1, 1, 100)) return -1;
+    u16 st = 0;
+    for (int i = 0; i < 50 && !(st = r16(h, STATESTS) & 0x7FFF); i++) sleep_ms(2);   /* codecs need 521 us */
+    w16(h, STATESTS, st);
+    return st;
+}
+
+/* S3 (kapi.h): what plays is stopped; the mixer sees that and starts it
+ * again after waking (hda_start routes and powers the codec anew). */
+static int hda_pm_suspend(void *ctx)
+{
+    hda_ctl_t *h = ctx;
+    for (int dir = 0; h->cur && dir < 2; dir++) if (h->dev.running[dir]) { hda_stop(&h->dev, dir); h->dev.running[dir] = 0; }
+    w32(h, INTCTL, 0);
+    w8(h, CORBCTL, 0); w8(h, RIRBCTL, 0);
+    return 0;
+}
+static int hda_pm_resume(void *ctx)
+{
+    hda_ctl_t *h = ctx;
+    if (h->pci->vendor_id == 0x8086) pci_write8(h->pci, 0x44, pci_read8(h->pci, 0x44) & ~7);
+    int st = hda_reset(h);
+    if (st < 0 || (h->cur && !(st & (1 << h->cur->cad)))) return -1;
+    h->immediate = 0; h->timeouts = 0;
+    if (rings_init(h)) return -1;
+    if (h->dpbuf) { u64 dp = (u64)(uintptr_t)h->dpbuf; w32(h, DPUBASE, (u32)(dp >> 32)); w32(h, DPLBASE, (u32)dp | 1); }
+    h->powered = 0;
+    w32(h, INTCTL, 1u << 31);
+    return 0;
+}
+
 static int hda_probe(pci_dev_t *p)
 {
     if (p->class_code != 0x04 || p->subclass != 0x03) return -1;
@@ -414,17 +457,8 @@ static int hda_probe(pci_dev_t *p)
     h->nsd = h->iss + h->oss + h->bss;
     if (!h->oss && !h->bss) { klog("hda", "controller %04x:%04x has no output streams\n", p->vendor_id, p->device_id); kfree(h); return -1; }
     /* stop everything the firmware may have left running, then reset */
-    w32(h, INTCTL, 0);
-    for (int i = 0; i < h->nsd; i++) w32(h, SD(i) + SD_CTL, r32(h, SD(i) + SD_CTL) & 0x00FFFFFDu);
-    w8(h, CORBCTL, 0); w8(h, RIRBCTL, 0);
-    w32(h, GCTL, r32(h, GCTL) & ~1u);
-    if (wait32(h, GCTL, 1, 0, 100)) klog("hda", "hda%d: reset did not assert\n", n_ctl);
-    udelay(200);
-    w32(h, GCTL, r32(h, GCTL) | 1);
-    if (wait32(h, GCTL, 1, 1, 100)) { klog("hda", "hda%d: controller does not leave reset\n", n_ctl); kfree(h); return -1; }
-    u16 st = 0;
-    for (int i = 0; i < 50 && !(st = r16(h, STATESTS) & 0x7FFF); i++) sleep_ms(2);   /* codecs need 521 us */
-    w16(h, STATESTS, st);
+    int st = hda_reset(h);
+    if (st < 0) { klog("hda", "hda%d: controller does not leave reset\n", n_ctl); kfree(h); return -1; }
     if (rings_init(h)) { kfree(h); return -1; }
     u64 dp = page_alloc(1);
     if (dp) { h->dpbuf = (volatile u32 *)(uintptr_t)dp; w32(h, DPUBASE, (u32)(dp >> 32)); w32(h, DPLBASE, (u32)dp | 1); }
@@ -446,6 +480,9 @@ static int hda_probe(pci_dev_t *p)
     }
     p->driver_data = h;
     n_ctl++;
+    fmt_snprintf(h->dev.name, sizeof h->dev.name, "hda%d", h->index);
+    h->pm = (pm_dev_t){ .name = h->dev.name, .pci = p, .order = PM_AUDIO, .suspend = hda_pm_suspend, .resume = hda_pm_resume, .ctx = h };
+    pm_register(&h->pm);
     if (!h->cur) { klog("hda", "hda%d: no codec with an analog output (HDMI only?)\n", h->index); return 0; }
     hda_codec_t *c = h->cur;
     hda_codec_setup(c);

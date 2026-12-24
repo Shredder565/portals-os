@@ -9,6 +9,8 @@
 #      WM_POWERBROADCAST, hot-plug GPE event, power button, S5);
 #   4. host: the tables QEMU gave those machines (saved by `acpi dump`) swept
 #      by amltest - every object and method must evaluate without parse errors.
+#   5. s3.sh: suspend to RAM in QEMU (q35, pc, VMware SVGA, and machines that
+#      must refuse); S3_SCENARIOS="" leaves it out.
 # Uses the kernel build.sh made (OUT_DIR, default core/out). Work files:
 # $W (default /tmp/acpi-test), screenshots and logs in $W/q35 and $W/pc.
 # Needs iasl (apt-get install acpica-tools), gcc, mtools, qemu-system-x86, OVMF.
@@ -78,5 +80,10 @@ for sc in ${ACPI_SCENARIOS:-q35 pc}; do
     else echo "FAIL acpi: no tables dumped from $sc"; rc=1; fi
 done
 rm -f "$W/boot.img"
+# suspend to RAM: s3.sh (its own machines); S3_SCENARIOS= to leave it out
+if [ "${S3_SCENARIOS-all}" != "" ]; then
+    [ "${S3_SCENARIOS-all}" = all ] && unset S3_SCENARIOS
+    CORE_OUT="$O" "$here/s3.sh" || rc=1
+fi
 [ $rc = 0 ] && echo "== ACPI tests passed" || echo "== ACPI tests FAILED"
 exit $rc

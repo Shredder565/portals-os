@@ -330,6 +330,9 @@ static HBITMAP WINAPI LoadBitmapA(HINSTANCE inst, const char *name)
 }
 
 /* a whole file into memory (LR_LOADFROMFILE) */
+/* the JPEG decoder of win32/mf (optional: LoadImage of a .jpg file fails without it) */
+int jpeg_info(const u8 *p, int n, void *info) __attribute__((weak));
+int jpeg_decode(const u8 *p, int n, u8 *out, int stride, int maxw, int maxh, void *info) __attribute__((weak));
 static u8 *read_file(const wchar *path, u32 *size)
 {
     typedef HANDLE (WINAPI *cf_fn)(const wchar *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
@@ -356,6 +359,16 @@ static HANDLE load_file(const wchar *path, UINT type, int cx, int cy)
     HANDLE r = NULL;
     if (type == IMAGE_BITMAP) {
         if (size > 14 && b[0] == 'B' && b[1] == 'M') r = bitmap_from_dib(b + 14, size - 14);
+        else if (size > 4 && b[0] == 0xFF && b[1] == 0xD8 && jpeg_info && jpeg_decode) {
+            /* a JPEG file (wallpapers): our baseline decoder (win32/mf/user/jpegdec.c) into a 32-bit DIB section */
+            struct { int width, height, components; } ji;
+            u32 *px = NULL;
+            if (jpeg_info(b, (int)size, &ji) == 0 && ji.width > 0 && ji.height > 0 && ji.width <= 8192 && ji.height <= 8192) {
+                HBITMAP bm = make_dib(ji.width, ji.height, &px);
+                if (bm && px && jpeg_decode(b, (int)size, (u8 *)px, ji.width * 4, ji.width, ji.height, &ji) == 0) r = bm;
+                else if (bm) { typedef BOOL (WINAPI *delobj_fn2)(HGDIOBJ); delobj_fn2 d = (delobj_fn2)gdi("DeleteObject"); if (d) d(bm); }
+            }
+        }
     } else if (size >= 6 && ((u16 *)b)[0] == 0 && (((u16 *)b)[1] == 1 || ((u16 *)b)[1] == 2)) {
         /* .ico / .cur: ICONDIR + 16-byte entries with file offsets; pick like a group */
         u16 n = ((u16 *)b)[2];

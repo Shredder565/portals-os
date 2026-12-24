@@ -154,6 +154,29 @@ void ioapic_route(u32 isa_irq, u8 vector)
     ioapic_route_gsi(gsi, vector, level, low);
 }
 
+/* ---- S3 (suspend.c) ---------------------------------------------------- */
+static u32 ioapic_save[2 * 256];
+
+void timer_suspend(void)
+{
+    if (!ioapic) return;
+    u32 max = (ioapic_read(1) >> 16) & 0xFF;
+    for (u32 i = 0; i < 2 * (max + 1); i++) ioapic_save[i] = ioapic_read(0x10 + i);
+}
+
+/* Interrupt controllers and the tick, as timer_init left them (no new calibration). */
+void timer_resume(void)
+{
+    pic_disable();
+    timer_init_ap();                                         /* this CPU's local APIC */
+    if (!ioapic) return;
+    u32 max = (ioapic_read(1) >> 16) & 0xFF;
+    for (u32 i = 0; i <= max; i++) {
+        ioapic_write(0x11 + 2 * i, ioapic_save[2 * i + 1]);
+        ioapic_write(0x10 + 2 * i, ioapic_save[2 * i] & ~(5u << 12));   /* (delivery status, remote IRR: read-only) */
+    }
+}
+
 /* ---- the tick ---------------------------------------------------------- */
 void timer_tick(void)
 {

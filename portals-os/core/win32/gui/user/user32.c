@@ -165,7 +165,7 @@ LRESULT send_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     wnd_info i;
     if (!winfo(h, &i)) return 0;
-    if (i.tid != my_tid()) { SYS(NtPostMessage, h, msg, wp, lp, 3); return 0; }
+    if (i.tid != my_tid()) { if (SYS(NtPostMessage, h, msg, wp, lp, 3) == 2) TEB_LAST_ERROR(teb()) = 5; return 0; }   /* 2: blocked by UIPI */
     if (msg == WM_PORTALS_DRAG) return clip_portals_drag(h, wp, lp);     /* drag and drop from another process (clipbrd.c) */
     return call_proc(i.proc, i.unicode, h, msg, wp, lp);
 }
@@ -486,6 +486,7 @@ static BOOL WINAPI SystemParametersInfoW(UINT action, UINT p1, void *pv, UINT in
 {
     (void)p1; (void)ini;
     if (action == 0x30 && pv) return (BOOL)SYS(NtMetrics, 1, 0, pv);           /* SPI_GETWORKAREA */
+    if (action == 0x2F) { BOOL r = (BOOL)spi_set_work_area(pv); deliver_sent(); return r; }   /* SPI_SETWORKAREA (the shell; shellapi.c) */
     if (action == 0x68 && pv) { *(UINT *)pv = 3; return TRUE; }                  /* SPI_GETWHEELSCROLLLINES */
     if (action == 0x29 && pv) { memset((u8 *)pv + 4, 0, 4); return FALSE; }     /* SPI_GETNONCLIENTMETRICS: not yet */
     return FALSE;
@@ -705,8 +706,10 @@ static BOOL WINAPI GetMessageA(MSG *m, HWND h, UINT lo, UINT hi) { return GetMes
 static BOOL WINAPI PeekMessageA(MSG *m, HWND h, UINT lo, UINT hi, UINT f) { return PeekMessageW(m, h, lo, hi, f); }
 static LRESULT WINAPI DispatchMessageA(const MSG *m) { return DispatchMessageW(m); }
 
-BOOL WINAPI PostMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp) { return (BOOL)SYS(NtPostMessage, h, msg, wp, lp, 0); }
-static BOOL WINAPI PostThreadMessageW(DWORD tid, UINT msg, WPARAM wp, LPARAM lp) { return (BOOL)SYS(NtPostMessage, (HWND)(ULONG_PTR)tid, msg, wp, lp, 1); }
+/* the kernel answers 2 when UIPI blocked the message (a window of a higher integrity level): ERROR_ACCESS_DENIED */
+static BOOL posted(u64 r) { if (r == 2) { TEB_LAST_ERROR(teb()) = 5; return FALSE; } return (BOOL)r; }
+BOOL WINAPI PostMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp) { return posted(SYS(NtPostMessage, h, msg, wp, lp, 0)); }
+static BOOL WINAPI PostThreadMessageW(DWORD tid, UINT msg, WPARAM wp, LPARAM lp) { return posted(SYS(NtPostMessage, (HWND)(ULONG_PTR)tid, msg, wp, lp, 1)); }
 void WINAPI PostQuitMessage(int code) { SYS(NtPostMessage, 0, WM_QUIT, (u64)(s64)code, 0, 2); }
 
 LRESULT WINAPI SendMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp) { return send_msg(h, msg, wp, lp); }
@@ -1126,7 +1129,6 @@ static HANDLE WINAPI MonitorFromWindow(HWND h, DWORD f) { (void)h; (void)f; retu
 static HANDLE WINAPI MonitorFromPoint(POINT p, DWORD f) { (void)p; (void)f; return (HANDLE)0x10020; }
 static BOOL WINAPI FlashWindow(HWND h, BOOL inv) { (void)h; (void)inv; return FALSE; }
 static BOOL WINAPI TrackMouseEvent(void *t) { (void)t; return TRUE; }      /* WM_MOUSELEAVE comes anyway */
-static HWND WINAPI GetShellWindow(void) { return GetDesktopWindow(); }
 
 /* gdi32.c and controls.c functions that user32.dll exports */
 extern int WINAPI FrameRect(HDC, const RECT *, HBRUSH);
@@ -1179,7 +1181,7 @@ static const export_t user32_exports[] = {
     E(GetDoubleClickTime), E(GetDpiForSystem), E(GetDpiForWindow), E(GetFocus), E(GetForegroundWindow),
     E(GetInputState), E(GetKeyState), E(GetKeyboardState), E(GetMessageA), E(GetMessagePos),
     E(GetMessageTime), E(GetMessageW), { "GetMonitorInfoA", (void *)GetMonitorInfoW }, E(GetMonitorInfoW),
-    E(GetParent), E(GetPropA), E(GetPropW), E(GetQueueStatus), E(GetShellWindow), E(GetSysColor),
+    E(GetParent), E(GetPropA), E(GetPropW), E(GetQueueStatus), E(GetSysColor),
     E(GetSysColorBrush), E(GetSystemMetrics), E(GetSystemMetricsForDpi), E(GetTopWindow),
     E(GetUpdateRect), E(GetWindow), E(GetWindowDC), { "GetWindowLongA", (void *)GetWindowLongW },
     { "GetWindowLongPtrA", (void *)GetWindowLongPtrW }, E(GetWindowLongPtrW), E(GetWindowLongW), E(GetWindowRect),

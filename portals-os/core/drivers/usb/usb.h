@@ -142,6 +142,8 @@ typedef struct usb_hc_ops {
     int  (*intr_start)(usb_ep *ep, u16 len, usb_intr_cb cb, void *ctx);
     void (*dev_gone)(usb_dev *d);                    /* abort all transfers, stop callbacks */
     void (*dev_remove)(usb_dev *d);                  /* free the address and controller state */
+    void (*stop)(struct usb_hc *hc);                 /* S3: no device is left; halt, no interrupts */
+    int  (*start)(struct usb_hc *hc);                /* after S3 (or a refusal): reset, program, run */
 } usb_hc_ops;
 
 typedef struct usb_hc {
@@ -154,6 +156,9 @@ typedef struct usb_hc {
     u32 addr_used[4];               /* USB addresses given out by usb_set_address (bit n = address n) */
     usb_dev *root[256];
     u8  fails[256];
+    volatile int off;               /* S3: ports are not looked at */
+    kevent_t pm_ev;
+    pm_dev_t pm;
 } usb_hc;
 
 struct usb_class {
@@ -165,6 +170,7 @@ struct usb_class {
 
 /* ---- usb.c: for host controller drivers ---- */
 usb_hc *usb_hc_register(const usb_hc_ops *ops, void *priv, int nports, const char *kind);
+void    usb_pm_register(usb_hc *hc, pci_dev_t *pci);   /* S3: the controller has ops->stop and start */
 void    usb_port_changed(usb_hc *hc, int port);      /* any context (interrupt handler) */
 void    usb_settle(u64 timeout_ms);                  /* wait until enumeration is idle */
 /* dev_add helpers for controllers without an Address Device command: give d a

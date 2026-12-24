@@ -15,10 +15,12 @@
  * GetSystemPowerStatus, powrprof CallNtPowerInformation, SetSuspendState):
  *   0x1D00  NtPowerStatus(SYSTEM_POWER_STATUS *out)
  *   0x1D01  NtPowerBatteryState(SYSTEM_BATTERY_STATE *out)
- *   0x1D02  NtPowerAction(action)        1 standby, 2 shut down, 3 display off, 4 display on
+ *   0x1D02  NtPowerAction(action)        1 sleep (S3; returns when awake again; or standby),
+ *                                        2 shut down, 3 display off, 4 display on
  *   0x1D03  NtPowerCaps(SYSTEM_POWER_CAPABILITIES *out, size)
  *
- * Standby ("modern standby lite", until S3 resume exists): the screen goes
+ * Sleep is S3 (sleep.c) when every device in use can come back from it.
+ * Otherwise standby ("modern standby lite"): the screen goes
  * off, the ACPI worker polls every 30 s instead of every 2 s, the CPUs sit in
  * hlt in the idle loop as always. Any key, mouse movement or the power
  * button ends it.
@@ -113,6 +115,8 @@ static void standby_request(int enter)
     power_kick();
 }
 
+void power_os_standby(void) { standby_request(1); }
+
 /* ---- system calls -------------------------------------------------------------------------- */
 typedef struct { u8 ac, flag, percent, saver; u32 life, full_life; } sys_power_status;
 typedef struct {
@@ -171,7 +175,7 @@ static u64 sc_action(u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
     switch (a1) {
-    case 1: standby_request(1); return 1;
+    case 1: if (power_os_sleep("requested by a program", 0)) power_os_sleep_wait(); else standby_request(1); return 1;
     case 2: power_os_shutdown("requested by a program"); return 1;
     case 3: standby_request(1); return 1;
     case 4: standby_request(0); return 1;
@@ -191,6 +195,8 @@ static u64 sc_caps(u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
     c[1] = !(acpi_fadt.flags & FADT_SLP_BUTTON);                  /* SleepButtonPresent */
     c[2] = s.n_lids > 0;                                          /* LidPresent */
     c[3] = 1;                                                     /* SystemS1 (our standby) */
+    char why[160];
+    c[5] = !acpi_s3_blocked(why, sizeof why);                     /* SystemS3 */
     c[7] = aml_exists(NULL, "\\_S5_");                            /* SystemS5 */
     c[13] = s.n_thermal > 0;                                      /* ThermalControl */
     c[18] = 1;                                                    /* AoAc-like standby */
@@ -206,12 +212,25 @@ static void cmd_power(const char *args)
     acpi_power_state_t s;
     power_get(&s);
     if (!strncmp(args, "lid ", 4)) {
-        int a = !strncmp(args + 4, "nothing", 7) ? POWER_LID_NOTHING : POWER_LID_DISPLAY_OFF;
+        int a = !strncmp(args + 4, "nothing", 7) ? POWER_LID_NOTHING : !strncmp(args + 4, "sleep", 5) ? POWER_LID_SLEEP : POWER_LID_DISPLAY_OFF;
         power_set_lid_action(a);
-        kprintf("lid close: %s\n", a == POWER_LID_NOTHING ? "do nothing" : "turn the display off");
+        kprintf("lid close: %s\n", a == POWER_LID_NOTHING ? "do nothing" : a == POWER_LID_SLEEP ? "sleep (S3)" : "turn the display off");
         return;
     }
-    if (!strncmp(args, "standby", 7) || !strncmp(args, "sleep", 5)) { kprintf("standby: display off, slow polling; a key, the mouse or the power button wakes\n"); standby_request(1); return; }
+    if (!strncmp(args, "sleep", 5)) {
+        u32 sec = 0;
+        for (const char *p = args + 5; *p == ' ' || (*p >= '0' && *p <= '9'); p++) if (*p != ' ') sec = sec * 10 + (u32)(*p - '0');
+        if (power_os_sleep("power sleep", sec)) power_os_sleep_wait(); else standby_request(1);
+        return;
+    }
+    if (!strncmp(args, "s3", 2)) {
+        char why[160];
+        if (!strncmp(args + 2, " dry", 4)) { if (power_os_sleep_dry()) power_os_sleep_wait(); return; }
+        if (acpi_s3_blocked(why, sizeof why)) kprintf("S3 (suspend to RAM) is not possible: %s\n", why);
+        else kprintf("S3 (suspend to RAM) is possible; slept %u time(s)\n", power_os_sleep_count());
+        return;
+    }
+    if (!strncmp(args, "standby", 7)) { kprintf("standby: display off, slow polling; a key, the mouse or the power button wakes\n"); standby_request(1); return; }
     if (!strncmp(args, "wake", 4)) { standby_request(0); return; }
     if (!strncmp(args, "off", 3)) { power_os_shutdown("power off command"); sleep_ms(5000); return; }
     if (!strncmp(args, "refresh", 7)) { power_want_refresh = 1; power_kick(); sleep_ms(300); power_get(&s); }
@@ -221,7 +240,7 @@ static void cmd_power(const char *args)
         power_set_poll(v);
         kprintf("power devices are polled every %u ms\n", v < 100 ? 100 : v);
         return;
-    } else if (*args) { kprintf("power [refresh] | lid nothing|off | standby | wake | off | poll MS\n"); return; }
+    } else if (*args) { kprintf("power [refresh] | sleep [SECONDS] | s3 [dry] | lid nothing|off|sleep | standby | wake | off | poll MS\n"); return; }
 
     char b[160];
     describe(&s, b, sizeof b);
@@ -240,7 +259,7 @@ static void cmd_power(const char *args)
         kprintf("\n");
     }
     if (s.n_ac) kprintf("  AC adapter: %s\n", s.ac_online == 1 ? "online" : "offline");
-    if (s.n_lids) kprintf("  lid: %s (close: %s)\n", s.lid_open ? "open" : "closed", s.lid_action == POWER_LID_NOTHING ? "do nothing" : "display off");
+    if (s.n_lids) kprintf("  lid: %s (close: %s)\n", s.lid_open ? "open" : "closed", s.lid_action == POWER_LID_NOTHING ? "do nothing" : s.lid_action == POWER_LID_SLEEP ? "sleep" : "display off");
     for (int i = 0; i < s.n_thermal; i++) {
         acpi_thermal_t *z = &s.tz[i];
         int c = z->temp_dk - 2732;
@@ -260,5 +279,5 @@ void power_sys_init(void)
     ksyscall_register(0x1D02, sc_action);
     ksyscall_register(0x1D03, sc_caps);
     if (&input_activity_hook) input_activity_hook = input_activity;
-    kapi_shell_command("power", "power [lid nothing|off | standby | off | poll MS]  battery, AC, lid, thermal zones", cmd_power);
+    kapi_shell_command("power", "power [sleep [SECONDS] | s3 | lid nothing|off|sleep | standby | off | poll MS]  battery, AC, lid, sleep", cmd_power);
 }

@@ -1,0 +1,6 @@
+# tests/logon/run.sh, part 2, boot 2 of the same disk: a second account, then the sign-in screen.
+ver
+users add bob bobpw22
+users
+runas /user:bob /bg logontest clipspy
+desktop

@@ -16,17 +16,35 @@ def connect(path, timeout=30):
             if time.time() > end: raise
             time.sleep(0.05)
 
+def cpu_seconds(pid):
+    """user + system CPU time of a process (all its threads) so far"""
+    try:
+        f = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()
+        return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, IndexError, ValueError): return 0.0
+
 class Serial:
-    def __init__(self, path, log):
+    def __init__(self, path, log, pid=0):
         self.sock = connect(path); self.log = open(log, "wb"); self.buf = b""; self.lock = threading.Lock()
+        self.pid = pid; self.marks = {}; self.seen = 0      # marks: "NAME frame N" -> QEMU's CPU seconds when the line arrived
         threading.Thread(target=self._reader, daemon=True).start()
     def _reader(self):
+        rx = re.compile(rb"GLTEST (\S+) frame (\d+)")
         while True:
             try: data = self.sock.recv(4096)
             except OSError: return
             if not data: return
             with self.lock:
                 self.buf += data; self.log.write(data); self.log.flush()
+                for m in rx.finditer(self.buf, max(0, self.seen - 64)):
+                    key = (m.group(1).decode(), int(m.group(2)))
+                    if key not in self.marks: self.marks[key] = cpu_seconds(self.pid)
+                self.seen = len(self.buf)
+    def cpu_per_frame(self, name, a, b):
+        """QEMU CPU milliseconds per frame between the lines "frame a" and "frame b" of a demo: the work a frame
+        costs, whatever else the build host is doing (the frame rate itself depends on that)"""
+        with self.lock: x, y = self.marks.get((name, a)), self.marks.get((name, b))
+        return (y - x) * 1000.0 / (b - a) if x is not None and y is not None and y > x else 0.0
     def text(self):
         with self.lock: return self.buf.decode("utf-8", "replace").replace("\r", "")
     def wait_re(self, pattern, timeout):
@@ -91,13 +109,13 @@ def main():
            "-monitor", "unix:%s,server,nowait" % mon_path] + shlex.split(args.extra)
     if os.access("/dev/kvm", os.W_OK): cmd += ["-enable-kvm", "-cpu", "host"]
     q = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    fps = {}
+    fps = {}; base = {}
     try:
-        ser = Serial(ser_path, os.path.join(args.out, "serial.log")); mon = Monitor(mon_path)
+        ser = Serial(ser_path, os.path.join(args.out, "serial.log"), q.pid); mon = Monitor(mon_path)
         end = time.time() + args.timeout
         check(ser.wait_re(r"CPUs running|SMP: \d+ CPUs", 240) is not None or True, "boot")
         for name in ("glcube", "gears", "gl33"):
-            m = ser.wait_re(r"GLTEST %s done frames=(\d+) fps=([\d.]+) ms=([\d.]+) size=(\d+)x(\d+) final=(\d+)x(\d+) viewport=(\d+)x(\d+) glerror=0x([0-9A-Fa-f]+)" % name, max(60, end - time.time()))
+            m = ser.wait_re(r"GLTEST %s done frames=(\d+) fps=([\d.]+) ms=([\d.]+) size=(\d+)x(\d+) final=(\d+)x(\d+) viewport=(\d+)x(\d+) glerror=0x([0-9A-Fa-f]+) best_ms=([\d.]+)" % name, max(60, end - time.time()))
             text = ser.text()
             if not m:
                 fails = re.findall(r"GLTEST %s (FAIL[^\n]*)" % name, text)
@@ -105,7 +123,7 @@ def main():
                 if q.poll() is not None: break
                 continue
             frames, f, ms = int(m.group(1)), float(m.group(2)), float(m.group(3))
-            fps[name] = (f, ms, m.group(4) + "x" + m.group(5))
+            fps[name] = (f, ms, m.group(4) + "x" + m.group(5), float(m.group(11)))
             check(frames > 0 and f > 0, "%s: %d frames at %sx%s, %.2f frames/s (%.0f ms per frame)" % (name, frames, m.group(4), m.group(5), f, ms))
             check(m.group(4) == "640" and m.group(5) == "480", "%s: 640x480 client area" % name)
             check(m.group(6) == "480" and m.group(7) == "360" and m.group(8) == "480" and m.group(9) == "360", "%s: window resized to 480x360 while running, buffers and viewport followed" % name, "final %sx%s viewport %sx%s" % m.group(6, 7, 8, 9))
@@ -135,6 +153,12 @@ def main():
                         i = row + x * 3
                         if test(px[i], px[i + 1], px[i + 2]): n += 2
                 check(n >= 1500, "%s screenshot: %s in the window" % (name, label), "%d pixels" % n)
+            # how the frames got to the compositor, and the same demo without the JIT / hierarchical depth / shared surfaces
+            pr = ser.wait_re(r"GLTEST %s present flips=(\d+) copies=(\d+)" % name, 20)
+            check(bool(pr) and int(pr.group(1)) >= 20, "%s: SwapBuffers flipped shared window surfaces (no copy)" % name, "flips so far %s, copies %s" % (pr.group(1), pr.group(2)) if pr else "no present line")
+            b = ser.wait_re(r"GLTEST %s-base done frames=(\d+) fps=([\d.]+) ms=([\d.]+) .* best_ms=([\d.]+)" % name, max(60, end - time.time()))
+            if b: base[name] = (float(b.group(2)), float(b.group(4)))
+            check(bool(b) and float(b.group(2)) > 0, "%s with PGL_JIT=0 PGL_HIZ=0 PGL_SHARE=0 PGL_TEXFIX=0 PGL_ZFIX=0 (the software backend of milestone 1): %s frames/s" % (name, b.group(2) if b else "?"))
         m = ser.wait_re(r"ACPI power off", max(30, min(120, end - time.time())))
         check(m is not None, "shutdown after the demos")
         try: q.wait(timeout=30)
@@ -145,6 +169,15 @@ def main():
     if fps:
         print("   frame rates (640x480, %s vCPUs, %s): %s" % (args.smp, "KVM" if os.access("/dev/kvm", os.W_OK) else "TCG emulation",
               ", ".join("%s %.2f fps" % (n, v[0]) for n, v in fps.items())), flush=True)
+        if base: print("   before (interpreter, no hierarchical depth, float depth and texture filter, copying SwapBuffers; same boot): %s" % ", ".join("%s %.2f fps" % (n, v[0]) for n, v in base.items()), flush=True)
+        # what a frame costs in CPU time of the emulator (frames 10-30: 640x480, before the resize): independent of the load
+        # on the build host, unlike the frame rates; "x" is before / after
+        cpu = {n: (ser.cpu_per_frame(n, 10, 30), ser.cpu_per_frame(n + "-base", 10, 30)) for n in fps}
+        if any(a > 0 and b > 0 for a, b in cpu.values()):
+            print("   emulator CPU time per frame, after / before: %s" % ", ".join("%s %.0f / %.0f ms (x%.2f)" % (n, a, b, b / a) for n, (a, b) in cpu.items() if a > 0 and b > 0), flush=True)
+        # the fastest frame of each run: what the mean would be on a build host that is not shared
+        print("   fastest frame, after: %s" % ", ".join("%s %.0f ms (%.1f fps)" % (n, v[3], 1000.0 / v[3]) for n, v in fps.items() if v[3] > 0), flush=True)
+        if base: print("   fastest frame, before: %s" % ", ".join("%s %.0f ms (%.1f fps)" % (n, v[1], 1000.0 / v[1]) for n, v in base.items() if v[1] > 0), flush=True)
     print("== opengl in QEMU: %d of %d checks passed" % (sum(results), len(results)), flush=True)
     sys.exit(0 if all(results) and results else 1)
 

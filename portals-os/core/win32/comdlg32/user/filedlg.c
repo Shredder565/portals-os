@@ -689,6 +689,7 @@ int portals_file_dialog(pfd_params *p)
     ShowWindow(h, SW_SHOW);
     go(&d, start);
     SetFocus(d.name);
+    send_msg(d.name, 0x00B1, 0, (LPARAM)-1);       /* EM_SETSEL: the proposed name is selected, typing replaces it */
     {
         char ta[80];
         w2a(title, ta, sizeof ta);

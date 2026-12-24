@@ -172,6 +172,8 @@ static int resolve(dcs *d, surf_t **s, rect_t *clip, int *ox, int *oy)
         *ox = 0; *oy = 0;
         *clip = mkrect(0, 0, b->bmp.s.w, b->bmp.s.h);
     } else {
+        extern int uipi_secure_blocks(const char *what);              /* uipi.c: the logon screen / consent prompt is not for programs */
+        if (uipi_secure_blocks("read or draw on the screen")) return 0;
         *s = wm_screen_surface();
         if (!*s || !(*s)->px) return 0;
         *ox = 0; *oy = 0;
@@ -961,12 +963,16 @@ static int WINAPI SetDIBits(HDC hdc, HBITMAP hb, UINT start, UINT lines, const v
 /* ==== text =============================================================== */
 static const gfont *dc_font(dcs *d) { return gdi_font_of(d->font); }
 
-static BOOL text_out(HDC hdc, int x, int y, UINT opts, const RECT *rc, const wchar *t, int n)
+/* opts: ETO_*; ETO_GLYPH_INDEX: t are glyph ids of the font's own face. dx: advances (per unit or glyph), off: x, y per glyph */
+static BOOL text_out(HDC hdc, int x, int y, UINT opts, const RECT *rc, const wchar *t, int n, const int *dx, const int *off)
 {
     DC_PREP(hdc);
     const gfont *f = dc_font(d);
     if (d->align & 1) { x = d->curx; y = d->cury; }       /* TA_UPDATECP */
-    int w = g_text_w(f, t, n), hgt = g_font_h(f);
+    finst *gin = opts & 0x10 ? font_resolve(f) : NULL;
+    int w = 0, hgt = g_font_h(f);
+    if (dx) for (int i = 0; i < n; i++) w += dx[i];
+    else w = gin ? font_glyphs(NULL, clip, 0, 0, t, n, gin, 0, NULL, NULL) : g_text_w(f, t, n);
     int ha = d->align & 6, va = d->align & 24;
     if (ha == 6) x -= w / 2; else if (ha == 2) x -= w;
     if (va == 8) y -= hgt; else if (va == 24) y -= g_font_ascent(f);
@@ -975,7 +981,8 @@ static BOOL text_out(HDC hdc, int x, int y, UINT opts, const RECT *rc, const wch
     if (rc && (opts & 4)) tclip = r_and(clip, r_off(*(const rect_t *)rc, ox, oy));       /* ETO_CLIPPED */
     if (rc && (opts & 2)) { rect_t o = r_off(*(const rect_t *)rc, ox, oy); g_fill(s, tclip, o, d->bk); touched(d, o, tclip); }   /* ETO_OPAQUE */
     if (d->bkmode == 2 && !(rc && (opts & 2))) g_fill(s, tclip, box, d->bk);
-    g_text(s, tclip, box.l, box.t, t, n, f, d->text);
+    if (gin) font_glyphs(s, tclip, box.l, box.t, t, n, gin, d->text, dx, off);
+    else g_text_ex(s, tclip, box.l, box.t, t, n, f, d->text, (opts & 0x80) || (d->align & 0x100) ? TL_RTL : 0, dx);   /* ETO_RTLREADING, TA_RTLREADING */
     if (d->align & 1) d->curx += w;
     touched(d, box, tclip);
     return TRUE;
@@ -983,12 +990,11 @@ static BOOL text_out(HDC hdc, int x, int y, UINT opts, const RECT *rc, const wch
 
 static BOOL WINAPI ExtTextOutW(HDC hdc, int x, int y, UINT opts, const RECT *rc, const wchar *t, UINT n, const int *dx)
 {
-    (void)dx;
     if (!t || !n) {
         if (rc && (opts & 2)) { DC_PREP(hdc); rect_t o = r_off(*(const rect_t *)rc, ox, oy); g_fill(s, clip, o, d->bk); touched(d, o, clip); }
         return TRUE;
     }
-    return text_out(hdc, x, y, opts, rc, t, (int)n);
+    return text_out(hdc, x, y, opts, rc, t, (int)n, dx, NULL);
 }
 static BOOL WINAPI GetTextExtentPoint32W(HDC hdc, const wchar *t, int n, SIZE *sz)
 {
@@ -1056,6 +1062,7 @@ static BOOL WINAPI GetCharWidth32W(HDC hdc, UINT first, UINT last, int *out)
 #define DT_CALCRECT 0x400
 #define DT_NOPREFIX 0x800
 #define DT_END_ELLIPSIS 0x8000
+#define DT_RTLREADING 0x20000
 
 static int WINAPI DrawTextW(HDC hdc, const wchar *str, int n, RECT *rc, UINT fmt)
 {
@@ -1080,13 +1087,15 @@ static int WINAPI DrawTextW(HDC hdc, const wchar *str, int n, RECT *rc, UINT fmt
         if (fmt & DT_SINGLELINE) e = m;
         else while (e < m && t[e] != '\n' && t[e] != '\r') e++;
         if ((fmt & DT_WORDBREAK) && !(fmt & DT_SINGLELINE) && g_text_w(f, t + s0, e - s0) > width) {
-            int x = 0, lastsp = -1, k = s0, uw[64];
+            int x = 0, lastsp = -1, k = s0, *uw = kg_alloc((size_t)(e - s0) * sizeof(int));
+            if (!uw) { kg_free(t); return 0; }
+            g_unit_widths(f, t + s0, e - s0, uw);
             for (; k < e; k++) {
                 if (t[k] == ' ') lastsp = k;
-                if ((k - s0) % 64 == 0) g_unit_widths(f, t + k, rmin(64, e - k), uw);
-                x += uw[(k - s0) % 64];
+                x += uw[k - s0];
                 if (x > width && k > s0) break;
             }
+            kg_free(uw);
             if (k < e && k > s0 && t[k] >= 0xDC00 && t[k] < 0xE000) k--;     /* never between the halves of a pair */
             if (k < e) { e = (lastsp > s0) ? lastsp : k; }
         }
@@ -1129,7 +1138,7 @@ static int WINAPI DrawTextW(HDC hdc, const wchar *str, int n, RECT *rc, UINT fmt
         if (fmt & DT_CENTER) x = box.l + (box.r - box.l - lw) / 2;
         else if (fmt & DT_RIGHT) x = box.r - lw;
         if (d->bkmode == 2) g_fill(s, tclip, mkrect(x, y, x + lw, y + lh), d->bk);
-        g_text(s, tclip, x, y, ls, len, f, d->text);
+        g_text_ex(s, tclip, x, y, ls, len, f, d->text, (fmt & DT_RTLREADING) || (d->align & 0x100) ? TL_RTL : 0, NULL);
         if (ul >= starts[k] && ul < starts[k] + lens[k]) {
             int ux = x + g_text_w(f, ls, ul - starts[k]), uy, uth, sty;
             g_font_lines(f, &uy, &uth, &sty);
@@ -1425,10 +1434,37 @@ static u64 k_TextOut(const text_args *ua)
     if (a.rc) { if (!UOK(a.rc, sizeof rc, 0)) return 0; memcpy(&rc, a.rc, sizeof rc); }
     wchar *t = copy_text(a.s, a.n);
     if (!t && a.n) return 0;
+    int *dx = NULL;
+    if (a.dx && a.n > 0) {
+        if (!UOK(a.dx, (size_t)a.n * 4, 0) || !(dx = kg_alloc((size_t)a.n * 4))) { kg_free(t); return 0; }
+        memcpy(dx, a.dx, (size_t)a.n * 4);
+    }
     W32_LOCK();
-    BOOL r = ExtTextOutW(a.hdc, a.x, a.y, a.opts, a.rc ? &rc : NULL, t, (UINT)a.n, NULL);
+    BOOL r = ExtTextOutW(a.hdc, a.x, a.y, a.opts, a.rc ? &rc : NULL, t, (UINT)a.n, dx);
     W32_UNLOCK();
+    kg_free(dx);
     kg_free(t);
+    return (u64)r;
+}
+
+/* NR_TextLayout, TL_GLYPHOUT: ScriptTextOut. a: a kernel copy; its pointers are the program's, a->s and a->n are checked */
+u64 gdi_glyph_out(const tl_args *a)
+{
+    const int n = a->n;
+    RECT rc;
+    if (a->rc) { if (!UOK(a->rc, sizeof rc, 0)) return 0; memcpy(&rc, a->rc, sizeof rc); }
+    if (n <= 0) return 1;
+    if ((a->adv && !UOK(a->adv, (size_t)n * 4, 0)) || (a->off && !UOK(a->off, (size_t)n * 8, 0))) return 0;
+    int *v = kg_alloc((size_t)n * 14);
+    if (!v) return 0;
+    if (a->adv) memcpy(v, a->adv, (size_t)n * 4);
+    if (a->off) memcpy(v + n, a->off, (size_t)n * 8);
+    wchar *g = (wchar *)(v + 3 * n);
+    memcpy(g, a->s, (size_t)n * 2);
+    W32_LOCK();
+    BOOL r = text_out(a->hdc, a->x, a->y, a->opts | 0x10, a->rc ? &rc : NULL, g, n, a->adv ? v : NULL, a->off ? v + n : NULL);
+    W32_UNLOCK();
+    kg_free(v);
     return (u64)r;
 }
 
@@ -1532,7 +1568,7 @@ static u64 k_PortalsDraw(HDC hdc, int op, int *uargs, const wchar *utext, int n)
         break;
     case PD_TEXT: {
         const gfont *f = gdi_font_of(d->font);
-        int x1 = g_text(s, clip, a[0] + ox, a[1] + oy, t ? t : (const wchar *)L"", t ? n : 0, f, (u32)a[2]);
+        int x1 = g_text_ex(s, clip, a[0] + ox, a[1] + oy, t ? t : (const wchar *)L"", t ? n : 0, f, (u32)a[2], a[3] | (d->align & 0x100 ? TL_RTL : 0), NULL);
         tr = mkrect(a[0] + ox, a[1] + oy, x1, a[1] + oy + g_font_h(f));
         break;
     }

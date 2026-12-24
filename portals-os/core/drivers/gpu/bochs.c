@@ -41,6 +41,8 @@ typedef struct {
     u8 edid[256];
     int edid_len;
     u16 id;
+    u16 saved[10];                          /* the DISPI registers, for S3 */
+    pm_dev_t pm;
 } bochs;
 
 static int n_bochs;
@@ -116,6 +118,29 @@ static int bo_read_edid(display_t *d, u8 *buf, int len)
     return n;
 }
 
+/* S3 (kapi.h): the mode comes back register by register; what was on the
+ * screen is drawn again by its owner (power_sys.c: display on). */
+static int bo_pm_suspend(void *ctx)
+{
+    bochs *b = ctx;
+    for (int i = DISPI_XRES; i <= DISPI_Y_OFFSET; i++) b->saved[i] = rd(b, i);
+    return 0;
+}
+static int bo_pm_resume(void *ctx)
+{
+    static const u8 order[] = { DISPI_BPP, DISPI_XRES, DISPI_YRES, DISPI_BANK, DISPI_VIRT_WIDTH, DISPI_VIRT_HEIGHT, DISPI_X_OFFSET, DISPI_Y_OFFSET };
+    bochs *b = ctx;
+    if (!(b->saved[DISPI_ENABLE] & EN_ENABLED)) return 0;
+    wr(b, DISPI_ENABLE, 0);
+    for (unsigned i = 0; i < sizeof order; i++) wr(b, order[i], b->saved[order[i]]);
+    wr(b, DISPI_ENABLE, EN_ENABLED | EN_LFB | EN_NOCLEARMEM);
+    wr(b, DISPI_VIRT_WIDTH, b->saved[DISPI_VIRT_WIDTH]);    /* (enabling resets the virtual size and the offsets) */
+    wr(b, DISPI_X_OFFSET, b->saved[DISPI_X_OFFSET]);
+    wr(b, DISPI_Y_OFFSET, b->saved[DISPI_Y_OFFSET]);
+    unblank(b);
+    return rd(b, DISPI_XRES) == b->saved[DISPI_XRES] && rd(b, DISPI_YRES) == b->saved[DISPI_YRES] ? 0 : -1;
+}
+
 static int bo_probe(pci_dev_t *pci)
 {
     int qemu = pci->vendor_id == 0x1234 && pci->device_id == 0x1111;
@@ -178,6 +203,8 @@ static int bo_probe(pci_dev_t *pci)
          pci->bus, pci->dev, pci->fn, b->id, b->mmio ? "MMIO" : "ports 0x1CE/0x1CF", b->vram >> 10, d->mode.width, d->mode.height,
          d->max_width, d->max_height, b->edid_len ? "yes (monitor \"" : "no", mon, b->edid_len ? "\")" : "",
          d->boot_display ? ", firmware framebuffer" : "");
+    b->pm = (pm_dev_t){ .name = d->name, .pci = pci, .order = PM_DISPLAY, .suspend = bo_pm_suspend, .resume = bo_pm_resume, .ctx = b };
+    pm_register(&b->pm);
     display_register(d);
     gpu_log_modes(d);
     return 0;

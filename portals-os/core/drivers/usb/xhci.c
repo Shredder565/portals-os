@@ -126,7 +126,7 @@ typedef struct xhc {
     u32 max_slots, max_ports, csz, hcc1;
     u64 *dcbaa;
     xring cmd;
-    trb_t *evt; u64 evt_phys; u32 evt_deq, evt_cycle;
+    trb_t *evt; u64 evt_phys, *erst; u32 evt_deq, evt_cycle;
     spinlock_t lock;
     kevent_t cmd_lock, cmd_ev;
     volatile int cmd_done; int cmd_code, cmd_slot; u64 cmd_trb;
@@ -650,9 +650,12 @@ static int x_port_reset(usb_hc *hc, int port)
     return speed ? speed : -1;
 }
 
+static void x_stop(usb_hc *hc);
+static int x_start(usb_hc *hc);
+
 static const usb_hc_ops xhci_ops = {
     x_port_status, x_port_reset, x_dev_add, x_ep0_mps, x_configure, x_hub_set,
-    x_control, x_bulk, x_intr_start, x_dev_gone, x_dev_remove,
+    x_control, x_bulk, x_intr_start, x_dev_gone, x_dev_remove, x_stop, x_start,
 };
 
 /* ---- set-up ----------------------------------------------------------- */
@@ -726,6 +729,77 @@ static void ext_caps(xhc *x)
     }
 }
 
+/* Take the controller, reset it, give it (empty) rings; it does not run yet. Also after S3. */
+static int x_reset(xhc *x)
+{
+    pci_dev_t *pd = x->pci;
+    /* Intel 7-series .. 9-series: route the USB 2 ports from EHCI to xHCI (as Linux does) */
+    if (pd->vendor_id == 0x8086 && (pd->device_id == 0x1E31 || pd->device_id == 0x8C31 || pd->device_id == 0x9C31 ||
+                                    pd->device_id == 0x8CB1 || pd->device_id == 0x9CB1)) {
+        pci_write32(pd, 0xD8, pci_read32(pd, 0xDC));
+        pci_write32(pd, 0xD0, pci_read32(pd, 0xD4));
+    }
+    ext_caps(x);
+
+    w32(x->op, USBCMD, r32(x->op, USBCMD) & ~(CMD_RS | CMD_INTE));
+    for (int i = 0; i < 100 && !(r32(x->op, USBSTS) & STS_HCH); i++) sleep_ms(1);
+    w32(x->op, USBCMD, CMD_HCRST);
+    sleep_ms(2);
+    int i = 0;
+    for (; i < 1000 && (r32(x->op, USBCMD) & CMD_HCRST || r32(x->op, USBSTS) & STS_CNR); i++) sleep_ms(1);
+    if (i == 1000 || !(r32(x->op, PAGESIZE) & 1)) { klog("usb", "xhci: controller reset failed\n"); return -1; }
+
+    w32(x->op, CONFIG, x->max_slots);
+    if (!x->dcbaa) x->dcbaa = dma_page();
+    u32 hcs2 = r32(x->cap, 8);
+    u32 nsp = ((hcs2 >> 27) & 0x1F) | ((hcs2 >> 21) & 0x1F) << 5;
+    if (nsp && !x->dcbaa[0]) {
+        u64 *arr = dma_page();
+        for (u32 k = 0; arr && k < nsp && k < 512; k++) arr[k] = (u64)dma_page();
+        x->dcbaa[0] = (u64)arr;
+    }
+    w64(x->op, DCBAAP, (u64)x->dcbaa);
+    if (!x->cmd.trb) ring_init(&x->cmd);
+    memset((void *)x->cmd.trb, 0, PAGE_SIZE);
+    x->cmd.enq = 0; x->cmd.cycle = 1;
+    w64(x->op, CRCR, x->cmd.phys | 1);
+    if (!x->evt) { x->evt = dma_page(); x->erst = dma_page(); }
+    memset((void *)x->evt, 0, PAGE_SIZE);
+    x->evt_phys = (u64)x->evt; x->evt_cycle = 1; x->evt_deq = 0;
+    u64 *erst = x->erst;
+    erst[0] = x->evt_phys; erst[1] = EVT_TRBS;
+    w32(x->rt, IR0 + 0x08, 1);                       /* ERSTSZ */
+    w64(x->rt, IR0 + 0x18, x->evt_phys);             /* ERDP */
+    w64(x->rt, IR0 + 0x10, (u64)erst);               /* ERSTBA */
+    w32(x->rt, IR0 + 0x04, 160);                     /* moderation: 40 us */
+    w32(x->rt, IR0, 3);                              /* IE, clear IP */
+    return 0;
+}
+
+static void x_run(xhc *x)
+{
+    w32(x->op, USBCMD, CMD_RS | CMD_INTE | CMD_HSEE);
+    for (int i = 0; i < 100 && (r32(x->op, USBSTS) & STS_HCH); i++) sleep_ms(1);
+}
+
+/* ---- S3 (usb.c) ---- */
+static void x_stop(usb_hc *hc)
+{
+    xhc *x = hc->priv;
+    w32(x->rt, IR0, 1);
+    w32(x->op, USBCMD, r32(x->op, USBCMD) & ~(CMD_RS | CMD_INTE | CMD_HSEE));
+    for (int i = 0; i < 100 && !(r32(x->op, USBSTS) & STS_HCH); i++) sleep_ms(1);
+}
+static int x_start(usb_hc *hc)
+{
+    xhc *x = hc->priv;
+    if (x_reset(x)) return -1;
+    x_run(x);
+    for (u32 p = 1; p <= x->max_ports; p++) { u32 v = r32(x->op, PORTSC(p)); if (!(v & PS_PP)) w32(x->op, PORTSC(p), (v & PS_KEEP) | PS_PP); }
+    sleep_ms(120);                                  /* links train, devices connect */
+    return 0;
+}
+
 static int xhci_probe(pci_dev_t *pd)
 {
     if (pd->class_code != 0x0C || pd->subclass != 0x03 || pd->prog_if != 0x30) return -1;
@@ -734,15 +808,9 @@ static int xhci_probe(pci_dev_t *pd)
     if (!x) return -1;
     x->pci = pd;
     pci_enable(pd, 1);
-    /* Intel 7-series .. 9-series: route the USB 2 ports from EHCI to xHCI (as Linux does) */
-    if (pd->vendor_id == 0x8086 && (pd->device_id == 0x1E31 || pd->device_id == 0x8C31 || pd->device_id == 0x9C31 ||
-                                    pd->device_id == 0x8CB1 || pd->device_id == 0x9CB1)) {
-        pci_write32(pd, 0xD8, pci_read32(pd, 0xDC));
-        pci_write32(pd, 0xD0, pci_read32(pd, 0xD4));
-    }
     x->cap = pci_map_bar(pd, 0);
     if (!x->cap) { kfree(x); return -1; }
-    u32 hcs1 = r32(x->cap, 4), hcs2 = r32(x->cap, 8);
+    u32 hcs1 = r32(x->cap, 4);
     u16 version = (u16)(r32(x->cap, 0) >> 16);
     x->hcc1 = r32(x->cap, 0x10);
     x->op = x->cap + (r32(x->cap, 0) & 0xFF);
@@ -752,43 +820,15 @@ static int xhci_probe(pci_dev_t *pd)
     x->csz = (x->hcc1 & 4) ? 64 : 32;
     kevent_init(&x->cmd_ev, 0, 0);
     kmutex_init(&x->cmd_lock);
-    ext_caps(x);
-
-    w32(x->op, USBCMD, r32(x->op, USBCMD) & ~(CMD_RS | CMD_INTE));
-    for (int i = 0; i < 100 && !(r32(x->op, USBSTS) & STS_HCH); i++) sleep_ms(1);
-    w32(x->op, USBCMD, CMD_HCRST);
-    sleep_ms(2);
-    int i = 0;
-    for (; i < 1000 && (r32(x->op, USBCMD) & CMD_HCRST || r32(x->op, USBSTS) & STS_CNR); i++) sleep_ms(1);
-    if (i == 1000 || !(r32(x->op, PAGESIZE) & 1)) { klog("usb", "xhci: controller reset failed\n"); kfree(x); return -1; }
-
-    w32(x->op, CONFIG, x->max_slots);
-    x->dcbaa = dma_page();
-    u32 nsp = ((hcs2 >> 27) & 0x1F) | ((hcs2 >> 21) & 0x1F) << 5;
-    if (nsp) {
-        u64 *arr = dma_page();
-        for (u32 k = 0; arr && k < nsp && k < 512; k++) arr[k] = (u64)dma_page();
-        x->dcbaa[0] = (u64)arr;
-    }
-    w64(x->op, DCBAAP, (u64)x->dcbaa);
-    ring_init(&x->cmd);
-    w64(x->op, CRCR, x->cmd.phys | 1);
-    x->evt = dma_page(); x->evt_phys = (u64)x->evt; x->evt_cycle = 1;
-    u64 *erst = dma_page();
-    erst[0] = x->evt_phys; erst[1] = EVT_TRBS;
-    w32(x->rt, IR0 + 0x08, 1);                       /* ERSTSZ */
-    w64(x->rt, IR0 + 0x18, x->evt_phys);             /* ERDP */
-    w64(x->rt, IR0 + 0x10, (u64)erst);               /* ERSTBA */
-    w32(x->rt, IR0 + 0x04, 160);                     /* moderation: 40 us */
-    w32(x->rt, IR0, 3);                              /* IE, clear IP */
+    if (x_reset(x)) { kfree(x); return -1; }
 
     char name[16];
     fmt_snprintf(name, sizeof name, "xhci%d", n_xhci++);
     x->hc = usb_hc_register(&xhci_ops, x, (int)x->max_ports, name);
     if (!x->hc) return -1;
     x->vector = irq_setup(x);
-    w32(x->op, USBCMD, CMD_RS | CMD_INTE | CMD_HSEE);
-    for (i = 0; i < 100 && (r32(x->op, USBSTS) & STS_HCH); i++) sleep_ms(1);
+    usb_pm_register(x->hc, pd);
+    x_run(x);
 
     int powered = 0;
     char ports[64] = "";

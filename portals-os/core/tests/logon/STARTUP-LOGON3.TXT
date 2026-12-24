@@ -1,0 +1,3 @@
+# tests/logon/run.sh, part 2, boot 3 of the same disk: the text console behind the accounts.
+ver
+secure_console on

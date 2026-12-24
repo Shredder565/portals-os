@@ -23,8 +23,32 @@ if [ "${GL_QEMU_ONLY:-0}" != 1 ]; then
     C="$S/conf"; rm -rf "$C"; mkdir -p "$C/ours" "$C/ref"
     if ! "$here/conf/build.sh" "$C" 2>"$C/build.log"; then tail -20 "$C/build.log"; echo "FAIL opengl: the host build of win32/opengl"; exit 1; fi
     "$C/glsltest" || rc=1
-    if "$C/scenes-pgl" "$C/ours"; then echo "PASS opengl conformance: Portals GL rendered every scene without a GL error"
+    "$C/jittest" || rc=1                             # the JIT against the interpreter: every opcode, 3000 random IR programs
+    # the 20 scenes: with the JIT (the default; this is what is compared with Mesa below), then every shader execution
+    # of every scene through both the JIT and the interpreter (PGL_JIT_VERIFY, per JIT mode), then with the
+    # interpreter alone and without the hierarchical depth test: the images must be the same files
+    if "$C/scenes-pgl" "$C/ours"; then echo "PASS opengl conformance: Portals GL rendered every scene without a GL error (JIT: $(PGL_JIT= "$C/bench-glcube" 1 2>/dev/null | grep -o 'jit=[a-z0-9]*' | cut -d= -f2))"
     else echo "FAIL opengl conformance: a scene reported an error (see above)"; rc=1; fi
+    for mode in sse2 avx2; do
+        mkdir -p "$C/jit-$mode"
+        PGL_JIT=$mode PGL_JIT_VERIFY=1 "$C/scenes-pgl" "$C/jit-$mode" 2>/dev/null | grep -E "^(PASS|FAIL) opengl jit" || { echo "FAIL opengl jit: no verification result with PGL_JIT=$mode"; rc=1; }
+    done
+    mkdir -p "$C/interp" "$C/nohiz"
+    PGL_JIT=0 "$C/scenes-pgl" "$C/interp" >/dev/null 2>&1; PGL_HIZ=0 "$C/scenes-pgl" "$C/nohiz" >/dev/null 2>&1
+    same=1; n=0
+    for f in "$C"/ours/*; do
+        n=$((n + 1))
+        for d in interp nohiz jit-sse2 jit-avx2; do cmp -s "$f" "$C/$d/$(basename "$f")" || { echo "   $(basename "$f") differs in $d"; same=0; }; done
+    done
+    if [ $same = 1 ] && [ $n -ge 20 ]; then echo "PASS opengl jit / hierarchical depth: the $n scene images are identical with the interpreter, with each JIT mode and without the hierarchical depth test"
+    else echo "FAIL opengl jit / hierarchical depth: images differ between the interpreter, the JIT and PGL_HIZ=0"; rc=1; fi
+    # host micro-benchmarks (native speed, all CPUs of the build host): megapixels shaded per second, and the demos
+    echo "   fill rate, megapixels/s (640x480 full-screen quads; conf/fillbench.c):"
+    for mode in 0 sse2 avx2; do
+        PGL_JIT=$mode "$C/fillbench" 0.3 2>/dev/null | awk -v m=$mode '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] } line = line sprintf(" %s %s", v["case"], v["mpix_s"]); j = v["jit"] } END { printf "     %-11s%s\n", j ":", line }'
+    done
+    echo "     overdraw without the hierarchical depth test (PGL_HIZ=0): $(PGL_HIZ=0 "$C/fillbench" 0.3 2>/dev/null | grep case=overdraw | grep -o 'mpix_s=[0-9.]*' | head -1 | cut -d= -f2)"
+    echo "   the demos on the host, frames/s (640x480, off-screen): $(for d in glcube gears gl33; do for mode in 0 sse2; do PGL_JIT=$mode "$C/bench-$d" 40 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] } printf "%s %s %s (%s Mpix/s)  ", $2, v["jit"], v["fps"], v["mpix_s"] }'; done; done)"
     if [ -x "$C/scenes-ref" ] && LIBGL_ALWAYS_SOFTWARE=1 "$C/scenes-ref" "$C/ref" 2>"$C/ref.log"; then
         python3 "$here/conf/compare.py" "$C/ours" "$C/ref" "$C/cmp" || rc=1
         echo "   reference: Mesa llvmpipe through EGL (surfaceless); side-by-side images in $C/cmp"

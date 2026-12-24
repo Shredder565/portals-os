@@ -147,7 +147,7 @@ static u32 map_access(u32 a)
     return r;
 }
 
-HANDLE WINAPI k32f_CreateFileA(const char *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags, HANDLE tmpl)
+static HANDLE create_file_a_(const char *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags, HANDLE tmpl)
 {
     (void)sa; (void)tmpl;
     if (!name) { fail(ERROR_INVALID_PARAMETER); return INVALID_HANDLE; }
@@ -159,6 +159,16 @@ HANDLE WINAPI k32f_CreateFileA(const char *name, DWORD access, DWORD share, void
     if (e && e != ERROR_ALREADY_EXISTS) { fail((u32)e); return INVALID_HANDLE; }
     f_set_err((u32)e);                                       /* 0, or 183 for an existing file (OPEN/CREATE_ALWAYS) */
     return (HANDLE)h;
+}
+/* lpSecurityAttributes: the descriptor goes to the kernel for the object this call creates (security.c) */
+int  se_sa_push(const void *sa);
+void se_sa_pop(void);
+HANDLE WINAPI k32f_CreateFileA(const char *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags, HANDLE tmpl)
+{
+    int pushed = se_sa_push(sa);
+    HANDLE h = create_file_a_(name, access, share, sa, disp, flags, tmpl);
+    if (pushed) se_sa_pop();
+    return h;
 }
 
 HANDLE WINAPI k32f_CreateFileW(const wchar *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags, HANDLE tmpl)
@@ -461,7 +471,13 @@ W1(DeleteFile, wf_delete)
 W1(RemoveDirectory, wf_rmdir)
 W1(SetCurrentDirectory, wf_set_cwd)
 
-BOOL WINAPI k32f_CreateDirectoryA(const char *a, void *sa) { (void)sa; return result(wf_mkdir(U(a))); }
+BOOL WINAPI k32f_CreateDirectoryA(const char *a, void *sa)
+{
+    int pushed = se_sa_push(sa);
+    u64 e = wf_mkdir(U(a));
+    if (pushed) se_sa_pop();
+    return result(e);
+}
 BOOL WINAPI k32f_CreateDirectoryW(const wchar *a, void *sa)
 {
     char p[WF_PATH_MAX];
@@ -809,7 +825,7 @@ static u32 name8(const wchar *w, char *out)
     return 0;
 }
 
-static HANDLE WINAPI k32n_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const char *name)
+static HANDLE create_mapping_a_(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const char *name)
 {
     (void)sa;
     u64 h = 0, size = (u64)hi << 32 | lo;
@@ -817,6 +833,13 @@ static HANDLE WINAPI k32n_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, 
     if (e && e != ERROR_ALREADY_EXISTS) { fail((u32)e); return NULL; }
     f_set_err((u32)e);                                         /* 183: it existed (a handle to it) */
     return (HANDLE)h;
+}
+static HANDLE WINAPI k32n_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const char *name)
+{
+    int pushed = se_sa_push(sa);
+    HANDLE h = create_mapping_a_(file, sa, prot, hi, lo, name);
+    if (pushed) se_sa_pop();
+    return h;
 }
 static HANDLE WINAPI k32n_CreateFileMappingW(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const wchar *name)
 {

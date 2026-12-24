@@ -11,14 +11,20 @@
  * number. All I/O goes through the block cache.
  *
  * Writing (the "ntfs_write" setting, ntfs_write_mode: off | safe | full,
- * default safe). We do not journal, so before the first change after a
- * sync the volume is marked dirty ($Volume flags, also in $MFTMirr): if we
- * stop in the middle, Windows runs chkdsk. sync clears the flag again once
- * every change is on the disk. A volume is never written (it stays
- * read-only; ntfs_write_status says why) when: it is dirty already, Windows
+ * default safe). Metadata changes are crash-safe through a journal of our
+ * own (ntfs_journal.c: what it is, and why it is not real $LogFile records):
+ * each operation is all or nothing, on the disk and when it fails halfway;
+ * after a power cut the next mount finishes the last commit and the volume
+ * is clean. For Windows the volume is marked dirty meanwhile ($Volume flags,
+ * also in $MFTMirr): it runs chkdsk if it sees such a volume before we do.
+ * sync commits, and clears the flag once every change is in place. File
+ * data is not journaled: it is on the disk before the commit that makes it
+ * part of a file, but overwriting a file in place is not atomic (the same
+ * as in Windows). A volume is never written (it stays read-only;
+ * ntfs_write_status says why) when: it is dirty and not by us, Windows
  * hibernated it (hiberfil.sys starts with "hibr": fast startup), its
- * $LogFile is not clean (we never replay a journal), $MFTMirr differs from
- * $MFT, $MFT has an attribute list, or the version is not 3.x.
+ * $LogFile is not clean (we never replay Windows' journal), $MFTMirr differs
+ * from $MFT, $MFT has an attribute list, or the version is not 3.x.
  *   safe: file data (overwrite in place, grow and shrink: runs, initialized
  *         size, resident -> non-resident), times and attributes, new MFT
  *         records ($MFT bitmap; $MFT grows when full), clusters from $Bitmap;
@@ -37,12 +43,14 @@
  * above can do without leaving an empty index block or an inner node without
  * a key (ERROR_NOT_SUPPORTED).
  *
- * Write order (bcache classes): bitmap bits set (BC_FATNEW), new MFT records
- * (BC_META, on the disk before an index entry names them), file data
- * (BC_DATA), records with new sizes/runs and index entries (BC_DIR). Freeing
- * (delete, shrink) writes what stops using the space, flushes, then frees.
+ * Changes in place are written in the order of the block cache's classes:
+ * bitmap bits set (BC_FATNEW), new MFT records (BC_META), records with new
+ * sizes/runs and index entries (BC_DIR). The journal makes the order
+ * unnecessary for us; it keeps what chkdsk would have to repair small.
+ * Freed clusters are not used again before the freeing is committed.
  */
 #include "fs.h"
+#include "ntfs_journal.h"
 
 typedef struct { u64 vcn, lcn, len; } run_t;          /* lcn ~0: sparse */
 
@@ -56,12 +64,16 @@ typedef struct {
     u64 idx_dir, idx_blk;
     /* writing */
     int writable;                                     /* the checks passed */
-    char why[100];                                    /* else: why not */
+    char why[160];                                    /* else: why not */
     u16 *up;                                          /* $UpCase */
     run_t *bm_runs; int bm_nruns;                     /* $Bitmap */
     u64 mirr_lcn; u32 mirr_recs;
     u64 data_hint, mft_hint;
-    int dirty_set;
+    int dirty_set;                                    /* the volume's dirty flag is on the disk, by us */
+    njournal jr;                                      /* metadata changes, crash-safe (ntfs_journal.c) */
+    run_t *pend; u32 npend, cappend;                  /* clusters freed but not committed: not to be used yet */
+    u64 cut[16]; int ncut;                            /* files whose last cluster lost bytes, not committed */
+    int mft_moved;                                    /* mft_runs changed in this operation */
     u8 *fixbuf;                                       /* fixups are applied to a copy */
 } ntvol;
 
@@ -77,8 +89,13 @@ static u32 al8(u32 x) { return (x + 7) & ~7u; }
 #define REF(x) ((x) & 0xFFFFFFFFFFFFull)
 
 /* ---- bytes, runs, fixups -------------------------------------------------------- */
-static int rd(ntvol *v, u64 off, void *buf, u32 len) { return bc_read(v->dev, off, buf, len) ? VFS_E_IO : 0; }
-static int wr(ntvol *v, u64 off, const void *buf, u32 len, int cls) { return bc_write(v->dev, off, buf, len, cls) ? VFS_E_IO : 0; }
+/* Metadata changes go into the journal's memory until the next commit; file data (BC_DATA) to the cache. */
+static int rd(ntvol *v, u64 off, void *buf, u32 len) { return nj_read(&v->jr, off, buf, len) ? VFS_E_IO : 0; }
+static int wr(ntvol *v, u64 off, const void *buf, u32 len, int cls)
+{
+    if ((cls & 7) == BC_DATA) return bc_write(v->dev, off, buf, len, BC_DATA) ? VFS_E_IO : 0;
+    return nj_write(&v->jr, off, buf, len, cls) ? VFS_E_IO : 0;
+}
 
 /* Decode a mapping-pairs array into runs (sg_malloc'ed). */
 static int decode_runs(const u8 *p, const u8 *end, run_t **out, int *count)
@@ -464,6 +481,7 @@ static void nt_volinfo(void *vol, vfs_volinfo *o)
 /* =========================================================================================
  * Writing
  * ========================================================================================= */
+static int pend_add(ntvol *v, u64 lcn, u64 n);
 static int can_write(ntvol *v) { return v->writable && ntfs_write_mode != NTFS_WRITE_OFF; }
 static int nt_can_write(void *vol) { return can_write(vol); }
 
@@ -492,15 +510,76 @@ static int set_volume_dirty(ntvol *v, int dirty, int cls)
     return e;
 }
 
-/* Before the first change: may we, and mark the volume dirty. */
-static int begin(ntvol *v)
+/* ---- operations and commits ----------------------------------------------------------------- */
+static int begin(ntvol *v) { return can_write(v) ? 0 : VFS_E_WRITE_PROTECT; }
+
+static int write_failed(ntvol *v)
 {
-    if (!can_write(v)) return VFS_E_WRITE_PROTECT;
-    if (v->dirty_set) return 0;
-    int e = set_volume_dirty(v, 1, BC_META | BC_SYNC);
-    if (!e) v->dirty_set = 1;
+    if (v->writable) {
+        v->writable = 0;
+        strcpy(v->why, "read-only: writing to the disk failed");
+        sg_log("[ntfs] %s: a write failed: the volume is read-only from now on\n", v->dev->name);
+    }
+    return VFS_E_IO;
+}
+
+/* Everything changed since the last commit reaches the disk, as one. */
+static int commit(ntvol *v)
+{
+    if (v->jr.failed) return write_failed(v);
+    if (v->jr.count && !v->dirty_set) {
+        int e = set_volume_dirty(v, 1, NJ_FLAG);
+        if (e) return e;
+        v->dirty_set = 1;
+    }
+    if (nj_commit(&v->jr)) return v->jr.failed ? write_failed(v) : VFS_E_NO_MEMORY;
+    v->npend = 0;
+    v->ncut = 0;
+    return 0;
+}
+
+/* One operation on the volume: all of its metadata changes or, if it
+ * fails, none. If it did not fit next to what was changed before, or found
+ * only clusters whose freeing is not committed yet, it is tried again after
+ * a commit. */
+typedef struct { u64 free_clusters; u32 npend; int tries; } op_t;
+static int op_begin(ntvol *v, op_t *o)
+{
+    if (v->jr.count > v->jr.cap / 2 || v->jr.count > 4096) { int e = commit(v); if (e) return e; }
+    o->free_clusters = v->free_clusters; o->npend = v->npend;
+    v->mft_moved = 0;
+    nj_begin(&v->jr);
+    return 0;
+}
+static int op_end(ntvol *v, op_t *o, int e, int *again)
+{
+    int big = nj_end(&v->jr, !e);
+    *again = 0;
+    if (!e && !big) return 0;
+    if (big) e = VFS_E_NOT_SUPPORTED;                              /* more than the journal holds */
+    v->free_clusters = o->free_clusters; v->npend = o->npend;      /* as it was before */
+    v->idx_dir = ~0ull;
+    if (v->mft_moved) {
+        u8 *rec = load_record(v, 0, v->rec), *d = rec ? find_attr(v, rec, 0x80, NULL) : NULL;
+        run_t *r; int n;
+        if (!d || attr_runs(d, &r, &n)) return write_failed(v);
+        sg_free(v->mft_runs); v->mft_runs = r; v->mft_nruns = n;
+    }
+    if (v->jr.failed) return write_failed(v);
+    if (!o->tries++ && v->jr.count && (big || (e == VFS_E_DISK_FULL && v->npend)) && !commit(v)) *again = 1;
     return e;
 }
+#define OPERATION(v, node, call) do { \
+    op_t o_ = { 0, 0, 0 }; int e_, again_; fs_node *n_ = (node), keep_; \
+    if ((e_ = begin(v))) return e_; \
+    if (n_) keep_ = *n_; \
+    do { \
+        if ((e_ = op_begin(v, &o_))) return e_; \
+        e_ = op_end(v, &o_, call, &again_); \
+        if (e_ && n_) *n_ = keep_; \
+    } while (again_); \
+    return e_; \
+} while (0)
 
 /* ---- the cluster bitmap ($Bitmap) ------------------------------------------------------ */
 static int bm_bit(ntvol *v, u64 lcn)
@@ -508,6 +587,31 @@ static int bm_bit(ntvol *v, u64 lcn)
     u8 b;
     if (lcn >= v->total_clusters || read_runs(v, v->bm_runs, v->bm_nruns, lcn / 8, 1, &b)) return 1;
     return b >> (lcn % 8) & 1;
+}
+
+/* Freed clusters stay out of use until the freeing is committed: until then
+ * a power cut brings their old owner back, contents and all. */
+static int pend_add(ntvol *v, u64 lcn, u64 n)
+{
+    if (v->npend == v->cappend) {
+        u32 cap = v->cappend ? v->cappend * 2 : 64;
+        run_t *p = sg_malloc(cap * sizeof *p);
+        if (!p) return -1;
+        if (v->npend) memcpy(p, v->pend, v->npend * sizeof *p);
+        sg_free(v->pend); v->pend = p; v->cappend = cap;
+    }
+    v->pend[v->npend++] = (run_t){ 0, lcn, n };
+    return 0;
+}
+/* The end of the freed range lcn is in (0: it is in none); *next: where the next one after lcn starts. */
+static u64 pend_end(ntvol *v, u64 lcn, u64 *next)
+{
+    *next = ~0ull;
+    for (u32 i = 0; i < v->npend; i++) {
+        if (lcn >= v->pend[i].lcn && lcn < v->pend[i].lcn + v->pend[i].len) return v->pend[i].lcn + v->pend[i].len;
+        if (v->pend[i].lcn > lcn && v->pend[i].lcn < *next) *next = v->pend[i].lcn;
+    }
+    return 0;
 }
 
 static int bm_set(ntvol *v, u64 lcn, u64 n, int on, int cls)
@@ -525,6 +629,7 @@ static int bm_set(ntvol *v, u64 lcn, u64 n, int on, int cls)
             if (on) { if (!was && v->free_clusters != ~0ull) v->free_clusters--; buf[b / 8] |= (u8)(1 << (b % 8)); }
             else { if (was && v->free_clusters != ~0ull) v->free_clusters++; buf[b / 8] &= (u8)~(1 << (b % 8)); }
         }
+        if (!on && (pend_add(v, lcn, done) || nj_forget(&v->jr, lcn * v->csize, done * v->csize))) return VFS_E_NO_MEMORY;
         if ((e = io_runs(v, v->bm_runs, v->bm_nruns, byte, nb, buf, 1, cls))) return e;
         lcn += done; n -= done;
     }
@@ -536,8 +641,8 @@ static int bm_set(ntvol *v, u64 lcn, u64 n, int on, int cls)
 static u64 alloc_clusters(ntvol *v, u64 at, u64 want, u64 hint, u64 *got)
 {
     *got = 0;
-    u64 start = ~0ull, n = 0;
-    if (at && at < v->total_clusters && !bm_bit(v, at)) start = at;
+    u64 start = ~0ull, n = 0, next;
+    if (at && at < v->total_clusters && !bm_bit(v, at) && !pend_end(v, at, &next)) start = at;
     else {
         u8 chunk[512];
         if (hint >= v->total_clusters) hint = 0;
@@ -549,14 +654,17 @@ static u64 alloc_clusters(ntvol *v, u64 at, u64 want, u64 hint, u64 *got)
                 if (read_runs(v, v->bm_runs, v->bm_nruns, pos / 8, nb, chunk)) return 0;
                 for (u32 i = 0; i < nb && start == ~0ull; i++) {
                     if (chunk[i] == 0xFF) continue;
-                    for (int b = 0; b < 8; b++)
-                        if (!(chunk[i] >> b & 1) && pos + i * 8 + b < v->total_clusters) { start = pos + i * 8 + b; break; }
+                    for (int b = 0; b < 8; b++) {
+                        u64 c = pos + i * 8 + b;
+                        if (!(chunk[i] >> b & 1) && c < v->total_clusters && !pend_end(v, c, &next)) { start = c; break; }
+                    }
                 }
             }
         }
     }
     if (start == ~0ull) return 0;
-    while (n < want && start + n < v->total_clusters && !bm_bit(v, start + n)) n++;
+    pend_end(v, start, &next);
+    while (n < want && start + n < v->total_clusters && start + n < next && !bm_bit(v, start + n)) n++;
     if (!n || bm_set(v, start, n, 1, BC_FATNEW)) return 0;
     *got = n;
     return start;
@@ -671,6 +779,7 @@ static int mft_extend(ntvol *v, u8 *rec0)
         if ((e = attr_set_runs(v, rec0, a, r, n))) { free_runs(v, r, n, have); sg_free(r); return e; }
         sg_free(v->mft_runs);
         v->mft_runs = r; v->mft_nruns = n;
+        v->mft_moved = 1;
         a = find_attr(v, rec0, 0x80, NULL);
         bma = find_attr(v, rec0, 0xB0, NULL);
         alloc = r64(a + 40);
@@ -683,7 +792,7 @@ static int mft_extend(ntvol *v, u8 *rec0)
     int e = 0;
     for (u64 no = size / v->rec_size; no < nrec && !e; no++) {
         format_record(v, t, no, 1);
-        e = rec_write(v, no, t, BC_META | BC_SYNC);
+        e = rec_write(v, no, t, BC_META);
     }
     sg_free(t);
     if (e) return e;
@@ -1042,8 +1151,8 @@ static int ix_promote_root(ictx *c)
     memcpy(blk + bfirst, save, n);
     w32(bh + 4, r32(bh) + n);
     /* the block on the disk before the root points at it */
-    if ((e = ix_write_block(c, vcn, blk, BC_DIR | BC_SYNC))) goto out;
-    if ((e = rec_write(v, c->dir, c->drec, BC_DIR | BC_SYNC))) goto out;
+    if ((e = ix_write_block(c, vcn, blk, BC_DIR))) goto out;
+    if ((e = rec_write(v, c->dir, c->drec, BC_DIR))) goto out;
     /* the path: root -> new block -> the old deeper levels */
     for (int l = c->depth; l > 1; l--) c->p[l] = c->p[l - 1];
     c->p[1].buf = spare;
@@ -1101,8 +1210,8 @@ static int ix_split(ictx *c, int l, const u8 *ent, u32 len)
     w64(up + mlen - 8, newvcn);
     /* order: the new block, the directory record (index allocation and
      * bitmap), the parent naming it, then this block */
-    if ((e = ix_write_block(c, newvcn, left, BC_DIR | BC_SYNC))) goto out;
-    if (l - 1 > 0 && (e = rec_write(v, c->dir, c->drec, BC_DIR | BC_SYNC))) goto out;
+    if ((e = ix_write_block(c, newvcn, left, BC_DIR))) goto out;
+    if (l - 1 > 0 && (e = rec_write(v, c->dir, c->drec, BC_DIR))) goto out;
     if ((e = ix_insert_at(c, l - 1, up, mlen))) goto out;
     e = ix_write_block(c, myvcn, buf, BC_DIR);
 out:
@@ -1215,7 +1324,7 @@ static int ix_rm_alone(ictx *c, int l, int dry)
             ix_cut(c, pl, sepoff);
             if ((e = ix_put(c, pl, sepoff, up, uplen))) return e;
             ix_cut(c, sl, mvoff);
-            if ((e = ix_write_level(c, l, BC_DIR | BC_SYNC)) || (e = ix_write_level(c, pl, BC_DIR | BC_SYNC))) return e;
+            if ((e = ix_write_level(c, l, BC_DIR)) || (e = ix_write_level(c, pl, BC_DIR))) return e;
             return ix_write_level(c, sl, BC_DIR);
         }
         if (n == 1) {                                              /* merge with the sibling */
@@ -1224,19 +1333,19 @@ static int ix_rm_alone(ictx *c, int l, int dry)
             u64 lvcn = c->p[l].vcn;
             if (side == 0) {                                       /* sibling := [separator, its entry] */
                 if ((e = ix_put(c, sl, (u32)(first - B), down, dlen))) return e;
-                if ((e = ix_write_level(c, sl, BC_DIR | BC_SYNC))) return e;
+                if ((e = ix_write_level(c, sl, BC_DIR))) return e;
                 ix_cut(c, pl, sepoff);
             } else {                                               /* sibling := [its entry, separator]; S points at it */
                 u8 *end = ix_end_entry(bh);
                 if ((e = ix_put(c, sl, (u32)(end - B), down, dlen))) return e;
-                if ((e = ix_write_level(c, sl, BC_DIR | BC_SYNC))) return e;
+                if ((e = ix_write_level(c, sl, BC_DIR))) return e;
                 u32 soff = (u32)(S - P) - seplen;
                 ix_cut(c, pl, sepoff);
                 u8 *s2 = ix_base(c, pl) + soff;
                 w64(s2 + r16(s2 + 8) - 8, svcn);
             }
             ix_free_block(c, lvcn);                                /* the emptied leaf is no longer used */
-            if ((e = ix_write_level(c, pl, BC_DIR | BC_SYNC))) return e;
+            if ((e = ix_write_level(c, pl, BC_DIR))) return e;
             return pl ? rec_write(c->v, c->dir, c->drec, BC_DIR) : 0;
         }
     }
@@ -1330,9 +1439,8 @@ static int ix_rebuild(ictx *c, const u8 *skip, u64 skipref)
         u8 *a;
         if ((a = find_attr(v, c->drec, 0xA0, "$I30"))) attr_remove(v, c->drec, a);
         if ((a = find_attr(v, c->drec, 0xB0, "$I30"))) attr_remove(v, c->drec, a);
-        if (!(e = rec_write(v, c->dir, c->drec, BC_DIR | BC_SYNC)) && oldruns) {
-            if (bc_flush(v->dev)) e = VFS_E_IO;                    /* nothing uses the blocks on the disk any more */
-            else free_runs(v, oldruns, noldruns, 0);
+        if (!(e = rec_write(v, c->dir, c->drec, BC_DIR)) && oldruns) {
+            free_runs(v, oldruns, noldruns, 0);
         }
         goto out;
     }
@@ -1398,8 +1506,7 @@ static int ix_rebuild(ictx *c, const u8 *skip, u64 skipref)
             memcpy(h + 16, cur.buf, cur.len);
             end = h + 16 + cur.len;
             w16(end + 8, 24); w16(end + 12, IE_END | IE_NODE); w64(end + 16, last_child);
-            if (bc_flush(v->dev)) e = VFS_E_IO;                    /* the new blocks first, then the root */
-            if (!e) e = rec_write(v, c->dir, c->drec, BC_DIR | BC_SYNC);
+            e = rec_write(v, c->dir, c->drec, BC_DIR);
         }
     }
     el_free(&oldv);
@@ -1464,7 +1571,7 @@ static int ix_del(ntvol *v, u64 dir, const u8 *key, u64 ref, int dry)
             w64(up + nlen - 8, r64(ent + olen - 8));
             u32 poff = (u32)(pick - c.p[d].buf);
             ix_cut(&c, l, c.p[l].eoff);
-            if ((e = ix_put(&c, l, c.p[l].eoff, up, nlen)) || (e = ix_write_level(&c, l, BC_DIR | BC_SYNC))) break;
+            if ((e = ix_put(&c, l, c.p[l].eoff, up, nlen)) || (e = ix_write_level(&c, l, BC_DIR))) break;
             ix_cut(&c, d, poff);
             e = ix_write_level(&c, d, BC_DIR);
         }
@@ -1652,7 +1759,7 @@ static int data_trim(ntvol *v, u8 *rec, run_t **freed, int *nfreed, u64 *from)
     return 0;
 }
 
-static int nt_write(void *vol, fs_node *n, u64 off, const void *buf, u32 len, u32 *done)
+static int do_write(void *vol, fs_node *n, u64 off, const void *buf, u32 len, u32 *done)
 {
     ntvol *v = vol;
     *done = 0;
@@ -1696,7 +1803,7 @@ static int nt_write(void *vol, fs_node *n, u64 off, const void *buf, u32 len, u3
     return e;
 }
 
-static int nt_truncate(void *vol, fs_node *n, u64 size)
+static int do_truncate(void *vol, fs_node *n, u64 size)
 {
     ntvol *v = vol;
     u8 *rec = sg_malloc(v->rec_size), *a;
@@ -1709,10 +1816,7 @@ static int nt_truncate(void *vol, fs_node *n, u64 size)
         si_touch(v, rec, 2 | 4, sg_now_filetime());
         e = rec_write(v, n->id[0], rec, BC_DIR);
     }
-    if (!e && freed) {                                             /* the record stops using them first */
-        if (bc_flush(v->dev)) e = VFS_E_IO;
-        else free_runs(v, freed, nfreed, from);
-    }
+    if (!e && freed) free_runs(v, freed, nfreed, from);
     sg_free(freed);
     if (!e) { refresh_dups(v, rec, n->id[0]); node_from_record(v, n->id[0], n); }
     sg_free(rec);
@@ -1756,7 +1860,7 @@ static int dir_info(ntvol *v, u64 dir, u64 *ref, u32 *secid)
     return e;
 }
 
-static int nt_create(void *vol, const fs_node *dir, const char *name, u32 attr, fs_node *out)
+static int do_create(void *vol, const fs_node *dir, const char *name, u32 attr, fs_node *out)
 {
     ntvol *v = vol;
     if (!valid_name(name)) return VFS_E_INVALID_NAME;
@@ -1806,7 +1910,7 @@ static int nt_create(void *vol, const fs_node *dir, const char *name, u32 attr, 
         w16(d + 20, 0x18);
     }
     sg_free(prec);
-    e = rec_write(v, no, rec, BC_META | BC_SYNC);                  /* on the disk before the index names it */
+    e = rec_write(v, no, rec, BC_META);                  /* on the disk before the index names it */
     if (!e) e = ix_add(v, dir->id[0], key, klen, rec_ref(rec, no), 0);
     if (e) {                                                       /* undo: the record is not used */
         w16(rec + 22, 0);
@@ -1832,7 +1936,7 @@ static int unlink_names(ntvol *v, u8 *rec, u64 no, int dry)
     return 0;
 }
 
-static int nt_remove(void *vol, fs_node *n)
+static int do_remove(void *vol, fs_node *n)
 {
     ntvol *v = vol;
     u8 *rec = sg_malloc(v->rec_size);
@@ -1842,7 +1946,6 @@ static int nt_remove(void *vol, fs_node *n)
     if (!e) e = rec_ok(v, rec, n->id[0]);
     if (!e) e = unlink_names(v, rec, n->id[0], 1);
     if (!e) e = unlink_names(v, rec, n->id[0], 0);
-    if (!e && bc_flush(v->dev)) e = VFS_E_IO;                       /* nothing names it on the disk any more */
     if (!e) {
         for (u8 *a = next_attr(v, rec, NULL, 0); a; a = next_attr(v, rec, a, 0)) {
             if (!a[8]) continue;
@@ -1859,7 +1962,7 @@ static int nt_remove(void *vol, fs_node *n)
     return e;
 }
 
-static int nt_rename(void *vol, fs_node *n, const fs_node *newdir, const char *newname)
+static int do_rename(void *vol, fs_node *n, const fs_node *newdir, const char *newname)
 {
     ntvol *v = vol;
     if (!valid_name(newname)) return VFS_E_INVALID_NAME;
@@ -1889,7 +1992,6 @@ static int nt_rename(void *vol, fs_node *n, const fs_node *newdir, const char *n
         if (!e) e = ix_add(v, newdir->id[0], key, klen, 0, 1);
     }
     if (!e) e = unlink_names(v, rec, n->id[0], 0);
-    if (!e && bc_flush(v->dev)) e = VFS_E_IO;
     if (!e) {
         u8 *fn;
         while ((fn = find_attr(v, rec, 0x30, NULL))) attr_remove(v, rec, fn);
@@ -1899,7 +2001,7 @@ static int nt_rename(void *vol, fs_node *n, const fs_node *newdir, const char *n
             w32(fn + 16, klen); w16(fn + 20, 0x18); fn[22] = 1;
             memcpy(fn + 0x18, key, klen);
             si_touch(v, rec, 4, sg_now_filetime());
-            e = rec_write(v, n->id[0], rec, BC_META | BC_SYNC);
+            e = rec_write(v, n->id[0], rec, BC_META);
         }
     }
     if (!e) e = ix_add(v, newdir->id[0], key, klen, rec_ref(rec, n->id[0]), 0);
@@ -1907,7 +2009,7 @@ static int nt_rename(void *vol, fs_node *n, const fs_node *newdir, const char *n
     return e;
 }
 
-static int nt_update(void *vol, fs_node *n)
+static int do_update(void *vol, fs_node *n)
 {
     ntvol *v = vol;
     u8 *rec = sg_malloc(v->rec_size);
@@ -1929,15 +2031,42 @@ static int nt_update(void *vol, fs_node *n)
     return e;
 }
 
+/* What the VFS calls: the same, each as one operation. */
+static int nt_write(void *vol, fs_node *n, u64 off, const void *buf, u32 len, u32 *done)
+{
+    ntvol *v = vol;
+    *done = 0;
+    /* A file cut in the middle of a cluster since the last commit: the bytes
+     * behind the cut are the old file's until then. */
+    for (int i = 0; i < v->ncut; i++) if (v->cut[i] == n->id[0]) { int e = commit(v); if (e) return e; break; }
+    OPERATION(v, n, do_write(vol, n, off, buf, len, done));
+}
+static int truncate_op(void *vol, fs_node *n, u64 size) { OPERATION((ntvol *)vol, n, do_truncate(vol, n, size)); }
+static int nt_truncate(void *vol, fs_node *n, u64 size)
+{
+    ntvol *v = vol;
+    int cuts = size < n->size && size % v->csize, e = truncate_op(vol, n, size);
+    if (!e && cuts) { if (v->ncut == 16) e = commit(v); else v->cut[v->ncut++] = n->id[0]; }
+    return e;
+}
+static int nt_create(void *vol, const fs_node *dir, const char *name, u32 attr, fs_node *out) { OPERATION((ntvol *)vol, NULL, do_create(vol, dir, name, attr, out)); }
+static int nt_remove(void *vol, fs_node *n) { OPERATION((ntvol *)vol, n, do_remove(vol, n)); }
+static int nt_rename(void *vol, fs_node *n, const fs_node *newdir, const char *newname) { OPERATION((ntvol *)vol, n, do_rename(vol, n, newdir, newname)); }
+static int nt_update(void *vol, fs_node *n) { OPERATION((ntvol *)vol, n, do_update(vol, n)); }
+
 /* ---- the volume -------------------------------------------------------------------------------- */
 static int nt_sync(void *vol)
 {
     ntvol *v = vol;
-    if (!v->dirty_set) return 0;
-    if (bc_flush(v->dev)) return VFS_E_IO;
-    int e = set_volume_dirty(v, 0, BC_META);
-    if (!e && bc_flush(v->dev)) e = VFS_E_IO;
-    if (!e) v->dirty_set = 0;
+    if (!v->dirty_set && (!v->jr.count || !v->writable)) return v->bm_runs && bc_flush(v->dev) ? VFS_E_IO : 0;
+    int e = commit(v);
+    if (!e && v->dirty_set) {                                      /* every change is in place: the volume is clean */
+        if (!(e = set_volume_dirty(v, 0, NJ_FLAG)) && nj_commit(&v->jr)) {
+            if (v->jr.failed) e = write_failed(v);
+            else { set_volume_dirty(v, 1, NJ_FLAG); e = VFS_E_NO_MEMORY; }
+        }
+        if (!e) { v->dirty_set = 0; if (nj_wipe(&v->jr)) e = write_failed(v); }
+    }
     return e;
 }
 
@@ -1945,14 +2074,48 @@ static void nt_unmount(void *vol)
 {
     ntvol *v = vol;
     nt_sync(v);
+    nj_close(&v->jr);
     bc_drop(v->dev);
+    sg_free(v->pend);
     sg_free(v->mft_runs); sg_free(v->bm_runs); sg_free(v->up);
     sg_free(v->rec); sg_free(v->rec2); sg_free(v->idx); sg_free(v->fixbuf); sg_free(v);
+}
+
+/* Find $LogFile and $Volume by the boot sector alone, and finish what a
+ * power cut interrupted - before anything else is read: even $MFT's own
+ * record may be half written. Fills v->why if the volume may not be written. */
+static void journal_open(ntvol *v)
+{
+    u8 *rec = sg_malloc(v->rec_size), *a = NULL;
+    run_t *r = NULL; int n = 0;
+    u64 recs = v->mft_runs[0].len * v->csize / v->rec_size, at = v->mft_runs[0].lcn * v->csize + 3 * v->rec_size;
+    if (rec && recs >= 4 && !rec_read(v, 2, rec)) a = find_attr(v, rec, 0x80, NULL);
+    if (a && a[8] && !r64(a + 16) && !attr_runs(a, &r, &n)) {
+        nj_run *lr = sg_malloc((n + 1) * sizeof *lr);
+        for (int i = 0; lr && i < n; i++) lr[i] = (nj_run){ r[i].lcn, r[i].len };
+        if (lr && nj_open(&v->jr, v->dev, v->serial, v->csize, lr, n, r64(a + 48), at, v->rec_size)) { nj_close(&v->jr); v->jr.dev = v->dev; }
+    }
+    sg_free(r); sg_free(rec);
+    if (v->jr.state != NJ_OURS) return;
+    u64 replays = nj_replays;
+    int e = nj_recover(&v->jr, ntfs_write_mode != NTFS_WRITE_OFF);
+    if (e == 1) strcpy(v->why, "read-only: Portals was interrupted, and the volume was changed by another system since (run chkdsk in Windows)");
+    else if (e == 2) strcpy(v->why, "read-only: Portals was interrupted here; recovery needs writing (ntfs_write is off)");
+    else if (e < 0) strcpy(v->why, "read-only: Portals was interrupted here, and recovery failed (disk error)");
+    else {
+        v->dirty_set = e == 0;
+        /* now everything is consistent (the first MFT run and record 3 are where they were): the volume is clean again */
+        if (e == 0 && nt_sync(v)) strcpy(v->why, "read-only: Portals was interrupted here, and recovery failed (disk error)");
+        else if (e == 3 && nj_wipe(&v->jr)) strcpy(v->why, "read-only: Portals was interrupted here, and recovery failed (disk error)");
+        else sg_log("[ntfs] %s: recovered after a power cut or crash (%s)\n", v->dev->name,
+                    nj_replays != replays ? "the last changes were written again" : "nothing was half done");
+    }
 }
 
 /* Is $LogFile clean (empty, or a restart area saying so)? */
 static int logfile_clean(ntvol *v, char *why)
 {
+    if (v->jr.state == NJ_EMPTY || v->jr.state == NJ_OURS) return 1;
     fs_node lf;
     u8 *pg = sg_malloc(4096);
     u32 got = 0;
@@ -1980,8 +2143,8 @@ static int logfile_clean(ntvol *v, char *why)
 static void check_writable(ntvol *v)
 {
     u8 *rec = sg_malloc(v->rec_size), *mir = sg_malloc(v->rec_size);
+    if (!rec || !mir || v->why[0]) goto out;
     strcpy(v->why, "read-only");
-    if (!rec || !mir) goto out;
     u8 *vi = !rec_read(v, 3, rec) ? find_attr(v, rec, 0x70, NULL) : NULL;
     if (!vi || vi[8] || r32(vi + 16) < 12) { strcpy(v->why, "read-only: no $VOLUME_INFORMATION"); goto out; }
     u8 *val = resident(vi, NULL);
@@ -2003,6 +2166,7 @@ static void check_writable(ntvol *v)
             strcpy(v->why, "read-only: $MFTMirr differs from $MFT (run chkdsk)"); goto out;
         }
     if (!logfile_clean(v, v->why)) goto out;
+    if (v->jr.state == NJ_NONE) { strcpy(v->why, "read-only: $LogFile is too small or unusable for our journal"); goto out; }
     fs_node root, node;
     vfs_info *info = sg_malloc(sizeof *info);
     u64 pos = 0;
@@ -2050,6 +2214,7 @@ static int nt_mount(blkdev *dev, void **out)
     v->idx_size = ci > 0 ? (u32)ci * v->csize : 1u << -ci;
     v->serial = r64(b + 72);
     u64 mft_lcn = r64(b + 48);
+    v->mirr_lcn = r64(b + 56);
     sg_free(b);
     v->rec = sg_malloc(v->rec_size); v->rec2 = sg_malloc(v->rec_size); v->idx = sg_malloc(v->idx_size);
     v->fixbuf = sg_malloc(v->rec_size > v->idx_size ? v->rec_size : v->idx_size);
@@ -2057,12 +2222,17 @@ static int nt_mount(blkdev *dev, void **out)
     if (v->bps != dev->sector_size || !spc || !v->rec || !v->rec2 || !v->idx || !v->fixbuf ||
         v->rec_size > 65536 || v->idx_size > 65536 || v->rec_size < 512 || v->idx_size < 512)
         goto fail;
-    /* Bootstrap: record 0 ($MFT) sits at mft_lcn; its $DATA runs describe the whole MFT. */
-    run_t boot_run = { 0, mft_lcn, (v->rec_size + v->csize - 1) / v->csize };
+    /* Bootstrap: records 0..3 ($MFT, $MFTMirr, $LogFile, $Volume) sit at mft_lcn;
+     * $MFT's $DATA runs describe the whole MFT. */
+    run_t boot_run = { 0, mft_lcn, (4 * v->rec_size + v->csize - 1) / v->csize };
+    v->jr.dev = dev;
     v->mft_runs = &boot_run; v->mft_nruns = 1;
+    v->mirr_recs = 4;                                              /* checked in check_writable */
+    journal_open(v);
     u8 *rec = load_record(v, 0, v->rec), *data = rec ? find_attr(v, rec, 0x80, NULL) : NULL;
     v->mft_runs = NULL;
     if (!data || !data[8] || attr_runs(data, &v->mft_runs, &v->mft_nruns)) goto fail;
+    if (!v->mft_nruns || v->mft_runs[0].len < boot_run.len) v->jr.state = NJ_NONE;
     u8 *vol_rec = load_record(v, 3, v->rec), *vn = vol_rec ? find_attr(v, vol_rec, 0x60, NULL) : NULL;
     if (vn && !vn[8]) { u32 l; u8 *s = resident(vn, &l); utf16_to_utf8z((const wchar *)s, (int)l / 2, v->label, sizeof v->label); }
     fs_node root;

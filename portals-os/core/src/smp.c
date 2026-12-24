@@ -51,8 +51,13 @@ void tlb_shootdown(process_t *p)
 }
 
 /* 64-bit entry of an application processor (from the trampoline). */
+static u64 ap_tops[MAX_CPUS];                      /* their boot stacks: the idle threads live there */
+static u8 ap_started[MAX_CPUS];
+int low_memory_ok;
+
 static void WINAPI ap_main(u64 id)
 {
+    cpu_match_boot();                              /* memory types (PAT, MTRR after S3) and clock */
     cpu_init_ap((int)id);
     cpus[id].apic_id = lapic_id();
     timer_init_ap();
@@ -60,6 +65,8 @@ static void WINAPI ap_main(u64 id)
     u32 mxcsr = 0x1F80;
     __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
     ap_ready = 1;
+    if (ap_started[id]) sched_restart_ap();        /* after S3: its idle thread exists */
+    ap_started[id] = 1;
     sched_start_ap();                              /* becomes this CPU's idle thread */
 }
 
@@ -74,13 +81,61 @@ static int low_page_free(u64 addr)
     return 0;
 }
 
-void smp_init(void)
+/* Copy the start code to 0x8000 for CPU number id and send INIT - SIPI - SIPI. */
+static int start_cpu(u32 apic, int id)
 {
-    if (acpi_n_cpus < 2) return;
-    if (!low_page_free(TRAMPOLINE)) { kprintf("[portals] SMP: no free memory at 0x8000; using one CPU\n"); return; }
-    irq_register(VEC_TLB, tlb_ipi, NULL);
     size_t len = (size_t)(ap_trampoline_end - ap_trampoline_start);
     u8 *tr = (u8 *)TRAMPOLINE;
+    memcpy(tr, ap_trampoline_start, len);
+    u64 *data = (u64 *)(tr + len - 32);        /* cr3, stack, entry, argument */
+    data[0] = (u64)kernel_pml4;
+    data[1] = ap_tops[id];
+    data[2] = (u64)ap_main;
+    data[3] = (u64)id;
+    ap_ready = 0;
+    lapic_send_ipi(apic, 0x4500);              /* INIT */
+    udelay(10000);
+    for (int k = 0; k < 2 && !ap_ready; k++) {
+        lapic_send_ipi(apic, 0x4600 | (u32)(TRAMPOLINE >> 12));   /* STARTUP at 0x8000 */
+        for (int w = 0; w < 200 && !ap_ready; w++) udelay(1000);
+    }
+    return ap_ready ? 0 : -1;
+}
+
+/* ---- S3 (suspend.c): the others stop where they are idle ... ---- */
+#define VEC_PARK 0x34
+static volatile u32 parked;
+static void park_ipi(int v, void *ctx)
+{
+    (void)v; (void)ctx;
+    this_cpu()->online = 0;
+    __asm__ volatile("wbinvd" ::: "memory");
+    __atomic_add_fetch(&parked, 1, __ATOMIC_SEQ_CST);
+    for (;;) __asm__ volatile("cli; hlt");         /* until INIT, or the power goes */
+}
+
+void smp_park(void)
+{
+    u32 want = 0;
+    parked = 0;
+    for (int i = 1; i < n_cpus; i++) if (cpus[i].online) { want++; lapic_send_ipi(cpus[i].apic_id, 0x4000 | VEC_PARK); }
+    for (u64 end = tick_ms() + 1000; parked < want && tick_ms() < end; ) cpu_relax();
+}
+
+/* ... and start again as after a reset. */
+void smp_unpark(void)
+{
+    for (int i = 1; i < n_cpus; i++)
+        if (start_cpu(cpus[i].apic_id, i)) kprintf("[portals] SMP: CPU %d did not come back\n", i);
+}
+
+void smp_init(void)
+{
+    low_memory_ok = low_page_free(TRAMPOLINE);
+    if (acpi_n_cpus < 2) return;
+    if (!low_memory_ok) { kprintf("[portals] SMP: no free memory at 0x8000; using one CPU\n"); return; }
+    irq_register(VEC_TLB, tlb_ipi, NULL);
+    irq_register(VEC_PARK, park_ipi, NULL);
     u32 bsp = cpus[0].apic_id;
     int next = 1;
     for (int i = 0; i < acpi_n_cpus && next < MAX_CPUS; i++) {
@@ -88,20 +143,8 @@ void smp_init(void)
         if (apic == bsp) continue;
         u64 top;
         if (!kstack_alloc(4, &top)) break;
-        memcpy(tr, ap_trampoline_start, len);
-        u64 *data = (u64 *)(tr + len - 32);        /* cr3, stack, entry, argument */
-        data[0] = (u64)kernel_pml4;
-        data[1] = top;
-        data[2] = (u64)ap_main;
-        data[3] = (u64)next;
-        ap_ready = 0;
-        lapic_send_ipi(apic, 0x4500);              /* INIT */
-        udelay(10000);
-        for (int k = 0; k < 2 && !ap_ready; k++) {
-            lapic_send_ipi(apic, 0x4600 | (u32)(TRAMPOLINE >> 12));   /* STARTUP at 0x8000 */
-            for (int w = 0; w < 200 && !ap_ready; w++) udelay(1000);
-        }
-        if (!ap_ready) { kprintf("[portals] SMP: CPU with APIC id %u did not start\n", apic); continue; }
+        ap_tops[next] = top;
+        if (start_cpu(apic, next)) { kprintf("[portals] SMP: CPU with APIC id %u did not start\n", apic); continue; }
         next++;
         n_cpus = next;
     }

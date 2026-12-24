@@ -160,6 +160,16 @@ int acpi_gpe_install(int gpe, acpi_gpe_fn fn, void *ctx)
     return 0;
 }
 
+/* ACPI mode: SCI_EN in PM1 control; ask the firmware (SMI) if it is still in legacy mode */
+void acpi_mode_on(void)
+{
+    acpi_fadt_t *f = &acpi_fadt;
+    if (f->pm1a_cnt && !(aml_os_io_read(f->pm1a_cnt, 16) & 1) && f->smi_cmd && f->acpi_enable) {
+        aml_os_io_write(f->smi_cmd, 8, f->acpi_enable);
+        for (int i = 0; i < 300 && !(aml_os_io_read(f->pm1a_cnt, 16) & 1); i++) aml_os_stall(1000);
+    }
+}
+
 int acpi_ev_init(void)
 {
     acpi_fadt_t *f = &acpi_fadt;
@@ -172,11 +182,7 @@ int acpi_ev_init(void)
     if (f->flags & FADT_HW_REDUCED) { blk[0].port = blk[1].port = 0; }
     aml_set_notify_callback(notify_cb, NULL);
 
-    /* ACPI mode: SCI_EN in PM1 control; ask the firmware (SMI) if it is still in legacy mode */
-    if (f->pm1a_cnt && !(aml_os_io_read(f->pm1a_cnt, 16) & 1) && f->smi_cmd && f->acpi_enable) {
-        aml_os_io_write(f->smi_cmd, 8, f->acpi_enable);
-        for (int i = 0; i < 300 && !(aml_os_io_read(f->pm1a_cnt, 16) & 1); i++) aml_os_stall(1000);
-    }
+    acpi_mode_on();
     /* everything off and acknowledged */
     pm1_write(1, 0);
     pm1_write(0, 0xFFFF & ~0u);
@@ -211,7 +217,7 @@ void acpi_ev_enable(void)
             gpes[i].enabled = 1;
             gpe_clear(i);
             gpe_set_enable(i, 1);
-        }
+        } else if (gpes[i].type == G_HANDLER) gpe_set_enable(i, 1);   /* (the EC's: off since acpi_sleep_prepare) */
     if (f->flags & FADT_HW_REDUCED) return;
     u32 en = PM1_GBL;
     if (!(f->flags & FADT_PWR_BUTTON)) en |= PM1_PWRBTN;
@@ -336,6 +342,15 @@ int acpi_sleep_prepare(int state, u16 *typa, u16 *typb)
     pm1_write(1, 0);
     pm1_write(0, PM1_WAK | PM1_PWRBTN | PM1_SLPBTN);
     return 0;
+}
+
+u32 acpi_pm1_status(void) { return pm1_read(0); }
+void acpi_pm1_wake(u32 enable) { pm1_write(1, 0); pm1_write(0, PM1_WAK | PM1_PWRBTN | PM1_SLPBTN | PM1_RTC | PM1_GBL | PM1_TMR); if (enable) pm1_write(1, enable); }
+void acpi_gpe_wake(int gpe, int on) { gpe_clear(gpe); gpe_set_enable(gpe, on); }
+int acpi_gpe_status(int gpe)
+{
+    u32 s, e; u8 bit;
+    return !gpe_locate(gpe, &s, &e, &bit) && (aml_os_io_read(s, 8) & bit);
 }
 
 void acpi_sleep_enter(u16 typa, u16 typb)

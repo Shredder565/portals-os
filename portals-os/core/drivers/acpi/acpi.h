@@ -61,6 +61,14 @@ void acpi_ev_get_stats(acpi_ev_stats_t *s);
 /* Sleep states: _Sx package, _PTS; then the PM1 control write. state 5 = soft off. */
 int  acpi_sleep_prepare(int state, u16 *typa, u16 *typb);
 void acpi_sleep_enter(u16 typa, u16 typb);
+/* for S3 (sleep.c) */
+u32  acpi_pm1_status(void);
+void acpi_pm1_wake(u32 enable);          /* acknowledge everything, then only these PM1 events */
+void acpi_gpe_wake(int gpe, int on);     /* acknowledge and enable (disable) one GPE */
+int  acpi_gpe_status(int gpe);
+void acpi_mode_on(void);                 /* SCI_EN, through the firmware if it is off */
+int  acpi_set_wake_vector(u32 phys);     /* FACS; -1: there is none (acpi_os.c) */
+int  acpi_s3_blocked(char *buf, size_t size);   /* 1: S3 is not possible, buf says why */
 
 /* ---- PCI interrupt routing (acpi_pci.c) ---------------------------------------------- */
 /* Fills gsi/level/active_low for bus:dev pin (1..4 = INTA..INTD) from _PRT. 0 ok. */
@@ -111,6 +119,7 @@ typedef struct acpi_power_state {
 } acpi_power_state_t;
 #define POWER_LID_NOTHING     0
 #define POWER_LID_DISPLAY_OFF 1
+#define POWER_LID_SLEEP       2          /* S3; display off if that is not possible */
 void power_scan(void);                   /* find the devices, read everything once */
 int  power_refresh(void);                /* poll: 1 if something changed */
 void power_get(acpi_power_state_t *out);
@@ -122,6 +131,11 @@ void power_standby(int enter);           /* display off + slow polling; any inpu
 void power_os_changed(const acpi_power_state_t *s, int what);     /* POWER_CH_* */
 void power_os_display(int on);
 void power_os_shutdown(const char *why);
+int  power_os_sleep(const char *why, u32 seconds);   /* S3 (seconds: RTC wake-up, 0 = none); 0: not possible, standby instead */
+int  power_os_sleep_dry(void);
+void power_os_sleep_wait(void);
+void power_os_standby(void);
+u32  power_os_sleep_count(void);
 #define POWER_CH_STATUS  1               /* AC / battery: WM_POWERBROADCAST PBT_APMPOWERSTATUSCHANGE */
 #define POWER_CH_LID     2
 #define POWER_CH_THERMAL 4

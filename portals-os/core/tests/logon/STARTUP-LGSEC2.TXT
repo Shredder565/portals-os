@@ -1,0 +1,5 @@
+# tests/logon/run.sh, part 1, boot 2 of the same disk: the users' hives and profiles are still there.
+ver
+runas /user:alice logontest user2
+runas /user:bob logontest other2
+shutdown

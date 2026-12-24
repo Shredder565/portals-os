@@ -25,6 +25,7 @@ typedef struct {
     desc *rx, *tx;
     u8 *rxbuf, *txbuf; u64 rxbuf_phys, txbuf_phys;
     u32 rx_next, tx_next;
+    u64 rx_phys, tx_phys;
 } rtl;
 
 static void r8_poll(netif *nif)
@@ -64,6 +65,39 @@ static void r8_irq(int vector, void *ctx)
     netdrv_irq(vector, ctx);
 }
 
+static void r8_hw_start(rtl *r)
+{
+    for (int i = 0; i < NRX; i++) {
+        r->rx[i].addr = r->rxbuf_phys + (u64)i * BUFSZ;
+        r->rx[i].opts1 = OWN | (i == NRX - 1 ? EOR : 0) | BUFSZ;
+    }
+    for (int i = 0; i < NTX; i++) { r->tx[i].addr = r->txbuf_phys + (u64)i * BUFSZ; r->tx[i].opts1 = 0; }
+    r->rx_next = r->tx_next = 0;
+    volatile u8 *g = r->regs;
+    ng_wr16(g + 0x3C, 0);                                             /* IMR: no interrupts */
+    ng_wr8(g + 0x37, 0x10);                                           /* reset */
+    for (int i = 0; i < 1000 && (ng_rd8(g + 0x37) & 0x10); i++) udelay(100);
+    ng_wr8(g + 0x50, 0xC0);                                           /* unlock config registers */
+    ng_wr16(g + 0xDA, BUFSZ - 1);                                     /* RMS: biggest frame */
+    ng_wr8(g + 0xEC, 0x3B);                                           /* MTPS */
+    ng_wr32(g + 0x20, (u32)r->tx_phys); ng_wr32(g + 0x24, (u32)(r->tx_phys >> 32));
+    ng_wr32(g + 0xE4, (u32)r->rx_phys); ng_wr32(g + 0xE8, (u32)(r->rx_phys >> 32));
+    ng_wr8(g + 0x37, 0x0C);                                           /* RX + TX on */
+    ng_wr32(g + 0x40, 0x03000700);                                    /* TCR: IFG, DMA burst */
+    ng_wr32(g + 0x44, 0x0000E70E);                                    /* RCR: broadcast, multicast, us; no threshold */
+    ng_wr32(g + 0x08, 0xFFFFFFFF); ng_wr32(g + 0x0C, 0xFFFFFFFF);     /* accept all multicast */
+    ng_wr8(g + 0x50, 0x00);                                           /* lock */
+}
+
+static void r8_pm_stop(netif *nif) { rtl *r = nif->drv; ng_wr16(r->regs + 0x3C, 0); ng_wr8(r->regs + 0x37, 0); }
+static int r8_pm_start(netif *nif)                                    /* untested, as the rest of this file */
+{
+    rtl *r = nif->drv;
+    r8_hw_start(r);
+    if (nif->flags & NETIF_IRQ) ng_wr16(r->regs + 0x3C, 0x0001 | 0x0010);
+    return 0;
+}
+
 int rtl8168_start(pci_dev_t *pci)
 {
     int bar = -1;
@@ -73,32 +107,13 @@ int rtl8168_start(pci_dev_t *pci)
     if (!r) return -1;
     pci_enable(pci, 1);
     r->regs = pci_map_bar(pci, bar);
-    u64 rx_phys, tx_phys;
-    r->rx = ng_dma_alloc(NRX * sizeof(desc), &rx_phys);
-    r->tx = ng_dma_alloc(NTX * sizeof(desc), &tx_phys);
+    r->rx = ng_dma_alloc(NRX * sizeof(desc), &r->rx_phys);
+    r->tx = ng_dma_alloc(NTX * sizeof(desc), &r->tx_phys);
     r->rxbuf = ng_dma_alloc((size_t)NRX * BUFSZ, &r->rxbuf_phys);
     r->txbuf = ng_dma_alloc((size_t)NTX * BUFSZ, &r->txbuf_phys);
     if (!r->regs || !r->rx || !r->tx || !r->rxbuf || !r->txbuf) return -1;
-    for (int i = 0; i < NRX; i++) {
-        r->rx[i].addr = r->rxbuf_phys + (u64)i * BUFSZ;
-        r->rx[i].opts1 = OWN | (i == NRX - 1 ? EOR : 0) | BUFSZ;
-    }
-    for (int i = 0; i < NTX; i++) r->tx[i].addr = r->txbuf_phys + (u64)i * BUFSZ;
-
     volatile u8 *g = r->regs;
-    ng_wr16(g + 0x3C, 0);                                             /* IMR: no interrupts */
-    ng_wr8(g + 0x37, 0x10);                                           /* reset */
-    for (int i = 0; i < 1000 && (ng_rd8(g + 0x37) & 0x10); i++) udelay(100);
-    ng_wr8(g + 0x50, 0xC0);                                           /* unlock config registers */
-    ng_wr16(g + 0xDA, BUFSZ - 1);                                     /* RMS: biggest frame */
-    ng_wr8(g + 0xEC, 0x3B);                                           /* MTPS */
-    ng_wr32(g + 0x20, (u32)tx_phys); ng_wr32(g + 0x24, (u32)(tx_phys >> 32));
-    ng_wr32(g + 0xE4, (u32)rx_phys); ng_wr32(g + 0xE8, (u32)(rx_phys >> 32));
-    ng_wr8(g + 0x37, 0x0C);                                           /* RX + TX on */
-    ng_wr32(g + 0x40, 0x03000700);                                    /* TCR: IFG, DMA burst */
-    ng_wr32(g + 0x44, 0x0000E70E);                                    /* RCR: broadcast, multicast, us; no threshold */
-    ng_wr32(g + 0x08, 0xFFFFFFFF); ng_wr32(g + 0x0C, 0xFFFFFFFF);     /* accept all multicast */
-    ng_wr8(g + 0x50, 0x00);                                           /* lock */
+    r8_hw_start(r);
 
     netif *nif = netdrv_new_if("rtl8168 (untested)", r);
     if (!nif) return -1;
@@ -111,6 +126,7 @@ int rtl8168_start(pci_dev_t *pci)
     }
     kprintf("[net] %s: link %s\n", nif->name, (ng_rd8(g + 0x6C) & 2) ? "up" : "down (yet)");
     pci->driver_data = nif;
+    netdrv_pm(nif, pci, r8_pm_stop, r8_pm_start);
     netdrv_register(nif);
     return 0;
 }

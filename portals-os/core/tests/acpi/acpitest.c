@@ -76,6 +76,8 @@ static char last_why[64];
 static acpi_power_state_t last_state;
 void power_os_changed(const acpi_power_state_t *s, int what) { n_changed++; last_what = what; last_state = *s; }
 void power_os_display(int on) { n_display++; last_display = on; }
+static int n_sleep, sleep_possible;
+int power_os_sleep(const char *why, u32 seconds) { (void)why; (void)seconds; n_sleep++; return sleep_possible; }
 void power_os_shutdown(const char *why) { n_shutdown++; snprintf(last_why, sizeof last_why, "%s", why); }
 
 static void sci(void) { if (acpi_ev_sci()) acpi_ev_process(); }
@@ -233,6 +235,16 @@ int main(int argc, char **argv)
     CHECK(n_display == 3 && last_display == 0, "switching the lid action while it is closed applies it");
     ec_ram[0] |= 2; ec_raise(0x22); sci();
     CHECK(n_display == 4 && last_display == 1, "and opening turns it on again");
+    sleep_possible = 1;
+    power_set_lid_action(POWER_LID_SLEEP);
+    ec_ram[0] &= (u8)~2; ec_raise(0x22); sci();
+    CHECK(n_sleep == 1 && n_display == 4, "lid action \"sleep\": closing suspends to RAM");
+    ec_ram[0] |= 2; ec_raise(0x22); sci();
+    sleep_possible = 0;
+    ec_ram[0] &= (u8)~2; ec_raise(0x22); sci();
+    CHECK(n_sleep == 2 && n_display == 5 && last_display == 0, "and turns the display off when S3 is not possible");
+    ec_ram[0] |= 2; ec_raise(0x22); sci();
+    power_set_lid_action(POWER_LID_DISPLAY_OFF);
 
     /* ---- polling finds what nobody notified ---- */
     set16(4, 2000);
@@ -241,7 +253,13 @@ int main(int argc, char **argv)
     CHECK(power_refresh() == 0 && n_changed == ch + 1, "and reports nothing when nothing changed");
 
     /* ---- fixed events ---- */
-    pm1_sts |= 0x0200;                                             /* sleep button */
+    sleep_possible = 1; n_sleep = 0;
+    pm1_sts |= 0x0200;                                             /* sleep button, S3 possible */
+    sci();
+    power_get(&ps);
+    CHECK(n_sleep == 1 && !ps.standby, "sleep button -> S3 when it is possible");
+    sleep_possible = 0;
+    pm1_sts |= 0x0200;                                             /* and when it is not */
     sci();
     power_get(&ps);
     CHECK(ps.standby && last_display == 0 && !(pm1_sts & 0x0200), "sleep button -> standby (display off), status bit cleared");
@@ -269,7 +287,7 @@ int main(int argc, char **argv)
     gpe_en[0] |= 1 << 5; gpe_sts[0] |= 1 << 5;                     /* nobody handles GPE 5 */
     CHECK(acpi_ev_sci() == 0 && !gpe_enabled(5) && !(gpe_sts[0] & 0x20), "a GPE without a method is switched off (no interrupt storm)");
     acpi_ev_get_stats(&es);
-    CHECK(es.gpe_methods == 2 && es.fixed == 3 && es.notifies >= 9 && es.dropped == 0, "statistics: %u GPE methods, %u fixed, %u notifies", es.gpe_methods, es.fixed, es.notifies);
+    CHECK(es.gpe_methods == 2 && es.fixed == 4 && es.notifies >= 9 && es.dropped == 0, "statistics: %u GPE methods, %u fixed, %u notifies", es.gpe_methods, es.fixed, es.notifies);
 
     /* ---- thermal ---- */
     set16(10, 3400);

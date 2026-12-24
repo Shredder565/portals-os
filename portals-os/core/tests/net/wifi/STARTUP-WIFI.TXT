@@ -1,0 +1,31 @@
+# Wi-Fi in QEMU (tests/net/wifi/run.sh): no Wi-Fi hardware exists there, so after
+# the "no adapter" checks the virtual adapter and its simulated networks are
+# used ("wifi sim"). The same file runs in both boots of the same disk: the
+# second boot finds the networks saved by the first.
+wifi status
+wlantest
+wifi sim
+wlantest wait 12
+wifi scan
+wifi saved
+wifi connect Portals-WPA2 wrongpassword
+wifi connect Portals-WPA2 portals123
+ping 10.77.2.1 2
+wlantest
+wifi connect Portals-WPA3 portals123
+ping 10.77.3.1 2
+wifi disconnect
+wlantest connect Portals-Open
+ping 10.77.1.1 2
+wlantest connect Portals-WPA2 portals123
+ping 10.77.2.1 2
+wlantest profile Portals-WPA3 portals123
+wifi saved
+wlantest connect Portals-WPA2 portals123
+reg query HKLM\SOFTWARE\Portals\Wlan\Profiles /s
+reg query HKLM\SAM\Wlan /s
+reg query HKLM\SOFTWARE\Portals\Wlan\Status
+wifi forget Portals-Open
+wifi saved
+wifi status
+shutdown

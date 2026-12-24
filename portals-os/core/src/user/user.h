@@ -76,7 +76,7 @@ u64 sys_debug(const char *s);
 u64 sys_get_id(u64 h);
 u64 sys_suspend(u64 h, u64 resume);
 u64 sys_priority(u64 h, u64 set, s64 prio);
-u64 sys_proc_info(u64 op);
+u64 sys_proc_info(u64 op, ...);              /* 5: (5, kproc_info *out, max); 6: (6, cpu) -> that CPU's idle ms */
 u64 sys_map_image(const char *path, u64 *out2);
 
 /* Other user-mode DLLs declare their own stubs: USER_SYSCALL(NtUserFoo, 0x1001)

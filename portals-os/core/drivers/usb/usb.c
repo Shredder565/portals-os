@@ -402,6 +402,7 @@ static int run_one(void)
 {
     for (int h = 0; h < n_hc; h++)
         for (int w = 0; w < 4; w++) {
+            if (hcs[h]->off) continue;
             u64 bits = __atomic_exchange_n(&hcs[h]->pending[w], 0, __ATOMIC_SEQ_CST);
             if (!bits) continue;
             for (; bits; bits &= bits - 1) root_port(hcs[h], w * 64 + __builtin_ctzll(bits));
@@ -426,6 +427,62 @@ static int run_one(void)
     return 0;
 }
 
+/* ---- S3 (kapi.h pm_register) ------------------------------------------------------
+ * The bus loses its power: for USB, sleeping is unplugging everything and
+ * plugging it in again. Before: every device of the controller is detached
+ * (by the USB thread, as always) and the controller stopped. After: it is
+ * reset and its ports are enumerated anew. A stick gets a new block device
+ * then, so files open on one keep the machine awake. */
+int usb_msc_is(blockdev_t *b, void *ctx);
+int vfs_open_on(int (*is_it)(blockdev_t *b, void *ctx), void *ctx) __attribute__((weak));
+
+static const char *usb_pm_blocked(void *ctx)
+{
+    (void)ctx;
+    int n = vfs_open_on ? vfs_open_on(usb_msc_is, NULL) : 0;
+    return n < 0 ? "Portals runs from a USB disk, which is gone while the machine sleeps" : n ? "files are open on a USB disk (close them first)" : NULL;
+}
+
+static void pm_off_work(void *arg)
+{
+    usb_hc *hc = arg;
+    hc->off = 1;
+    for (int p = 255; p > 0; p--) if (hc->root[p]) { detach(hc->root[p]); hc->root[p] = NULL; }
+    hc->ops->stop(hc);
+    kevent_set(&hc->pm_ev);
+}
+static void pm_on_work(void *arg)
+{
+    usb_hc *hc = arg;
+    if (hc->ops->start(hc)) klog("usb", "%s: the controller did not start again\n", hc->name);
+    memset(hc->fails, 0, sizeof hc->fails);
+    hc->off = 0;
+    for (int p = 1; p <= hc->nports; p++) usb_port_changed(hc, p);
+    kevent_set(&hc->pm_ev);
+}
+static int usb_pm_quiesce(void *ctx)
+{
+    usb_hc *hc = ctx;
+    kevent_reset(&hc->pm_ev);
+    usb_defer(pm_off_work, hc);
+    for (int i = 0; i < 300; i++) if (kevent_wait(&hc->pm_ev, 100) == 0) return 0;
+    return -1;
+}
+static void usb_pm_thaw(void *ctx)
+{
+    usb_hc *hc = ctx;
+    kevent_reset(&hc->pm_ev);
+    usb_defer(pm_on_work, hc);
+    kevent_wait(&hc->pm_ev, 10000);                        /* in order: EHCI before its companions */
+}
+
+void usb_pm_register(usb_hc *hc, pci_dev_t *pci)
+{
+    kevent_init(&hc->pm_ev, 0, 0);
+    hc->pm = (pm_dev_t){ .name = hc->name, .pci = pci, .order = PM_USB, .blocked = usb_pm_blocked, .quiesce = usb_pm_quiesce, .thaw = usb_pm_thaw, .ctx = hc };
+    pm_register(&hc->pm);
+}
+
 static void usb_thread(void *arg)
 {
     (void)arg;
@@ -439,7 +496,7 @@ static void usb_thread(void *arg)
 
 static int anything_pending(void)
 {
-    for (int h = 0; h < n_hc; h++) for (int w = 0; w < 4; w++) if (hcs[h]->pending[w]) return 1;
+    for (int h = 0; h < n_hc; h++) for (int w = 0; w < 4; w++) if (hcs[h]->pending[w] && !hcs[h]->off) return 1;
     for (usb_hub *h = hubs; h; h = h->next) if (h->pending) return 1;
     return dq_tail != dq_head;
 }

@@ -3,6 +3,7 @@
  * file system drivers (fat.c, ntfs.c). See vfs.h for the API.
  */
 #include "fs.h"
+#include "ntfs_journal.h"
 
 typedef struct {
     const fs_type *fs;
@@ -718,12 +719,41 @@ static void flusher(void *arg)
     (void)arg;
     for (;;) {
         sleep_ms(2000);
-        if (bc_dirty_count()) vfs_sync();
+        if (bc_dirty_count() || nj_pending) vfs_sync();      /* (nj_pending: NTFS metadata, ntfs_journal.c) */
     }
+}
+
+/* S3 (kapi.h pm_register): everything is written out (NTFS volumes are marked
+ * clean), then the VFS and the cache stay locked until the disks are back. */
+static int files_quiesce(void *ctx)
+{
+    (void)ctx;
+    sg_lock(&vfs_lk);
+    if (vfs_sync_nl()) sg_log("[vfs] not everything could be written before sleeping\n");
+    bc_hold(1);
+    return 0;
+}
+static void files_thaw(void *ctx) { (void)ctx; bc_hold(0); sg_unlock(&vfs_lk); }
+static pm_dev_t files_pm = { .name = "the file systems", .order = PM_FILES, .quiesce = files_quiesce, .thaw = files_thaw };
+
+/* Files open on the volumes of a block device (USB sticks cannot keep them through S3); -1: Portals runs from it. */
+int vfs_open_on(int (*is_it)(blockdev_t *b, void *ctx), void *ctx)
+{
+    int n = 0;
+    sg_lock(&vfs_lk);
+    for (int l = 0; l < 26 && n >= 0; l++) {
+        volume_t *v = fs_volume((char)('A' + l));
+        if (!v || v->fs != &portals_fs || !is_it(v->bd, ctx)) continue;
+        if (l == 2) n = -1;
+        else for (vfs_file *f = open_files; f; f = f->next) if (f->m == v->vol) n++;
+    }
+    sg_unlock(&vfs_lk);
+    return n;
 }
 
 static int vfs_driver_init(void)
 {
+    pm_register(&files_pm);
     kthread_create("vfs-flush", flusher, NULL);
     return fs_register(&portals_fs);
 }

@@ -110,9 +110,9 @@ void kbd_irq(void)
 
 void kbd_poll(void) { if (present) kbd_irq(); }
 
-void kbd_init(void)
+/* Program the controller: the keyboard port on, translated, with IRQ 1; the mouse port off (ps2mouse.c turns it on). */
+static void kbd_hw_init(void)
 {
-    if (inb(KBD_STATUS) == 0xFF) { kprintf("[portals] keyboard: no PS/2 controller\n"); return; }
     ctl_cmd(0xAD);                                     /* disable the keyboard port while we configure */
     ctl_cmd(0xA7);                                     /* and the mouse port */
     for (int i = 0; i < 32 && (inb(KBD_STATUS) & 1); i++) inb(KBD_DATA);   /* flush */
@@ -126,6 +126,25 @@ void kbd_init(void)
     ctl_cmd(0xAE);                                     /* enable the keyboard port */
     if (wait_write()) outb(KBD_DATA, 0xF4);            /* keyboard: enable scanning */
     if (wait_read()) inb(KBD_DATA);                    /* its 0xFA acknowledgement */
+}
+
+/* S3 (kapi.h) */
+static int kbd_pm_resume(void *ctx)
+{
+    (void)ctx;
+    u64 f = irq_save();                                /* the handler must not take the replies */
+    kbd_hw_init();
+    shift_l = shift_r = ctrl = alt = extended = 0;
+    irq_restore(f);
+    return 0;
+}
+static pm_dev_t kbd_pm = { .name = "the PS/2 keyboard", .order = PM_INPUT, .resume = kbd_pm_resume };
+
+void kbd_init(void)
+{
+    if (inb(KBD_STATUS) == 0xFF) { kprintf("[portals] keyboard: no PS/2 controller\n"); return; }
+    kbd_hw_init();
+    pm_register(&kbd_pm);
     present = 1;
     if (acpi_ioapic_base && irq_register_isa(1, kbd_handler, NULL) >= 0) kbd_use_irq = 1;
     kprintf("[portals] keyboard: PS/2, US layout, %s\n", kbd_use_irq ? "IRQ 1 via the I/O APIC" : "polled");

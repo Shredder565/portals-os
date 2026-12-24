@@ -51,6 +51,7 @@ typedef struct {
     volatile u16 *notify;
     u16 index;
     u8 *buf; u64 buf_phys;
+    u64 desc_phys, ring_phys;
 } vgq;
 
 typedef struct {
@@ -75,6 +76,9 @@ typedef struct {
     int cur_x, cur_y, cur_hx, cur_hy, cur_shown, cur_ready;
     kevent_t cfg_ev;
     u64 errors;
+    volatile u8 *notify_base; u32 notify_mul;
+    u16 vga[10];                             /* virtio-vga: the mode of its VGA half (DISPI registers), 0 = off */
+    pm_dev_t pm;
 } vgpu;
 
 static int n_vgpu;
@@ -101,14 +105,31 @@ static inline void wr8(volatile u8 *a, u8 v)   { *(volatile u8 *)a = v; }
 static inline void wr16(volatile u8 *a, u16 v) { *(volatile u16 *)a = v; }
 static inline void wr32(volatile u8 *a, u32 v) { *(volatile u32 *)a = v; }
 
-static int setup_queue(vgpu *g, vgq *q, u16 idx, volatile u8 *notify_base, u32 notify_mul, u16 want, size_t bufsz)
+/* Tell the device where queue q is; it starts empty. */
+static void program_queue(vgpu *g, vgq *q)
+{
+    volatile u8 *c = g->common;
+    wr16(c + C_QSELECT, q->index);
+    wr16(c + C_QSIZE, q->size);
+    memset((void *)q->avail, 0, PAGE_SIZE);
+    q->avail_idx = q->last_used = 0;
+    q->avail[0] = 1;                                          /* VIRTQ_AVAIL_F_NO_INTERRUPT: we poll */
+    u64 dp = q->desc_phys, rp = q->ring_phys;
+    wr32(c + C_QDESC, (u32)dp);              wr32(c + C_QDESC + 4, (u32)(dp >> 32));
+    wr32(c + C_QDRIVER, (u32)rp);            wr32(c + C_QDRIVER + 4, (u32)(rp >> 32));
+    wr32(c + C_QDEVICE, (u32)(rp + 2048));   wr32(c + C_QDEVICE + 4, (u32)((rp + 2048) >> 32));
+    wr16(c + C_QMSIX, 0xFFFF);
+    q->notify = (volatile u16 *)(g->notify_base + (u32)rd16(c + C_QNOTIFY) * g->notify_mul);
+    wr16(c + C_QENABLE, 1);
+}
+
+static int setup_queue(vgpu *g, vgq *q, u16 idx, u16 want, size_t bufsz)
 {
     volatile u8 *c = g->common;
     wr16(c + C_QSELECT, idx);
     u16 max = rd16(c + C_QSIZE);
     if (!max) return -1;
     q->size = max < want ? max : want;
-    wr16(c + C_QSIZE, q->size);
     u64 dp = page_alloc(1), rp = page_alloc(1);              /* descriptors; avail at 0, used at 2048 */
     q->buf_phys = page_alloc((bufsz + PAGE_SIZE - 1) / PAGE_SIZE);
     if (!dp || !rp || !q->buf_phys) return -1;
@@ -117,13 +138,8 @@ static int setup_queue(vgpu *g, vgq *q, u16 idx, volatile u8 *notify_base, u32 n
     q->used = (volatile u8 *)phys_to_virt(rp) + 2048;
     q->buf = phys_to_virt(q->buf_phys);
     q->index = idx;
-    q->avail[0] = 1;                                          /* VIRTQ_AVAIL_F_NO_INTERRUPT: we poll */
-    wr32(c + C_QDESC, (u32)dp);              wr32(c + C_QDESC + 4, (u32)(dp >> 32));
-    wr32(c + C_QDRIVER, (u32)rp);            wr32(c + C_QDRIVER + 4, (u32)(rp >> 32));
-    wr32(c + C_QDEVICE, (u32)(rp + 2048));   wr32(c + C_QDEVICE + 4, (u32)((rp + 2048) >> 32));
-    wr16(c + C_QMSIX, 0xFFFF);
-    q->notify = (volatile u16 *)(notify_base + (u32)rd16(c + C_QNOTIFY) * notify_mul);
-    wr16(c + C_QENABLE, 1);
+    q->desc_phys = dp; q->ring_phys = rp;
+    program_queue(g, q);
     return 0;
 }
 
@@ -418,6 +434,80 @@ static void hotplug_thread(void *arg)
     }
 }
 
+/* Reset, features (EDID if offered; no virgl): 0 when the queues may be set up. */
+static int vg_reset(vgpu *g)
+{
+    volatile u8 *c = g->common;
+    wr8(c + C_STATUS, 0);
+    for (int i = 0; i < 100000 && rd8(c + C_STATUS); i++) udelay(1);
+    wr8(c + C_STATUS, 1 | 2);                                 /* ACKNOWLEDGE | DRIVER */
+    wr32(c + C_DFSELECT, 0);
+    u32 f0 = rd32(c + C_DF);
+    wr32(c + C_DFSELECT, 1);
+    u32 f1 = rd32(c + C_DF);
+    if (!(f1 & 1)) { klog("gpu", "virtio-gpu: device lacks VIRTIO_F_VERSION_1\n"); return -1; }
+    g->has_edid = (f0 >> F_EDID) & 1;
+    wr32(c + C_GFSELECT, 0); wr32(c + C_GF, g->has_edid ? 1u << F_EDID : 0);   /* no virgl (3D) yet */
+    wr32(c + C_GFSELECT, 1); wr32(c + C_GF, 1);
+    wr8(c + C_STATUS, 1 | 2 | 8);                             /* FEATURES_OK */
+    if (!(rd8(c + C_STATUS) & 8)) { klog("gpu", "virtio-gpu: features refused\n"); return -1; }
+    wr16(c + C_MSIX, 0xFFFF);
+    return 0;
+}
+
+/* S3 (kapi.h): the host forgot every resource; their pixels are in our RAM. */
+static int vg_pm_suspend(void *ctx)
+{
+    vgpu *g = ctx;
+    g->vga[4] = 0;
+    if (g->pci->class_code == 3 && g->pci->subclass == 0)     /* the firmware's framebuffer, where the text console may be */
+        for (u16 i = 0; i < 10; i++) { outw(0x1CE, i); g->vga[i] = inw(0x1CF); }
+    if ((g->vga[0] & 0xFFF0) != 0xB0C0) g->vga[4] = 0;
+    wr8(g->common + C_STATUS, 0);
+    return 0;
+}
+static void vga_restore(vgpu *g)
+{
+    static const u8 order[] = { 3, 1, 2, 5, 4, 6, 8, 9 };     /* depth, size, bank, on, then the virtual width and the offsets */
+    if (!(g->vga[4] & 1)) return;
+    outw(0x1CE, 4); outw(0x1CF, 0);
+    for (unsigned i = 0; i < sizeof order; i++) { outw(0x1CE, order[i]); outw(0x1CF, order[i] == 4 ? 0x41 : g->vga[order[i]]); }
+    (void)inb(0x3DA); outb(0x3C0, 0x20);                      /* palette address source on: not blanked */
+}
+static int vg_pm_resume(void *ctx)
+{
+    vgpu *g = ctx;
+    vga_restore(g);
+    if (vg_reset(g)) return -1;
+    program_queue(g, &g->ctrl);
+    program_queue(g, &g->cursor);
+    wr8(g->common + C_STATUS, 1 | 2 | 8 | 4);                 /* DRIVER_OK */
+    spin_lock(&g->lock);
+    g->nbatch = 0;
+    if (g->con_res) {
+        cmd_create(g, g->con_res, FMT_B8G8R8X8, g->con_w, g->con_h);
+        cmd_attach(g, g->con_res, g->con_phys, (u32)(((u64)g->con_w * g->con_h * 4 + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)));
+    }
+    if (g->res && g->res != g->con_res) {
+        cmd_create(g, g->res, FMT_B8G8R8X8, g->res_w, g->res_h);
+        cmd_attach(g, g->res, g->res_phys, (u32)(g->res_pages * PAGE_SIZE));
+    }
+    if (g->res) {
+        cmd_scanout(g, g->res, g->res_w, g->res_h);
+        cmd_transfer(g, g->res, 0, 0, g->res_w, g->res_h, 0);
+        cmd_flush(g, g->res, 0, 0, g->res_w, g->res_h);
+    }
+    if (g->cur_ready) {
+        cmd_create(g, CUR_RES, FMT_B8G8R8A8, 64, 64);
+        cmd_attach(g, CUR_RES, g->cur_phys, 64 * 64 * 4);
+        cmd_transfer(g, CUR_RES, 0, 0, 64, 64, 0);
+    }
+    int r = ctrl_run(g);
+    if (g->cur_ready && g->cur_shown) cursor_cmd(g, CMD_UPDATE_CURSOR, CUR_RES, g->cur_x, g->cur_y, g->cur_hx, g->cur_hy);
+    spin_unlock(&g->lock);
+    return r;
+}
+
 /* ---- probe -------------------------------------------------------------- */
 static int vg_probe(pci_dev_t *pci)
 {
@@ -444,22 +534,10 @@ static int vg_probe(pci_dev_t *pci)
     if (!g->common || !notify || !g->isr || !g->devcfg) { klog("gpu", "virtio-gpu: no modern (1.0) interface\n"); kfree(g); return -1; }
 
     volatile u8 *c = g->common;
-    wr8(c + C_STATUS, 0);
-    for (int i = 0; i < 100000 && rd8(c + C_STATUS); i++) udelay(1);
-    wr8(c + C_STATUS, 1 | 2);                                 /* ACKNOWLEDGE | DRIVER */
-    wr32(c + C_DFSELECT, 0);
-    u32 f0 = rd32(c + C_DF);
-    wr32(c + C_DFSELECT, 1);
-    u32 f1 = rd32(c + C_DF);
-    if (!(f1 & 1)) { klog("gpu", "virtio-gpu: device lacks VIRTIO_F_VERSION_1\n"); kfree(g); return -1; }
-    g->has_edid = (f0 >> F_EDID) & 1;
-    wr32(c + C_GFSELECT, 0); wr32(c + C_GF, g->has_edid ? 1u << F_EDID : 0);   /* no virgl (3D) yet */
-    wr32(c + C_GFSELECT, 1); wr32(c + C_GF, 1);
-    wr8(c + C_STATUS, 1 | 2 | 8);                             /* FEATURES_OK */
-    if (!(rd8(c + C_STATUS) & 8)) { klog("gpu", "virtio-gpu: features refused\n"); kfree(g); return -1; }
-    wr16(c + C_MSIX, 0xFFFF);
-    if (setup_queue(g, &g->ctrl, 0, notify, notify_mul, CTRL_SLOTS * 2, (size_t)CTRL_SLOTS * SLOT_SZ) ||
-        setup_queue(g, &g->cursor, 1, notify, notify_mul, 16, 16 * 64)) {
+    g->notify_base = notify; g->notify_mul = notify_mul;
+    if (vg_reset(g)) { kfree(g); return -1; }
+    if (setup_queue(g, &g->ctrl, 0, CTRL_SLOTS * 2, (size_t)CTRL_SLOTS * SLOT_SZ) ||
+        setup_queue(g, &g->cursor, 1, 16, 16 * 64)) {
         klog("gpu", "virtio-gpu: queue setup failed\n");
         return -1;
     }
@@ -505,6 +583,8 @@ static int vg_probe(pci_dev_t *pci)
     if (!fb_get()) {
         if (vg_set_mode(d, pw, ph, 0) == 0) { g->con_res = g->res; g->con_w = g->res_w; g->con_h = g->res_h; g->con_phys = g->res_phys; }
     }
+    g->pm = (pm_dev_t){ .name = d->name, .pci = pci, .order = PM_DISPLAY, .suspend = vg_pm_suspend, .resume = vg_pm_resume, .ctx = g };
+    pm_register(&g->pm);
     display_register(d);
     gpu_log_modes(d);
     if (vec >= 0) kthread_create("virtio-gpu-hp", hotplug_thread, g);

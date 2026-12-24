@@ -4,9 +4,12 @@
  * (Phong lighting with two lights in a loop, a texture, a procedural
  * background), VAO + VBO + index buffer, instanced drawing.
  */
+#define GLTEST_CORE 1
 #include "gltest.h"
 #include <GL/glext.h>
+#ifndef GLTEST_HOST
 #include <GL/wglext.h>
+#endif
 
 #define GLF(ret, name, ...) static ret (APIENTRY *name)(__VA_ARGS__)
 GLF(GLuint, pglCreateShader, GLenum); GLF(void, pglShaderSource, GLuint, GLsizei, const GLchar *const *, const GLint *); GLF(void, pglCompileShader, GLuint);

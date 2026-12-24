@@ -83,7 +83,7 @@ static void WINAPI GetSystemTime(SYSTEMTIME *st)
 }
 
 typedef struct { int Bias; wchar StdName[32]; SYSTEMTIME StdDate; int StdBias; wchar DayName[32]; SYSTEMTIME DayDate; int DayBias; } TZI;
-static DWORD WINAPI GetTimeZoneInformation(TZI *tz) { memset(tz, 0, sizeof *tz); return 0; }
+/* GetTimeZoneInformation: k32x.c (the time zone from KUSER_SHARED_DATA and the registry) */
 
 /* ==== console and standard handles ====================================== */
 static HANDLE WINAPI GetStdHandle(DWORD n)
@@ -203,9 +203,11 @@ static BOOL WINAPI GetConsoleScreenBufferInfo(HANDLE h, CSBI *b)
     b->left = 0; b->top = 0; b->right = (short)(c - 1); b->bottom = (short)(r - 1);
     return TRUE;
 }
+int toolhelp_close(void *h) __attribute__((weak));
 static BOOL WINAPI CloseHandle(HANDLE h)
 {
     if (h == H_STDIN || h == H_STDOUT || h == H_STDERR || h == H_HEAP || h == (HANDLE)~0ull || h == (HANDLE)~1ull) return TRUE;
+    if ((u64)h >= 0x100000 && toolhelp_close && toolhelp_close(h)) return TRUE;   /* a toolhelp snapshot (win32/psapi) */
     if (sys_close((u64)h) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
@@ -660,20 +662,30 @@ static BOOL create_process(const char *app, const char *cmd, DWORD flags, const 
     return TRUE;
 }
 
+/* lpProcessAttributes: the new process's DACL (security.c se_sa_push; the kernel takes it in se_process_setup).
+ * A thread has no descriptor of its own - OpenThread asks its process's -, so lpThreadAttributes adds nothing. */
+int  se_sa_push(const void *sa);
+void se_sa_pop(void);
 static BOOL WINAPI CreateProcessA(const char *app, char *cmd, void *psa, void *tsa, BOOL inherit, DWORD flags,
                                   void *env, const char *dir, void *si, PROCESS_INFORMATION *pi)
 {
-    (void)psa; (void)tsa; (void)inherit; (void)dir; (void)si;
-    return create_process(app, cmd, flags, env, pi);
+    (void)tsa; (void)inherit; (void)dir; (void)si;
+    int pushed = se_sa_push(psa);
+    BOOL r = create_process(app, cmd, flags, env, pi);
+    if (pushed) se_sa_pop();
+    return r;
 }
 static BOOL WINAPI CreateProcessW(const wchar *app, wchar *cmd, void *psa, void *tsa, BOOL inherit, DWORD flags,
                                   void *env, const wchar *dir, void *si, PROCESS_INFORMATION *pi)
 {
-    (void)psa; (void)tsa; (void)inherit; (void)dir; (void)si;
+    (void)tsa; (void)inherit; (void)dir; (void)si;
     char a[260], c[1024];
     if (app) { size_t n = utf16_to_utf8(app, wcslen(app), a, sizeof a - 1); a[n] = 0; }
     if (cmd) { size_t n = utf16_to_utf8(cmd, wcslen(cmd), c, sizeof c - 1); c[n] = 0; }
-    return create_process(app ? a : NULL, cmd ? c : NULL, flags, env, pi);
+    int pushed = se_sa_push(psa);
+    BOOL r = create_process(app ? a : NULL, cmd ? c : NULL, flags, env, pi);
+    if (pushed) se_sa_pop();
+    return r;
 }
 static BOOL WINAPI GetExitCodeProcess(HANDLE h, DWORD *code)
 {
@@ -841,7 +853,7 @@ const export_t kernel32_exports[] = {
     E(GetSystemTime), E(GetSystemTimeAsFileTime),
     { "GetSystemTimePreciseAsFileTime", (void *)GetSystemTimeAsFileTime }, E(GetThreadId), E(GetThreadPriority),
     E(GetTickCount), E(GetTickCount64),
-    E(GetTimeZoneInformation), 
+    
     E(GlobalAlloc), E(GlobalFree), E(HeapAlloc), E(HeapCreate), E(HeapDestroy), E(HeapFree), E(HeapReAlloc),
     E(HeapSetInformation), E(HeapSize), E(HeapValidate),
     E(InitOnceExecuteOnce), E(InitOnceInitialize), E(InitializeConditionVariable),

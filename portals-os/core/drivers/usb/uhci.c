@@ -512,9 +512,12 @@ static int u_port_reset(usb_hc *hc, int port)
     return (v & PS_LSDA) ? USB_SPEED_LOW : USB_SPEED_FULL;
 }
 
+static void u_stop(usb_hc *hc);
+static int u_start(usb_hc *hc);
+
 static const usb_hc_ops uhci_ops = {
     u_port_status, u_port_reset, u_dev_add, u_ep0_mps, u_configure, u_hub_set,
-    u_control, u_bulk, u_intr_start, u_dev_gone, u_dev_remove,
+    u_control, u_bulk, u_intr_start, u_dev_gone, u_dev_remove, u_stop, u_start,
 };
 
 /* Root ports have no change interrupt: look at them 4 times a second. */
@@ -529,6 +532,55 @@ static void port_thread(void *arg)
 }
 
 /* ---- set-up ------------------------------------------------------------------------ */
+/* Off the firmware, bus and controller reset. */
+static int u_reset(uhc *u)
+{
+    pci_dev_t *pd = u->pci;
+    pci_write16(pd, 0xC0, 0x8F00);                          /* LEGSUP: legacy keyboard / SMIs off, status cleared */
+    outw((u16)(u->io + USBINTR), 0);
+    outw((u16)(u->io + USBCMD), 0);
+    for (int i = 0; i < 20 && !(inw((u16)(u->io + USBSTS)) & STS_HALTED); i++) sleep_ms(1);
+    outw((u16)(u->io + USBCMD), CMD_GRESET);
+    sleep_ms(50);
+    outw((u16)(u->io + USBCMD), 0);
+    sleep_ms(10);
+    outw((u16)(u->io + USBCMD), CMD_HCRESET);
+    int i = 0;
+    for (; i < 100 && (inw((u16)(u->io + USBCMD)) & CMD_HCRESET); i++) sleep_ms(1);
+    if (i == 100) { klog("usb", "uhci: controller reset failed\n"); return -1; }
+    return 0;
+}
+
+/* The frame list is ready: go, interrupts on. */
+static void u_run(uhc *u)
+{
+    pci_dev_t *pd = u->pci;
+    outl((u16)(u->io + FRBASE), phys(u->frames));
+    outw((u16)(u->io + FRNUM), 0);
+    outb((u16)(u->io + SOFMOD), 64);
+    pci_write16(pd, 0xC0, 0x2000);                          /* LEGSUP: PIRQ (the INTx line) on */
+    outw((u16)(u->io + USBSTS), 0x3F);
+    outw((u16)(u->io + USBINTR), 0x0D);                     /* timeout/CRC, IOC, short packet */
+    outw((u16)(u->io + USBCMD), CMD_RS | CMD_CF | CMD_MAXP);
+}
+
+/* ---- S3 (usb.c) ---- */
+static void u_stop(usb_hc *hc)
+{
+    uhc *u = hc->priv;
+    outw((u16)(u->io + USBINTR), 0);
+    outw((u16)(u->io + USBCMD), 0);
+    for (int i = 0; i < 20 && !(inw((u16)(u->io + USBSTS)) & STS_HALTED); i++) sleep_ms(1);
+}
+static int u_start(usb_hc *hc)
+{
+    uhc *u = hc->priv;
+    if (u_reset(u)) return -1;
+    u_run(u);
+    sleep_ms(100);
+    return 0;
+}
+
 static int uhci_probe(pci_dev_t *pd)
 {
     if (pd->class_code != 0x0C || pd->subclass != 0x03 || pd->prog_if != 0x00) return -1;
@@ -543,18 +595,7 @@ static int uhci_probe(pci_dev_t *pd)
     u->pci = pd;
     u->io = (u16)pd->bar[bar];
     pci_enable(pd, 1);
-    pci_write16(pd, 0xC0, 0x8F00);                          /* LEGSUP: legacy keyboard / SMIs off, status cleared */
-    outw((u16)(u->io + USBINTR), 0);
-    outw((u16)(u->io + USBCMD), 0);
-    for (int i = 0; i < 20 && !(inw((u16)(u->io + USBSTS)) & STS_HALTED); i++) sleep_ms(1);
-    outw((u16)(u->io + USBCMD), CMD_GRESET);
-    sleep_ms(50);
-    outw((u16)(u->io + USBCMD), 0);
-    sleep_ms(10);
-    outw((u16)(u->io + USBCMD), CMD_HCRESET);
-    int i = 0;
-    for (; i < 100 && (inw((u16)(u->io + USBCMD)) & CMD_HCRESET); i++) sleep_ms(1);
-    if (i == 100) { klog("usb", "uhci: controller reset failed\n"); kfree(u); return -1; }
+    if (u_reset(u)) { kfree(u); return -1; }
     for (u->nports = 0; u->nports < 8; u->nports++) {
         u16 v = inw((u16)(u->io + PORTSC(u->nports + 1)));
         if (!(v & 0x80) || v == 0xFFFF) break;
@@ -575,19 +616,14 @@ static int uhci_probe(pci_dev_t *pd)
         int k = f ? __builtin_ctz((u32)f) : NSKEL - 1;
         u->frames[f] = phys(u->skel[k < NSKEL ? k : NSKEL - 1]) | LP_QH;
     }
-    outl((u16)(u->io + FRBASE), phys(u->frames));
-    outw((u16)(u->io + FRNUM), 0);
-    outb((u16)(u->io + SOFMOD), 64);
 
     char name[16];
     fmt_snprintf(name, sizeof name, "uhci%d", n_uhci++);
     u->hc = usb_hc_register(&uhci_ops, u, u->nports, name);
     if (!u->hc) return -1;
     int vec = irq_register_pci(pd, uhci_irq, u);
-    pci_write16(pd, 0xC0, 0x2000);                          /* LEGSUP: PIRQ (the INTx line) on */
-    outw((u16)(u->io + USBSTS), 0x3F);
-    outw((u16)(u->io + USBINTR), 0x0D);                     /* timeout/CRC, IOC, short packet */
-    outw((u16)(u->io + USBCMD), CMD_RS | CMD_CF | CMD_MAXP);
+    u_run(u);
+    usb_pm_register(u->hc, pd);
     fmt_snprintf(u->hc->info, sizeof u->hc->info, "PCI %02x:%02x.%x, UHCI, I/O %x, %d ports, %s",
                  pd->bus, pd->dev, pd->fn, u->io, u->nports, vec < 0 ? "no interrupt (polled while busy)" : "INTx");
     klog("usb", "%s: %s\n", name, u->hc->info);

@@ -47,6 +47,9 @@ typedef void (*plat_task_fn)(void *ctx, int index, int worker);
 void  plat_parallel(plat_task_fn fn, void *ctx, int n);
 int   plat_pool_size(void);
 void  plat_pool_shutdown(void);
+void *plat_exec_alloc(size_t n);             /* writable + executable memory for the JIT (whole pages), NULL if refused */
+void  plat_exec_ready(void *p, size_t n);    /* code was written: flush caches where needed */
+void  plat_exec_free(void *p, size_t n);
 typedef struct { volatile long v; } plat_mutex;
 void  plat_lock(plat_mutex *m);
 void  plat_unlock(plat_mutex *m);
@@ -167,9 +170,10 @@ PGL_INLINE float pgl_atan2(float y, float x)
 PGL_INLINE float pgl_asin(float x) { return pgl_atan2(x, pgl_sqrt(pgl_max(0.0f, 1.0f - x * x))); }
 PGL_INLINE float pgl_acos(float x) { return pgl_atan2(pgl_sqrt(pgl_max(0.0f, 1.0f - x * x)), x); }
 
-/* float [0,1] -> 24-bit depth */
-PGL_INLINE u32 pgl_z24(float f) { f = pgl_clampf(f, 0.0f, 1.0f); u32 v = (u32)(f * 16777215.0f + 0.5f); return v > 0xFFFFFFu ? 0xFFFFFFu : v; }
+/* float [0,1] -> 24-bit depth. The conversions go through s32 (the values fit): float -> u32 has no SSE2 form, and
+ * these sit in the per-lane loops of the rasteriser, which must vectorise */
+PGL_INLINE u32 pgl_z24(float f) { f = pgl_clampf(f, 0.0f, 1.0f); u32 v = (u32)(s32)(f * 16777215.0f + 0.5f); return v > 0xFFFFFFu ? 0xFFFFFFu : v; }
 /* float [0,1] -> unorm8 with rounding */
-PGL_INLINE u32 pgl_unorm8(float f) { f = pgl_clampf(f, 0.0f, 1.0f); return (u32)(f * 255.0f + 0.5f); }
+PGL_INLINE u32 pgl_unorm8(float f) { f = pgl_clampf(f, 0.0f, 1.0f); return (u32)(s32)(f * 255.0f + 0.5f); }
 
 #endif

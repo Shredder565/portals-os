@@ -286,7 +286,9 @@ int con_readkey(void)
     }
 }
 
-/* Read one line with echo and backspace. Returns its length. */
+/* Read one line with echo and backspace. Returns its length. con_noecho: a password is being typed
+ * (se.c: the console's sign-in, the credential question of User Account Control): nothing is shown. */
+int con_noecho;
 int con_readline(char *buf, int size)
 {
     static int last_cr;
@@ -298,13 +300,13 @@ int con_readline(char *buf, int size)
         last_cr = (c == '\r');
         if (c == '\r' || c == '\n') { con_puts("\n"); buf[n] = 0; return n; }
         if (c == 8 || c == 127) {
-            if (n > 0) { n--; con_puts("\b \b"); }
+            if (n > 0) { n--; if (!con_noecho) con_puts("\b \b"); }
             continue;
         }
         if (c >= 32 && c < 127 && n < size - 1) {
             char ch = (char)c;
             buf[n++] = ch;
-            con_write(&ch, 1);
+            if (!con_noecho) con_write(&ch, 1);
         }
     }
 }

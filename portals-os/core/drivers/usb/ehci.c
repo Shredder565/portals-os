@@ -619,9 +619,12 @@ static int e_port_reset(usb_hc *hc, int port)
     return USB_SPEED_HIGH;
 }
 
+static void e_stop(usb_hc *hc);
+static int e_start(usb_hc *hc);
+
 static const usb_hc_ops ehci_ops = {
     e_port_status, e_port_reset, e_dev_add, e_ep0_mps, e_configure, e_hub_set,
-    e_control, e_bulk, e_intr_start, e_dev_gone, e_dev_remove,
+    e_control, e_bulk, e_intr_start, e_dev_gone, e_dev_remove, e_stop, e_start,
 };
 
 /* ---- set-up --------------------------------------------------------------------- */
@@ -655,6 +658,61 @@ static qh_t *dummy_qh(void)
     return q;
 }
 
+/* Off the firmware, stopped and reset. */
+static int e_reset(ehc *e)
+{
+    bios_handoff(e);
+
+    w32(e, USBINTR, 0);
+    w32(e, USBCMD, r32(e, USBCMD) & ~(CMD_RS | CMD_PSE | CMD_ASE));
+    for (int i = 0; i < 20 && !(r32(e, USBSTS) & STS_HALTED); i++) sleep_ms(1);
+    w32(e, USBCMD, CMD_RESET);
+    int i = 0;
+    for (; i < 250 && (r32(e, USBCMD) & CMD_RESET); i++) sleep_ms(1);
+    if (i == 250) { klog("usb", "ehci: controller reset failed\n"); return -1; }
+    return 0;
+}
+
+/* The schedules are ready: go, ports routed to us and powered, interrupts on. */
+static void e_run(ehc *e)
+{
+    if (e->hcc & 1) w32(e, CTRLDSSEG, 0);
+    w32(e, PERIODICBASE, phys(e->frames));
+    w32(e, ASYNCADDR, phys(e->async));
+    w32(e, FRINDEX, 0);
+    int i;
+    u32 hcs = mmio_read32(e->cap + 4);
+    w32(e, USBSTS, 0x3F);
+    w32(e, USBINTR, STS_INT | STS_ERR | STS_PCD | STS_HSE | STS_IAA);
+    w32(e, USBCMD, 8u << 16 | CMD_PSE | CMD_ASE | CMD_RS);  /* interrupt threshold 1 ms, 1024 frames */
+    for (i = 0; i < 20 && (r32(e, USBSTS) & STS_HALTED); i++) sleep_ms(1);
+    w32(e, CONFIGFLAG, 1);                                  /* every port routed to EHCI */
+    sleep_ms(5);
+    if (hcs & 0x10)                                         /* port power control */
+        for (u32 p = 1; p <= e->nports; p++) {
+            u32 v = r32(e, PORTSC(p));
+            if (!(v & PS_PP)) w32(e, PORTSC(p), (v & ~PS_RWC) | PS_PP);
+        }
+    sleep_ms(20);
+}
+
+/* ---- S3 (usb.c) ---- */
+static void e_stop(usb_hc *hc)
+{
+    ehc *e = hc->priv;
+    w32(e, USBINTR, 0);
+    w32(e, USBCMD, r32(e, USBCMD) & ~(CMD_RS | CMD_PSE | CMD_ASE));
+    for (int i = 0; i < 20 && !(r32(e, USBSTS) & STS_HALTED); i++) sleep_ms(1);
+}
+static int e_start(usb_hc *hc)
+{
+    ehc *e = hc->priv;
+    if (e_reset(e)) return -1;
+    e_run(e);
+    sleep_ms(100);
+    return 0;
+}
+
 static int ehci_setup(pci_dev_t *pd)
 {
     if (pd->driver_data) return 0;                          /* done already (ehci_before_companion) */
@@ -672,15 +730,7 @@ static int ehci_setup(pci_dev_t *pd)
     e->nports = hcs & 15; e->ncc = (hcs >> 12) & 15;
     kevent_init(&e->iaa_ev, 0, 0);
     kmutex_init(&e->iaa_lock);
-    bios_handoff(e);
-
-    w32(e, USBINTR, 0);
-    w32(e, USBCMD, r32(e, USBCMD) & ~(CMD_RS | CMD_PSE | CMD_ASE));
-    for (int i = 0; i < 20 && !(r32(e, USBSTS) & STS_HALTED); i++) sleep_ms(1);
-    w32(e, USBCMD, CMD_RESET);
-    int i = 0;
-    for (; i < 250 && (r32(e, USBCMD) & CMD_RESET); i++) sleep_ms(1);
-    if (i == 250) { klog("usb", "ehci: controller reset failed\n"); kfree(e); return -1; }
+    if (e_reset(e)) { kfree(e); return -1; }
 
     e->frames = (u32 *)page_alloc(1);
     e->async = dummy_qh();
@@ -693,10 +743,6 @@ static int ehci_setup(pci_dev_t *pd)
         int k = f ? __builtin_ctz((u32)f) : NSKEL - 1;
         e->frames[f] = phys(e->skel[k < NSKEL ? k : NSKEL - 1]) | LP_QH;
     }
-    if (e->hcc & 1) w32(e, CTRLDSSEG, 0);
-    w32(e, PERIODICBASE, phys(e->frames));
-    w32(e, ASYNCADDR, phys(e->async));
-    w32(e, FRINDEX, 0);
 
     char name[16];
     fmt_snprintf(name, sizeof name, "ehci%d", n_ehci++);
@@ -705,18 +751,8 @@ static int ehci_setup(pci_dev_t *pd)
     pd->driver_data = e;
     int vec = irq_register_pci(pd, ehci_irq, e);           /* MSI if it has it, else INTx */
     e->irqkind = vec < 0 ? "no interrupt (polled while busy)" : pci_find_cap(pd, 0x05) ? "MSI" : "INTx";
-    w32(e, USBSTS, 0x3F);
-    w32(e, USBINTR, STS_INT | STS_ERR | STS_PCD | STS_HSE | STS_IAA);
-    w32(e, USBCMD, 8u << 16 | CMD_PSE | CMD_ASE | CMD_RS);  /* interrupt threshold 1 ms, 1024 frames */
-    for (i = 0; i < 20 && (r32(e, USBSTS) & STS_HALTED); i++) sleep_ms(1);
-    w32(e, CONFIGFLAG, 1);                                  /* every port routed to EHCI */
-    sleep_ms(5);
-    if (hcs & 0x10)                                         /* port power control */
-        for (u32 p = 1; p <= e->nports; p++) {
-            u32 v = r32(e, PORTSC(p));
-            if (!(v & PS_PP)) w32(e, PORTSC(p), (v & ~PS_RWC) | PS_PP);
-        }
-    sleep_ms(20);
+    e_run(e);
+    usb_pm_register(e->hc, pd);
     fmt_snprintf(e->hc->info, sizeof e->hc->info, "PCI %02x:%02x.%x, EHCI %x.%02x, %u ports, %u companion controller(s), %s",
                  pd->bus, pd->dev, pd->fn, version >> 8, version & 0xFF, e->nports, e->ncc, e->irqkind);
     klog("usb", "%s: %s\n", name, e->hc->info);

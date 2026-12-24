@@ -1,6 +1,8 @@
 /* glcube.c - the classic: a spinning, lit, textured cube with OpenGL 1.1 (immediate mode, fixed function, GLU). */
 #include "gltest.h"
+#ifndef GLTEST_HOST
 #include <GL/glu.h>
+#endif
 
 static GLuint tex;
 

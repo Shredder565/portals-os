@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sched.h>
+#include <sys/mman.h>
 
 #define MAXT 16
 static struct { plat_task_fn fn; void *ctx; int n; volatile int next; } job;
@@ -53,6 +54,9 @@ void plat_parallel(plat_task_fn fn, void *ctx, int n)
     for (int i = 1; i < p; i++) sem_wait(&sem_done);
 }
 void plat_pool_shutdown(void) { }
+void *plat_exec_alloc(size_t n) { void *p = mmap(NULL, n, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : p; }
+void plat_exec_ready(void *p, size_t n) { (void)p; (void)n; }
+void plat_exec_free(void *p, size_t n) { if (p) munmap(p, n); }
 void plat_lock(plat_mutex *m) { while (__atomic_exchange_n(&m->v, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
 void plat_unlock(plat_mutex *m) { __atomic_store_n(&m->v, 0, __ATOMIC_RELEASE); }
 #endif

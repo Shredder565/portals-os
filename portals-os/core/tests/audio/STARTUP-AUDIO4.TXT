@@ -1,0 +1,5 @@
+# tests/audio/run.sh, boot 4: intel-hda + hda-duplex into a WAV file: XAudio2, X3DAudio, XInput
+xa2
+snooze 200
+sound
+shutdown

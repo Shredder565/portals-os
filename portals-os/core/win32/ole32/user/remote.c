@@ -41,6 +41,12 @@ USER_SYSCALL(com_lpc_send, 0x1B43);
 USER_SYSCALL(com_lpc_result, 0x1B44);
 USER_SYSCALL(com_lpc_receive, 0x1B45);
 USER_SYSCALL(com_lpc_reply, 0x1B46);
+USER_SYSCALL(com_lpc_impersonate, 0x1B47);
+USER_SYSCALL(com_lpc_peer, 0x1B48);
+USER_SYSCALL(com_lpc_check, 0x1B49);
+USER_SYSCALL(com_thread_token, 0x1B04);
+USER_SYSCALL(com_create_sd, 0x1B13);
+USER_SYSCALL(com_se_info, 0x1B11);
 #define U(x) ((u64)(x))
 
 #define RPC_E_DISCONNECTED ((HRESULT)0x80010108)
@@ -165,6 +171,99 @@ static u64 new_oid(void)
     return v ? v : ++ctr;
 }
 
+/* ==== security ===================================================================================
+ * Who may call the objects of this process. The ports COM listens on are made with the access
+ * permission as their security descriptor, so the kernel refuses a caller at the connect
+ * (E_ACCESSDENIED for the client) and each incoming call is checked again against the caller's token
+ * (LPC_SYS_CHECK). Default: the same user, SYSTEM and administrators. A server widens or narrows it
+ * with CoInitializeSecurity(security descriptor) or, for a class, with the registry:
+ *   HKCR\CLSID\{clsid}  AppID = {appid};  HKCR\AppID\{appid}  AccessPermission / LaunchPermission = SDDL
+ * (COM_RIGHTS_EXECUTE = 1; e.g. "D:(A;;0x1;;;WD)" everyone, "D:(A;;0x1;;;S-1-5-21-...-1004)" one user).
+ * LaunchPermission is checked in the client before it starts the server program: the server then runs
+ * as the client's own user, so this is the class's policy, not a boundary between users.
+ * CoImpersonateClient / CoRevertToSelf / CoQueryClientBlanket work inside an incoming call. */
+static u8 acc_sd[1024];                                     /* CoInitializeSecurity: self-relative */
+static u32 acc_sdlen;
+static char acc_sddl[400];                                  /* AppID AccessPermission */
+u32 se_sd_to_rel(const void *sd, u8 *buf, u32 max);         /* src/user/security.c */
+static u64 port_create(const char *name, HANDLE *port)
+{
+    if (acc_sdlen) com_create_sd(U(acc_sd), U(acc_sdlen));  /* the port's descriptor (SE_SYS_CREATE_SD) */
+    u64 e = com_lpc_create(U(name), U(port), U(!acc_sdlen && acc_sddl[0] ? acc_sddl : NULL));
+    if (acc_sdlen) com_create_sd(0, 0);
+    return e;
+}
+HRESULT com_init_security(void *sd, u32 caps)
+{
+    if (!sd) return S_OK;                                   /* the default permission */
+    if (caps & (4 | 8)) return E_INVALIDARG;                /* EOAC_ACCESS_CONTROL / EOAC_APPID: a descriptor only */
+    u32 n = se_sd_to_rel(sd, acc_sd, sizeof acc_sd);
+    if (!n || n > sizeof acc_sd) { acc_sdlen = 0; return E_INVALIDARG; }
+    acc_sdlen = n;
+    return S_OK;
+}
+/* the call a thread is running for a client: which port it came in on, from which connection */
+#define MAXCALLS 32
+static struct { u32 tid; HANDLE port; u64 conn; int imp; } calls[MAXCALLS];
+static int call_slot(u32 tid) { for (int i = 0; i < MAXCALLS; i++) if (calls[i].tid == tid) return i; return -1; }
+HRESULT com_impersonate_client(void)
+{
+    int i = call_slot(current_tid_u());
+    if (i < 0) return (HRESULT)0x80010117;                  /* RPC_E_CALL_COMPLETE: not inside a call */
+    u64 e = com_lpc_impersonate(U(calls[i].port), U(calls[i].conn));
+    if (e) return (HRESULT)(0x80070000u | (u32)e);
+    calls[i].imp = 1;
+    return S_OK;
+}
+HRESULT com_revert(void)
+{
+    int i = call_slot(current_tid_u());
+    if (i >= 0) calls[i].imp = 0;
+    com_thread_token(0, 0);                                 /* SetThreadToken(NULL, NULL) */
+    return S_OK;
+}
+HRESULT WINAPI com_query_client_blanket(u32 *authn, u32 *authz, wchar **server, u32 *level, u32 *imp, void **privs, u32 *caps)
+{
+    static wchar names[MAXCALLS][80];
+    int i = call_slot(current_tid_u());
+    lpc_peer pr;
+    if (i < 0) return (HRESULT)0x80010117;
+    if (com_lpc_peer(U(calls[i].port), U(calls[i].conn), U(&pr))) return RPC_E_DISCONNECTED;
+    if (authn) *authn = 10;                                 /* RPC_C_AUTHN_WINNT */
+    if (authz) *authz = 0;
+    if (server) *server = NULL;
+    if (level) *level = 6;
+    if (imp) *imp = 0;                                      /* (not available for the server side, as on Windows) */
+    if (caps) *caps = 0;
+    if (privs) {                                            /* the client's name: DOMAIN\user */
+        const char *dom = (pr.flags & LPCF_SYSTEM) ? "NT AUTHORITY\\" : "PORTALS\\";
+        int n = 0;
+        for (const char *c = dom; *c; c++) names[i][n++] = (wchar)*c;
+        for (const char *c = pr.name; *c && n < 79; c++) names[i][n++] = (wchar)(u8)*c;
+        names[i][n] = 0;
+        *privs = names[i];
+    }
+    return S_OK;
+}
+/* a class's AppID value (AccessPermission / LaunchPermission) as UTF-8; 0 = none */
+static int appid_value(const CLSID *clsid, const char *value, char *out, int max)
+{
+    wchar key[120], g[40], appid[80], v[40], sddl[400];
+    static const wchar pre[] = { 'C', 'L', 'S', 'I', 'D', '\\', 0 }, ap[] = { 'A', 'p', 'p', 'I', 'D', 0 }, apk[] = { 'A', 'p', 'p', 'I', 'D', '\\', 0 };
+    StringFromGUID2(clsid, g, 40);
+    wcpy_(key, pre, 120);
+    wcpy_(key + wlen_(key), g, 120 - wlen_(key));
+    if (!com_reg_string(key, ap, appid, 80) || !appid[0]) return 0;
+    wcpy_(key, apk, 120);
+    wcpy_(key + wlen_(key), appid, 120 - wlen_(key));
+    int n = 0;
+    for (; value[n] && n < 39; n++) v[n] = (wchar)value[n];
+    v[n] = 0;
+    if (!com_reg_string(key, v, sddl, 400) || !sddl[0]) return 0;
+    w2a_(sddl, out, max);
+    return 1;
+}
+
 static u32 cur_apt_id(void) { return com_apartment_model(current_tid_u()) == 1 ? current_tid_u() : 0; }
 static apt *apt_find(u32 id)
 {
@@ -213,7 +312,7 @@ static void poke_quit(const char *name)
     u32 rl;
     memset(&h, 0, sizeof h);
     h.kind = RQ_QUIT;
-    if (com_lpc_connect(U(name), U(&c))) return;
+    if (com_lpc_connect(U(name), U(&c), U(0))) return;
     com_lpc_call(U(c), U(&h), U(sizeof h), U(rep), U(sizeof rep), U(&rl));
     sys_close(U(c));
 }
@@ -234,7 +333,7 @@ static apt *apt_get(void)
             memset(a, 0, sizeof *a);
             a->id = id; a->model = id ? 1 : 2;
             apt_port_name(my_pid(), id, name);
-            if (com_lpc_create(U(name), U(&a->port))) a = NULL;
+            if (port_create(name, &a->port)) a = NULL;
             else {
                 a->used = 1;
                 a->ev = (HANDLE)sys_create_event(0, 0);
@@ -286,6 +385,7 @@ static IUnknown *stub_adjust(stub_t *s, u64 conn, int dtransit, int dconn)
 /* ==== connections to other apartments ======================================================== */
 #define MAXCONN 32
 static struct { u32 pid, apt; HANDLE h; } conns[MAXCONN];
+static int conn_denied;                                     /* the last connect was refused by the port's access permission */
 static HANDLE conn_get(u32 pid, u32 aptid)
 {
     HANDLE h = NULL;
@@ -294,7 +394,9 @@ static HANDLE conn_get(u32 pid, u32 aptid)
     if (!h) {
         char name[64];
         apt_port_name(pid, aptid, name);
-        if (com_lpc_connect(U(name), U(&h)) == 0) {
+        u64 ce = com_lpc_connect(U(name), U(&h), U(0));
+        conn_denied = ce == 5;
+        if (ce == 0) {
             int put = 0;
             for (int i = 0; i < MAXCONN && !put; i++) if (!conns[i].h) { conns[i].pid = pid; conns[i].apt = aptid; conns[i].h = h; put = 1; }
             if (!put) { sys_close(U(h)); h = NULL; }
@@ -318,7 +420,7 @@ static HRESULT transact(u32 pid, u32 aptid, const u8 *req, u32 len, u8 **reply, 
 {
     HANDLE c = conn_get(pid, aptid);
     *reply = NULL; *rlen = 0;
-    if (!c) return RPC_E_DISCONNECTED;
+    if (!c) return conn_denied ? E_ACCESSDENIED : RPC_E_DISCONNECTED;
     u8 *rb = proc_alloc(LPC_MAX_MSG);
     if (!rb) return E_OUTOFMEMORY;
     u32 rl = 0;
@@ -785,8 +887,16 @@ static void run_item(item *it)
         uunlock(&com_lk);
         if (n) rlog("[com] a client of process %u went away: %d object(s) released\n", my_pid(), n);
         for (int i = 0; i < n; i++) gone[i]->lpVtbl->Release(gone[i]);
+    } else if (it->m.type == LPC_REQUEST && it->m.pid != my_pid() && com_lpc_check(U(a->port), U(it->m.conn))) {
+        /* the caller's token against the access permission, again at every call */
+        rlog("[com] call from process %u refused: access denied\n", it->m.pid);
+        reply_hr(a, it->m.id, E_ACCESSDENIED, NULL);
     } else if (it->m.len >= sizeof(req_hdr)) {
         req_hdr *h = (req_hdr *)it->data;
+        int slot = -1;
+        ulock(&com_lk);
+        for (int i = 0; i < MAXCALLS && slot < 0; i++) if (!calls[i].tid) { slot = i; calls[i].tid = current_tid_u(); calls[i].port = a->port; calls[i].conn = it->m.conn; calls[i].imp = 0; }
+        uunlock(&com_lk);
         ulock(&com_lk);
         stub_t *s = stub_find(a, h->oid);
         IUnknown *obj = s ? s->unk : NULL;
@@ -815,6 +925,7 @@ static void run_item(item *it)
                 itf->lpVtbl->Release(itf);
             }
         }
+        if (slot >= 0) { if (calls[slot].imp) com_thread_token(0, 0); calls[slot].tid = 0; }   /* the call is over: never keep the client's token */
         reply_hr(a, it->m.id, hr, &out);
         PortalsBufFree(&out);
         if (obj) obj->lpVtbl->Release(obj);
@@ -1032,7 +1143,7 @@ static HRESULT publish(struct lreg *r)
     char name[80];
     HANDLE port = NULL;
     class_port_name(&r->clsid, name);
-    if (com_lpc_create(U(name), U(&port))) return (HRESULT)0x80004015;      /* CO_E_WRONG_SERVER_IDENTITY-ish: someone else serves it */
+    if (port_create(name, &port)) return (HRESULT)0x80004015;      /* CO_E_WRONG_SERVER_IDENTITY-ish: someone else serves it */
     r->port = port; r->live = 1;
     HANDLE t = new_thread((void *)class_listener, r);
     if (t) sys_close(U(t));
@@ -1042,6 +1153,8 @@ static HRESULT publish(struct lreg *r)
 /* ole32.c CoRegisterClassObject with CLSCTX_LOCAL_SERVER (the cookie is ole32's) */
 HRESULT com_register_local(const CLSID *clsid, IUnknown *obj, u32 flags, u32 cookie)
 {
+    if (!acc_sdlen && !acc_sddl[0] && appid_value(clsid, "AccessPermission", acc_sddl, sizeof acc_sddl))   /* before the ports are made */
+        rlog("[com] access permission of the class's AppID: %s\n", acc_sddl);
     apt *a = apt_get();
     if (!a) return E_OUTOFMEMORY;
     struct lreg *r = NULL;
@@ -1082,7 +1195,14 @@ HRESULT com_local_class(const CLSID *clsid, const IID *iid, void **out)
     wchar key[80], g[40], cmd[600];
     HANDLE c = NULL, proc = NULL;
     class_port_name(clsid, name);
-    if (com_lpc_connect(U(name), U(&c))) {
+    u64 ce = com_lpc_connect(U(name), U(&c), U(0));
+    if (ce == 5) { rlog("[com] %s: access denied by the server's access permission\n", name + 9); return E_ACCESSDENIED; }
+    if (ce) {
+        char lp[400];
+        if (appid_value(clsid, "LaunchPermission", lp, sizeof lp) && com_se_info(3, U(lp), 1)) {
+            rlog("[com] %s: the caller has no launch permission\n", name + 9);
+            return E_ACCESSDENIED;
+        }
         static const wchar pre[] = { 'C', 'L', 'S', 'I', 'D', '\\', 0 }, post[] = { '\\', 'L', 'o', 'c', 'a', 'l', 'S', 'e', 'r', 'v', 'e', 'r', '3', '2', 0 };
         StringFromGUID2(clsid, g, 40);
         wcpy_(key, pre, 80);
@@ -1103,7 +1223,7 @@ HRESULT com_local_class(const CLSID *clsid, const IID *iid, void **out)
         sys_close(U(pi.hThread));
         proc = pi.hProcess;
         for (int i = 0; i < 600; i++) {                       /* until it has registered its class (30 s) */
-            if (com_lpc_connect(U(name), U(&c)) == 0) break;
+            if (com_lpc_connect(U(name), U(&c), U(0)) == 0) break;
             c = NULL;
             u64 ph = (u64)proc;
             if (sys_wait(1, &ph, 0, 50) == 0) break;          /* it ended without registering */

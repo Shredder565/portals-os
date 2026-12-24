@@ -49,6 +49,13 @@ void *process_by_pid(u32 pid);
  * -> wanted in kapi.h: void kapi_power(int shutdown) */
 void  sys_reset(int shutdown) __attribute__((noreturn));
 
+/* mapping kernel pages into a process for share.c (src/mm.c: the view pages of file mappings, whose frames
+ * the process never owns) -> wanted in kapi.h: void *kapi_map_user(u64 phys, size_t pages), kapi_unmap_user */
+void *current_process(void);
+u64   uvm_alloc(void *process, u64 addr, u64 size, u32 type, u32 prot, u32 memtype);
+int   uvm_view_set(void *process, u64 va, u64 frame, int flags);
+int   uvm_free(void *process, u64 addr, u64 size, u32 type);
+
 #ifdef KAPI_PROCESS_START
 static inline int kg_start_program(const char *cmdline) { return kapi_process_start(cmdline) ? 0 : -1; }
 static inline void kg_power(int shutdown) { kapi_power(shutdown); }

@@ -104,9 +104,9 @@ static void mouse_irq(int v, void *ctx)
 
 int mouse_present(void) { return present; }
 
-static int mouse_init(void)
+/* 0 if a mouse answered and reports now. */
+static int mouse_hw_init(void)
 {
-    if (inb(STATUS) == 0xFF) { klog("portals", "mouse: no PS/2 controller\n"); return -1; }
     u64 f = spin_lock_irqsave(&lock);
     ctl(0xA8);                                /* enable the aux port */
     ctl(0x20);
@@ -118,7 +118,6 @@ static int mouse_init(void)
     for (int i = 0; i < 16 && (inb(STATUS) & 1); i++) inb(DATA);
     if (!aux_cmd(0xF6)) {                     /* set defaults */
         spin_unlock_irqrestore(&lock, f);
-        klog("portals", "mouse: no PS/2 mouse answered\n");
         return -1;
     }
     aux_cmd_arg(0xF3, 200); aux_cmd_arg(0xF3, 100); aux_cmd_arg(0xF3, 80);
@@ -135,8 +134,20 @@ static int mouse_init(void)
     aux_cmd(0xE6);                            /* scaling 1:1 */
     aux_cmd(0xF4);                            /* enable data reporting */
     npkt = 0;
-    present = 1;
     spin_unlock_irqrestore(&lock, f);
+    return 0;
+}
+
+/* S3 (kapi.h; after the keyboard, which programs the controller) */
+static int mouse_pm_resume(void *ctx) { (void)ctx; return mouse_hw_init(); }
+static pm_dev_t mouse_pm = { .name = "the PS/2 mouse", .order = PM_INPUT + 1, .resume = mouse_pm_resume };
+
+static int mouse_init(void)
+{
+    if (inb(STATUS) == 0xFF) { klog("portals", "mouse: no PS/2 controller\n"); return -1; }
+    if (mouse_hw_init()) { klog("portals", "mouse: no PS/2 mouse answered\n"); return -1; }
+    present = 1;
+    pm_register(&mouse_pm);
     vector = irq_register_isa(12, mouse_irq, NULL);
     klog("portals", "mouse: PS/2 on IRQ 12%s, %s (ID %d)\n", vector < 0 ? " (no I/O APIC route!)" : "",
          packet_len == 4 ? (mouse_id == 4 ? "wheel + 5 buttons" : "wheel") : "3 buttons", mouse_id);

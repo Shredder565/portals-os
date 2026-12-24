@@ -10,6 +10,9 @@
  *                                        from RDSEED/RDRAND + TSC jitter)
  *   tls_time()                           seconds since 1970-01-01 UTC
  *   tls_wipe(p, n)                       memset that the compiler keeps
+ * A third build, PORTALS_KERNEL_BUILD, puts hash.c / aes.c / ec.c into the
+ * kernel for the Wi-Fi supplicant (no tls_realloc there: rsa.c, x509.c and
+ * tls.c are not part of that build).
  */
 #ifndef PORTALS_TLS_PORT_H
 #define PORTALS_TLS_PORT_H
@@ -28,6 +31,13 @@ static inline void tls_random(void *buf, size_t n)
     u8 *p = buf;
     while (n) { u32 k = n > 0x10000 ? 0x10000 : (u32)n; gen(p, k); p += k; n -= k; }
 }
+#elif defined(PORTALS_KERNEL_BUILD)
+/* inside the kernel (Wi-Fi: core/net/wifi uses the hashes, AES and P-256; drivers/net/wifi/wifi_kernel.c has tls_random) */
+#include "../../src/kapi.h"
+static inline void *tls_alloc(size_t n) { return kmalloc(n ? n : 1); }
+static inline void tls_free(void *p) { if (p) kfree(p); }
+static inline s64 tls_time(void) { return (s64)(filetime_now() / 10000000ull) - 11644473600ll; }
+void tls_random(void *buf, size_t n);
 #else
 #include <stddef.h>
 #include <stdint.h>

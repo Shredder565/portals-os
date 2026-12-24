@@ -57,7 +57,22 @@ static void expect_value(const char *name, const char *body, void (*ref)(float l
         sw_ir_env env;
         memset(&env, 0, sizeof env);
         env.uniforms = (const float (*)[4])U; env.fragment = 1; env.ddy_sign = 1; env.tex = tex_stub;
+        /* the JIT must agree with the interpreter bit for bit (SSE2 and, where the CPU has it, AVX2) */
+        sw_reg *R0 = pgl_aligned_alloc(sizeof(sw_reg) * (size_t)(p->fs.nregs + 1));
+        memcpy(R0, R, sizeof(sw_reg) * (size_t)p->fs.nregs);
         sw_ir_exec(&p->fs, R, &env);
+        for (int mode = SW_JIT_SSE2; mode <= sw_jit_cpu(); mode++) {
+            sw_jit *j = sw_jit_compile(&p->fs, mode == SW_JIT_AVX2);
+            sw_reg *Rj = pgl_aligned_alloc(sizeof(sw_reg) * (size_t)(p->fs.nregs + 1));
+            memcpy(Rj, R0, sizeof(sw_reg) * (size_t)p->fs.nregs);
+            sw_ir_env ej = env;
+            if (j) sw_jit_run(j, Rj, &ej);
+            int jr = 0, jc = 0, jl = 0;
+            CHECK(j && sw_regs_equal(R, Rj, p->fs.nregs, &jr, &jc, &jl) && !memcmp(ej.kill, env.kill, sizeof ej.kill),
+                  "%s: the %s JIT %s (r%d.%c lane %d)", name, mode == SW_JIT_AVX2 ? "AVX2" : "SSE2", j ? "differs from the interpreter" : "did not compile", jr, "xyzw"[jc], jl);
+            sw_jit_free(j); pgl_aligned_free(Rj);
+        }
+        pgl_aligned_free(R0);
         int bad = 0;
         float got[4] = { 0 }, want[4] = { 0 };
         int badlane = -1;

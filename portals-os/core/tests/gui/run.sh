@@ -19,6 +19,11 @@ echo "== ttftest (host)"
 if ! python3 "$here/font/ttftest.py" > "/tmp/ttftest-$$.log" 2>&1; then cat "/tmp/ttftest-$$.log"; echo "FAIL ttftest (the TrueType rasteriser)"; exit 1; fi
 grep -E "^(SKIP|== ttftest)" "/tmp/ttftest-$$.log" | sed 's/^/   /'; rm -f "/tmp/ttftest-$$.log"
 
+# text shaping and the bidirectional algorithm against HarfBuzz and the Unicode test files (skipped parts without them)
+echo "== shapetest (host)"
+if ! python3 "$here/font/shapetest.py" > "/tmp/shapetest-$$.log" 2>&1; then cat "/tmp/shapetest-$$.log"; echo "FAIL shapetest (bidi, shaping)"; exit 1; fi
+cut -c1-200 "/tmp/shapetest-$$.log" | sed 's/^/   /'; rm -f "/tmp/shapetest-$$.log"
+
 rm -rf "$S"; mkdir -p "$S"
 cp -r "$core" "$S/core"
 rm -rf "$S/core/out"
@@ -37,7 +42,7 @@ for src in "$here"/*.c; do
         ${WINDRES:-x86_64-w64-mingw32-windres} -I "$here" -I "$O/gui/res" "$here/$name.rc" -O coff -o "$O/gui/res/$name.res.o"
         extra=("$O/gui/res/$name.res.o" -lversion)
     fi
-    "$CC" -O2 -s -mwindows -I"$here" -o "$O/gui/apps/$name.exe" "$src" "${extra[@]}" -lcomctl32 -lcomdlg32 -lshell32 -lole32 -luuid
+    "$CC" -O2 -s -mwindows -I"$here" -o "$O/gui/apps/$name.exe" "$src" "${extra[@]}" -lcomctl32 -lcomdlg32 -lshell32 -lole32 -luuid -lusp10
     echo "   $name.exe: $(stat -c %s "$O/gui/apps/$name.exe") bytes"
 done
 

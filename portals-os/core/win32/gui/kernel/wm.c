@@ -110,6 +110,8 @@ static u8 cov_tab[R][R], ring_tab[R][R];
 static u8 sh_tab[SH + 1][SH + 1];
 
 static void taskbar_draw(void);
+static void wm_kick_input(void);
+static void blit_layered(wnd *w, rect_t wr, rect_t d, int rounded, u32 outline);
 static void start_draw(void);
 static void wm_compose(void);
 static void gui_leave_locked(void);
@@ -266,7 +268,7 @@ void wm_paint_nc(wnd *w)
         wnd_origin_in_top(w, &x, &y);
         rect_t clip = mkrect(0, 0, s->w, s->h);
         if (w->ncl) {
-            u32 c = (w == g_focus && (w->exstyle & WS_EX_CLIENTEDGE)) ? TH_ACCENT : TH_CTRL_BORDER;
+            u32 c = (w == g_focus && (w->exstyle & WS_EX_CLIENTEDGE)) ? g_theme_accent : TH_CTRL_BORDER;
             g_frame(s, clip, mkrect(x, y, x + w->w, y + w->h), c);
             if (w->ncl > 1) g_frame(s, clip, mkrect(x + 1, y + 1, x + w->w - 1, y + w->h - 1), TH_WINDOW);
         }
@@ -290,16 +292,16 @@ void wm_paint_nc(wnd *w)
         int right = w->w - 8;
         for (int i = 0; i < 3; i++) if (cap_has(w, i)) right = cap_btn(w, i).l;
         rect_t tclip = r_and(clip, mkrect(0, 0, right - 4, w->nct));
-        if (w->text) g_text(s, tclip, tx, (CAPTION_H - g_font_h(&g_font_title)) / 2, w->text, wstrlen(w->text), &g_font_title, text);
+        if (w->text) g_text_ex(s, tclip, tx, (CAPTION_H - g_font_h(&g_font_title)) / 2, w->text, wstrlen(w->text), &g_font_title, text, w->exstyle & 0x2000 ? TL_RTL : 0, NULL);   /* WS_EX_RTLREADING */
         if (w->menu_h) {                      /* the menu bar under the caption (items from user32 SetMenu) */
             rect_t mb = mkrect(1, CAPTION_H, w->w - 1, CAPTION_H + w->menu_h);
-            g_fill(s, clip, mb, 0xFAF6F2);
-            g_fill(s, clip, mkrect(1, mb.b - 1, w->w - 1, mb.b), 0xEAE2DA);
+            g_fill(s, clip, mb, g_theme_dark ? 0x2B1D14 : 0xFAF6F2);
+            g_fill(s, clip, mkrect(1, mb.b - 1, w->w - 1, mb.b), g_theme_dark ? 0x3E2C20 : 0xEAE2DA);
             rect_t ir;
             const wchar *it = w->menu_items;
             for (int i = 0; it && *it && wm_menu_item(w, i, &ir); i++, it += wstrlen(it) + 1) {
-                if (i == w->menu_hot) g_fill_round(s, clip, mkrect(ir.l, ir.t + 2, ir.r, ir.b - 3), 4, 0xE9DDD1);
-                g_text(s, r_and(clip, mb), ir.l + 10, ir.t + (w->menu_h - g_font_h(&g_font_ui)) / 2 - 1, it, wstrlen(it), &g_font_ui, TH_CTRL_TEXT);
+                if (i == w->menu_hot) g_fill_round(s, clip, mkrect(ir.l, ir.t + 2, ir.r, ir.b - 3), 4, g_theme_dark ? 0x45322A : 0xE9DDD1);
+                g_text(s, r_and(clip, mb), ir.l + 10, ir.t + (w->menu_h - g_font_h(&g_font_ui)) / 2 - 1, it, wstrlen(it), &g_font_ui, g_theme_dark ? TH_TEXT : TH_CTRL_TEXT);
             }
         }
         for (int i = 0; i < 3; i++) {
@@ -415,6 +417,17 @@ void wm_window_resized(wnd *w)
     w->surf.px = px; w->surf.w = nw; w->surf.h = nh; w->surf.stride = nw;
 }
 
+/* The shell's desktop window (SetShellWindow, shell.c) stays below every other window. */
+static void z_fix_bottom(void)
+{
+    wnd *d = shell_desktop_window();
+    if (!d || !d->znext) return;
+    for (wnd **pp = &g_ztop; *pp; pp = &(*pp)->znext) if (*pp == d) { *pp = d->znext; break; }
+    wnd *p = g_ztop;
+    while (p->znext) p = p->znext;
+    p->znext = d; d->znext = NULL;
+}
+
 void wm_window_added(wnd *w)
 {
     if (w->parent) return;
@@ -427,6 +440,7 @@ void wm_window_added(wnd *w)
         while (p->znext && (p->znext->exstyle & WS_EX_TOPMOST)) p = p->znext;
         w->znext = p->znext; p->znext = w;
     }
+    z_fix_bottom();
     taskbar_draw();
 }
 
@@ -450,8 +464,34 @@ void wm_window_removed(wnd *w)
 
 void wm_window_changed(wnd *w)
 {
-    if (!w->parent) { wm_paint_nc(w); taskbar_draw(); }
+    if (!w->parent) { wm_paint_nc(w); taskbar_draw(); shell_window_update(w, 0); }
 }
+
+/* The user's theme (SH_THEME, set by the shell program from HKCU\Software\Portals\Theme): the accent
+ * colour and dark mode for what the window manager draws itself - menu bars, focus edges, the drag
+ * label. Title bars are brown in both modes. */
+u32 g_theme_accent = TH_ACCENT;
+int g_theme_dark;
+void wm_set_theme(u32 accent, int dark)
+{
+    if (accent == g_theme_accent && dark == g_theme_dark) return;
+    g_theme_accent = accent; g_theme_dark = dark;
+    for (wnd *w = g_ztop; w; w = w->znext) if (!w->parent) wm_paint_nc(w);
+    taskbar_draw();
+    wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));
+    kg_log("[gui] theme: accent %06X, %s\n", accent, dark ? "dark" : "light");
+}
+
+/* a shell program's taskbar or desktop window came or went (shell.c) */
+void wm_shell_changed(void)
+{
+    z_fix_bottom();
+    if (shell_active()) { start_open = 0; toast[0] = 0; tb_hot = -2; }
+    taskbar_draw();
+    wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));
+}
+
+void wm_request_power(int what) { pending_power = what; wm_kick_input(); }
 
 void wm_raise(wnd *w)
 {
@@ -468,12 +508,18 @@ void wm_raise(wnd *w)
     /* owned windows (dialogs) stay above their owner */
     for (wnd *o = g_ztop; o; o = o->znext)
         if (o->owner_wnd == w && o != w) { wm_raise(o); break; }
+    z_fix_bottom();
     wm_dirty_window(w);
 }
 
 surf_t *wm_screen_surface(void) { return g_gui_active ? &back : NULL; }
 
-void wm_work_area(rect_t *r) { *r = mkrect(0, 0, g_scr_w ? g_scr_w : 1024, (g_scr_h ? g_scr_h : 768) - TASKBAR_H); }
+void wm_work_area(rect_t *r)
+{
+    int W = g_scr_w ? g_scr_w : 1024, H = g_scr_h ? g_scr_h : 768;
+    if (shell_work_area(r, W, H)) return;             /* a shell program's taskbar: SPI_SETWORKAREA, appbars (shell.c) */
+    *r = mkrect(0, 0, W, H - TASKBAR_H);
+}
 
 /* ---- mouse pointer and caret ------------------------------------------ */
 static void hw_cursor_load(void);
@@ -650,6 +696,7 @@ static void tray_battery_draw(surf_t *s, rect_t clip, int xr)
 static void taskbar_draw(void)
 {
     if (!g_gui_active || !taskbar.px) return;
+    if (shell_active()) { tb_n = 0; return; }           /* the shell program draws its own taskbar */
     int W = g_scr_w, H = g_scr_h, y0 = H - TASKBAR_H;
     surf_t *s = &taskbar;
     rect_t clip = mkrect(0, 0, W, TASKBAR_H);
@@ -692,7 +739,7 @@ static void taskbar_draw(void)
         if (w->text) g_text(s, mkrect(r.l, r.t, r.r - 8, r.b), x + 42, 16, w->text, wstrlen(w->text), &g_font_ui, act ? TH_TEXT : 0xD8C6B2);
         int pw = act ? 18 : 8;
         g_fill_round(s, clip, mkrect(r.l + (widths[i] - pw) / 2, TASKBAR_H - 7, r.l + (widths[i] + pw) / 2, TASKBAR_H - 4), 1,
-                     act ? TH_ACCENT : 0x9C8570);
+                     act ? g_theme_accent : 0x9C8570);
         x += widths[i] + 4;
     }
 
@@ -794,6 +841,7 @@ static void start_draw(void)
 
 static void start_show(int open)
 {
+    if (shell_active()) open = 0;
     if (open == start_open) return;
     if (open) {
         start_layout();
@@ -890,6 +938,35 @@ static void blit_rounded(const surf_t *src, rect_t wr, rect_t d, int rounded, u3
     }
 }
 
+/* a layered window (SetLayeredWindowAttributes): constant alpha and/or a colour key */
+static void blit_layered(wnd *w, rect_t wr, rect_t d, int rounded, u32 outline)
+{
+    rect_t r = r_and(d, wr);
+    if (r_empty(&r)) return;
+    const surf_t *src = &w->surf;
+    int ww = wr.r - wr.l, wh = wr.b - wr.t;
+    int alpha = (w->lw_flags & LWA_ALPHA) ? w->lw_alpha * 256 / 255 : 256, keyed = w->lw_flags & LWA_COLORKEY;
+    u32 key = w->lw_key;
+    for (int y = r.t; y < r.b; y++) {
+        int sy = y - wr.t, cr = -1;
+        u32 *dst = &SPX(&back, r.l, y);
+        const u32 *sp = &SPX(src, r.l - wr.l, sy);
+        if (rounded) { if (sy < R) cr = sy; else if (sy >= wh - R) cr = wh - 1 - sy; }
+        for (int x = r.l; x < r.r; x++, dst++, sp++) {
+            u32 p = *sp & 0xFFFFFF;
+            if (keyed && p == key) continue;
+            int a = alpha, ring = 0;
+            if (cr >= 0) {
+                int sx = x - wr.l, cc = sx < R ? sx : sx >= ww - R ? ww - 1 - sx : -1;
+                if (cc >= 0) { a = a * cov_tab[cr][cc] / 255; ring = ring_tab[cr][cc]; }
+            }
+            u32 v = a >= 256 ? p : g_blend(*dst, p, a);
+            if (ring) v = g_blend(v, outline, ring * alpha >> 8);
+            *dst = v;
+        }
+    }
+}
+
 static void flush_rect(rect_t r)
 {
     if (zero_copy) return;                    /* composed in place */
@@ -907,11 +984,23 @@ static void flush_rect(rect_t r)
 
 static void uac_compose(rect_t d);
 static volatile int *uac_on;
+/* The secure desktop of winlogon (win32/logon/kernel/logon.c): the logon, lock and Ctrl+Alt+Del
+ * screens. While one is entered it alone is composed and it gets every input event - no program
+ * draws over it or sees a key (the password) - exactly like the consent prompt below. */
+typedef struct { void (*compose)(surf_t *s, rect_t d); void (*input)(const input_event_t *e); } wm_secure_t;
+static const wm_secure_t *volatile secure;
+int logon_hotkey(const input_event_t *e) __attribute__((weak));     /* Ctrl+Alt+Del, Win+L: 1 = taken */
+int logon_start(void) __attribute__((weak));                        /* "desktop": who signs in? 0 = nobody (stay in the console) */
 static void compose_rect(rect_t d)
 {
     int W = g_scr_w;
+    if (secure) { secure->compose(&back, d); if (!hw_cursor) g_cursor(&back, d, g_mouse_x, g_mouse_y, cursor_kind); return; }
     if (uac_on && *uac_on) { uac_compose(d); return; }     /* the secure desktop: the consent prompt alone */
-    for (int y = d.t; y < d.b; y++) memcpy(&SPX(&back, d.l, y), wall + (long long)y * W + d.l, (size_t)(d.r - d.l) * 4);
+    int builtin = !shell_active();
+    wnd *desk = shell_desktop_window();                /* the shell's desktop window covers the wallpaper */
+    if (!(desk && (desk->style & WS_VISIBLE) && !desk->lw_flags && desk->surf.px && desk->x <= d.l && desk->y <= d.t &&
+          desk->x + desk->w >= d.r && desk->y + desk->h >= d.b))
+        for (int y = d.t; y < d.b; y++) memcpy(&SPX(&back, d.l, y), wall + (long long)y * W + d.l, (size_t)(d.r - d.l) * 4);
     wnd *list[256];
     int n = 0;
     for (wnd *w = g_ztop; w && n < 256; w = w->znext)
@@ -919,12 +1008,33 @@ static void compose_rect(rect_t d)
     for (int i = n - 1; i >= 0; i--) {
         wnd *w = list[i];
         rect_t wr = mkrect(w->x, w->y, w->x + w->w, w->y + w->h);
-        int round = framed(w) && !w->maximized;
-        if (round) shadow(wr, d, w == g_active ? 256 : 150);
-        blit_rounded(&w->surf, wr, d, round, w == g_active ? TH_OUTLINE : TH_OUTLINE_INACTIVE);
+        int round = w->corner == 1 ? 0 : (framed(w) && !w->maximized) || w->corner >= 2;
+        u32 ring = (w->ring & 0x80000000u) ? (w->ring & 0xFFFFFF) : w == g_active ? TH_OUTLINE : TH_OUTLINE_INACTIVE;
+        if (w->lw_flags) { blit_layered(w, wr, d, round, ring); continue; }
+        if (round) shadow(wr, d, w == g_active || !framed(w) ? 256 : 150);
+        surf_t ps; rect_t pc;
+        if (w->share && share_compose(w, &ps, &pc)) {
+            /* share.c: the client area comes from the buffer the program rendered into; only the frame around it
+             * (and the rounded bottom corners) from the window's surface - no pixel is composed twice */
+            int cb = round ? rmin(pc.b, wr.b - R) : pc.b;      /* below cb the corner squares are the surface's */
+            blit_rounded(&w->surf, wr, r_and(d, mkrect(wr.l, wr.t, wr.r, pc.t)), round, ring);
+            blit_rounded(&w->surf, wr, r_and(d, mkrect(wr.l, pc.t, pc.l, pc.b)), round, ring);
+            blit_rounded(&w->surf, wr, r_and(d, mkrect(pc.r, pc.t, wr.r, pc.b)), round, ring);
+            blit_rounded(&w->surf, wr, r_and(d, mkrect(wr.l, pc.b, wr.r, wr.b)), round, ring);
+            if (cb < pc.b) {
+                blit_rounded(&w->surf, wr, r_and(d, mkrect(pc.l, cb, rmin(pc.r, wr.l + R), pc.b)), round, ring);
+                blit_rounded(&w->surf, wr, r_and(d, mkrect(rmax(pc.l, wr.r - R), cb, pc.r, pc.b)), round, ring);
+            }
+            rect_t o = r_and(d, pc);
+            for (int y = o.t; y < o.b; y++) {
+                int l = o.l, r = o.r;
+                if (y >= cb) { l = rmax(l, wr.l + R); r = rmin(r, wr.r - R); }
+                if (r > l) memcpy(&SPX(&back, l, y), &SPX(&ps, l - pc.l, y - pc.t), (size_t)(r - l) * 4);
+            }
+        } else blit_rounded(&w->surf, wr, d, round, ring);
     }
-    if (d.b > g_scr_h - TASKBAR_H) g_blit(&back, d, 0, g_scr_h - TASKBAR_H, &taskbar, 0, 0, W, TASKBAR_H);
-    if (start_open && startm.px) {
+    if (builtin && d.b > g_scr_h - TASKBAR_H) g_blit(&back, d, 0, g_scr_h - TASKBAR_H, &taskbar, 0, 0, W, TASKBAR_H);
+    if (builtin && start_open && startm.px) {
         shadow(start_r, d, 300);
         blit_rounded(&startm, start_r, d, 1, 0x5A4536);
     }
@@ -938,9 +1048,9 @@ static void compose_rect(rect_t d)
         rect_t r = drag_r;
         rect_t dd = r_and(d, r);
         if (!r_empty(&dd)) {
-            g_fill_round(&back, d, r, 6, g_blend(0xFFFFFF, TH_ACCENT, 40));
-            g_frame_round(&back, d, r, 6, drag_effect ? TH_ACCENT : 0xB0A090);
-            g_fill_round(&back, d, mkrect(r.l + 8, r.t + 5, r.l + 22, r.b - 5), 2, drag_effect ? TH_ACCENT : 0xB0A090);
+            g_fill_round(&back, d, r, 6, g_blend(0xFFFFFF, g_theme_accent, 40));
+            g_frame_round(&back, d, r, 6, drag_effect ? g_theme_accent : 0xB0A090);
+            g_fill_round(&back, d, mkrect(r.l + 8, r.t + 5, r.l + 22, r.b - 5), 2, drag_effect ? g_theme_accent : 0xB0A090);
             g_fill(&back, d, mkrect(r.l + 11, r.t + 10, r.l + 19, r.t + 11), 0xFFFFFF);
             g_fill(&back, d, mkrect(r.l + 11, r.t + 13, r.l + 19, r.t + 14), 0xFFFFFF);
             g_text(&back, d, r.l + 30, r.t + 6, drag_label, wstrlen(drag_label), &g_font_ui, drag_effect ? TH_CTRL_TEXT : 0x8F8277);
@@ -999,6 +1109,8 @@ static wnd *window_at(int x, int y, int *ht)
     for (wnd *w = g_ztop; w; w = w->znext) {
         if (!(w->style & WS_VISIBLE) || w->minimized) continue;
         int h = wm_hit_test(w, x, y);
+        if (h != HTNOWHERE && (w->lw_flags & LWA_COLORKEY) && w->surf.px && x >= w->x && y >= w->y && x < w->x + w->w && y < w->y + w->h &&
+            (SPX(&w->surf, x - w->x, y - w->y) & 0xFFFFFF) == w->lw_key) continue;       /* transparent there */
         if (h != HTNOWHERE) { *ht = h; return w; }
     }
     *ht = HTNOWHERE;
@@ -1078,7 +1190,9 @@ static void apply_drag(void)
         }
         int ny = r.t + dy;
         if (ny < 0) ny = 0;
-        if (ny > g_scr_h - TASKBAR_H - 8) ny = g_scr_h - TASKBAR_H - 8;
+        rect_t wa;
+        wm_work_area(&wa);
+        if (ny > wa.b - 8) ny = wa.b - 8;
         wnd_set_pos(w, r.l + dx, ny, 0, 0, 1, 0);
         return;
     }
@@ -1135,9 +1249,10 @@ static void mouse_event(const input_event_t *e)
 
     /* a release that belongs to a press the shell took (Start menu, taskbar) goes nowhere */
     if (lup && eat_up) { eat_up = 0; if (!start_open || !r_has(&start_r, x, y)) return; }
+    int builtin = !shell_active();
 
     /* 2. the Start menu: items act on release, like Windows */
-    if (start_open) {
+    if (builtin && start_open) {
         int in = r_has(&start_r, x, y);
         int hot = in ? start_item_at(x, y) : -1;
         if (hot != start_hot) { start_hot = hot; start_draw(); }
@@ -1168,7 +1283,7 @@ static void mouse_event(const input_event_t *e)
     }
 
     /* 4. the taskbar */
-    if (y >= g_scr_h - TASKBAR_H) {
+    if (builtin && y >= g_scr_h - TASKBAR_H) {
         set_hover(NULL);
         int ty = y - (g_scr_h - TASKBAR_H), hot = -2;
         if (r_has(&tb_start_r, x, ty)) hot = -1;
@@ -1189,7 +1304,7 @@ static void mouse_event(const input_event_t *e)
         }
         return;
     }
-    if (tb_hot != -2) { tb_hot = -2; taskbar_draw(); }
+    if (builtin && tb_hot != -2) { tb_hot = -2; taskbar_draw(); }
 
     /* 5. windows */
     int ht;
@@ -1208,7 +1323,7 @@ static void mouse_event(const input_event_t *e)
             for (wnd *o = g_ztop; o; o = o->znext) if (o->owner_wnd == top && (o->style & WS_VISIBLE)) { wnd_activate(o, WA_CLICKACTIVE); break; }
         return;
     }
-    if ((ldown || rdown || mdown) && top != g_active) wnd_activate(top, WA_CLICKACTIVE);
+    if ((ldown || rdown || mdown) && top != g_active && !(top->exstyle & WS_EX_NOACTIVATE)) wnd_activate(top, WA_CLICKACTIVE);
     if (ht != HTCLIENT) {
         set_hover(NULL);
         int hot = ht == HTCLOSE ? 1 : ht == HTMAXBUTTON ? 2 : ht == HTMINBUTTON ? 3 : 0;
@@ -1291,10 +1406,25 @@ static void key_event(const input_event_t *e)
     int ctrl = g_async_keys[VK_CONTROL] & 0x80, alt = g_async_keys[VK_MENU] & 0x80;
 
     /* desktop shortcuts */
-    if ((vk == VK_LWIN || vk == VK_RWIN) && e->pressed) { start_show(!start_open); return; }
-    if (vk == VK_LWIN || vk == VK_RWIN) return;
+    static int win_alone, hot_down[256];
+    int win = (g_async_keys[VK_LWIN] | g_async_keys[VK_RWIN]) & 0x80;
+    if (vk == VK_LWIN || vk == VK_RWIN) {
+        if (!shell_active()) { if (e->pressed) start_show(!start_open); return; }
+        /* a shell program: the key pressed and released alone opens its Start menu (WM_SYSCOMMAND SC_TASKLIST) */
+        if (e->pressed) { if (!was) win_alone = 1; }
+        else { if (win_alone && !win) shell_win_key(); win_alone = 0; }
+        return;
+    }
+    if (e->pressed) win_alone = 0;
     if (start_open && e->pressed && vk == VK_ESCAPE) { start_show(0); return; }
     if (ctrl && alt && e->pressed && vk == 'P') { wm_stats(); return; }
+    /* RegisterHotKey (shell.c): the key is not passed on, nor is its release */
+    if (e->pressed && gvk < 256 && gvk != VK_SHIFT && gvk != VK_CONTROL && gvk != VK_MENU) {
+        UINT mods = (alt ? MOD_ALT : 0) | (ctrl ? MOD_CONTROL : 0) | ((g_async_keys[VK_SHIFT] & 0x80) ? MOD_SHIFT : 0) | (win ? MOD_WIN : 0);
+        if (shell_hotkey(gvk, mods, was != 0)) { hot_down[gvk] = 1; return; }
+        if (win) return;                               /* Windows key combinations nobody registered go nowhere */
+    }
+    if (!e->pressed && gvk < 256 && hot_down[gvk]) { hot_down[gvk] = 0; return; }
     if (start_open) return;
 
     wnd *t = g_focus && wnd_get(g_focus->hwnd) ? g_focus : g_active;
@@ -1421,9 +1551,56 @@ static void uac_input(const input_event_t *e)
     } else if (!uac.need_cred && (e->vk == 'Y' || e->vk == 'N')) uac_finish(e->vk == 'Y');
     wm_dirty(uac.box);
 }
+/* ---- winlogon's secure desktop (see compose_rect) ----------------------------------- */
+int wm_secure_enter(const wm_secure_t *s)
+{
+    if (!g_gui_active || !threads_started || !back.px) return -1;
+    while (__atomic_exchange_n(&uac_busy, 1, __ATOMIC_ACQUIRE)) sleep_ms(50);    /* not while a consent prompt is up */
+    W32_LOCK();
+    secure = s;
+    start_open = 0; drag = DRAG_NONE; toast[0] = 0;
+    for (int i = 0; i < 256; i++) g_async_keys[i] &= 0x7F;      /* no key stays "down" behind the screen */
+    wm_set_cursor(CUR_ARROW);
+    wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));
+    W32_UNLOCK();
+    __atomic_store_n(&uac_busy, 0, __ATOMIC_RELEASE);
+    kevent_set(&wm_ev);
+    return 0;
+}
+void wm_secure_leave(void)
+{
+    W32_LOCK();
+    secure = NULL;
+    if (g_gui_active) { taskbar_draw(); wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h)); }
+    W32_UNLOCK();
+    kevent_set(&wm_ev);
+}
+int wm_secure_active(void) { return secure != NULL; }
+/* uipi.c, clipbrd.c, gdi.c: a secure desktop (logon / lock / Ctrl+Alt+Del screen or the consent prompt) is up:
+ * programs get no input, cannot insert any, and neither read the screen nor the clipboard */
+int wm_secure_any(void) { return secure != NULL || uac.active; }
+const u32 *wm_wallpaper(void) { return wall; }
+/* a mouse event on the secure desktop: moves the pointer; 1 = the left button went down at *x, *y */
+int wm_secure_mouse(const input_event_t *e, int *x, int *y)
+{
+    int ox = g_mouse_x, oy = g_mouse_y, ob = g_mouse_buttons;
+    int nx = ox + e->dx, ny = oy + e->dy;
+    if (e->pressed & INPUT_MOUSE_ABSOLUTE) { nx = (int)((s64)e->dx * g_scr_w >> 16); ny = (int)((s64)e->dy * g_scr_h >> 16); }
+    if (nx < 0) nx = 0;
+    if (ny < 0) ny = 0;
+    if (nx >= g_scr_w) nx = g_scr_w - 1;
+    if (ny >= g_scr_h) ny = g_scr_h - 1;
+    if (nx != ox || ny != oy) { cursor_dirty(); g_mouse_x = nx; g_mouse_y = ny; cursor_dirty(); }
+    g_mouse_buttons = e->buttons & 7;
+    *x = nx; *y = ny;
+    return (e->buttons & 1) && !(ob & 1);
+}
+
 int wm_consent_prompt(const char *program, const char *path, int need_cred, char *user, int ulen, char *pw, int plen)
 {
     if (!g_gui_active || !threads_started || !back.px) return -1;
+    for (int i = 0; secure && i < 600; i++) sleep_ms(200);   /* the workstation is locked: the question waits for the user */
+    if (secure) return 0;
     while (__atomic_exchange_n(&uac_busy, 1, __ATOMIC_ACQUIRE)) sleep_ms(50);
     int W = g_scr_w, H = g_scr_h;
     u32 *snap = kmalloc((size_t)W * H * 4);
@@ -1481,20 +1658,34 @@ int wm_consent_prompt(const char *program, const char *path, int need_cred, char
 static volatile int last_minute = -1;
 
 void wm_kick(void) { if (threads_started) kevent_set(&wm_ev); }
+/* wake the input thread (it does what must not run under the lock: starting programs, power) */
+static void wm_kick_input(void)
+{
+    input_event_t e;
+    memset(&e, 0, sizeof e);
+    e.type = 0;                               /* neither a key nor the mouse: just wakes input_wait */
+    input_push(&e);
+}
 
 static void input_thread(void *arg)
 {
     (void)arg;
     for (;;) {
         input_event_t e;
-        if (!input_wait(&e, 1000)) continue;
+        int got = input_wait(&e, 1000);
+        if (!got && !pending_power && !pending_launch[0]) continue;
         W32_LOCK();
         u64 t0 = kg_tsc();
         int n = 0;
-        do {
+        if (got) do {
+            if (!e.type) continue;                    /* wm_kick_input */
             st_events++;
+            g_last_input_ms = kg_ms();
             if (!g_gui_active) continue;
+            if ((uac.active || secure) && (e.mods & KMOD_INJECTED)) continue;   /* SendInput queued before the secure desktop came up */
             if (uac.active) { uac_input(&e); continue; }  /* the secure desktop takes all input */
+            if (secure) { secure->input(&e); continue; }  /* ... and so do the logon / lock / Ctrl+Alt+Del screens */
+            if (logon_hotkey && !(e.mods & KMOD_INJECTED) && logon_hotkey(&e)) continue;   /* Ctrl+Alt+Del, Win+L (win32/logon): the real keyboard only */
             if (e.type == INPUT_MOUSE) mouse_event(&e);
             else if (e.type == INPUT_KEY) key_event(&e);
         } while (++n < 64 && input_poll(&e));
@@ -1890,16 +2081,50 @@ void gui_maybe_leave(void)
 }
 
 /* The shell command "desktop": show the desktop until Start > Console. */
-static __attribute__((unused)) void desktop_cmd(const char *args) { (void)args; gui_desktop(); }
+/* The shell program: the value "Shell" of HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon
+ * (default explorer.exe, found in C:\PORTALS\SYSTEM). It registers its taskbar with SetTaskmanWindow and
+ * the kernel's built-in taskbar and Start menu step aside (shell.c); they stay when the program is not
+ * there, and come back when it ends. "desktop builtin" does not start it. */
+int cm_kget(const char *path, const char *value, u32 *type, void *buf, u32 *size);
+static int no_shell_program;
+static void start_shell_program(void)
+{
+    char sh[160] = "explorer.exe";
+    wchar w[160];
+    u32 sz = sizeof w - 2, type = 0;
+    memset(w, 0, sizeof w);
+    if (!cm_kget("MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "Shell", &type, w, &sz) && (type == 1 || type == 2))
+        sh[utf16_to_utf8(w, (size_t)wstrlen(w), sh, sizeof sh - 1)] = 0;
+    if (no_shell_program || !sh[0]) { kg_log("[gui] shell: none (built-in taskbar and Start menu)\n"); return; }
+    W32_LOCK();
+    int have = shell_active();
+    W32_UNLOCK();
+    if (have) return;
+    if (kg_start_program(sh) < 0) kg_log("[gui] shell: %s could not be started: built-in taskbar and Start menu\n", sh);
+    else kg_log("[gui] shell: %s started (Winlogon\\Shell)\n", sh);
+}
+
+void wm_start_shell(void) { start_shell_program(); }      /* win32/logon: after a later sign-in */
+static __attribute__((unused)) void desktop_cmd(const char *args)
+{
+    no_shell_program = args && strstr(args, "builtin") != NULL;
+    gui_desktop();
+}
 
 void gui_desktop(void)
 {
     font_wait_ready(15000);                   /* C:\PORTALS\FONTS (font.c): draw with TrueType from the start */
+    display_load_saved();                     /* the resolution chosen in Settings (the registry) */
+    shell_load_settings();                    /* the time zone */
     W32_LOCK();
     desktop_mode = 1;
     int ok = gui_enter();
     W32_UNLOCK();
     if (!ok) { desktop_mode = 0; return; }
+    /* winlogon (win32/logon): the first-boot, lock and sign-in screens on the secure desktop, or the
+     * automatic logon; it returns when a user's session exists */
+    if (logon_start && !logon_start()) { W32_LOCK(); desktop_mode = 0; gui_leave_locked(); W32_UNLOCK(); return; }
+    start_shell_program();
     kg_log("[gui] desktop ready: click Start (or press the Windows key)\n");
     kevent_reset(&desktop_done);
     while (desktop_mode) kevent_wait(&desktop_done, 1000);

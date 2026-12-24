@@ -14,6 +14,11 @@ installed (nothing is downloaded); only fonts under permissive licences:
       forms and about 1100 common kanji/hanzi of Noto Sans CJK JP, its CFF
       outlines converted to TrueType quadratics (fontTools cu2qu) because
       our rasteriser reads glyf outlines only. Needs python3-fonttools.
+  DejaVuSans-ArabicHebrew.ttf                           fonts-dejavu-core, Bitstream Vera licence (+ public domain)
+      the fallback for right-to-left scripts, made here: Arabic (with the
+      Persian, Urdu, Kurdish, Uighur... letters), Hebrew with points, ASCII
+      and combining marks of DejaVu Sans, with its GSUB/GPOS/GDEF tables
+      (joining forms, lam-alef, mark placement). Needs python3-fonttools.
 
 The licence texts go next to them (LICENSE-*.txt). Fonts that are not on
 the host are left out (the GUI then falls back to its bitmap font for
@@ -103,5 +108,32 @@ if src and not os.path.exists(cjk):
         print("   mkfonts: no CJK subset (%s)" % e)
         if os.path.exists(cjk):
             os.unlink(cjk)
+rtl = os.path.join(out, "DejaVuSans-ArabicHebrew.ttf")
+src = first("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+if src and not os.path.exists(rtl):
+    try:
+        from fontTools.ttLib import TTFont
+        from fontTools import subset
+        f = TTFont(src)
+        opts = subset.Options(); opts.hinting = False; opts.notdef_outline = True; opts.name_IDs = ["*"]
+        opts.layout_features = ["ccmp", "locl", "isol", "fina", "fin2", "fin3", "medi", "med2", "init", "rlig", "calt", "liga", "mset", "mark", "mkmk", "curs", "kern"]
+        opts.drop_tables += ["DSIG", "FFTM", "MATH"]
+        s = subset.Subsetter(opts)
+        s.populate(unicodes=set(range(0x20, 0x7F)) | {0xA0, 0xAB, 0xBB, 0x25CC} | set(range(0x300, 0x370)) | set(range(0x590, 0x700)) | set(range(0x750, 0x780))
+                   | set(range(0x200B, 0x2010)) | set(range(0xFB1D, 0xFE00)) | set(range(0xFE70, 0xFEFF)))
+        s.subset(f)
+        for rec in f["name"].names:                 # a modified version: its own name
+            if rec.nameID in (1, 4, 16):
+                rec.string = "DejaVu Sans ArabicHebrew"
+            elif rec.nameID in (3, 6):
+                rec.string = "DejaVuSans-ArabicHebrew"
+        f.save(rtl)
+        lic = first("/usr/share/doc/fonts-dejavu-core/copyright")
+        if lic:
+            shutil.copyfile(lic, os.path.join(out, "LICENSE-DejaVu.txt"))
+    except Exception as e:  # noqa: BLE001
+        print("   mkfonts: no Arabic and Hebrew font (%s)" % e)
+        if os.path.exists(rtl):
+            os.unlink(rtl)
 total = sum(os.path.getsize(os.path.join(out, n)) for n in os.listdir(out) if n.endswith(".ttf"))
 print("   fonts: %s (%d KB)" % (", ".join(sorted(n for n in os.listdir(out) if n.endswith(".ttf"))) or "none", total // 1024))

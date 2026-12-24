@@ -159,6 +159,10 @@ static void cmd_i2c(const char *args)
     }
 }
 
+/* S3: nobody programs these controllers and what hangs on them (touchpads) again yet. */
+static const char *dw_blocked(void *ctx) { (void)ctx; return "its driver cannot restart the controller (and a touchpad on it) after S3 yet"; }
+static pm_dev_t dw_pm = { .name = "I2C", .order = PM_INPUT, .blocked = dw_blocked };
+
 static int dw_drv_init(void)
 {
     if (acpi_ready && acpi_ready()) aml_walk(NULL, acpi_cb, NULL);
@@ -168,6 +172,7 @@ static int dw_drv_init(void)
         for (unsigned k = 0; k < sizeof pci_ids / sizeof *pci_ids; k++)
             if (pd->device_id >= pci_ids[k].first && pd->device_id <= pci_ids[k].last) { attach_pci(pd, pci_ids[k].clk_mhz, pci_ids[k].name); break; }
     }
+    if (n_found) pm_register(&dw_pm);
     if (n_found) kapi_shell_command("i2c", "i2c [scan]  I2C controllers (and the addresses that answer)", cmd_i2c);
     return 0;
 }

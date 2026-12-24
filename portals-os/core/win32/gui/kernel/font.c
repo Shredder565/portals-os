@@ -17,9 +17,10 @@
  *
  * Text layout is the simple GDI one: one glyph per code point, integer
  * pixel advances (round(advance * size / unitsPerEm), as GDI's), no
- * kerning in TextOut (GetKerningPairs reports the pairs), no shaping
- * (Arabic, Indic and other complex scripts need GSUB/GPOS: later), no
- * bidirectional reordering (right-to-left text is drawn in logical order).
+ * kerning in TextOut (GetKerningPairs reports the pairs). Text with
+ * right-to-left letters or combining marks goes through textlay.h instead
+ * (bidirectional algorithm, itemising, OpenType shaping; the scripts that
+ * need reordering - Indic, Khmer, Myanmar - are not shaped).
  * A code point that the chosen face lacks is taken from the fallback
  * faces (UI sans, mono with symbols, CJK); if none has it, the face's
  * .notdef box is drawn.
@@ -31,6 +32,10 @@
 #define TTF_ALLOC(n) kmalloc(n)
 #define TTF_FREE(p) kfree(p)
 #include "../font/ttf.c"
+#define BIDI_ALLOC(n) kmalloc(n)
+#define BIDI_FREE(p) kfree(p)
+#include "../font/bidi.c"
+#include "../font/shape.c"
 
 /* ---- the VFS (fs/vfs.h; declared here so a change in progress there does
  * not keep the GUI from compiling - only these functions are used) ---- */
@@ -54,7 +59,7 @@ typedef struct kface {
     char  family[64];              /* lower case, for matching */
     int   weight, italic, fixed, removed, kind;    /* kind: FK_* fallback role */
 } kface;
-enum { FK_OTHER, FK_SANS, FK_MONO, FK_CJK };
+enum { FK_OTHER, FK_SANS, FK_MONO, FK_CJK, FK_RTL };             /* FK_RTL: made for Arabic and Hebrew */
 
 struct finst {
     kface *face;
@@ -90,6 +95,8 @@ static const char *const default_subst[][2] = {
     { "ms gothic", "noto sans cjk jp subset" }, { "ms ui gothic", "noto sans cjk jp subset" }, { "meiryo", "noto sans cjk jp subset" },
     { "yu gothic", "noto sans cjk jp subset" }, { "ms mincho", "noto sans cjk jp subset" }, { "simsun", "noto sans cjk jp subset" },
     { "microsoft yahei", "noto sans cjk jp subset" }, { "malgun gothic", "noto sans cjk jp subset" },
+    { "arabic typesetting", "dejavu sans arabichebrew" }, { "traditional arabic", "dejavu sans arabichebrew" }, { "simplified arabic", "dejavu sans arabichebrew" },
+    { "sakkal majalla", "dejavu sans arabichebrew" }, { "david", "dejavu sans arabichebrew" }, { "miriam", "dejavu sans arabichebrew" }, { "frankruehl", "dejavu sans arabichebrew" },
 };
 #define NDEFSUBST ((int)(sizeof default_subst / sizeof default_subst[0]))
 
@@ -128,6 +135,7 @@ static int face_kind(kface *k)
 {
     if (k->fixed) return FK_MONO;
     if (ttf_glyph(&k->tt, 0x65E5) && ttf_glyph(&k->tt, 0x3042)) return FK_CJK;
+    if (ttf_glyph(&k->tt, 0x628) && ttf_glyph(&k->tt, 0x5D0)) return FK_RTL;
     if (ttf_glyph(&k->tt, 'A')) return FK_SANS;
     return FK_OTHER;
 }
@@ -436,11 +444,12 @@ static kface *face_for(finst *in, u32 cp, u32 *gid)
     kface *k = in->face;
     u32 g = ttf_glyph(&k->tt, cp);
     if (g || cp < 32) { *gid = g; return k; }
-    static const int order[] = { FK_SANS, FK_MONO, FK_CJK, FK_OTHER };
-    for (int o = 0; o < 4; o++)
+    static const int order[] = { FK_SANS, FK_MONO, FK_CJK, FK_OTHER, FK_RTL }, order_rtl[] = { FK_RTL, FK_SANS, FK_MONO, FK_CJK, FK_OTHER };
+    const int rtl = (cp >= 0x590 && cp < 0x900) || (cp >= 0xFB1D && cp < 0xFE00) || (cp >= 0xFE70 && cp < 0xFEFF);
+    for (int o = 0; o < 5; o++)
         for (int i = 0; i < nfaces; i++) {
             kface *f = faces[i];
-            if (f == k || f->removed || f->kind != order[o]) continue;
+            if (f == k || f->removed || f->kind != (rtl ? order_rtl : order)[o]) continue;
             if ((g = ttf_glyph(&f->tt, cp)) != 0) { *gid = g; return f; }
         }
     *gid = 0;
@@ -477,9 +486,13 @@ static u32 next_cp(const wchar *s, int n, int *i)
 
 int font_cp_w(finst *in, u32 cp) { return cp_adv(in, cp); }
 
+/* complex text: bidirectional, shaped */
+#include "textlay.h"
+
 int font_text_w(finst *in, const wchar *s, int n)
 {
     int w = 0;
+    if (w32_text_complex(s, n)) { const layout *l = lay_get(in, s, n, 0); if (l) return l->w; }
     for (int i = 0; i < n; ) w += cp_adv(in, next_cp(s, n, &i));
     return w;
 }
@@ -487,6 +500,7 @@ int font_text_w(finst *in, const wchar *s, int n)
 /* width of each UTF-16 unit (the low surrogate of a pair gets 0), for caret placement */
 void font_unit_widths(finst *in, const wchar *s, int n, int *out)
 {
+    if (w32_text_complex(s, n)) { const layout *l = lay_get(in, s, n, 0); if (l) { for (int i = 0; i < n; i++) out[i] = l->xr[i] - l->xl[i]; return; } }
     for (int i = 0; i < n; ) {
         int st = i;
         u32 cp = next_cp(s, n, &i);
@@ -518,12 +532,37 @@ static void blit_glyph(surf_t *s, rect_t clip, int x, int y, const gent *e, u32 
 }
 
 static u8 lin_lut[256];
-int font_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, finst *in, u32 c)
+static const u8 *lut_for(u32 c)
 {
     if (!lin_lut[255]) for (int v = 0; v < 256; v++) lin_lut[v] = (u8)v;
     int lum = (int)(((c >> 16) & 0xFF) * 3 + ((c >> 8) & 0xFF) * 6 + (c & 0xFF)) / 10;
-    const u8 *lut = lum < 128 ? gamma_dark : lin_lut;
+    return lum < 128 ? gamma_dark : lin_lut;
+}
+
+/* flags: TL_RTL right-to-left paragraph. dx: NULL or the advance of each UTF-16 unit (ExtTextOut's lpDx) */
+int font_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, finst *in, u32 c, int flags, const int *dx)
+{
+    const u8 *lut = lut_for(c);
     int base = y + in->asc;
+    if ((flags & TL_RTL) || dx || w32_text_complex(t, n)) {
+        const layout *l = lay_get(in, t, n, flags & TL_RTL);
+        if (l) {
+            int pen = x, cl = -1, shift = x, w = 0;
+            for (int i = 0; i < l->ng; i++) {                 /* visual order */
+                const lglyph *g = &l->g[i];
+                if (dx && g->cl != cl) {                       /* a cluster is as wide as its characters' dx */
+                    cl = g->cl; pen += w; w = 0;
+                    for (int k = cl; k < cl + g->units && k < n; k++) w += dx[k];
+                    shift = pen - g->pen;
+                }
+                const int gx = shift + g->x;
+                if (!g->k || gx >= clip.r + in->em || gx + 4 * in->em <= clip.l) continue;
+                gent *e = glyph_bitmap(in, g->k, g->gid);
+                if (e && e->w) blit_glyph(s, clip, gx, base - g->y, e, c, lut);
+            }
+            return dx ? pen + w : x + l->w;
+        }
+    }
     for (int i = 0; i < n; ) {
         u32 cp = next_cp(t, n, &i);
         int a = cp_adv(in, cp);
@@ -534,6 +573,18 @@ int font_text(surf_t *s, rect_t clip, int x, int y, const wchar *t, int n, finst
             if (e && e->w) blit_glyph(s, clip, x, base, e, c, lut);
         }
         x += a;
+    }
+    return x;
+}
+
+/* glyphs of the instance's own face (ETO_GLYPH_INDEX, ScriptTextOut): advances and x, y offsets are optional */
+int font_glyphs(surf_t *s, rect_t clip, int x, int y, const u16 *g, int n, finst *in, u32 c, const int *adv, const int *off)
+{
+    const u8 *lut = lut_for(c);
+    for (int i = 0; i < n; i++) {
+        gent *e = s ? glyph_bitmap(in, in->face, g[i]) : NULL;
+        if (e && e->w) blit_glyph(s, clip, x + (off ? off[2 * i] : 0), y + in->asc - (off ? off[2 * i + 1] : 0), e, c, lut);
+        x += adv ? adv[i] : glyph_adv(in, in->face, g[i]);
     }
     return x;
 }
@@ -652,7 +703,63 @@ static u64 k_Font(int op, u64 a, u64 b, u64 c, u64 d)
     return 0;
 }
 
+/* ---- NR_TextLayout: the EDIT control's carets, usp10, glyph indices ---------- */
+static u64 k_TextLayout(int op, const tl_args *ua)
+{
+    tl_args a;
+    if (!UOK(ua, sizeof a, 0)) return 0;
+    memcpy(&a, ua, sizeof a);
+    const int n = a.n;
+    if (n < 0 || n > 8192 || (n && !UOK(a.s, (size_t)n * 2, 0))) return 0;
+    if (op == TL_GLYPHOUT) return gdi_glyph_out(&a);
+    wchar *t = kmalloc((size_t)n * 2 + 2);
+    if (!t) return 0;
+    if (n) memcpy(t, a.s, (size_t)n * 2);
+    t[n] = 0;
+    u64 r = 0;
+    size_t bytes = 0;
+    void *o = NULL;
+    if (op == TL_LEVELS) {                              /* no font needed */
+        bytes = (size_t)n * 2; o = kzalloc(bytes + 1);
+        if (o) r = (u64)(lay_levels(t, n, a.flags, o, (u8 *)o + n) + 1);
+    } else {
+        W32_LOCK();
+        finst *in = font_resolve(gdi_font_of(gdi_dc_font(a.hdc)));
+        if (in && op == TL_CARETS && n) {                /* xl[n], xr[n], level[n] -> width + 1 */
+            const layout *l = lay_get(in, t, n, a.flags & TL_RTL);
+            bytes = (size_t)n * 12;
+            if (l && (o = kmalloc(bytes)) != NULL) {
+                int *q = o;
+                for (int i = 0; i < n; i++) { q[i] = l->xl[i]; q[n + i] = l->xr[i]; q[2 * n + i] = l->lev[i]; }
+                r = (u64)l->w + 1;
+            }
+        } else if (in && op == TL_GIDX) {                /* u16 glyph of each unit (0xFFFF: none, with flags 1) */
+            bytes = (size_t)n * 2;
+            if ((o = kmalloc(bytes + 1)) != NULL) { for (int i = 0; i < n; i++) { u32 g = ttf_glyph(&in->face->tt, t[i]); ((u16 *)o)[i] = (u16)(g ? g : (a.flags & 1) ? 0xFFFF : 0); } r = (u64)n + 1; }
+        } else if (in && op == TL_GADV) {
+            bytes = (size_t)n * 4;
+            if ((o = kmalloc(bytes + 1)) != NULL) { for (int i = 0; i < n; i++) ((int *)o)[i] = glyph_adv(in, in->face, t[i]); r = (u64)n + 1; }
+        } else if (in && op == TL_SHAPE && n && a.max > 0) {        /* one run, in the DC's face only -> glyphs + 2; 1: the face lacks a character */
+            const int max = a.max > 4 * n + 32 ? 4 * n + 32 : a.max;
+            tl_glyph *q = kzalloc(sizeof(tl_glyph) * (size_t)max);
+            o = q;
+            if (q) {
+                const int m = lay_shape_run(in, t, n, a.flags, a.script, q, max);
+                if (m == -2) r = 1;
+                else if (m >= 0) { r = (u64)m + 2; bytes = sizeof(tl_glyph) * (size_t)m; }
+            }
+        }
+        W32_UNLOCK();
+    }
+    if (r && bytes && (!UOK(a.out, bytes, 1) || !o)) r = 0;
+    if (r && bytes) memcpy(a.out, o, bytes);
+    kfree(o);
+    kfree(t);
+    return r;
+}
+
 void font_syscalls_register(void)
 {
     ksyscall_register(NR_Font, (ksyscall_fn)(void *)k_Font);
+    ksyscall_register(NR_TextLayout, (ksyscall_fn)(void *)k_TextLayout);
 }

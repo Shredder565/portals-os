@@ -37,8 +37,16 @@ static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
 static void *k32(const char *n) { return find_export(find_dll("kernel32.dll"), n); }
 
 /* ---- the ports, for programs ---------------------------------------------------------------- */
-static DWORD WINAPI PortalsLpcCreate(const char *name, HANDLE *port) { return (DWORD)lpc_create(U(name), U(port)); }
-static DWORD WINAPI PortalsLpcConnect(const char *name, HANDLE *conn) { return (DWORD)lpc_connect(U(name), U(conn)); }
+USER_SYSCALL(lpc_peer_sys, 0x1B48);
+static DWORD WINAPI PortalsLpcCreate(const char *name, HANDLE *port) { return (DWORD)lpc_create(U(name), U(port), U(0)); }
+static DWORD WINAPI PortalsLpcConnect(const char *name, HANDLE *conn) { return (DWORD)lpc_connect(U(name), U(conn), U(0)); }
+/* sddl: who may connect ("D:(A;;GA;;;WD)": everyone; NULL: the owner, SYSTEM, administrators). 5 for a
+ * well-known name (\PORTALS\..., \RPC Control\...) when the caller is not SYSTEM or an elevated administrator. */
+static DWORD WINAPI PortalsLpcCreateEx(const char *name, const char *sddl, HANDLE *port) { return (DWORD)lpc_create(U(name), U(port), U(sddl)); }
+/* server_sid: the account the server must run as (a SID), or NULL */
+static DWORD WINAPI PortalsLpcConnectEx(const char *name, const void *server_sid, HANDLE *conn) { return (DWORD)lpc_connect(U(name), U(conn), U(server_sid)); }
+/* who is on the other side: (connection, 0, out) the server; (port, connection id from lpc_msg.conn, out) that client */
+static DWORD WINAPI PortalsLpcPeer(HANDLE h, u64 conn, lpc_peer *out) { return (DWORD)lpc_peer_sys(U(h), U(conn), U(out)); }
 static DWORD WINAPI PortalsLpcCall(HANDLE c, const void *req, DWORD len, void *reply, DWORD max, DWORD *rlen) { return (DWORD)lpc_call(U(c), U(req), U(len), U(reply), U(max), U(rlen)); }
 static DWORD WINAPI PortalsLpcSend(HANDLE c, const void *req, DWORD len, HANDLE ev, u64 *id) { return (DWORD)lpc_send(U(c), U(req), U(len), U(ev), U(id)); }
 static DWORD WINAPI PortalsLpcResult(HANDLE c, u64 id, void *reply, DWORD max, DWORD *rlen) { return (DWORD)lpc_result(U(c), U(id), U(reply), U(max), U(rlen)); }
@@ -90,7 +98,8 @@ static u32 m_call(mbuf *m, u32 *rlen)
     u32 rl = 0;
     u64 e = 0;
     ulock(&conn_lock);
-    if (!scm_conn) e = lpc_connect(U(SCM_PORT), U(&scm_conn));
+    static const u8 system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };           /* the service control manager runs as LocalSystem: nobody else answers */
+    if (!scm_conn) e = lpc_connect(U(SCM_PORT), U(&scm_conn), U(system_sid));
     uunlock(&conn_lock);
     if (e) { proc_free(m->b); m->b = NULL; return 1722; }    /* RPC_S_SERVER_UNAVAILABLE: no services.exe */
     u8 *reply = proc_alloc(MSG_MAX);
@@ -567,7 +576,7 @@ static const export_t svc_exports[] = {
     E(StartServiceCtrlDispatcherA), E(StartServiceCtrlDispatcherW), E(RegisterServiceCtrlHandlerA), E(RegisterServiceCtrlHandlerW),
     E(RegisterServiceCtrlHandlerExA), E(RegisterServiceCtrlHandlerExW), E(SetServiceStatus),
     E(PortalsLpcCreate), E(PortalsLpcConnect), E(PortalsLpcCall), E(PortalsLpcSend), E(PortalsLpcResult), E(PortalsLpcReceive),
-    E(PortalsLpcReply), E(PortalsLpcImpersonate),
+    E(PortalsLpcReply), E(PortalsLpcImpersonate), E(PortalsLpcCreateEx), E(PortalsLpcConnectEx), E(PortalsLpcPeer),
     { NULL, NULL }
 };
 USER_DLL(advsvc, "advapi32.dll", svc_exports);

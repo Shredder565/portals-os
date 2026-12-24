@@ -260,9 +260,25 @@ static int WINAPI SetDIBits(HDC dc, HBITMAP b, UINT start, UINT lines, const voi
 /* ==== text ================================================================ */
 static BOOL WINAPI ExtTextOutW(HDC dc, int x, int y, UINT opts, const RECT *rc, const wchar *s, UINT n, const int *dx)
 {
-    (void)dx;
-    text_args a = { dc, x, y, opts, rc, s, s ? (int)n : 0 };
-    return (BOOL)SYS(NtTextOut, &a);
+    int *sum = NULL;
+    if (dx && (opts & 0x2000)) {                                                    /* ETO_PDY: pairs of x and y advances; the y ones are not used */
+        if (!(sum = proc_alloc((size_t)n * 4 + 4))) return FALSE;
+        for (UINT i = 0; i < n; i++) sum[i] = dx[2 * i];
+        dx = sum;
+    }
+    text_args a = { dc, x, y, opts, rc, s, s ? (int)n : 0, dx };
+    BOOL r = (BOOL)SYS(NtTextOut, &a);
+    proc_free(sum);
+    return r;
+}
+GUI_SYSCALL(NtTextLayout, 0x10D4);
+_Static_assert(NR_TextLayout == 0x10D4, "text layout system call number");
+static DWORD WINAPI GetGlyphIndicesW(HDC dc, const wchar *s, int n, u16 *out, DWORD flags)
+{
+    if (!s || n < 0 || (n && !out)) return (DWORD)-1;
+    tl_args a = { .hdc = dc, .s = s, .n = n, .flags = (int)(flags & 1), .out = out };        /* GGI_MARK_NONEXISTING_GLYPHS */
+    const u64 r = SYS(NtTextLayout, TL_GIDX, &a);
+    return r ? (DWORD)(r - 1) : (DWORD)-1;
 }
 static BOOL WINAPI TextOutW(HDC dc, int x, int y, const wchar *s, int n) { return s ? ExtTextOutW(dc, x, y, 0, NULL, s, (UINT)n, NULL) : FALSE; }
 static wchar *a2w_n(const char *s, int n, int *outn)
@@ -309,13 +325,16 @@ static BOOL WINAPI GetTextExtentPoint32A(HDC dc, const char *s, int n, SIZE *sz)
 static BOOL WINAPI GetTextExtentExPointW(HDC dc, const wchar *s, int n, int maxw, int *fit, int *dx, SIZE *sz)
 {
     const int *wd = pd_widths(dc);
-    int x = 0, k = 0, uw[256];
+    if (!s || n < 0) return FALSE;
+    int x = 0, k = 0, *uw = proc_alloc((size_t)n * 4 + 4);
+    if (!uw) return FALSE;
+    pd_unit_widths(dc, s, n, uw);
     for (int i = 0; i < n; i++) {
-        if (i % 256 == 0) pd_unit_widths(dc, s + i, n - i < 256 ? n - i : 256, uw);
-        x += uw[i % 256];
+        x += uw[i];
         if (dx) dx[i] = x;
         if (x <= maxw && !(i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000)) k = i + 1;
     }
+    proc_free(uw);
     if (fit) *fit = k;
     if (sz) { sz->cx = x; sz->cy = wd[95]; }
     return TRUE;
@@ -369,8 +388,21 @@ void pd_icon(HDC dc, int x, int y, int size, int kind, const char *name)
     SYS(NtPortalsDraw, dc, PD_ICON, a, w, wlen(w));
 }
 void pd_text(HDC dc, int x, int y, u32 c, const wchar *t, int n) { int a[16] = { x, y, (int)c }; SYS(NtPortalsDraw, dc, PD_TEXT, a, t, (u64)(s64)n); }
+void pd_text_ex(HDC dc, int x, int y, u32 c, const wchar *t, int n, int flags) { int a[16] = { x, y, (int)c, flags }; SYS(NtPortalsDraw, dc, PD_TEXT, a, t, (u64)(s64)n); }
+int pd_layout(HDC dc, const wchar *t, int n, int flags, int *out)
+{
+    tl_args a = { .hdc = dc, .s = t, .n = n, .flags = flags, .out = out };
+    return n > 0 ? (int)SYS(NtTextLayout, TL_CARETS, &a) - 1 : -1;
+}
 int pd_unit_widths(HDC dc, const wchar *t, int n, int *out)
 {
+    if (n > 0 && n <= 8192 && w32_text_complex(t, n)) {                         /* laid out as a whole */
+        int *l = proc_alloc((size_t)n * 12);
+        const int ok = l && pd_layout(dc, t, n, 0, l) >= 0;
+        if (ok) for (int i = 0; i < n; i++) out[i] = l[n + i] - l[i];
+        proc_free(l);
+        if (ok) return n;
+    }
     for (int i = 0; i < n; i += 256) {
         int k = n - i < 256 ? n - i : 256;
         if (!SYS(NtTextMetrics, dc, out + i, 3, t + i, k)) { for (int j = 0; j < k; j++) out[i + j] = 7; }
@@ -402,16 +434,30 @@ static BOOL WINAPI SetPixelFormat(HDC dc, int fmt, const void *pfd) { BOOL (WINA
 static BOOL WINAPI SwapBuffers(HDC dc) { BOOL (WINAPI *f)(HDC) = ogl_proc("wglSwapBuffers"); return f ? f(dc) : FALSE; }
 static HWND WINAPI WindowFromDC(HDC dc) { return (HWND)SYS(NtObjInfo, 2, dc); }
 
+/* ==== shared window surfaces (kernel/share.c) =============================
+ * Portals' own gdi32 exports for opengl32.dll, d3d9.dll and dxgi.dll (they look them up with GetProcAddress and
+ * fall back to SetDIBitsToDevice): a window's present buffers, rendered into by the process and read by the
+ * compositor. GdiSurfaceCreate returns w * h u32 pixels (0xAARRGGBB) or NULL; GdiSurfaceFlip shows buffer
+ * `index` (flags: 1 = row 0 is the bottom line, 2 = copy into the window's surface) and returns 1 when the
+ * compositor now reads the buffer, 2 when it was copied, 0 on failure. GdiSurfaceFree unmaps and frees a
+ * buffer; one whose window was destroyed stays valid memory until then. */
+GUI_SYSCALL(NtSurface, 0x10D3);
+static void *WINAPI GdiSurfaceCreate(HWND hwnd, int index, int w, int h) { return (void *)SYS(NtSurface, SF_CREATE, hwnd, index, w, h); }
+static int WINAPI GdiSurfaceFlip(HWND hwnd, int index, DWORD flags) { return (int)SYS(NtSurface, SF_FLIP, hwnd, index, flags); }
+static BOOL WINAPI GdiSurfaceFree(void *pixels) { return (BOOL)SYS(NtSurface, SF_FREE, 0, pixels); }
+static DWORD WINAPI GdiSurfaceStats(int which) { return (DWORD)SYS(NtSurface, SF_STATS, 0, which); }
+
 #define E(n) { #n, (void *)n }
 static const export_t gdi32_exports[] = {
     E(ChoosePixelFormat), E(DescribePixelFormat), E(GetPixelFormat), E(SetPixelFormat), E(SwapBuffers),
+    E(GdiSurfaceCreate), E(GdiSurfaceFlip), E(GdiSurfaceFree), E(GdiSurfaceStats),
     E(BitBlt), E(CreateBitmap), E(CreateBrushIndirect), E(CreateCompatibleBitmap), E(CreateCompatibleDC), E(CreateDCA),
     E(CreateDCW), E(CreateDIBSection), E(CreateFontA), E(CreateFontIndirectA), E(CreateFontIndirectW), E(CreateFontW),
     E(CreateHatchBrush), E(CreatePatternBrush), E(CreatePen), E(CreatePenIndirect), E(CreateRectRgn),
     E(CreateRectRgnIndirect), E(CreateSolidBrush), E(DeleteDC), E(DeleteObject), E(Ellipse), E(ExcludeClipRect),
     E(ExtCreatePen), E(ExtTextOutA), E(ExtTextOutW), E(GdiFlush), E(GetBkColor), E(GetBkMode), E(GetCharWidth32W),
     { "GetCharWidthW", (void *)GetCharWidth32W }, E(GetClipBox), E(GetCurrentObject), E(GetCurrentPositionEx),
-    E(GetDIBits), E(GetDeviceCaps), E(GetMapMode), E(GetObjectA), E(GetObjectType), E(GetObjectW), E(GetPixel),
+    E(GetDIBits), E(GetDeviceCaps), E(GetGlyphIndicesW), E(GetMapMode), E(GetObjectA), E(GetObjectType), E(GetObjectW), E(GetPixel),
     E(GetROP2), E(GetStockObject), E(GetStretchBltMode), E(GetTextAlign), E(GetTextColor), E(GetTextExtentExPointW),
     E(GetTextExtentPoint32A), E(GetTextExtentPoint32W), { "GetTextExtentPointA", (void *)GetTextExtentPoint32A },
     { "GetTextExtentPointW", (void *)GetTextExtentPoint32W }, E(GetTextFaceW), E(GetTextMetricsA), E(GetTextMetricsW),

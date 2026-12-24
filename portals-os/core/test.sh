@@ -250,6 +250,7 @@ if [ "${SKIP_EXTRA:-0}" != 1 ]; then
     tests/gpu/intel/run.sh || fail=1        # Intel display driver: register-level fake (host) + idle in QEMU
     python3 tests/net/net-test.py --img out/portals-core-test.img --log out --wsget || fail=1   # every NIC: IPv4 + IPv6 (SLAAC, DHCPv6, ping6, AAAA, HTTP, PMTU), wsget.exe v4/v6
     tests/net/tls/run.sh out || fail=1      # TLS 1.2/1.3 + X.509 + crypto (vectors, OpenSSL interop), Schannel, WinHTTP/WinINet/urlmon, CNG, firewall (QEMU)
+    tests/net/wifi/run.sh out || fail=1     # Wi-Fi: crypto vectors (incl. IEEE SAE), fuzzing, station vs simulated access points (WPA2/WPA3, TCP on a bad radio, A-MPDU), Intel driver on a simulated card, wlanapi + `wifi` in QEMU
     tests/usb/run.sh out || fail=1          # xHCI: keyboard, mouse, tablet, hub, sticks, hot-plug
     tests/audio/run.sh out || fail=1        # sound: HD Audio, mixer, winmm (waveOut/In, PlaySound, Beep)
     tests/media/run.sh out || fail=1        # sound + media 2: WASAPI/MMDevAPI, DirectSound, Media Foundation (MP3, MJPEG AVI), a player
@@ -259,8 +260,10 @@ if [ "${SKIP_EXTRA:-0}" != 1 ]; then
     tests/acpi/run.sh out || fail=1         # ACPI: AML interpreter (host, iasl), events/EC/power (host), q35 + pc with a fake battery SSDT: tray, WM_POWERBROADCAST, lid, power button, S5
     tests/input/run.sh || fail=1            # touchpads (host): DesignWare I2C model, HID over I2C, Precision Touchpad gestures
     if [ "${GUI_TESTS:-1}" = 1 ]; then tests/gui/run.sh || fail=1; fi
+    if [ "${DESKTOP_TESTS:-1}" = 1 ]; then tests/desktop/run.sh out || fail=1; fi   # the Portals desktop (apps/): explorer.exe as shell and file manager, Settings, Task Manager, Notepad, the terminal, Run; two boots + the disk read back
     if [ "${GPU_TESTS:-1}" = 1 ]; then tests/gpu/run.sh || fail=1; fi   # display drivers: virtio-gpu, std VGA, VMware SVGA, GOP
-    if [ "${GL_TESTS:-1}" = 1 ]; then tests/opengl/run.sh || fail=1; fi   # OpenGL: GLSL compiler, conformance against Mesa (host), the demos in QEMU
+    if [ "${GL_TESTS:-1}" = 1 ]; then tests/opengl/run.sh || fail=1; fi   # OpenGL: GLSL compiler, JIT vs interpreter, conformance against Mesa (host), the demos in QEMU
+    if [ "${D3D_TESTS:-1}" = 1 ]; then tests/d3d/run.sh || fail=1; fi     # Direct3D 9 / 11 + DXGI: shader translators, 13 scenes against OpenGL (host, our DLLs under Wine's loader), the demos in QEMU
 fi
 
 if [ $fail != 0 ]; then

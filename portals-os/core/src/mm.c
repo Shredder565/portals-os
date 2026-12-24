@@ -241,6 +241,17 @@ static void setup_pat(void)
     has_pat = 1;
 }
 
+/* The same PAT on the other CPUs, and after S3 (suspend.c). */
+void mm_load_pat(void)
+{
+    if (!has_pat) return;
+    u64 pat = rdmsr(0x277), want = (pat & ~(0xFFull << 32)) | (0x01ull << 32);
+    if (pat == want) return;
+    __asm__ volatile("wbinvd" ::: "memory");
+    wrmsr(0x277, want);
+    __asm__ volatile("wbinvd; mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
+}
+
 static void enable_write_combining(void)
 {
     if (!has_pat || !boot.fb_base || boot.fb_base + boot.fb_size > ident_top) return;
@@ -438,6 +449,32 @@ void as_destroy(process_t *p)
     page_free((u64)pml4, 1);
     p->pml4 = NULL;
     while (p->vads) { vad_t *v = p->vads; p->vads = v->next; kfree(v); }
+}
+
+/* Memory of a process for task managers: pages present in its page tables
+ * (working set) and pages of its private regions (commit charge, reserved
+ * included). Called with the process list locked, so the tables are there. */
+void uvm_usage(process_t *p, u64 *ws_pages, u64 *commit_pages)
+{
+    u64 ws = 0, commit = 0;
+    u64 f = spin_lock_irqsave(&p->lock);
+    u64 *pml4 = p->pml4;
+    if (pml4) for (int i = 0; i < 256; i++) {
+        if (!(pml4[i] & PTE_P)) continue;
+        u64 *pdpt = tab(pml4[i]);
+        for (int j = (i == 0 ? (int)(ident_top >> 30) : 0); j < 512; j++) {
+            if (!(pdpt[j] & PTE_P)) continue;
+            u64 *pd = tab(pdpt[j]);
+            for (int k = 0; k < 512; k++) {
+                if (!(pd[k] & PTE_P)) continue;
+                u64 *pt = tab(pd[k]);
+                for (int l = 0; l < 512; l++) if (pt[l] & PTE_P) ws++;
+            }
+        }
+    }
+    for (vad_t *v = p->vads; v; v = v->next) if (v->type == MEM_PRIVATE) commit += v->size >> 12;
+    spin_unlock_irqrestore(&p->lock, f);
+    *ws_pages = ws; *commit_pages = commit;
 }
 
 /* Windows PAGE_* protection <-> PTE bits */

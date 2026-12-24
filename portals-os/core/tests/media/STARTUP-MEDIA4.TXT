@@ -1,0 +1,6 @@
+# tests/media/run.sh, boot 4: intel-hda + hda-duplex into a WAV file, std VGA:
+# the source reader's API on MP4 files, then mplay.exe plays TEST.MP4 (H.264 + AAC)
+mfmp4
+mplay C:\PORTALS\APPS\TEST.MP4
+sound
+shutdown

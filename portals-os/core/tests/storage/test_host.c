@@ -10,7 +10,7 @@
  *                                     fuzz against a shadow model; the expected
  *                                     tree goes to EXPECT_DIR (compared with a FUSE mount)
  *   test_host ntfsw IMAGE EXPECT_DIR [off|safe|full]  NTFS write tests (same idea)
- *   test_host ntfsro IMAGE            NTFS must mount read-only (dirty/hibernated volume)
+ *   test_host ntfsro IMAGE WHY [nofiles]  NTFS must mount read-only (dirty/hibernated volume; nofiles: without our known files)
  *   test_host parts IMAGE N           expect N partitions with file systems
  */
 #include "../../fs/fs.h"
@@ -704,7 +704,7 @@ static void test_ntfsw(const char *expect, int mode, int fuzz_ops)
     free(big);
 }
 
-static void test_ntfsro(const char *why)
+static void test_ntfsro(const char *why, int known)
 {
     vfs_volinfo vi;
     memset(&vi, 0, sizeof vi);
@@ -713,7 +713,7 @@ static void test_ntfsro(const char *why)
     vfs_file *f;
     check(e == 0 && vi.read_only && vfs_open("C:\\new.txt", VFS_WRITE, VFS_CREATE_NEW, 0, &f) == VFS_E_WRITE_PROTECT,
           "%s: mounted read-only even with ntfs_write = full, writes refused", why);
-    test_known("C:");
+    if (known) test_known("C:");
 }
 
 int main(int argc, char **argv)
@@ -723,7 +723,7 @@ int main(int argc, char **argv)
     vfs_init();
     if (!strcmp(argv[1], "fat")) test_fat(argc > 3 ? argv[3] : "/tmp");
     else if (!strcmp(argv[1], "ntfsw")) test_ntfsw(argc > 3 ? argv[3] : "/tmp", argc > 4 && !strcmp(argv[4], "full") ? NTFS_WRITE_FULL : NTFS_WRITE_SAFE, argc > 5 ? atoi(argv[5]) : 0);
-    else if (!strcmp(argv[1], "ntfsro")) test_ntfsro(argc > 3 ? argv[3] : "refused");
+    else if (!strcmp(argv[1], "ntfsro")) test_ntfsro(argc > 3 ? argv[3] : "refused", argc <= 4);
     else if (!strcmp(argv[1], "exfat")) test_exfat(argc > 3 ? argv[3] : "/tmp", argc > 4 ? atoi(argv[4]) : 1500);
     else if (!strcmp(argv[1], "ntfs")) test_ntfs();
     else if (!strcmp(argv[1], "parts")) {

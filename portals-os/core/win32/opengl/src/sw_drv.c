@@ -10,10 +10,12 @@
  * CPUs (plat_parallel; a tile is owned by one thread, so no locks): edge
  * functions in 24.8 fixed point with the top-left fill rule (in GL's y-up
  * window coordinates: left and bottom edges are inclusive, the rule Mesa
- * uses), 4x4 pixel blocks as 16 lanes of four 2x2 quads, perspective-
- * correct barycentrics, 24-bit depth + 8-bit stencil, early depth/stencil
- * when the fragment program cannot discard or write depth, then the
- * fragment program, alpha test, blending, logic op and colour mask.
+ * uses), 4x4 pixel blocks as 16 lanes of four 2x2 quads, a hierarchical
+ * depth test per tile and per block, depth interpolated in fixed point,
+ * 24-bit depth + 8-bit stencil, early depth/stencil when the fragment
+ * program cannot discard or write depth, perspective-correct barycentrics,
+ * then the fragment program (the JIT's code, sw_jit.c, or the interpreter),
+ * alpha test, blending, logic op and colour mask.
  */
 #include "sw.h"
 
@@ -34,7 +36,11 @@ typedef struct sw_prim {
     float iw0, iw1, iw2;
     int minx, miny, maxx, maxy;
     float pc_left, pc_top, pc_inv;
+    double zc, zx, zy;                       /* depth at the centre of pixel (x, y) = zc + zx * x + zy * y (offset included) */
+    s64 zxf, zyf; int zfix;                  /* the slopes in 24.24 fixed point of 24-bit depth units; zfix: they fit */
 } sw_prim;
+#define ZFIX_SCALE (16777215.0 * 16777216.0)
+#define ZFIX_HALF 8388608.0
 
 typedef struct sw_clearcmd {
     u8 type;
@@ -50,7 +56,7 @@ typedef struct achunk { struct achunk *next; size_t used, size; } achunk;
 typedef struct sw_worker {
     sw_reg *regs; int nregs;
     const sw_state *loaded;
-    u64 fragments;
+    u64 fragments, hiz_blocks, hiz_tiles;
 } sw_worker;
 
 typedef struct sw_driver {
@@ -66,6 +72,8 @@ typedef struct sw_driver {
 } sw_driver;
 
 static void sw_flush(pgl_driver *d);
+int sw_hiz_off;                              /* PGL_HIZ=0: no hierarchical depth (tests compare with and without) */
+int sw_zfix_off;                             /* PGL_ZFIX=0: depth interpolated in float as in milestone 1 (for comparisons) */
 
 /* ==== arena ============================================================== */
 static void *q_alloc(sw_driver *d, size_t n)
@@ -91,6 +99,59 @@ static void q_reset(sw_driver *d)
 }
 
 /* ==== resources ========================================================== */
+/* ==== hierarchical depth ================================================= */
+#define HZ_UNKNOWN 0xFFFFFFu
+void sw_hiz_reset(drv_image *img)
+{
+    if (!img || !img->hiz) return;
+    for (int i = 0; i < img->hzw * img->hzh; i++) img->hiz[i] = HZ_UNKNOWN;
+    int nt = img->htw * ((img->h + SW_TILE - 1) / SW_TILE);
+    for (int i = 0; i < nt; i++) { img->hiz_tile[i] = HZ_UNKNOWN; img->hiz_tile_dirty[i] = 0; }
+}
+static void hiz_alloc(drv_image *i)
+{
+    if (i->fmt != PGL_FMT_D24S8) return;
+    i->hzw = (i->w + 3) / 4; i->hzh = (i->h + 3) / 4; i->htw = (i->w + SW_TILE - 1) / SW_TILE;
+    int nt = i->htw * ((i->h + SW_TILE - 1) / SW_TILE);
+    i->hiz = malloc(sizeof(u32) * (size_t)i->hzw * (size_t)i->hzh);
+    i->hiz_tile = malloc(sizeof(u32) * (size_t)nt);
+    i->hiz_tile_dirty = malloc((size_t)nt);
+    if (!i->hiz || !i->hiz_tile || !i->hiz_tile_dirty) { free(i->hiz); free(i->hiz_tile); free(i->hiz_tile_dirty); i->hiz = NULL; return; }
+    sw_hiz_reset(i);
+}
+/* the 4x4 block at (bx, by) was written: its largest depth again, from the buffer */
+static inline void hiz_block(drv_image *zs, int bx, int by)
+{
+    u32 m = 0;
+    int ye = PGL_MIN(by + 4, zs->h), xe = PGL_MIN(bx + 4, zs->w);
+    for (int y = by; y < ye; y++) {
+        const u32 *row = zs->px + (size_t)y * zs->w;
+        for (int x = bx; x < xe; x++) { u32 v = row[x] >> 8; m = v > m ? v : m; }
+    }
+    zs->hiz[(by >> 2) * zs->hzw + (bx >> 2)] = m;
+    zs->hiz_tile_dirty[(by / SW_TILE) * zs->htw + bx / SW_TILE] = 1;
+}
+/* the largest depth of a tile, from its blocks when one of them changed */
+static inline u32 hiz_tile_max(drv_image *zs, int tx0, int ty0)
+{
+    int ti = (ty0 / SW_TILE) * zs->htw + tx0 / SW_TILE;
+    if (zs->hiz_tile_dirty[ti]) {
+        u32 m = 0;
+        int y1 = PGL_MIN((ty0 + SW_TILE) >> 2, zs->hzh), x1 = PGL_MIN((tx0 + SW_TILE) >> 2, zs->hzw);
+        for (int y = ty0 >> 2; y < y1; y++) { const u32 *r = zs->hiz + y * zs->hzw; for (int x = tx0 >> 2; x < x1; x++) m = r[x] > m ? r[x] : m; }
+        zs->hiz_tile[ti] = m; zs->hiz_tile_dirty[ti] = 0;
+    }
+    return zs->hiz_tile[ti];
+}
+/* a depth the 24-bit depth of no pixel of the primitive can be below, given the smallest plane value over the pixels */
+static inline u32 hiz_floor(double zmin)
+{
+    zmin -= 4e-6;                                   /* the per-pixel depth is computed in float from float barycentrics */
+    if (!(zmin > 0.0)) return 0;
+    if (zmin >= 1.0) return 0xFFFFFFu;
+    return (u32)(zmin * 16777215.0);                /* rounds down; pgl_z24 rounds to nearest of a value >= zmin + 4e-6 */
+}
+
 static drv_image *sw_image_create(pgl_driver *d, int w, int h, int fmt)
 {
     (void)d;
@@ -99,18 +160,31 @@ static drv_image *sw_image_create(pgl_driver *d, int w, int h, int fmt)
     i->w = w; i->h = h; i->fmt = fmt;
     i->px = pgl_aligned_alloc((size_t)w * h * 4);
     if (!i->px) { free(i); return NULL; }
+    hiz_alloc(i);
+    return i;
+}
+/* an image over the caller's pixels (w * h u32, row 0 first, 16-byte aligned): a window surface shared with the compositor */
+static drv_image *sw_image_wrap(pgl_driver *d, int w, int h, int fmt, u32 *pixels)
+{
+    (void)d;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || !pixels || ((uintptr_t)pixels & 3)) return NULL;
+    drv_image *i = pgl_zalloc(sizeof *i);
+    i->w = w; i->h = h; i->fmt = fmt; i->px = pixels; i->wrapped = 1;
+    hiz_alloc(i);
     return i;
 }
 static void sw_image_destroy(pgl_driver *d, drv_image *img)
 {
     if (!img) return;
     sw_flush(d);
-    pgl_aligned_free(img->px);
+    if (!img->wrapped) pgl_aligned_free(img->px);
+    free(img->hiz); free(img->hiz_tile); free(img->hiz_tile_dirty);
     free(img);
 }
 static void sw_image_write(pgl_driver *d, drv_image *img, int x, int y, int w, int h, const u32 *px, int stride)
 {
     sw_flush(d);
+    sw_hiz_reset(img);
     for (int r = 0; r < h; r++) {
         int yy = y + r;
         if (yy < 0 || yy >= img->h) continue;
@@ -130,7 +204,7 @@ static void sw_image_read(pgl_driver *d, drv_image *img, int x, int y, int w, in
         }
     }
 }
-static u32 *sw_image_map(pgl_driver *d, drv_image *img) { sw_flush(d); return img->px; }
+static u32 *sw_image_map(pgl_driver *d, drv_image *img) { sw_flush(d); sw_hiz_reset(img); return img->px; }      /* the caller may write */
 
 static drv_texture *sw_texture_create(pgl_driver *d, int target) { (void)d; drv_texture *t = pgl_zalloc(sizeof *t); t->target = target; return t; }
 static void sw_texture_destroy(pgl_driver *d, drv_texture *t) { if (!t) return; sw_flush(d); free(t); }
@@ -141,8 +215,19 @@ static void sw_texture_set_image(pgl_driver *d, drv_texture *t, int face, int le
     sw_flush(d);
     t->img[face][level] = img;
 }
-static drv_program *sw_program_create(pgl_driver *d, const glsl_program *ir) { (void)d; drv_program *p = pgl_zalloc(sizeof *p); p->gp = ir; return p; }
-static void sw_program_destroy(pgl_driver *d, drv_program *p) { if (!p) return; sw_flush(d); free(p); }
+static drv_program *sw_program_create(pgl_driver *d, const glsl_program *ir)
+{
+    (void)d;
+    drv_program *p = pgl_zalloc(sizeof *p);
+    p->gp = ir;
+    int mode = sw_jit_mode();
+    if (mode != SW_JIT_OFF) {                /* NULL (too deep, no executable memory): the interpreter runs that stage */
+        p->jit_vs = sw_jit_compile(&ir->vs, mode == SW_JIT_AVX2);
+        p->jit_fs = sw_jit_compile(&ir->fs, mode == SW_JIT_AVX2);
+    }
+    return p;
+}
+static void sw_program_destroy(pgl_driver *d, drv_program *p) { if (!p) return; sw_flush(d); sw_jit_free(p->jit_vs); sw_jit_free(p->jit_fs); free(p); }
 
 /* ==== the queue ========================================================== */
 static int targets_differ(sw_driver *d, const pgl_draw_state *st)
@@ -204,6 +289,7 @@ static sw_state *snapshot(sw_driver *d, const pgl_draw_state *st)
     s->vsize = s->clip_off + 8;
     int zs_on = st->depth && (st->depth_test || st->stencil_test);
     s->early_z = zs_on && !gp->fs.uses_kill && gp->depth_reg < 0 && !st->alpha_test;
+    for (int i = 0; i < gp->nfs_in; i++) if (gp->fs_in[i].src == PGL_FIN_FRAGCOORD) s->needs_fragz = 1;
     d->last = s;
     return s;
 }
@@ -261,6 +347,11 @@ static void setup_tri(sw_driver *d, const sw_state *S, const svert *a, const sve
         float dzdx = (float)(p->b1[0] * p->dz1 + p->b2[0] * p->dz2), dzdy = (float)(p->b1[1] * p->dz1 + p->b2[1] * p->dz2);
         p->zoff = st->offset_factor * pgl_max(pgl_fabs(dzdx), pgl_fabs(dzdy)) + st->offset_units * (1.0f / 16777216.0f);
     }
+    p->zx = p->b1[0] * p->dz1 + p->b2[0] * p->dz2; p->zy = p->b1[1] * p->dz1 + p->b2[1] * p->dz2;
+    p->zc = p->z0 + (p->b1[2] + 0.5 * (p->b1[0] + p->b1[1])) * p->dz1 + (p->b2[2] + 0.5 * (p->b2[0] + p->b2[1])) * p->dz2 + p->zoff;
+    /* |base| stays below 2^63 / ZFIX_SCALE = 32768 for every block of a 16384 x 16384 target */
+    p->zfix = p->zx > -0.5 && p->zx < 0.5 && p->zy > -0.5 && p->zy < 0.5 && p->zc > -8192.0 && p->zc < 8192.0;
+    if (p->zfix) { p->zxf = (s64)(p->zx * ZFIX_SCALE); p->zyf = (s64)(p->zy * ZFIX_SCALE); }
     bin(d, p, x0, y0, x1, y1);
     d->base.tris_drawn++;
 }
@@ -271,7 +362,7 @@ static inline u32 clip_code(const float *v, const sw_state *S)
 {
     float x = v[0], y = v[1], z = v[2], w = v[3];
     u32 c = (x < -w ? 1u : 0) | (x > w ? 2u : 0) | (y < -w ? 4u : 0) | (y > w ? 8u : 0);
-    if (!S->s.depth_clamp) c |= (z < -w ? 16u : 0) | (z > w ? 32u : 0);
+    if (!S->s.depth_clamp) c |= (z < (S->s.clip_z01 ? 0.0f : -w) ? 16u : 0) | (z > w ? 32u : 0);
     else c |= (w <= 0 ? 16u : 0);
     if (S->s.clip_planes) for (int i = 0; i < 8; i++) if ((S->s.clip_planes & (1 << i)) && v[S->clip_off + i] < 0) c |= 1u << (CLIP_USER + i);
     return c;
@@ -283,7 +374,7 @@ static inline float clip_dist(const float *v, int plane, const sw_state *S)
     case 1: return v[3] - v[0];
     case 2: return v[3] + v[1];
     case 3: return v[3] - v[1];
-    case 4: return S->s.depth_clamp ? v[3] - 1e-6f : v[3] + v[2];
+    case 4: return S->s.depth_clamp ? v[3] - 1e-6f : S->s.clip_z01 ? v[2] : v[3] + v[2];
     case 5: return v[3] - v[2];
     default: return v[S->clip_off + plane - CLIP_USER];
     }
@@ -295,7 +386,7 @@ static inline void to_screen(const sw_state *S, const float *v, svert *o)
     float iw = 1.0f / v[3];
     o->x = (v[0] * iw * 0.5f + 0.5f) * st->vp_w + st->vp_x;
     o->y = (v[1] * iw * 0.5f + 0.5f) * st->vp_h + st->vp_y;
-    float z = (v[2] * iw * 0.5f + 0.5f) * (st->depth_far - st->depth_near) + st->depth_near;
+    float z = (st->clip_z01 ? v[2] * iw : v[2] * iw * 0.5f + 0.5f) * (st->depth_far - st->depth_near) + st->depth_near;
     o->z = st->depth_clamp ? pgl_clampf(z, 0.0f, 1.0f) : z;
     o->iw = iw; o->v = v;
 }
@@ -450,7 +541,7 @@ static void sw_draw(pgl_driver *drv, const pgl_draw_state *st, const pgl_draw *d
                 for (int c = 0; c < 4; c++) for (int l = 0; l < L; l++) r->r[c][l] = a[c];
             }
         }
-        sw_ir_exec(&gp->vs, R, &env);
+        sw_run(st->program->jit_vs, &gp->vs, R, &env);
         for (int l = 0; l < cnt; l++) {
             float *o = vb + (size_t)(base + l) * vs;
             const sw_reg *pr = &R[gp->pos_reg];
@@ -474,19 +565,20 @@ static void sw_draw(pgl_driver *drv, const pgl_draw_state *st, const pgl_draw *d
     const u32 *ix = dr->indices;
     int n = dr->count;
     #define V(i) (vb + (size_t)(ix ? (ix[i] < (u32)nv ? ix[i] : 0) : (u32)(i)) * vs)
+    int ff = st->flat_first != 0;
     switch (dr->mode) {
     case GL_POINTS: for (int i = 0; i < n; i++) do_point(d, S, V(i)); break;
-    case GL_LINES: for (int i = 0; i + 1 < n; i += 2) do_line(d, S, V(i), V(i + 1), V(i + 1)); break;
-    case GL_LINE_STRIP: for (int i = 0; i + 1 < n; i++) do_line(d, S, V(i), V(i + 1), V(i + 1)); break;
+    case GL_LINES: for (int i = 0; i + 1 < n; i += 2) do_line(d, S, V(i), V(i + 1), V(i + 1 - ff)); break;
+    case GL_LINE_STRIP: for (int i = 0; i + 1 < n; i++) do_line(d, S, V(i), V(i + 1), V(i + 1 - ff)); break;
     case GL_LINE_LOOP:
-        for (int i = 0; i + 1 < n; i++) do_line(d, S, V(i), V(i + 1), V(i + 1));
-        if (n > 2) do_line(d, S, V(n - 1), V(0), V(0));
+        for (int i = 0; i + 1 < n; i++) do_line(d, S, V(i), V(i + 1), V(i + 1 - ff));
+        if (n > 2) do_line(d, S, V(n - 1), V(0), ff ? V(n - 1) : V(0));
         break;
-    case GL_TRIANGLES: for (int i = 0; i + 2 < n; i += 3) do_tri(d, S, V(i), V(i + 1), V(i + 2), V(i + 2)); break;
+    case GL_TRIANGLES: for (int i = 0; i + 2 < n; i += 3) do_tri(d, S, V(i), V(i + 1), V(i + 2), V(ff ? i : i + 2)); break;
     case GL_TRIANGLE_STRIP:
-        for (int i = 0; i + 2 < n; i++) { if (i & 1) do_tri(d, S, V(i + 1), V(i), V(i + 2), V(i + 2)); else do_tri(d, S, V(i), V(i + 1), V(i + 2), V(i + 2)); }
+        for (int i = 0; i + 2 < n; i++) { if (i & 1) do_tri(d, S, V(i + 1), V(i), V(i + 2), V(ff ? i : i + 2)); else do_tri(d, S, V(i), V(i + 1), V(i + 2), V(ff ? i : i + 2)); }
         break;
-    case GL_TRIANGLE_FAN: for (int i = 1; i + 1 < n; i++) do_tri(d, S, V(0), V(i), V(i + 1), V(i + 1)); break;
+    case GL_TRIANGLE_FAN: for (int i = 1; i + 1 < n; i++) do_tri(d, S, V(0), V(i), V(i + 1), V(ff ? i : i + 1)); break;
     case GL_POLYGON: for (int i = 1; i + 1 < n; i++) do_tri(d, S, V(i), V(i + 1), V(0), V(0)); break;
     case GL_QUADS:
         for (int i = 0; i + 3 < n; i += 4) { do_tri(d, S, V(i), V(i + 1), V(i + 2), V(i + 3)); do_tri(d, S, V(i), V(i + 2), V(i + 3), V(i + 3)); }
@@ -542,6 +634,7 @@ static u32 zs_test(const pgl_draw_state *st, drv_image *zs, int bx, int by, u32 
             if (zi[l] < (*p >> 8)) { if (dw) *p = (zi[l] << 8) | (*p & 255); }
             else out &= ~(1u << l);
         }
+        if (dw && out && zs->hiz) hiz_block(zs, bx, by);
         return out;
     }
     for (int l = 0; l < L; l++) {
@@ -559,6 +652,7 @@ static u32 zs_test(const pgl_draw_state *st, drv_image *zs, int bx, int by, u32 
         *p = (dv << 8) | (s & 255);
         if (!pass) out &= ~(1u << l);
     }
+    if (dt && dw && out && zs->hiz) hiz_block(zs, bx, by);
     return out;
 }
 
@@ -659,6 +753,21 @@ static void shade_block(sw_worker *W, const sw_prim *p, int bx, int by, u32 cov)
     const glsl_program *gp = S->gp;
     float b1[L], b2[L], z[L];
     u32 zi[L];
+    drv_image *zs = st->depth;
+    int zs_on = zs && (st->depth_test || st->stencil_test);
+    /* Depth first, in integers: the depth plane in 24.24 fixed point from the block's origin (float operations are
+     * what an emulated CPU is slowest at, and most blocks of a scene with overdraw end right here, in the early
+     * depth test). Steep planes (more than half the depth range per pixel) and programs that read gl_FragCoord.z take the
+     * float way below. */
+    int zfix = p->zfix && !S->needs_fragz && !sw_zfix_off;
+    if (zfix) {
+        s64 base = (s64)((p->zc + p->zx * (double)bx + p->zy * (double)by) * ZFIX_SCALE + ZFIX_HALF);
+        for (int l = 0; l < L; l++) {
+            s64 v = (base + p->zxf * lane_dx[l] + p->zyf * lane_dy[l]) >> 24;
+            zi[l] = v < 0 ? 0u : v > 0xFFFFFF ? 0xFFFFFFu : (u32)v;
+        }
+        if (zs_on && S->early_z) { cov = zs_test(st, zs, bx, by, cov, zi, p->front); if (!cov) return; }
+    }
     {
         double cx = (double)bx + 0.5, cy = (double)by + 0.5;
         float b1o = (float)(p->b1[0] * cx + p->b1[1] * cy + p->b1[2]), b2o = (float)(p->b2[0] * cx + p->b2[1] * cy + p->b2[2]);
@@ -667,15 +776,15 @@ static void shade_block(sw_worker *W, const sw_prim *p, int bx, int by, u32 cov)
             float dx = (float)lane_dx[l], dy = (float)lane_dy[l];
             b1[l] = b1o + b1x * dx + b1y * dy; b2[l] = b2o + b2x * dx + b2y * dy;
         }
-        for (int l = 0; l < L; l++) {
-            float zz = p->z0 + b1[l] * p->dz1 + b2[l] * p->dz2 + p->zoff;
-            z[l] = pgl_clampf(zz, 0.0f, 1.0f);
-            zi[l] = pgl_z24(z[l]);
+        if (!zfix) {
+            for (int l = 0; l < L; l++) {
+                float zz = p->z0 + b1[l] * p->dz1 + b2[l] * p->dz2 + p->zoff;
+                z[l] = pgl_clampf(zz, 0.0f, 1.0f);
+                zi[l] = pgl_z24(z[l]);
+            }
+            if (zs_on && S->early_z) { cov = zs_test(st, zs, bx, by, cov, zi, p->front); if (!cov) return; }
         }
     }
-    drv_image *zs = st->depth;
-    int zs_on = zs && (st->depth_test || st->stencil_test);
-    if (zs_on && S->early_z) { cov = zs_test(st, zs, bx, by, cov, zi, p->front); if (!cov) return; }
     int any_color = 0;
     for (int k = 0; k < PGL_MAX_DRAWBUFS; k++) if (st->color[k]) any_color = 1;
     if (S->early_z && (!any_color || !st->color_mask)) return;       /* depth-only pass */
@@ -735,7 +844,7 @@ static void shade_block(sw_worker *W, const sw_prim *p, int bx, int by, u32 cov)
     }
     sw_ir_env env;
     env.uniforms = st->uniforms; env.fragment = 1; env.ddy_sign = 1.0f; env.tex_ctx = (void *)S; env.tex = sw_tex_sample;
-    sw_ir_exec(&gp->fs, R, &env);
+    sw_run(st->program->jit_fs, &gp->fs, R, &env);
     if (gp->fs.uses_kill) { for (int l = 0; l < L; l++) if (env.kill[l]) cov &= ~(1u << l); if (!cov) return; }
     const sw_reg *c0 = gp->color_reg[0] >= 0 ? &R[gp->color_reg[0]] : NULL;
     if (st->alpha_test && c0) {
@@ -763,6 +872,21 @@ static void raster_tri(sw_worker *W, const sw_prim *p, int tx0, int ty0, int tx1
     if (x0 >= x1 || y0 >= y1) return;
     s64 ea0 = p->ea[0], ea1 = p->ea[1], ea2 = p->ea[2], eb0 = p->eb[0], eb1 = p->eb[1], eb2 = p->eb[2];
     s64 m0 = (ea0 > 0 ? ea0 * 3 : 0) + (eb0 > 0 ? eb0 * 3 : 0), m1 = (ea1 > 0 ? ea1 * 3 : 0) + (eb1 > 0 ? eb1 * 3 : 0), m2 = (ea2 > 0 ? ea2 * 3 : 0) + (eb2 > 0 ? eb2 * 3 : 0);
+    /* hierarchical depth: with a LESS / LEQUAL test and no stencil, a block (or the whole tile) whose largest
+     * stored depth is below every depth the triangle can have there fails as a whole - nothing is shaded */
+    const pgl_draw_state *st = &p->st->s;
+    drv_image *hz = st->depth && st->depth->hiz && st->depth_test && !st->stencil_test && (st->depth_func == GL_LESS || st->depth_func == GL_LEQUAL) && p->st->gp->depth_reg < 0 && !sw_hiz_off ? st->depth : NULL;
+    int hz_eq = hz && st->depth_func == GL_LESS;     /* LESS: fails when equal too */
+    double hzmin = 0;
+    if (hz) {
+        hzmin = (p->zx < 0 ? p->zx * 3 : 0) + (p->zy < 0 ? p->zy * 3 : 0);
+        if ((x1 - x0) * (y1 - y0) >= 512) {         /* worth a look at the whole tile */
+            u32 tmax = hiz_tile_max(hz, tx0, ty0);
+            double zmin = p->zc + (p->zx < 0 ? p->zx * (x1 - 1) : p->zx * x0) + (p->zy < 0 ? p->zy * (y1 - 1) : p->zy * y0);
+            u32 zf = hiz_floor(zmin);
+            if (hz_eq ? zf >= tmax : zf > tmax) { W->hiz_tiles++; return; }
+        }
+    }
     for (int by = y0 & ~3; by < y1; by += 4) {
         s64 r0 = p->e0[0] + eb0 * by, r1 = p->e0[1] + eb1 * by, r2 = p->e0[2] + eb2 * by;
         for (int bx = x0 & ~3; bx < x1; bx += 4) {
@@ -776,7 +900,12 @@ static void raster_tri(sw_worker *W, const sw_prim *p, int tx0, int ty0, int tx1
             }
             if (bx < x0 || by < y0 || bx + 4 > x1 || by + 4 > y1)
                 for (int l = 0; l < L; l++) { int x = bx + lane_dx[l], y = by + lane_dy[l]; if (x < x0 || x >= x1 || y < y0 || y >= y1) cov &= ~(1u << l); }
-            if (cov) shade_block(W, p, bx, by, cov);
+            if (!cov) continue;
+            if (hz) {
+                u32 zf = hiz_floor(p->zc + p->zx * bx + p->zy * by + hzmin), bmax = hz->hiz[(by >> 2) * hz->hzw + (bx >> 2)];
+                if (hz_eq ? zf >= bmax : zf > bmax) { W->hiz_blocks++; continue; }
+            }
+            shade_block(W, p, bx, by, cov);
         }
     }
 }
@@ -804,6 +933,15 @@ static void do_clear(const sw_clearcmd *c, int tx0, int ty0, int tx1, int ty1)
             if (!c->zs_keep) for (int x = x0; x < xe; x++) row[x] = c->zs;
             else for (int x = x0; x < xe; x++) row[x] = (row[x] & c->zs_keep) | (c->zs & ~c->zs_keep);
         }
+        if (img->hiz && (c->zs_keep & 0xFFFFFF00u) != 0xFFFFFF00u) {
+            int whole = !(c->zs_keep & 0xFFFFFF00u) && x0 == tx0 && y0 == ty0 && x1 == tx1 && y1 == ty1;
+            if (whole) {                                   /* the common case: the whole tile has one depth now */
+                int by1 = PGL_MIN((ty1 + 3) >> 2, img->hzh), bx1 = PGL_MIN((tx1 + 3) >> 2, img->hzw);
+                for (int y = ty0 >> 2; y < by1; y++) for (int x = tx0 >> 2; x < bx1; x++) img->hiz[y * img->hzw + x] = c->zs >> 8;
+                int ti = (ty0 / SW_TILE) * img->htw + tx0 / SW_TILE;
+                img->hiz_tile[ti] = c->zs >> 8; img->hiz_tile_dirty[ti] = 0;
+            } else for (int y = y0 & ~3; y < y1 && y < img->h; y += 4) for (int x = x0 & ~3; x < x1 && x < img->w; x += 4) hiz_block(img, x, y);
+        }
     }
 }
 
@@ -828,7 +966,11 @@ static void sw_flush(pgl_driver *drv)
     sw_driver *d = (sw_driver *)drv;
     if (!d->queued) return;
     plat_parallel(tile_task, d, d->tx * d->ty);
-    for (int i = 0; i < MAX_WORKERS; i++) { d->w[i].loaded = NULL; drv->fragments += d->w[i].fragments; d->w[i].fragments = 0; }
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        sw_worker *w = &d->w[i];
+        w->loaded = NULL; drv->fragments += w->fragments; drv->hiz_blocks += w->hiz_blocks; drv->hiz_tiles += w->hiz_tiles;
+        w->fragments = w->hiz_blocks = w->hiz_tiles = 0;
+    }
     d->queued = 0;
     d->last = NULL;
     q_reset(d);
@@ -883,7 +1025,10 @@ pgl_driver *sw_driver_create(void)
     d->base.name = "Portals GL (software rasteriser, SSE2)";
     d->base.destroy = sw_destroy;
     d->base.image_create = sw_image_create; d->base.image_destroy = sw_image_destroy;
-    d->base.image_write = sw_image_write; d->base.image_read = sw_image_read; d->base.image_map = sw_image_map;
+    d->base.image_write = sw_image_write; d->base.image_read = sw_image_read; d->base.image_map = sw_image_map; d->base.image_wrap = sw_image_wrap;
+    { const char *v = getenv("PGL_HIZ"); if (v) sw_hiz_off = v[0] == '0'; }
+    { const char *v = getenv("PGL_TEXFIX"); if (v) sw_tex_fixed_off = v[0] == '0'; }
+    { const char *v = getenv("PGL_ZFIX"); if (v) sw_zfix_off = v[0] == '0'; }
     d->base.texture_create = sw_texture_create; d->base.texture_destroy = sw_texture_destroy; d->base.texture_set_image = sw_texture_set_image;
     d->base.program_create = sw_program_create; d->base.program_destroy = sw_program_destroy;
     d->base.draw = sw_draw; d->base.clear = sw_clear; d->base.flush = sw_flush;

@@ -393,3 +393,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     outb(0xF4, 0);                                                         /* isa-debug-exit */
     for (;;) __asm__ volatile("cli; hlt");
 }
+
+/* S3 (kapi.h KAPI v1.4): this test kernel never sleeps. */
+void pm_register(pm_dev_t *p) { (void)p; }

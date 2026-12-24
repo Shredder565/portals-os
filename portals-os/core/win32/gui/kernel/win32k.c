@@ -536,10 +536,15 @@ static u64 k_CreateWindow(const cw_args *ua)
     if (!parent) {
         rect_t wa;
         wm_work_area(&wa);
+        int defpos = x == CW_USEDEFAULT;
         if (x == CW_USEDEFAULT) { x = 80 + (cascade % 8) * 32; y = 50 + (cascade % 8) * 32; cascade++; }
         if (y == CW_USEDEFAULT) y = 50;
         if (cx == CW_USEDEFAULT) { cx = rmin(720, wa.r - x - 20); cy = (cy == CW_USEDEFAULT) ? rmin(500, wa.b - y - 20) : cy; }
         if (cy == CW_USEDEFAULT) cy = rmin(500, wa.b - y - 20);
+        if (defpos) {                                     /* a default position never puts a window that fits past the work area */
+            if (x + cx > wa.r - 8 && cx <= wa.r - wa.l) x = wa.r - 8 - cx < wa.l ? wa.l : wa.r - 8 - cx;
+            if (y + cy > wa.b - 8 && cy <= wa.b - wa.t) y = wa.b - 8 - cy < wa.t ? wa.t : wa.b - 8 - cy;
+        }
     } else {
         if (x == CW_USEDEFAULT) x = 0;
         if (y == CW_USEDEFAULT) y = 0;
@@ -571,9 +576,11 @@ static void activate_next(wnd *except)
 {
     for (wnd *t = g_ztop; t; t = t->znext)
         if (t != except && (t->style & WS_VISIBLE) && !t->minimized && !(t->style & WS_DISABLED) &&
-            !(t->exstyle & WS_EX_TOOLWINDOW) && (!except || t->pid == except->pid)) { wnd_activate(t, WA_ACTIVE); return; }
+            !(t->exstyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && t != shell_desktop_window() &&
+            (!except || t->pid == except->pid)) { wnd_activate(t, WA_ACTIVE); return; }
     for (wnd *t = g_ztop; t; t = t->znext)
-        if (t != except && (t->style & WS_VISIBLE) && !t->minimized && !(t->style & WS_DISABLED)) { wnd_activate(t, WA_ACTIVE); return; }
+        if (t != except && (t->style & WS_VISIBLE) && !t->minimized && !(t->style & WS_DISABLED) &&
+            !(t->exstyle & WS_EX_NOACTIVATE)) { wnd_activate(t, WA_ACTIVE); return; }
     wnd_activate(NULL, 0);
 }
 
@@ -582,11 +589,21 @@ static prop *props;
 
 void wm_forget(wnd *w);
 
+/* UIPI (uipi.c): may the calling process send msg to / change a window of a process with a higher
+ * integrity level? UIPI_CHANGE: anything that alters the window. */
+int uipi_allows(wnd *w, UINT msg);
+int uipi_allows_pid(u32 pid, UINT msg);
+void uipi_window_gone(HWND h);
+#define UIPI_CHANGE 0xFFFFFFFFu
+
 static void free_window(wnd *w)
 {
     ULONG_PTR i = ((ULONG_PTR)w->hwnd - HBASE) / 4;
     wm_forget(w);
     clip_window_destroyed(w);
+    if (!w->parent) shell_window_gone(w);
+    uipi_window_gone(w->hwnd);
+    share_window_gone(w);
     if (g_focus == w) g_focus = NULL;
     if (g_capture == w) g_capture = NULL;
     if (g_active == w) g_active = NULL;
@@ -637,6 +654,7 @@ static u64 k_DestroyWindow(HWND h)
 {
     W32_LOCK();
     wnd *w = wnd_get(h);
+    if (w && !uipi_allows(w, UIPI_CHANGE)) w = NULL;
     if (w) wnd_destroy(w);
     W32_UNLOCK();
     return w != NULL;
@@ -650,6 +668,7 @@ void user_thread_exit(u32 tid, u32 pid, int last)
             if (wtab[i] && (wtab[i]->tid == tid || (last && wtab[i]->pid == pid)) && (pass || !wtab[i]->parent)) wnd_destroy(wtab[i]);
     for (int k = 0; k < MAXTIMERS; k++) if (timers[k].tid == tid) timers[k].used = 0;
     clip_thread_exit(tid, pid);
+    shell_thread_exit(tid);
     for (msgq **pp = &queues; *pp; ) {
         if ((*pp)->tid == tid) { msgq *q = *pp; *pp = q->next; kg_free(q); }
         else pp = &(*pp)->next;
@@ -756,7 +775,7 @@ void wnd_show(wnd *w, int cmd)
         break;
     default:
         if (w->minimized) { w->minimized = 0; send_size(w); }
-        wnd_activate(w, WA_ACTIVE);
+        if (!(w->exstyle & WS_EX_NOACTIVATE)) wnd_activate(w, WA_ACTIVE);
         break;
     }
     if (!was) wnd_invalidate(w, NULL, 1);
@@ -769,7 +788,7 @@ static u64 k_ShowWindow(HWND h, int cmd)
 {
     W32_LOCK();
     wnd *w = wnd_get(h);
-    if (!w) { W32_UNLOCK(); return 0; }
+    if (!w || !uipi_allows(w, UIPI_CHANGE)) { W32_UNLOCK(); return 0; }
     BOOL was = (w->style & WS_VISIBLE) != 0;
     if (cmd == SW_SHOWDEFAULT || cmd == SW_SHOWNORMAL) cmd = w->maximized ? SW_RESTORE : SW_SHOW;
     if (cmd == SW_MAXIMIZE) cmd = SW_SHOWMAXIMIZED;
@@ -790,7 +809,7 @@ static u64 k_SetWindowPos(HWND h, HWND after, u64 xy, u64 cxcy, UINT flags)
     int x = (int)(u32)xy, y = (int)(u32)(xy >> 32), cx = (int)(u32)cxcy, cy = (int)(u32)(cxcy >> 32);
     W32_LOCK();
     wnd *w = wnd_get(h);
-    if (!w) { W32_UNLOCK(); return 0; }
+    if (!w || !uipi_allows(w, UIPI_CHANGE)) { W32_UNLOCK(); return 0; }
     if (flags & SWP_FRAMECHANGED) {
         nc_metrics(w->style, w->exstyle, w->parent != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
         if (w->menu_h) w->nct += w->menu_h;
@@ -830,13 +849,14 @@ void wnd_activate(wnd *w, int how)
         wm_paint_nc(old);
         wm_dirty_window(old);
     }
-    if (!w) { wnd_set_focus(NULL); return; }
+    if (!w) { wnd_set_focus(NULL); shell_window_activated(NULL); return; }
     wm_raise(w);
     wnd_post_sent(w, WM_NCACTIVATE, TRUE, 0);
     wnd_post_sent(w, WM_ACTIVATE, how ? (WPARAM)how : WA_ACTIVE, (LPARAM)(old ? old->hwnd : NULL));
     if (!g_focus || wnd_top(g_focus) != w) wnd_set_focus(w);
     wm_paint_nc(w);
     wm_window_changed(w);
+    shell_window_activated(w);
 }
 
 static u64 k_Focus(int op, HWND h)
@@ -1116,10 +1136,13 @@ static u64 k_Metrics(int op, int i, void *out)
 {
     const fb_info_t *fb = fb_get();
     int W = g_scr_w ? g_scr_w : fb ? (int)fb->width : 1024, H = g_scr_h ? g_scr_h : fb ? (int)fb->height : 768;
+    rect_t wa = mkrect(0, 0, W, H - TASKBAR_H);
+    W32_LOCK();
+    shell_work_area(&wa, W, H);                         /* a shell program's taskbar decides (shell.c) */
+    W32_UNLOCK();
     if (op == 1) {
         if (!UOK(out, sizeof(RECT), 1)) return 0;
-        rect_t r = mkrect(0, 0, W, H - TASKBAR_H);
-        memcpy(out, &r, sizeof r);
+        memcpy(out, &wa, sizeof wa);
         return 1;
     }
     switch (i) {
@@ -1133,7 +1156,7 @@ static u64 k_Metrics(int op, int i, void *out)
     case 13: case 14: return 24;         /* SM_CXCURSOR */
     case 15: return 0;                   /* SM_CYMENU */
     case 16: return W;                   /* SM_CXFULLSCREEN */
-    case 17: return H - TASKBAR_H - CAPTION_H;
+    case 17: return wa.b - wa.t - CAPTION_H;
     case 19: return 1;                   /* SM_MOUSEPRESENT */
     case 28: return 140;                 /* SM_CXMIN */
     case 29: return CAPTION_H + 8;
@@ -1143,7 +1166,7 @@ static u64 k_Metrics(int op, int i, void *out)
     case 36: case 37: return 4;          /* SM_CXDOUBLECLK */
     case 43: return 3;                   /* SM_CMOUSEBUTTONS */
     case 49: case 50: return 16;         /* SM_CXSMICON */
-    case 61: return W; case 62: return H - TASKBAR_H;
+    case 61: return wa.r - wa.l; case 62: return wa.b - wa.t;
     case 75: return 1;                   /* SM_MOUSEWHEELPRESENT */
     case 78: return W; case 79: return H;
     case 80: return 1;                   /* SM_CMONITORS */
@@ -1191,7 +1214,7 @@ static u64 k_SetLong(HWND h, int i, LONG_PTR v, int size, int unicode)
 {
     W32_LOCK();
     wnd *w = wnd_get(h);
-    if (!w) { W32_UNLOCK(); return 0; }
+    if (!w || !uipi_allows(w, UIPI_CHANGE)) { W32_UNLOCK(); return 0; }
     LONG_PTR old = get_long(w, i, size);
     switch (i) {
     case GWLP_WNDPROC: w->proc = (WNDPROC)v; w->unicode = unicode; break;
@@ -1253,7 +1276,7 @@ static u64 k_Prop(int op, HWND h, const wchar *uname, HANDLE v)
     if (IS_INTRES(uname) || ucopy_w(name, uname, 32) < 0) return 0;
     u64 r = 0;
     W32_LOCK();
-    if (!wnd_get(h)) { W32_UNLOCK(); return 0; }
+    if (!wnd_get(h) || (op != 1 && !uipi_allows(wnd_get(h), UIPI_CHANGE))) { W32_UNLOCK(); return 0; }
     for (prop **pp = &props; *pp; pp = &(*pp)->next)
         if ((*pp)->h == h && !wstricmp((*pp)->name, name)) {
             prop *p = *pp;
@@ -1278,7 +1301,7 @@ void wnd_set_text(wnd *w, const wchar *t)
     if (!n) return;
     kg_free(w->text);
     w->text = n;
-    if (!w->parent) wm_window_changed(w);
+    if (!w->parent) { wm_window_changed(w); shell_window_update(w, 1); }
 }
 
 static u64 k_Text(int op, HWND h, wchar *ubuf, int n)
@@ -1289,6 +1312,7 @@ static u64 k_Text(int op, HWND h, wchar *ubuf, int n)
         if (ucopy_w(t, ubuf, 4096) < 0) { kg_free(t); return 0; }
         W32_LOCK();
         wnd *w = wnd_get(h);
+        if (w && !uipi_allows(w, UIPI_CHANGE)) w = NULL;
         if (w) { wnd_set_text(w, t); if (w->parent) wnd_invalidate(w, NULL, 1); }
         W32_UNLOCK();
         kg_free(t);
@@ -1297,6 +1321,7 @@ static u64 k_Text(int op, HWND h, wchar *ubuf, int n)
     W32_LOCK();
     wnd *w = wnd_get(h);
     u64 r = 0;
+    if (w && !uipi_allows(w, 0x000D /* WM_GETTEXT */)) w = NULL;   /* a lower-integrity process does not read a higher one's text */
     if (w && op == 2) r = (u64)wstrlen(w->text);
     else if (w && op == 0 && n > 0) {
         int len = rmin(wstrlen(w->text), n - 1);
@@ -1446,17 +1471,30 @@ static u64 k_PostMessage(HWND h, UINT msg, WPARAM wp, LPARAM lp, int kind)
         if (q) { q->quit = 1; q->quit_code = (int)wp; if (!q->pid) q->pid = current_pid(); kevent_set(&q->ev); }
     } else if (kind == 1) {                                /* PostThreadMessage: h = the thread id (0 = this thread) */
         u32 t = h ? (u32)(ULONG_PTR)h : current_tid();
-        if (t != current_tid() && !q_for(t, 0)) r = 0;     /* that thread has no message queue */
+        msgq *tq = t != current_tid() ? q_for(t, 0) : NULL;
+        if (t != current_tid() && !tq) r = 0;              /* that thread has no message queue */
+        else if (tq && tq->pid && !uipi_allows_pid(tq->pid, msg)) r = 2;   /* UIPI: ERROR_ACCESS_DENIED */
         else queue_post(t, NULL, msg, wp, lp, 0);
     } else if (!h) queue_post(current_tid(), NULL, msg, wp, lp, 0);
-    else if (h == (HWND)0xFFFF) { for (wnd *t = g_ztop; t; t = t->znext) wnd_post(t, msg, wp, lp); }
+    else if (h == (HWND)0xFFFF) { for (wnd *t = g_ztop; t; t = t->znext) if (uipi_allows(t, msg)) wnd_post(t, msg, wp, lp); }
     else {
         wnd *w = wnd_get(h);
         if (!w) r = 0;
+        else if (!uipi_allows(w, msg)) r = 2;              /* UIPI: a window of a higher integrity level */
         else queue_post(w->tid, w->hwnd, msg, wp, lp, kind == 3);
     }
     W32_UNLOCK();
     return r;
+}
+
+/* uipi.c: the process a GUI thread belongs to (tid), or of the index-th message queue (tid 0); 0 = none */
+u32 user_queue_pid(u32 tid, int index)
+{
+    for (msgq *q = queues; q; q = q->next) {
+        if (tid) { if (q->tid == tid) return q->pid; }
+        else if (index-- == 0) return q->pid ? q->pid : 1;
+    }
+    return 0;
 }
 
 static u64 k_KeyState(int op, int vk, BYTE *out)
@@ -1529,6 +1567,7 @@ void win32k_thread_exit(u32 tid, u32 pid, int last)
 {
     W32_LOCK();
     user_thread_exit(tid, pid, last);
+    if (last) share_process_gone(pid);      /* share.c: the present buffers its windows left mapped */
     W32_UNLOCK();
     gui_maybe_leave();
 }
@@ -1577,6 +1616,8 @@ static int win32k_init(void)
     gdi_syscalls_register();
     font_syscalls_register();
     clip_syscalls_register();
+    shell_syscalls_register();
+    share_syscalls_register();
     font_init();
     wm_init();
 #ifdef KAPI_THREAD_EXIT_HOOK

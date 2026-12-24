@@ -219,8 +219,25 @@ static void set_stopped(svc *s, DWORD code)
     s->connected = 0;
     s->nctl = 0;
 }
+/* The service's port name "\RPC Control\<service>" belongs to the account the service runs as: the
+ * kernel (src/lpc.c) lets only that account (or SYSTEM) create it, so nobody can answer in its place. */
+static void reserve_port(const wchar_t *name, const wchar_t *acct, int on)
+{
+    static const wchar_t *const key = L"SYSTEM\\CurrentControlSet\\Control\\Portals\\PortOwners";
+    wchar_t val[160];
+    HKEY k;
+    if (wcslen(name) > 120) return;
+    wcscpy(val, L"\\RPC Control\\"); wcscat(val, name);
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return;
+    if (on) {
+        const wchar_t *sid = acct && acct[0] && _wcsicmp(acct, L"LocalSystem") && _wcsicmp(acct, L".\\LocalSystem") ? L"S-1-5-19" : L"S-1-5-18";   /* LocalService is the only other account */
+        RegSetValueExW(k, val, 0, REG_SZ, (const BYTE *)sid, (DWORD)(wcslen(sid) + 1) * 2);
+    } else RegDeleteValueW(k, val);
+    RegCloseKey(k);
+}
 static void delete_now(svc *s)
 {
+    reserve_port(s->name, NULL, 0);
     wchar_t path[200];
     key_path(path, s->name);
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, path);
@@ -442,6 +459,7 @@ static void handle_request(const lpc_msg *m, const BYTE *data)
         sz(k, L"ObjectName", is_null(acct) || !acct[0] ? L"LocalSystem" : acct, REG_SZ);
         if (!is_null(deps) && deps[0]) set_multi(k, deps);
         RegCloseKey(k);
+        reserve_port(name, is_null(acct) ? NULL : acct, 1);
         if (!(s = find(name, 1))) { err = ERROR_NOT_ENOUGH_MEMORY; break; }
         logf_("service %ls created (%ls, start %lu)", name, path, start);
         granted = h->a ? h->a : SERVICE_ALL_ACCESS;
@@ -507,7 +525,7 @@ static void handle_request(const lpc_msg *m, const BYTE *data)
         if (start != SERVICE_NO_CHANGE) RegSetValueExW(k, L"Start", 0, REG_DWORD, (BYTE *)&start, 4);
         if (ec != SERVICE_NO_CHANGE) RegSetValueExW(k, L"ErrorControl", 0, REG_DWORD, (BYTE *)&ec, 4);
         if (!is_null(path)) sz(k, L"ImagePath", path, REG_EXPAND_SZ);
-        if (!is_null(acct)) sz(k, L"ObjectName", acct, REG_SZ);
+        if (!is_null(acct)) { sz(k, L"ObjectName", acct, REG_SZ); reserve_port(hd->s->name, acct, 1); }
         if (!is_null(deps)) set_multi(k, deps);
         if (!is_null(display)) sz(k, L"DisplayName", display, REG_SZ);
         RegCloseKey(k);

@@ -1,0 +1,8 @@
+# Direct3D test run (tests/d3d/run.sh): each demo opens the desktop with its
+# window, renders its frames, prints "D3DTEST ..." lines, holds the last frame
+# for the screenshot and exits; tests/d3d/d3d-test.py watches the serial log.
+ver
+mode cursor sw
+d3d9cube 40 7
+d3d11cubes 40 7
+shutdown

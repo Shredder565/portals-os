@@ -1,4 +1,4 @@
-# Portals GL: OpenGL on Portals Core (graphics milestone 2)
+# Portals GL: OpenGL on Portals Core, and the 3D pipeline under Direct3D (graphics milestone 2)
 
 > [!WARNING]
 > Early development. Test it in a virtual machine only.
@@ -9,6 +9,10 @@ below) with our own GLSL compiler, on a multi-threaded tile rasteriser. It is
 software today, but the pipeline sits behind a driver interface (`src/drv.h`)
 that a GPU backend can implement instead.
 
+The same pipeline (`src/`: shader IR, driver interface, software backend) is
+what `d3d9.dll` (`../d3d9/README.md`) and `d3d11.dll` + `dxgi.dll`
+(`../d3d11/README.md`) render with: they are front ends like `gl_*.c`.
+
 ## Layout
 
 | Path | What it is |
@@ -17,7 +21,10 @@ that a GPU backend can implement instead.
 | `src/glsl_pp.c`, `glsl_parse.c`, `glsl_gen.c`, `glsl.h` | **The GLSL compiler**: preprocessor, parser + type checker, IR generation with inlining, linker |
 | `src/ir.h` | **The shader IR** (what a backend receives) |
 | `src/drv.h` | **The driver interface** |
-| `src/sw_drv.c`, `sw_exec.c`, `sw_tex.c`, `sw.h` | **The software backend**: vertex processing, clipping, binning, tile rasteriser, IR interpreter, texture sampling |
+| `src/sw_drv.c`, `sw_exec.c`, `sw_jit.c`, `sw_tex.c`, `sw.h` | **The software backend**: vertex processing, clipping, binning, tile rasteriser with hierarchical depth, IR interpreter, x86-64 JIT, texture sampling |
+| `src/ir_build.c`, `ir_build.h` | building IR and linked programs without the GLSL compiler (the Direct3D byte-code translators) |
+| `src/winchain.h` | a window's colour buffers and how a frame reaches the compositor (shared window surfaces), for wgl.c, d3d9.dll and d3d11.dll |
+| `src/dxt.h` | S3TC / DXT / BC1-3 block decoding (d3d9.dll, d3d11.dll) |
 | `src/plat_win32.c`, `plat_posix.c`, `pgl.h`, `pgl_util.c` | threads / time (Win32 on Portals, pthreads on the build host), float math, printf |
 | `src/glenums.h` | the `GL_*` values, extracted from the Khronos headers (MIT) |
 | `wgl/wgl.c` | WGL: pixel formats, contexts, the window's buffers, SwapBuffers, wglGetProcAddress, WGL extensions |
@@ -25,7 +32,7 @@ that a GPU backend can implement instead.
 | `tools/mkexports.py` | collects the `PGLAPI` functions: prototypes, the wglGetProcAddress table, `opengl32.def` |
 | `../../tests/opengl/` | tests: `conf/` (host conformance against Mesa, GLSL unit tests), `apps/` (demo programs), `gl-test.py`, `run.sh` |
 
-`build.sh` builds `out/system/opengl32.dll` (about 670 KB) and `glu32.dll`
+`build.sh` builds `out/system/opengl32.dll` (about 730 KB) and `glu32.dll`
 (26 KB) with mingw-w64 like any Windows DLL; the images carry them in
 `C:\PORTALS\SYSTEM`. Everything in `src/` is portable C11: the same files are
 built for the build host by `tests/opengl/conf/build.sh`.
@@ -42,13 +49,22 @@ built for the build host by `tests/opengl/conf/build.sh`.
 2. `wglMakeCurrent` gives the context the window's buffers: two driver images
    of the client area's size (BGRA8, D24S8), row 0 at the bottom like a
    bottom-up DIB, so no flips anywhere.
-3. `SwapBuffers` flushes the driver and hands the colour image to the window
-   with `SetDIBitsToDevice` (one system call; the kernel copies it into the
-   window's surface and marks the rectangle dirty with `wm_dirty_surface`; the
-   compositor shows it on its next frame, at most 60 a second). With a swap
-   interval (`wglSwapIntervalEXT`, default 1) the call then sleeps to the next
-   multiple of 1/60 s since the previous swap - the compositor's pace; there is
-   no real vertical sync in the display drivers yet.
+3. `SwapBuffers` flushes the driver and **flips**: a double-buffered window
+   has two colour buffers that are *shared window surfaces* (`src/winchain.h`
+   on top of `win32/gui/kernel/share.c`: kernel pages mapped into the
+   process). The rasteriser renders straight into the one that is not on the
+   screen; the flip (one system call, `GdiSurfaceFlip`) makes it the one the
+   compositor reads for the window's client area and marks it dirty - no
+   pixel is copied on the way to the compositor. The next frame goes to the
+   other buffer, so the back buffer holds the frame before the last one after
+   a swap (the pixel format says `PFD_SWAP_EXCHANGE`). Where that cannot be
+   done - a window with child windows or a layered one (the kernel copies the
+   buffer into the window's surface instead, as before), a single-buffered
+   format, a bitmap, `PGL_SHARE=0`, or a gdi32 without `GdiSurface*` - the
+   frame goes through `SetDIBitsToDevice` as in milestone 1. With a swap
+   interval (`wglSwapIntervalEXT`, default 1) the call then sleeps to the
+   next multiple of 1/60 s since the previous swap - the compositor's pace;
+   there is no real vertical sync in the display drivers yet.
 4. Resizing: the buffers are re-created for the new client size at
    `glViewport`, `SwapBuffers` and `wglMakeCurrent`, so a program that calls
    `glViewport` in `WM_SIZE` just works. Single-buffered formats present at
@@ -101,7 +117,8 @@ polygon stipple, anti-aliased lines/points, evaluators, the accumulation
 buffer, `glBitmap` / `wglUseFontBitmaps` (text), selection and feedback
 (`glRenderMode` only accepts the calls and draws nothing), several shader
 objects per stage in one program, two contexts rendering at the same time on
-different threads (one driver per process). A context that asks for 3.3 gets
+different threads (one driver per process), the contents of the back buffer
+after `SwapBuffers` (exchanged, not copied: see above). A context that asks for 3.3 gets
 what is listed above, not all of 3.3.
 
 ## The GLSL compiler
@@ -164,9 +181,10 @@ software one. The model is that of a modern GPU API:
 | Object / call | What it is |
 | --- | --- |
 | `image_create(w, h, fmt)`, `image_write`, `image_read`, `image_map` | 2D pixel storage owned by the driver: a texture level or cube face, a renderbuffer, a window's buffer. `PGL_FMT_BGRA8` or `PGL_FMT_D24S8`. `image_map` is optional (GPU: NULL, readback is used) |
+| `image_wrap(w, h, fmt, pixels)` | optional: an image over memory the caller owns - a window surface shared with the compositor (a GPU backend imports its scan-out buffer here, or leaves it NULL and the frame is copied) |
 | `texture_create(target)`, `texture_set_image(tex, face, level, image)` | a set of images to sample from |
 | `program_create(glsl_program *)` | a linked pair of IR programs + uniform layout, attribute map (`vs_in`), varying map, fragment outputs |
-| `pgl_draw_state` | **one immutable state block per draw**: framebuffer images, viewport, scissor, rasteriser state, depth/stencil, alpha test, blend, logic op, colour mask, the program, the uniform values (vec4 slots), texture bindings with their sampler state |
+| `pgl_draw_state` | **one immutable state block per draw**: framebuffer images, viewport, scissor, rasteriser state, depth/stencil, alpha test, blend, logic op, colour mask, the program, the uniform values (vec4 slots), texture bindings with their sampler state. Two bits make it serve Direct3D as well: `clip_z01` (clip space z in [0, w]) and `flat_first` (flat shading takes the first vertex); a negative `vp_h` flips y (Direct3D front ends store images top row first) |
 | `draw(state, pgl_draw)` | one command: primitive mode, count, optional 32-bit indices, and **unshaded** vertex streams (one `float[4]` stream or one constant per attribute source: generic 0-15 and the conventional arrays). The backend runs the vertex program |
 | `clear(state, what, colour, depth, stencil, mask)` | honours scissor and write masks |
 | `flush()` | execute everything queued, return when done |
@@ -174,16 +192,64 @@ software one. The model is that of a modern GPU API:
 Backends may queue: the software one keeps a **command buffer per frame** (an
 arena of state blocks, shaded vertices and set-up triangles, binned per tile)
 and executes it at `flush()`; writes and reads of an image, and deleting
-anything, flush first. The front end converts client vertex data to the
-float streams, client pixels to BGRA8 / D24S8, and keeps all GL semantics
-(objects, errors, completeness, display lists), so a GPU backend has to do
-five things: (1) images and textures as GPU resources with upload/readback,
-(2) translate IR to its shading language or machine code (TGSI/NIR text for
-virgl, EU code for Intel), (3) map `pgl_draw_state` to pipeline state objects
-(it is plain data: hash it), (4) upload the vertex streams and indices and
-emit the draw, (5) present: give the window's colour image to the
-compositor (today a copy through `SetDIBitsToDevice`; a GPU backend would
-share the buffer with the compositor).
+anything, flush first. The front ends convert client vertex data to the
+float streams, client pixels to BGRA8 / D24S8, and keep all API semantics
+(objects, errors, completeness, display lists; Direct3D's state blocks, lost
+devices, reference counts).
+
+### What a hardware backend must implement
+
+No emulated GPU with 3D is available where this is developed (virgl needs a
+host render node, Intel Gen is not emulated), so there is no hardware backend
+yet and none was written blind. The interface is the contract; after this
+milestone it carries everything three front ends need - OpenGL 1.x-3.3,
+Direct3D 9 (fixed function and shader models 1-3) and Direct3D 11 (shader
+models 4-5) all reach a backend as the same five things:
+
+1. **Images and textures** as GPU resources: `image_create` (BGRA8, D24S8;
+   render target, depth buffer or texture level - the same object can be all
+   three over its life, as with a Direct3D render-target texture),
+   `image_write` / `image_read` as upload and read-back (they order
+   themselves against queued draws), `texture_create` / `texture_set_image`
+   to group levels and cube faces. `image_map` may be NULL. Sampler state
+   arrives per draw in `pgl_draw_state.samp[]` (filters, wraps, LOD range and
+   bias, base / max level, border colour, depth comparison), not as objects.
+2. **Programs**: `program_create(glsl_program)` gets two IR programs
+   (`ir.h`) plus the tables that connect them: vertex inputs (`vs_in`:
+   register <- attribute source), varyings (`vary`: vertex register ->
+   interpolated slot, flat / noperspective / colour flags), fragment inputs
+   (`fs_in`, incl. `gl_FragCoord`, facing, point coordinate), outputs
+   (`pos_reg`, `psize_reg`, clip distances, `color_reg[8]`, `depth_reg`) and
+   the uniform layout (vec4 slots; `ubc`: register <- slot per draw). The IR
+   is a structured vector register machine: translate it to the GPU's shading
+   language or machine code (TGSI / NIR text for virgl, EU code for Intel).
+   Two families of opcodes exist: the float ones (GLSL, Direct3D 9: integers
+   and booleans are floats) and the raw-bits ones (`IR_IADD` ... `IR_MOVC`,
+   `PGL_TEX_INTCOORD`: Direct3D 10+ integers and comparison masks in the same
+   registers). A backend that cannot run a program returns NULL and the
+   front end reports a failed link / shader creation.
+3. **Pipeline state** from `pgl_draw_state`: it is plain data - hash it into
+   pipeline state objects. Everything is in GL's vocabulary (`GL_LESS`,
+   `GL_SRC_ALPHA`, `GL_REPEAT` ...) whatever the front end. Conventions a
+   backend must honour: `clip_z01`, `flat_first`, the sign of `vp_h`,
+   `front_ccw` in the framebuffer's own row order, the top-left fill rule
+   (in the framebuffer's coordinates: left and lower-y edges inclusive),
+   pixel centres at .5 (Direct3D 9's half-pixel offset is already in the
+   viewport the front end passes), `depth_clamp`, polygon offset in units of
+   2^-24, one blend state for all colour targets.
+4. **Draws**: `draw(state, pgl_draw)` with **unshaded** vertex streams (one
+   `float[4]` stream or one constant per attribute source; integer
+   attributes of Direct3D 10+ are bit patterns in those floats), optional
+   32-bit indices, `vertex_id_base` and `instance_id`. The streams and the
+   uniform array are only valid during the call: upload or copy them.
+   Instancing is one `draw` per instance today (the per-instance attributes
+   are the constants); a backend that wants native instancing needs an
+   extension of `pgl_draw` (see Next). `clear` honours scissor and write
+   masks. `flush` returns when everything is on the images.
+5. **Present**: either implement `image_wrap` over the buffers of
+   `winchain.h` (the compositor then reads what the GPU rendered: the buffer
+   must be CPU-readable, or the compositor grows a GPU path), or leave it
+   NULL and the frame is read back and copied.
 
 ## The software backend
 
@@ -206,30 +272,77 @@ share the buffer with the compositor).
   shaded as **16 lanes** = four 2x2 quads: perspective-correct barycentrics,
   `noperspective` and `flat` varyings, two-sided colours, `gl_FragCoord`,
   `gl_FrontFacing`, `gl_PointCoord`.
+* **Hierarchical depth**: every depth image carries the largest depth of
+  each 4x4 block and of each 64x64 tile (kept exact by the depth test's
+  writes and by clears, reset to "unknown" by writes from outside). With a
+  `LESS` / `LEQUAL` test and no stencil test, a block - or, for large
+  triangles, the whole tile - whose stored maximum is below the smallest
+  depth the triangle can have there is rejected before anything is
+  interpolated or shaded. The smallest depth comes from the triangle's depth
+  plane with a margin, so the result is bit-identical with and without it
+  (`PGL_HIZ=0` turns it off; the tests compare). This is on top of the early
+  depth/stencil test per pixel.
 * **IR interpreter** (`sw_exec.c`): registers are structures of arrays
   (`float r[4][16]`), each instruction is a short loop over the lanes that
   GCC vectorises with SSE2; control flow uses per-lane masks (a stack of
   IF/LOOP/FUNC frames); while all lanes are active results are written
   directly. Derivatives come from the 2x2 quads (so texture level of detail
-  is per quad). No JIT yet.
-* **Per-fragment**: early depth/stencil when the program cannot discard or
-  write depth, else late; alpha test; 24-bit depth + 8-bit stencil in one
-  word; blending in float; logic ops; colour mask. No multisampling.
+  is per quad). It is the reference and the fallback of:
+* **The JIT** (`sw_jit.c`): IR to x86-64 machine code when a program is
+  created - SSE2 (4 lanes per instruction; the baseline of x86-64) or AVX2
+  (8 lanes) when CPUID has it and the OS saves the upper halves (XGETBV).
+  `PGL_JIT=0|sse2|avx2` chooses. It compiles exactly what the interpreter
+  does: the same registers in memory (so inputs, uniforms and outputs stay
+  where the rasteriser expects them - no register allocation), the same
+  execution masks, the same floating-point operations in the same order: no
+  FMA, no `rsqrtps` / `rcpps`, no SSE4.1 rounding. **Results are
+  bit-identical** to the interpreter's; nothing is reordered, so there is no
+  "within 1 ulp" list. The one documented exception is which NaN an
+  instruction returns when both operands are NaN (sign and payload depend on
+  operand order in the C compiler's code for the interpreter): two NaNs
+  compare equal in the tests. About 70 opcodes are compiled in line
+  (arithmetic, min/max/clamp, floor/fract/trunc/round, comparisons and
+  selects, dot products, the raw-integer group of Direct3D 10+, saturate and
+  write masks, blending through the execution mask inside control flow);
+  structured control flow becomes real jumps over fixed mask slots in a stack
+  frame; the rest (transcendental functions, texturing, indexed loads, matrix
+  inverse, derivatives) calls the interpreter's own function for one
+  instruction, so there is one implementation of each. Code is 100-300
+  bytes per IR instruction; executable memory comes from `VirtualAlloc`
+  (`mmap` on the host); a program that cannot be compiled (nesting deeper
+  than 24, no executable memory) runs in the interpreter.
+* **Per-fragment**: depth is interpolated in 24.24 fixed point from the
+  triangle's depth plane (float only for very steep planes and for programs
+  that read `gl_FragCoord.z`); early depth/stencil when the program cannot
+  discard or write depth - before any barycentric is computed -, else late;
+  alpha test; 24-bit depth + 8-bit stencil in one word; blending in float;
+  logic ops; colour mask. No multisampling.
 * **Textures**: nearest / bilinear / the four mipmap filters, level of detail
   from the quad's derivatives (+ bias, clamps), repeat / clamp / edge /
-  border / mirror, cube maps, shadow comparison.
+  border / mirror, cube maps, shadow comparison. Linear filtering of colour
+  images runs in integers: the coordinate rounded to 1/256 texel (the
+  sub-texel precision GPUs filter with), the four texels - and the two mip
+  levels - weighted exactly in fixed point, one conversion to float at the
+  end; border texels and depth textures take the float path.
 
 ## Tests (`tests/opengl/run.sh`, in `test.sh`'s extra tests; `GL_TESTS=0` skips)
 
-1. **GLSL compiler unit tests** (`conf/glsltest.c`, host): 55 checks -
+1. **GLSL compiler unit tests** (`conf/glsltest.c`, host): 83 checks -
    shaders that must compile, 20 errors that must carry the right line number
    (undeclared identifier, missing `;`, type mismatch, bad swizzle, bad
    index, wrong overload, unterminated `#if`, macro argument count ...), link
    errors (unmatched varying, recursion), and 14 fragment shaders run through
    the interpreter and compared with C (loops with break/continue, early
    return, discard, out parameters, structs, arrays indexed at run time,
-   matrices, built-ins, the preprocessor, switch).
-2. **Conformance against Mesa** (`conf/scenes.c`, host): 20 scenes of 256x256
+   matrices, built-ins, the preprocessor, switch) - each of them also through
+   the SSE2 and the AVX2 JIT, bit for bit against the interpreter.
+2. **JIT against the interpreter** (`conf/jittest.c`, host): every data
+   opcode alone in 60 variants (write masks, swizzles, negate / absolute /
+   saturate modifiers, destination aliasing a source, inside and outside an
+   execution mask) and 3000 random IR programs with nested IF / LOOP / FUNC,
+   BRK, CONT, RET, KILL (454 000 instructions): 9480 of 9480 differential
+   cases identical, SSE2 and AVX2.
+3. **Conformance against Mesa** (`conf/scenes.c`, host): 20 scenes of 256x256
    rendered by Portals GL and by Mesa llvmpipe (EGL surfaceless, the same
    source file built twice) and compared by `conf/compare.py`: a scene
    passes when the share of pixels whose channels differ by more than its
@@ -244,22 +357,83 @@ share the buffer with the compositor).
    lines and points, GLSL 1.20 (loops, branches, discard, structs, texture),
    GLSL with built-in state, GLSL 3.30 core (VAO, instancing, cube map), FBO
    with two colour attachments + blit, texgen + clip plane, frustum clipping.
-   Result: 20 of 20; 17 scenes have no pixel beyond tolerance, the largest
-   shares are mipmaps 0.98 % (level-of-detail rounding), FBO 0.05 %, lines
-   and points 0.01 %.
-3. **In QEMU** (`gl-test.py`, 2 CPUs): `glcube` (GL 1.1: lit, textured,
+   The run compared with Mesa is the one **with the JIT on**. Result: 20 of
+   20; 17 scenes have no pixel beyond tolerance, the largest shares are
+   mipmaps 0.98 % (level-of-detail rounding), FBO 0.05 %, lines and points
+   0.01 %. Then the scenes are rendered again with `PGL_JIT_VERIFY=1` per
+   JIT mode - every vertex batch and every 4x4 pixel block of every scene
+   goes through the JIT and the interpreter (81 501 executions per mode, 0
+   differ) - and with the interpreter alone and with `PGL_HIZ=0`: the 20
+   image files must be byte-identical in all five runs.
+4. **Host micro-benchmarks** (`conf/fillbench.c` and the three demos built
+   for the host): printed, not judged; see Performance.
+5. **In QEMU** (`gl-test.py`, 2 CPUs): `glcube` (GL 1.1: lit, textured,
    mipmapped cube with GLU), `gears` (glxgears: display lists, flat/smooth
    shading) and `gl33` (3.3 core context through
    `wglCreateContextAttribsARB`, all functions through `wglGetProcAddress`,
    GLSL 3.30 Phong with a light loop, texture, instancing, a procedural
-   background): 28 checks on their serial output (pixel format, renderer,
+   background): 34 checks on their serial output (pixel format, renderer,
    context version, frame rate, GL errors, the window resized to 480x360
-   while running) and on a screenshot of each.
+   while running, SwapBuffers flipping shared surfaces without a copy) and on
+   a screenshot of each. Each demo then runs once more as `NAME 40 0 base`
+   with `PGL_JIT=0 PGL_HIZ=0 PGL_SHARE=0 PGL_TEXFIX=0 PGL_ZFIX=0`: milestone
+   1's backend, for a before / after in the same boot. The driver also
+   reports the fastest frame and the emulator's CPU time per frame, because
+   frame rates on a shared build host mostly measure the neighbours.
 
-Frame rates at 640x480 in QEMU **without KVM** (TCG, 2 vCPUs; every float
-operation is emulated in software, so these say little about real hardware):
-glcube 5-9 frames/s, gears 9-10, gl33 1.1-1.25 (two full-screen shader passes); two runs on a shared 2-CPU host.
-On the build host the 20 conformance scenes render in 0.11 s altogether.
+## Performance
+
+Measured on the build host of this milestone: 2 CPUs **shared with three
+other build jobs** (load average 2-5), so every number below moved by
++-30 % between runs; the ratios inside one run are the meaningful part.
+
+**In QEMU without KVM** (TCG, 2 vCPUs, 640x480; every float operation is
+emulated in software, so this says little about real hardware). "Before" is
+the same demo in the same boot with `PGL_JIT=0 PGL_HIZ=0 PGL_SHARE=0
+PGL_TEXFIX=0 PGL_ZFIX=0` - milestone 1's backend:
+
+| frames/s | milestone 1 README | before (two runs) | after (two runs) | fastest frame after |
+| --- | --- | --- | --- | --- |
+| glcube | 5 - 9 | 6.2, 5.1 | 8.5, 7.7 | 71 - 109 ms |
+| gears | 9 - 10 | 13.3, 11.0 | 18.4, 12.9 | 42 - 65 ms |
+| gl33 | 1.1 - 1.25 | 1.24, 1.62 | 1.88, 2.35 | 360 - 380 ms |
+
+That is 1.2 - 1.5 times, not more, and the JIT is the smallest part of it:
+under TCG a packed SSE instruction costs a call into the emulator's
+soft-float code whether the interpreter's compiled loop or JIT-generated
+code executes it, so only the dispatch the JIT removes is saved. What helps
+there is doing fewer float operations: depth interpolated in integers with
+the early test before anything else is computed (a block that fails the
+depth test now costs no float work), bilinear / trilinear filtering in
+integers, and not composing the frame twice. On real hardware the ranking
+is the opposite:
+
+**Natively on the build host** (the same sources built with gcc,
+`tests/opengl/conf`; megapixels shaded and written per second, 640x480
+full-screen quads, all CPUs):
+
+| Mpixels/s | flat | textured | GLSL arithmetic | GLSL sin / pow / exp2 | 8 layers front to back |
+| --- | --- | --- | --- | --- | --- |
+| interpreter | 67 | 27 | 25 | 19 | 171 |
+| SSE2 JIT | 105 | 36 | 84 | 44 | 510 |
+| AVX2 JIT | 77 - 109 | 29 - 40 | 60 - 93 | 31 - 37 | 417 - 543 |
+| ... without hierarchical depth | | | | | 206 - 256 |
+
+The demos off-screen on the host, interpreter -> SSE2 JIT: glcube 319 -> 419
+frames/s (18.6 -> 24.5 Mpixels/s), gears 236 -> 309 (27 -> 36), gl33 27 ->
+70 (10 -> 27). The JIT is 1.3 times on fixed-function fragments (a
+two-instruction program: interpolation, texturing and the frame buffer write
+are the cost), 3.4 times on arithmetic shaders, 2.3 times where
+transcendental functions dominate (they are still the interpreter's code);
+the hierarchical depth test is 2 - 2.5 times on hidden layers. AVX2 is not
+faster than SSE2 on this host: IR registers live in memory, so the JIT's
+code is bound by loads and stores, not by lane count - the case for a
+register allocator (Next). The 20 conformance scenes render in 0.1 s.
+
+Switches (environment variables, read when the driver starts): `PGL_JIT=0 |
+sse2 | avx2`, `PGL_JIT_VERIFY=1` (run both, compare), `PGL_HIZ=0`,
+`PGL_TEXFIX=0` (float texture filtering), `PGL_ZFIX=0` (float depth),
+`PGL_SHARE=0` (copying SwapBuffers), `PGL_THREADS=n` (host).
 
 ## virtio-gpu 3D (virgl)
 
@@ -274,14 +448,24 @@ to submit a command stream; the backend translates IR to TGSI text and
 
 ## Next
 
-* GPU backends behind `drv.h`: virgl (above), Intel Gen (after the display
-  driver's stage 3: GEM-like buffers, batch buffers, execlists), NVIDIA.
-* The software backend: an x86-64 JIT for the IR (the interpreter's
-  dispatch and the masks are most of the cost of small shaders), SSE-packed
-  texture fetches, vertex shading on all CPUs, hierarchical depth, sharing
-  the window surface with the compositor instead of copying.
-* **Direct3D 9 / 11** on the same pipeline: `d3d9.dll` / `d3d11.dll` front
-  ends that produce `pgl_draw_state` + draws; an HLSL-bytecode (DXBC) to IR
-  translator next to the GLSL compiler; then DXGI swap chains on the present
-  path. **Vulkan**: an ICD whose SPIR-V front end produces the same IR.
+* GPU backends behind `drv.h` ("What a hardware backend must implement"):
+  virgl (above), Intel Gen (after the display driver's stage 3: GEM-like
+  buffers, batch buffers, execlists), NVIDIA. For them: native instancing in
+  `pgl_draw` (a per-instance stream flag and an instance count), per-target
+  blend state, more image formats (float / sRGB / integer), 3D and array
+  textures, multisampling.
+* The software backend: the JIT keeps IR registers in memory - a register
+  allocator and in-line transcendental functions (bit-exact twins of the
+  `pgl_*` functions in `pgl.h`) are the next step for shader-heavy scenes;
+  SSE-packed texture fetches and vectorised attribute interpolation for
+  texture-heavy ones (after the JIT they are most of a simple frame);
+  vertex shading on all CPUs.
+* One shared pipeline DLL: `opengl32.dll`, `d3d9.dll` and `d3d11.dll` each
+  link their own copy of `src/` today (about 350 KB each).
+* **Direct3D 12 and Vulkan**: both want what the hardware backends want - a
+  command-buffer level under `drv.h` (explicit queues, pipeline state
+  objects, descriptor tables instead of one state block per draw); SPIR-V and
+  DXIL front ends that produce the same IR (DXIL needs a bitcode reader).
+  Direct3D 10 (`d3d10.dll`, `d3d10_1.dll`) is a thin layer over the Direct3D
+  11 objects.
 * GL itself: the list under "Not yet", GL 4.x.

@@ -98,15 +98,18 @@ typedef struct cm_key {
 typedef struct cm_hive {
     const char *file;                        /* "SYSTEM": C:\PORTALS\CONFIG\SYSTEM */
     cm_key *root;
+    char *path;                              /* a user's hive: its full file name (C:\Users\<name>\NTUSER.DAT) */
     int dirty, loaded_from_file, failed;
     u64 changed_ms, seq;
 } cm_hive;
 
 static cm_key *reg_root, *machine, *users, *hkcu, *hkcr_user, *hkcr_machine;
 #define NHIVES 5
-static cm_hive hives[NHIVES] = { { "SYSTEM", 0, 0, 0, 0, 0, 0 }, { "SOFTWARE", 0, 0, 0, 0, 0, 0 },
-                            { "DEFAULT", 0, 0, 0, 0, 0, 0 }, { "NTUSER", 0, 0, 0, 0, 0, 0 },
-                            { "SAM", 0, 0, 0, 0, 0, 0 } };       /* the account database (src/se.c): SYSTEM only */
+#define MAXHIVES 16                          /* + the hives of the other accounts' profiles (cm_user_profile) */
+static cm_hive hives[MAXHIVES] = { { "SYSTEM", 0, 0, 0, 0, 0, 0, 0 }, { "SOFTWARE", 0, 0, 0, 0, 0, 0, 0 },
+                            { "DEFAULT", 0, 0, 0, 0, 0, 0, 0 }, { "NTUSER", 0, 0, 0, 0, 0, 0, 0 },
+                            { "SAM", 0, 0, 0, 0, 0, 0, 0 } };    /* the account database (src/se.c): SYSTEM only */
+static int nhives = NHIVES;
 static int cm_ready, cm_files;               /* tree built; hives are backed by files */
 
 /* Sleeping locks: a flag taken with one atomic exchange, and an auto-reset
@@ -417,8 +420,9 @@ static void hive_clear(cm_key *k)                /* free everything under a hive
 
 static char *hive_path(const cm_hive *h, const char *suffix)
 {
-    char *p = kmalloc(96);
-    if (p) fmt_snprintf(p, 96, CONFIG_DIR "\\%s%s", h->file, suffix);
+    char *p = kmalloc(200);
+    if (p && h->path) fmt_snprintf(p, 200, "%s%s", h->path, suffix);
+    else if (p) fmt_snprintf(p, 200, CONFIG_DIR "\\%s%s", h->file, suffix);
     return p;
 }
 
@@ -445,13 +449,11 @@ static u8 *read_file(const char *path, u64 *size)
     return b;
 }
 
-/* 1 if the file holds a good hive (then it is loaded into h->root) */
-static int hive_try_load(cm_hive *h, const char *suffix)
+/* 1 if the file holds a good hive (then it is loaded into root) */
+static int hive_load_file(const char *path, cm_key *root, u64 *seq)
 {
-    char *path = hive_path(h, suffix);
     u64 n = 0;
     u8 *b = path ? read_file(path, &n) : NULL;
-    kfree(path);
     if (!b) return 0;
     int ok = 0;
     u32 magic, ver, len, crc;
@@ -459,12 +461,19 @@ static int hive_try_load(cm_hive *h, const char *suffix)
         memcpy(&magic, b, 4); memcpy(&ver, b + 4, 4); memcpy(&len, b + 8, 4); memcpy(&crc, b + 12, 4);
         if (magic == HV_MAGIC && (ver == 1 || ver == 2) && len <= n - HV_HEADER && crc32(b + HV_HEADER, len) == crc) {
             rd_t r = { b + HV_HEADER, b + HV_HEADER + len, 0, ver };
-            de_key(&r, h->root, 0);
-            if (r.bad || r.p != r.end) hive_clear(h->root);
-            else { ok = 1; memcpy(&h->seq, b + 16, 8); }
+            de_key(&r, root, 0);
+            if (r.bad || r.p != r.end) hive_clear(root);
+            else { ok = 1; if (seq) memcpy(seq, b + 16, 8); }
         }
     }
     kfree(b);
+    return ok;
+}
+static int hive_try_load(cm_hive *h, const char *suffix)
+{
+    char *path = hive_path(h, suffix);
+    int ok = hive_load_file(path, h->root, &h->seq);
+    kfree(path);
     if (ok && suffix[0]) kprintf("[registry] %s: recovered from %s%s\n", h->file, h->file, suffix);
     return ok;
 }
@@ -518,7 +527,7 @@ static int hive_save(cm_hive *h)
     return e ? -1 : 0;
 }
 
-static void save_all(void) { for (int i = 0; i < NHIVES; i++) hive_save(&hives[i]); }
+static void save_all(void) { for (int i = 0; i < nhives; i++) hive_save(&hives[i]); }
 
 /* ---- default content ------------------------------------------------------------------ */
 static cm_key *dk(cm_key *root, const char *path)                   /* create path\like\this */
@@ -600,6 +609,7 @@ static void cpu_brand(char *out)
 }
 
 static void key_sddl(cm_key *k, const char *sddl);
+static void user_defaults(cm_key *u, const char *profile, int own_paths);
 static void defaults(void)
 {
     cm_key *sw = hives[1].root, *sys = hives[0].root, *u = hives[3].root, *d;
@@ -660,6 +670,10 @@ static void defaults(void)
     dk(sw, "Classes\\CLSID"); dk(sw, "Classes\\Interface"); dk(sw, "Classes\\TypeLib"); dk(sw, "Classes\\AppID");
     d = dk(sw, "Classes\\.txt"); dsz_new(d, "", "txtfile"); dsz_new(d, "Content Type", "text/plain");
     d = dk(sw, "Classes\\txtfile"); dsz_new(d, "", "Text Document");
+    /* the desktop's file types (core/apps): text files open in Notepad; Settings > Apps changes them per user */
+    d = dk(sw, "Classes\\txtfile\\shell\\open\\command"); dsz_new(d, "", "\"C:\\PORTALS\\APPS\\notepad.exe\" \"%1\"");
+    static const char *const text_ext[] = { ".log", ".ini", ".cfg", ".md", ".csv", ".bat", ".cmd", ".c", ".h" };
+    for (unsigned i = 0; i < sizeof text_ext / sizeof text_ext[0]; i++) { fmt_snprintf(buf, sizeof buf, "Classes\\%s", text_ext[i]); d = dk(sw, buf); dsz_new(d, "", "txtfile"); }
     d = dk(sw, "Classes\\.exe"); dsz_new(d, "", "exefile");
     d = dk(sw, "Classes\\exefile"); dsz_new(d, "", "Application");
     d = dk(sw, "Portals"); dsz(d, "Version", PORTALS_VERSION); dsz(d, "ConfigDirectory", CONFIG_DIR);
@@ -690,10 +704,21 @@ static void defaults(void)
     d = dk(sys, "Setup"); ddw(d, "SystemSetupInProgress", 0); ddw(d, "OOBEInProgress", 0);
 
     /* the user (HKEY_CURRENT_USER) */
-    d = dk(u, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders");
+    user_defaults(u, PROFILE_DIR, 0);
+    dk(hives[2].root, "Software\\Microsoft"); dk(hives[2].root, "Control Panel\\International");
+}
+
+/* What every user's hive has (HKEY_CURRENT_USER): the shell folders of the profile, the environment, the
+ * control panel's defaults. Values the user may have changed are only added when missing; own_paths:
+ * the absolute Shell Folders are this profile's (a hive that started as a copy of the default profile). */
+static void user_defaults(cm_key *u, const char *profile, int own_paths)
+{
+    char buf[200];
+    cm_key *d = dk(u, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders");
     cm_key *usf = dk(u, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders");
     for (unsigned i = 0; i < sizeof shell_folders / sizeof shell_folders[0]; i++) {
-        fmt_snprintf(buf, sizeof buf, PROFILE_DIR "\\%s", shell_folders[i].rel); dsz_new(d, shell_folders[i].name, buf);
+        fmt_snprintf(buf, sizeof buf, "%s\\%s", profile, shell_folders[i].rel);
+        if (own_paths) dsz(d, shell_folders[i].name, buf); else dsz_new(d, shell_folders[i].name, buf);
         wchar w[64];
         if (!val_find(usf, w, a2wn(shell_folders[i].name, w, 64))) {
             fmt_snprintf(buf, sizeof buf, "%%USERPROFILE%%\\%s", shell_folders[i].rel); dex(usf, shell_folders[i].name, buf);
@@ -710,7 +735,6 @@ static void defaults(void)
     dsz_new(d, "sThousand", ","); dsz_new(d, "sList", ","); dsz_new(d, "iCountry", "1"); dsz_new(d, "sCurrency", "$");
     d = dk(u, "Keyboard Layout\\Preload"); dsz_new(d, "1", "00000409");
     d = dk(u, "Console"); ddw(d, "VirtualTerminalLevel", 1);
-    dk(hives[2].root, "Software\\Microsoft"); dk(hives[2].root, "Control Panel\\International");
 }
 
 /* volatile content, made at every boot */
@@ -751,6 +775,7 @@ static void volatile_content(void)
 /* ---- security ------------------------------------------------------------------------- */
 u32 se_check(const void *sd, u32 len, u32 desired, const se_mapping *m, u32 *granted) __attribute__((weak));   /* se.c: the caller's token */
 int se_current_user(char *name, u32 nmax, char *sid, u32 smax) __attribute__((weak));
+u8 *se_new_object_sd(u32 *len, int everyone) __attribute__((weak));
 
 static void key_set_sd(cm_key *k, const u8 *sd, u32 len)
 {
@@ -936,6 +961,13 @@ static u32 walk_abs(kref *r, const wchar *path, u32 len, int create, int vol, in
     r->k = reg_root; r->k2 = NULL; r->merged = 0;
     if (comp_next(&p, end, &c, &cl) > 0 && eqa(c, cl, "ClassesRoot")) {
         r->k = hkcr_user; r->k2 = hkcr_machine; r->merged = 1;
+        char un[64], us[96];                              /* the caller's own Software\Classes, when it has a hive */
+        if (se_current_user && !se_current_user(un, sizeof un, us, sizeof us) && strcmp(us, CM_USER_SID)) {
+            wchar w[96];
+            cm_key *uk = child(users, w, a2wn(us, w, 95));
+            cm_key *sw = uk ? child(uk, (const wchar *)L"Software", 8) : NULL, *cls = sw ? child(sw, (const wchar *)L"Classes", 7) : NULL;
+            if (cls) r->k = cls;
+        }
     } else p = save;
     return walk(r, p, (u32)(end - p), create, vol, created);
 }
@@ -1046,6 +1078,12 @@ static u64 sys_open(u64 uh, u64 access, u64 uoa, u64 options, u64 udisp, u64 cre
     if (!st && created) {                             /* the creator gets what it asked for */
         granted = se_map_generic((u32)access & ~0x300u, &se_map_key);
         if (!granted || (granted & SE_MAXIMUM_ALLOWED)) granted = 0xF003F;
+        thread_t *th = current_thread();              /* lpSecurityAttributes of RegCreateKeyEx (se.c SE_SYS_CREATE_SD) */
+        if (th && th->create_sd && se_new_object_sd && kr_main(&r)) {
+            u32 sl = 0;
+            u8 *nsd = se_new_object_sd(&sl, 0);
+            if (nsd) { key_set_sd(kr_main(&r), nsd, sl); kfree(nsd); }
+        }
     } else if (!st) st = key_access(kr_main(&r), (u32)access, &granted);
     if (!st) { hv = new_handle(&r, granted); if (!hv) st = CMST_NO_MEMORY; }
     cm_unlock();
@@ -1497,6 +1535,130 @@ void cm_user_key(const char *sid)
     if (k) { dk(k, "Software\\Classes"); dk(k, "Environment"); dk(k, "Volatile Environment"); }
     cm_unlock();
 }
+/* ---- the profiles of the other accounts ----------------------------------------------------
+ * An account's HKEY_CURRENT_USER is the hive file C:\Users\<name>\NTUSER.DAT (our hive format, saved
+ * like the others: lazily, atomically), mounted as HKEY_USERS\<SID>. cm_user_profile(create = 1) - the
+ * logon screen, "runas /user:", LoadUserProfile - makes the profile on the first logon: the folders, and
+ * a hive that starts as a copy of the default profile's (C:\Users\Default\NTUSER.DAT, written at the
+ * first boot; an administrator may change it). create = 0 (LogonUser alone) loads the hive if the
+ * profile exists and otherwise gives the user a key that lives in memory until the restart.
+ * Returns 0 when the key is backed by a hive file, 1 when it is in memory only. */
+static int file_exists(const char *path)
+{
+    vfs_file *f;
+    if (!vfs_open || vfs_open(path, V_READ, V_OPEN_EXISTING, 0, &f)) return 0;
+    vfs_close(f);
+    return 1;
+}
+static void mkdir_p(const char *path)
+{
+    char p[200];
+    size_t n = strlen(path);
+    if (n >= sizeof p || !vfs_mkdir) return;
+    for (size_t i = 3; i <= n; i++) if (path[i] == '\\' || !path[i]) { memcpy(p, path, i); p[i] = 0; vfs_mkdir(p); }
+}
+static int tree_busy(cm_key *k)                             /* open handles anywhere below? */
+{
+    if (k->refs) return 1;
+    for (u32 i = 0; i < k->nkids; i++) if (tree_busy(k->kids[i])) return 1;
+    return 0;
+}
+static void set_hive_rec(cm_key *k, cm_hive *h)
+{
+    k->hive = h;
+    for (u32 i = 0; i < k->nkids; i++) set_hive_rec(k->kids[i], h);
+}
+static int hive_write(const char *path, cm_key *root)
+{
+    u64 body = ser_size(root), seq = 1;
+    u8 *b = kmalloc(HV_HEADER + body);
+    if (!b) return -1;
+    memset(b, 0, HV_HEADER);
+    ser_key(b + HV_HEADER, root);
+    u32 magic = HV_MAGIC, ver = 2, len = (u32)body, crc = crc32(b + HV_HEADER, body);
+    memcpy(b, &magic, 4); memcpy(b + 4, &ver, 4); memcpy(b + 8, &len, 4); memcpy(b + 12, &crc, 4); memcpy(b + 16, &seq, 8);
+    int e = write_file(path, b, HV_HEADER + body);
+    kfree(b);
+    return e;
+}
+#define DEFAULT_PROFILE "C:\\Users\\Default"
+static void default_profile(void)                          /* cm_lock held: the template of new users' hives */
+{
+    if (!cm_files || file_exists(DEFAULT_PROFILE "\\NTUSER.DAT")) return;
+    cm_key *t = key_new(NULL, (const wchar *)L"Default", 7, 0);
+    if (!t) return;
+    user_defaults(t, DEFAULT_PROFILE, 0);
+    mkdir_p(DEFAULT_PROFILE);
+    if (!hive_write(DEFAULT_PROFILE "\\NTUSER.DAT", t)) kprintf("[registry] default profile: " DEFAULT_PROFILE "\\NTUSER.DAT written\n");
+    hive_clear(t);
+    key_free(t);
+}
+int cm_user_profile(const char *sid, const char *name, int create)
+{
+    char dir[128], file[176], buf[220], sddl[400];
+    wchar w[96];
+    if (!cm_ready) return 1;
+    fmt_snprintf(dir, sizeof dir, "C:\\Users\\%s", name);
+    fmt_snprintf(file, sizeof file, "%s\\NTUSER.DAT", dir);
+    cm_lock();
+    u16 n = a2wn(sid, w, 95);
+    cm_key *k = child(users, w, n);
+    if (k && k->hive) { cm_unlock(); return 0; }           /* mounted already */
+    int have = 0, fresh = !k, loaded = 0, first = 0, backed;
+    /* a key that only lived in memory (LogonUser without a profile) and that nobody has open starts over
+     * as a real profile; one that is in use keeps what it has and gets the file attached */
+    if (k && create && cm_files && !tree_busy(k)) { hive_clear(k); fresh = 1; }
+    if (cm_files && fresh) {
+        have = file_exists(file);
+        if (!have) { fmt_snprintf(buf, sizeof buf, "%s.NEW", file); have = file_exists(buf); }
+        if (!have) { fmt_snprintf(buf, sizeof buf, "%s.OLD", file); have = file_exists(buf); }
+    }
+    backed = cm_files && nhives < MAXHIVES && (create || have);
+    if (!k) { k = key_new(users, w, n, 1); if (k) k->flags &= (u16)~CK_VOLATILE; }
+    if (!k) { cm_unlock(); return 1; }
+    if (backed) {
+        cm_hive *h = &hives[nhives];
+        memset(h, 0, sizeof *h);
+        h->file = "NTUSER.DAT";
+        h->path = kmalloc(strlen(file) + 1);
+        if (!h->path) backed = 0;
+        else {
+            strcpy(h->path, file);
+            h->root = k;
+            k->hive = h;
+            if (create) {
+                mkdir_p(dir);
+                for (unsigned i = 0; i < sizeof shell_folders / sizeof shell_folders[0]; i++) { fmt_snprintf(buf, sizeof buf, "%s\\%s", dir, shell_folders[i].rel); mkdir_p(buf); }
+                fmt_snprintf(buf, sizeof buf, "%s\\AppData\\Local\\Temp", dir); mkdir_p(buf);
+            }
+            if (have) loaded = hive_try_load(h, "") || hive_try_load(h, ".NEW") || hive_try_load(h, ".OLD");
+            if (!loaded && fresh) { hive_load_file(DEFAULT_PROFILE "\\NTUSER.DAT", k, NULL); first = 1; }   /* the first logon: the default profile's settings */
+            set_hive_rec(k, h);                             /* (a key that was in memory until now keeps what it has) */
+            h->loaded_from_file = loaded;
+            h->dirty = !loaded; h->changed_ms = tick_ms();
+            nhives++;
+        }
+    }
+    fmt_snprintf(sddl, sizeof sddl, "O:%sG:SYD:P(A;CI;KA;;;%s)(A;CI;KA;;;SY)(A;CI;KA;;;BA)", sid, sid);
+    key_sddl(k, sddl);
+    user_defaults(k, dir, !loaded);
+    cm_key *ve = child(k, (const wchar *)L"Volatile Environment", 20);
+    if (!ve) ve = key_new(k, (const wchar *)L"Volatile Environment", 20, 1);
+    if (ve) {
+        ve->flags |= CK_VOLATILE;
+        dsz(ve, "USERNAME", name); dsz(ve, "USERDOMAIN", "PORTALS"); dsz(ve, "USERPROFILE", dir);
+        dsz(ve, "HOMEDRIVE", "C:"); dsz(ve, "HOMEPATH", dir + 2);
+        fmt_snprintf(buf, sizeof buf, "%s\\AppData\\Roaming", dir); dsz(ve, "APPDATA", buf);
+        fmt_snprintf(buf, sizeof buf, "%s\\AppData\\Local", dir); dsz(ve, "LOCALAPPDATA", buf);
+        dsz(ve, "LOGONSERVER", "\\\\PORTALS");
+    }
+    cm_unlock();
+    if (backed && first) kprintf("[registry] first logon of %s: profile %s made, its hive NTUSER.DAT starts from the default profile\n", name, dir);
+    else if (backed && loaded) kprintf("[registry] %s: hive loaded from %s\n", name, file);
+    else if (backed) kprintf("[registry] %s: hive %s attached to the key in memory\n", name, file);
+    return backed ? 0 : 1;
+}
+
 /* GetSecurityInfo / SetSecurityInfo on a key handle of the caller: Windows error or 0 */
 u32 cm_key_security(u64 uh, int set, u32 info, u8 *sd, u32 *len, u32 max)
 {
@@ -1775,7 +1937,7 @@ static void lazy_writer(void *arg)
     (void)arg;
     for (;;) {
         sleep_ms(500);
-        for (int i = 0; i < NHIVES; i++) if (hives[i].dirty && !hives[i].failed && tick_ms() - hives[i].changed_ms >= 1000) hive_save(&hives[i]);
+        for (int i = 0; i < nhives; i++) if (hives[i].dirty && !hives[i].failed && tick_ms() - hives[i].changed_ms >= 1000) hive_save(&hives[i]);
     }
 }
 
@@ -1785,6 +1947,7 @@ void cm_boot(void)
     if (cm_ready) return;
     cm_lock();
     cm_build();
+    default_profile();
     cm_unlock();
     save_all();                                           /* defaults of a first start: on disk now */
     kthread_create("registry", lazy_writer, NULL);

@@ -210,7 +210,7 @@ PGLAPI void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *v)
 
 PGLAPI void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter)
 {
-    CTX_OR_RETURN(); (void)filter;
+    CTX_OR_RETURN();
     for (int pass = 0; pass < 2; pass++) {
         int depth = pass == 1;
         if (!(mask & (depth ? (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT) : GL_COLOR_BUFFER_BIT))) continue;
@@ -239,6 +239,22 @@ PGLAPI void glBlitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint 
                 if (flipx) sxi = asw - 1 - sxi;
                 int ax = wx + x, ay = wy + y;
                 if (C->a.scissor_test && (ax < C->a.scissor[0] || ay < C->a.scissor[1] || ax >= C->a.scissor[0] + C->a.scissor[2] || ay >= C->a.scissor[1] + C->a.scissor[3])) continue;
+                if (filter == GL_LINEAR && !depth && (asw != adw || ash != adh)) {
+                    /* bilinear, clamped to the source rectangle */
+                    float fx = ((float)x + 0.5f) * (float)asw / (float)adw - 0.5f, fy = ((float)y + 0.5f) * (float)ash / (float)adh - 0.5f;
+                    if (flipx) fx = (float)(asw - 1) - fx;
+                    if (flipy) fy = (float)(ash - 1) - fy;
+                    int x0 = (int)pgl_floor(fx), y0 = (int)pgl_floor(fy);
+                    float ux = fx - (float)x0, uy = fy - (float)y0;
+                    int xa = PGL_CLAMP(x0, 0, asw - 1), xb = PGL_CLAMP(x0 + 1, 0, asw - 1), ya = PGL_CLAMP(y0, 0, ash - 1), yb = PGL_CLAMP(y0 + 1, 0, ash - 1);
+                    u32 p00 = s[(size_t)ya * asw + xa], p10 = s[(size_t)ya * asw + xb], p01 = s[(size_t)yb * asw + xa], p11 = s[(size_t)yb * asw + xb], o = 0;
+                    for (int sh8 = 0; sh8 < 32; sh8 += 8) {
+                        float top = (float)((p00 >> sh8) & 255) * (1 - ux) + (float)((p10 >> sh8) & 255) * ux, bot = (float)((p01 >> sh8) & 255) * (1 - ux) + (float)((p11 >> sh8) & 255) * ux;
+                        o |= (u32)(top * (1 - uy) + bot * uy + 0.5f) << sh8;
+                    }
+                    d[(size_t)y * adw + x] = o;
+                    continue;
+                }
                 d[(size_t)y * adw + x] = s[(size_t)syi * asw + sxi];
             }
         }

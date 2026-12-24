@@ -73,6 +73,51 @@ static void sample_image(const drv_image *img, const pgl_sampler *sm, float s, f
     for (int c = 0; c < 4; c++) { float top = t00[c] + a * (t10[c] - t00[c]), bot = t01[c] + a * (t11[c] - t01[c]); o[c] = top + bq * (bot - top); }
 }
 
+/* Bilinear filtering of a BGRA8 image in integers: the coordinate is rounded to 1/256 texel (the sub-texel precision
+ * GPUs filter with) and the four texels are weighted exactly in 8.8 x 8.8 fixed point. o[] gets the channels of the
+ * packed pixel (index 0: blue ... 3: alpha) times 65536. 0: not for this path (a border texel is needed, or the image
+ * is a depth image) - the caller takes sample_image(). Float operations are what an emulated CPU is slowest at
+ * (QEMU without KVM), and this path needs a fifth of them; on real hardware it is faster as well. */
+#define FIX_ONE (1.0f / (255.0f * 65536.0f))
+int sw_tex_fixed_off;                        /* PGL_TEXFIX=0: float filtering only (milestone 1's; for comparisons) */
+static inline int sample_fixed(const drv_image *img, const pgl_sampler *sm, float s, float t, int unnorm, u32 o[4])
+{
+    if (img->fmt != PGL_FMT_BGRA8 || sw_tex_fixed_off) return 0;
+    int w = img->w, h = img->h;
+    float u = (unnorm ? s : s * (float)w) * 256.0f - 127.5f, v = (unnorm ? t : t * (float)h) * 256.0f - 127.5f;
+    if (!(u == u) || !(v == v)) { u = -127.5f; v = -127.5f; }
+    u = pgl_clampf(u, -2.0e9f, 2.0e9f); v = pgl_clampf(v, -2.0e9f, 2.0e9f);
+    s32 ui = (s32)u, vi = (s32)v;
+    ui -= u < (float)ui; vi -= v < (float)vi;                    /* floor */
+    int x0 = ui >> 8, y0 = vi >> 8, border = 0;
+    u32 fx = (u32)ui & 255u, fy = (u32)vi & 255u;
+    int xa = wrap_coord(x0, w, sm->wrap_s, &border), xb = wrap_coord(x0 + 1, w, sm->wrap_s, &border);
+    int ya = wrap_coord(y0, h, sm->wrap_t, &border), yb = wrap_coord(y0 + 1, h, sm->wrap_t, &border);
+    if (border) return 0;
+    const u32 *r0 = img->px + (size_t)ya * w, *r1 = img->px + (size_t)yb * w;
+    u32 p00 = r0[xa], p10 = r0[xb], p01 = r1[xa], p11 = r1[xb], gx = 256u - fx, gy = 256u - fy;
+    /* two channels per multiplication: blue | red and green | alpha as 16-bit fields across, 24-bit fields (in 64 bits) down */
+    #define RB(p) ((p) & 0x00FF00FFu)
+    #define AG(p) (((p) >> 8) & 0x00FF00FFu)
+    #define WIDE(x) ((u64)((x) & 0xFFFFu) | ((u64)((x) >> 16) << 32))
+    u32 trb = RB(p00) * gx + RB(p10) * fx, brb = RB(p01) * gx + RB(p11) * fx;
+    u32 tag = AG(p00) * gx + AG(p10) * fx, bag = AG(p01) * gx + AG(p11) * fx;
+    u64 rb = WIDE(trb) * gy + WIDE(brb) * fy, ag = WIDE(tag) * gy + WIDE(bag) * fy;
+    o[0] = (u32)rb & 0xFFFFFFu; o[2] = (u32)(rb >> 32); o[1] = (u32)ag & 0xFFFFFFu; o[3] = (u32)(ag >> 32);
+    #undef RB
+    #undef AG
+    #undef WIDE
+    return 1;
+}
+/* linear filtering of one level: the integer path where it applies */
+static inline void sample_linear(const drv_image *img, const pgl_sampler *sm, float s, float t, int unnorm, float *o)
+{
+    u32 q[4];
+    if (sample_fixed(img, sm, s, t, unnorm, q)) { o[0] = (float)q[2] * FIX_ONE; o[1] = (float)q[1] * FIX_ONE; o[2] = (float)q[0] * FIX_ONE; o[3] = (float)q[3] * FIX_ONE; }
+    else sample_image(img, sm, s, t, 1, unnorm, o);
+}
+#define SAMPLE(img, sm, s, t, linear, unnorm, o) do { if (linear) sample_linear(img, sm, s, t, unnorm, o); else sample_image(img, sm, s, t, 0, unnorm, o); } while (0)
+
 static int cube_face(float x, float y, float z, float *s, float *t)
 {
     float ax = pgl_fabs(x), ay = pgl_fabs(y), az = pgl_fabs(z), ma, sc, tc;
@@ -105,7 +150,7 @@ void sw_tex_sample(void *ctx, int unit, int op, int target, const float *const c
     const sw_state *st = ctx;
     const drv_texture *tex = (unit >= 0 && unit < PGL_MAX_TEX_UNITS) ? st->s.tex[unit] : NULL;
     const pgl_sampler *sm = &st->s.samp[unit >= 0 && unit < PGL_MAX_TEX_UNITS ? unit : 0];
-    int tgt = target & 15, shadow = target & PGL_TEX_SHADOW;
+    int tgt = target & 15, shadow = target & PGL_TEX_SHADOW, icoord = target & PGL_TEX_INTCOORD;
     int base = tex ? sm->base_level : 0;
     const drv_image *img0 = tex && base >= 0 && base < PGL_MAX_LEVELS ? tex->img[0][base] : NULL;
     if (!img0 || !img0->px) {                    /* incomplete texture: (0, 0, 0, 1) */
@@ -117,17 +162,18 @@ void sw_tex_sample(void *ctx, int unit, int op, int target, const float *const c
     while (base + nlev < PGL_MAX_LEVELS && base + nlev <= sm->max_level && tex->img[0][base + nlev] && tex->img[0][base + nlev]->px) nlev++;
     if (op == IR_TXS) {
         for (int l = 0; l < L; l++) {
-            int lv = base + (int)co[0][l];
+            int lv = base + (icoord ? (int)f2u(co[0][l]) : (int)co[0][l]);
             const drv_image *im = lv >= 0 && lv < PGL_MAX_LEVELS && tex->img[0][lv] ? tex->img[0][lv] : img0;
-            out[0][l] = (float)im->w; out[1][l] = (float)im->h; out[2][l] = 1.0f; out[3][l] = 1.0f;
+            if (icoord) { out[0][l] = u2f((u32)im->w); out[1][l] = u2f((u32)im->h); out[2][l] = u2f(1u); out[3][l] = u2f((u32)nlev); }      /* Direct3D resinfo: integers, the level count in w */
+            else { out[0][l] = (float)im->w; out[1][l] = (float)im->h; out[2][l] = 1.0f; out[3][l] = 1.0f; }
         }
         return;
     }
     if (op == IR_TXF) {
         for (int l = 0; l < L; l++) {
-            int lv = base + (int)a1[0][l];
+            int lv = base + (icoord ? (int)f2u(a1[0][l]) : (int)a1[0][l]);
             const drv_image *im = lv >= 0 && lv < PGL_MAX_LEVELS && tex->img[0][lv] && tex->img[0][lv]->px ? tex->img[0][lv] : NULL;
-            int x = (int)co[0][l], y = tgt == PGL_TEX_1D ? 0 : (int)co[1][l];
+            int x = icoord ? (int)f2u(co[0][l]) : (int)co[0][l], y = tgt == PGL_TEX_1D ? 0 : icoord ? (int)f2u(co[1][l]) : (int)co[1][l];
             float o[4] = { 0, 0, 0, 1 };
             if (im && x >= 0 && y >= 0 && x < im->w && y < im->h) texel(im, x, y, 0, sm->border, o);
             for (int c = 0; c < 4; c++) out[c][l] = o[c];
@@ -196,17 +242,17 @@ void sw_tex_sample(void *ctx, int unit, int op, int target, const float *const c
         if (ld <= thresh || !need_lod) {
             const drv_image *im = tex->img[face][base];
             if (!im || !im->px) im = img0;
-            sample_image(im, &s1, s, t, need_lod ? mag_lin : min_lin, unnorm, o);
+            SAMPLE(im, &s1, s, t, need_lod ? mag_lin : min_lin, unnorm, o);
         } else if (!mipmapped) {
             const drv_image *im = tex->img[face][base];
             if (!im || !im->px) im = img0;
-            sample_image(im, &s1, s, t, min_lin, unnorm, o);
+            SAMPLE(im, &s1, s, t, min_lin, unnorm, o);
         } else if (!mip_lin) {
             int lv = (int)pgl_floor(ld + 0.5f);
             lv = lv < 0 ? 0 : lv > nlev - 1 ? nlev - 1 : lv;
             const drv_image *im = tex->img[face][base + lv];
             if (!im || !im->px) im = img0;
-            sample_image(im, &s1, s, t, min_lin, unnorm, o);
+            SAMPLE(im, &s1, s, t, min_lin, unnorm, o);
         } else {
             float fl = pgl_floor(ld);
             int lv = (int)fl;
@@ -215,11 +261,17 @@ void sw_tex_sample(void *ctx, int unit, int op, int target, const float *const c
             if (lv < 0) { lv = 0; f = 0; }
             const drv_image *im = tex->img[face][base + lv];
             if (!im || !im->px) im = img0;
-            sample_image(im, &s1, s, t, min_lin, unnorm, o);
-            if (f > 0) {
-                float o2[4];
-                const drv_image *im2 = tex->img[face][base + lv + 1];
-                if (im2 && im2->px) { sample_image(im2, &s1, s, t, min_lin, unnorm, o2); for (int c = 0; c < 4; c++) o[c] += f * (o2[c] - o[c]); }
+            const drv_image *im2 = f > 0 ? tex->img[face][base + lv + 1] : NULL;
+            u32 qa[4], qb[4];
+            if (im2 && im2->px && min_lin && sample_fixed(im, &s1, s, t, unnorm, qa) && sample_fixed(im2, &s1, s, t, unnorm, qb)) {
+                /* trilinear, the mix of the two levels in integers too (8-bit weight) */
+                u32 f8 = (u32)(f * 256.0f + 0.5f), g8 = 256u - f8;
+                #define MIX(k) ((float)(u32)(((u64)qa[k] * g8 + (u64)qb[k] * f8) >> 8) * FIX_ONE)
+                o[0] = MIX(2); o[1] = MIX(1); o[2] = MIX(0); o[3] = MIX(3);
+                #undef MIX
+            } else {
+                SAMPLE(im, &s1, s, t, min_lin, unnorm, o);
+                if (im2 && im2->px) { float o2[4]; SAMPLE(im2, &s1, s, t, min_lin, unnorm, o2); for (int c = 0; c < 4; c++) o[c] += f * (o2[c] - o[c]); }
             }
         }
         if (shadow) {

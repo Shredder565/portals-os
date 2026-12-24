@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""ntfsprep.py dirty|logfile IMAGE - make an NTFS image Portals must refuse to
+"""ntfsprep.py dirty|logfile|journal IMAGE - make an NTFS image Portals must refuse to
 write: "dirty" sets the dirty flag in $Volume ($MFT and $MFTMirr); "logfile"
-puts a restart page with a client in use (not clean) at the start of $LogFile."""
+puts a restart page with a client in use (not clean) at the start of $LogFile;
+"journal" damages the first block of our own journal in $LogFile (fs/ntfs_journal.c)."""
 import struct, sys
 mode, path = sys.argv[1], sys.argv[2]
 f = open(path, 'r+b'); img = bytearray(f.read())
@@ -38,4 +39,8 @@ elif mode == 'logfile':
         pg[0x1E + 2 * i:0x20 + 2 * i] = pg[t:t + 2]
         struct.pack_into('<H', pg, t, usn)
     img[lcn * cs:lcn * cs + 4096] = pg
+elif mode == 'journal':
+    i = img.find(b'PNTFSJB1')
+    assert i > 0 and i % 4096 == 0
+    img[i + 2000] ^= 0x55
 f.seek(0); f.write(img); f.close()

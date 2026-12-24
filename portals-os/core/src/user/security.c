@@ -564,6 +564,18 @@ void *se_sa_block(const void *sa)
     *(u32 *)b = n;
     return b;
 }
+USER_SYSCALL(se_create_sd, 0x1B13);
+/* lpSecurityAttributes of CreateFile / CreateDirectory / CreateFileMapping / RegCreateKeyEx: the kernel uses
+ * the descriptor for the object the calling thread creates next (SE_SYS_CREATE_SD). 1 = one was set. */
+int se_sa_push(const void *sa)
+{
+    u8 *blk = se_sa_block(sa);
+    if (!blk) return 0;
+    u64 e = se_create_sd((u64)(blk + 4), (u64)*(u32 *)blk);
+    proc_free(blk);
+    return e == 0;
+}
+void se_sa_pop(void) { se_create_sd(0, 0); }
 static BOOL WINAPI InitializeSecurityDescriptor(void *sd, DWORD rev)
 {
     if (!sd) return FALSE;

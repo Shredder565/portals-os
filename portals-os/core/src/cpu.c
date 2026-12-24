@@ -88,7 +88,10 @@ static void cpu_load(int id)
     u64 efer = rdmsr(0xC0000080) | 1;                                /* SCE */
     if (d & (1u << 20)) efer |= 1ull << 11;                         /* NXE */
     wrmsr(0xC0000080, efer);
-    wrmsr(0xC0000081, (0x18ull << 48) | (0x08ull << 32));           /* STAR: sysret base 0x18, syscall CS 0x08 */
+    /* STAR: sysret base 0x18 with RPL 3, syscall CS 0x08. The RPL matters: Intel forces it to 3 in both
+     * selectors on SYSRET, AMD only in CS. With 0x18 an AMD CPU runs user code with SS = 0x20 (RPL 0), and
+     * the next IRETQ back to that thread is a #GP in the kernel. */
+    wrmsr(0xC0000081, (0x1Bull << 48) | (0x08ull << 32));
     wrmsr(0xC0000082, (u64)syscall_entry);                          /* LSTAR */
     wrmsr(0xC0000084, 0x47700);                                     /* SFMASK: IF TF DF AC NT */
     c->online = 1;

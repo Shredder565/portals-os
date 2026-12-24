@@ -108,6 +108,7 @@ int ttf_load(ttf_face *f, const unsigned char *data, unsigned int size, int inde
     f->loca = find_table(f, dir, "loca", &loclen);
     f->hmtx = find_table(f, dir, "hmtx", 0);
     f->kern = find_table(f, dir, "kern", 0);
+    f->gsub = find_table(f, dir, "GSUB", 0); f->gpos = find_table(f, dir, "GPOS", 0); f->gdef = find_table(f, dir, "GDEF", 0);
     if (!head || !hhea || !maxp || !cmap || !f->glyf || !f->loca || !f->hmtx) return -3;
     f->upem = (int)t_u16(f, head + 18);
     if (f->upem < 16 || f->upem > 16384) return -4;

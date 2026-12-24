@@ -526,6 +526,58 @@ def fonts_test(d, ser, check, launch):
     check("gtext: closed", me is not None)
 
 
+SHAPE_TEXTS = ["\u0627\u0644\u0633\u0644\u0627\u0645 \u0639\u0644\u064a\u0643\u0645 \u0648\u0631\u062d\u0645\u0629 \u0627\u0644\u0644\u0647",
+    "\u0628\u0650\u0633\u0652\u0645\u0650 \u0627\u0644\u0644\u0651\u064e\u0647\u0650 \u0627\u0644\u0631\u064e\u0651\u062d\u0652\u0645\u064e\u0646\u0650",
+    "\u0644\u0627 \u0644\u0622 \u0628\u0644\u0651\u064e\u0627", "\u05e9\u05c1\u05b8\u05dc\u05d5\u05b9\u05dd"]
+
+
+def bidi_test(d, ser, check, launch, fonts):
+    """gbidi.exe: right-to-left text, Arabic and Hebrew shaping, combining marks, the EDIT control and Uniscribe. What
+    ScriptShape and ScriptPlace return is compared with HarfBuzz on the host (python3-uharfbuzz), if installed."""
+    pos = len(ser.text())
+    launch("gbidi")
+    m, _ = ser.wait_re(r"GUITEST bidi client at (\d+),(\d+) done", 120, pos)
+    t = ser.text()[pos:]
+    for mm in re.finditer(r"GUITEST bidi (OK|WRONG): ([^\r\n]*)", t):
+        check("gbidi: " + mm.group(2), mm.group(1) == "OK")
+    check("gbidi: ran to the end", m is not None and len(re.findall(r"GUITEST bidi OK", t)) >= 25, "%d checks" % len(re.findall(r"GUITEST bidi OK", t)))
+    md = re.search(r"drawtext wrapped height=(\d+) lines=(\d+)", t)
+    check("DrawText wraps a right-to-left paragraph", md is not None and int(md.group(2)) >= 4, md.group(0) if md else "")
+    mi = re.search(r"itemize hr=0 items=(\d+)((?: \d+:-?\d+)+)", t)
+    check("ScriptItemize: levels of a mixed line", mi is not None and [x.split(":")[1] for x in mi.group(2).split()][:2] == ["0", "1"] and " 27:2" not in mi.group(2), mi.group(0) if mi else "")
+    er, el = re.search(r"edit right ([\d ]+)", t), re.search(r"edit left ([\d ]+)", t)
+    check("EDIT: the Right key goes over each character once, by its place on the screen", er is not None and er.group(1).split() == "1 2 3 4 6 5 4 8 9 10 11 11".split(), er.group(1) if er else "")
+    check("EDIT: the Left key goes back the same way", el is not None and el.group(1).split() == "10 9 8 7 5 6 7 3 2 1 0 0".split(), el.group(1) if el else "")
+    path = os.path.join(fonts, "DejaVuSans-ArabicHebrew.ttf")
+    try: import uharfbuzz as hb
+    except ImportError: hb = None
+    if hb is None or not os.path.exists(path): print("SKIP the comparison of ScriptShape with HarfBuzz (python3-uharfbuzz)")
+    else:
+        face = hb.Face(hb.Blob.from_file_path(path)); font = hb.Font(face); sc = 32.0 / face.upem
+        rnd = lambda v: int(v + 0.5) if v >= 0 else -int(-v + 0.5)
+        for i, text in enumerate(SHAPE_TEXTS):
+            buf = hb.Buffer(); buf.add_codepoints([ord(c) for c in text]); buf.direction = "rtl"; buf.script = "Hebr" if i == 3 else "Arab"; buf.language = "x-none"
+            hb.shape(font, buf)
+            want, pen = [], 0.0
+            for a, q in zip(buf.glyph_infos, buf.glyph_positions): want.append((a.codepoint, q.x_advance * sc, q.x_offset * sc, q.y_offset * sc))
+            ms = re.search(r"shape %d items=1 hr=0 (\S+) end" % i, t)
+            got = [tuple(map(int, x.split(","))) for x in ms.group(1).split("|")] if ms else []
+            ok = len(got) == len(want) and all(g[0] == w[0] and abs(g[1] - w[1]) <= 1 and abs(g[2] - w[2]) <= 1 and abs(g[3] - w[3]) <= 1 for g, w in zip(got, want))
+            ok = ok and abs(sum(g[1] for g in got) - sum(w[1] for w in want)) <= (1 if i < 3 else 3)
+            check("ScriptShape + ScriptPlace, text %d: HarfBuzz's glyphs at the same pixels (%d glyphs)" % (i, len(want)), ok, "" if ok else "%s / %s" % (got, want))
+    if m:
+        bx, by = int(m.group(1)), int(m.group(2))
+        time.sleep(1.5)
+        d.move(bx + 600, by + 330)
+        d.screenshot("41-text-bidi")
+        dark = sum(1 for y in range(by + 10, by + 46) for x in range(bx + 16, bx + 320) if d.pixel(x, y)[0] < 0x60)
+        check("gbidi: the Arabic line is drawn", dark > 300, "%d dark pixels" % dark)
+    pos = len(ser.text())
+    d.key("esc")
+    me, _ = ser.wait_re(r"\[portals\] gbidi.exe exited with code 0", 20, pos)
+    check("gbidi: closed", me is not None)
+
+
 def clipboard_test(d, ser, check, launch):
     """gclip.exe twice (A and B): EDIT Ctrl+A/C/V between processes, CF_UNICODETEXT <-> CF_TEXT/CF_OEMTEXT,
     registered formats, CF_BITMAP <-> CF_DIB, delayed rendering, listeners, the OLE clipboard, the EDIT context menu."""
@@ -728,7 +780,7 @@ def main():
     ap.add_argument("--out", required=True, help="folder for the screenshots")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--extra", default="")
-    ap.add_argument("--only", default="", help="run only these tests (controls,filedlg,fonts,clipboard,dragdrop), then shut down")
+    ap.add_argument("--only", default="", help="run only these tests (controls,filedlg,fonts,bidi,clipboard,dragdrop), then shut down")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
@@ -984,8 +1036,9 @@ def main():
             resources_test(d, ser, check, launch)
 
         # ---- 7c. the newer controls and the common dialogs (win32/comctl32, comdlg32, user32 controls2.c)
-        for name in (a.only.split(",") if a.only else ["controls", "filedlg", "fonts", "clipboard", "dragdrop"]):
-            {"controls": controls_test, "filedlg": filedlg_test, "fonts": fonts_test, "clipboard": clipboard_test,
+        for name in (a.only.split(",") if a.only else ["controls", "filedlg", "fonts", "bidi", "clipboard", "dragdrop"]):
+            {"controls": controls_test, "filedlg": filedlg_test, "fonts": fonts_test,
+             "bidi": lambda *q: bidi_test(*q, os.path.join(os.path.dirname(os.path.abspath(a.out)), "fonts")), "clipboard": clipboard_test,
              "dragdrop": dragdrop_test}[name](d, ser, check, launch)
 
         # ---- 8. idle: composition only on change

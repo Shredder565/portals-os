@@ -1,8 +1,10 @@
 /*
- * drv.h - the driver interface of Portals GL: everything the GL front end
- * (gl_*.c) asks of a rendering backend. The software rasteriser (sw_*.c)
- * is the first backend; a GPU backend (Intel Gen, virtio-gpu virgl,
- * NVIDIA) implements the same table. See ../README.md.
+ * drv.h - the driver interface of Portals GL: everything a front end - the
+ * GL one (gl_*.c), Direct3D 9 (../../d3d9) and Direct3D 11 (../../d3d11) -
+ * asks of a rendering backend. The software rasteriser (sw_*.c) is the
+ * first backend; a GPU backend (Intel Gen, virtio-gpu virgl, NVIDIA)
+ * implements the same table. See ../README.md, "What a hardware backend
+ * must implement".
  *
  * The model is that of a modern GPU API, so a hardware backend maps 1:1:
  *   - images: 2D pixel storage owned by the driver (a texture level or cube
@@ -16,8 +18,11 @@
  *     Backends may queue commands (the software one bins them into tiles)
  *     and execute them at flush(); reads and writes of an image the queue
  *     uses flush first.
- * Fixed-function GL never reaches the driver: the front end turns it into
- * GLSL (gl_ff.c), so a backend only ever sees shader IR.
+ * Fixed-function GL and Direct3D 9 never reach the driver: the front ends
+ * turn them into GLSL (gl_ff.c, d3d9_ff.c), and Direct3D byte code is
+ * translated (sm3_ir.c, dxbc_ir.c), so a backend only ever sees shader IR.
+ * Direct3D's conventions are bits of the state block (clip_z01,
+ * flat_first, a negative vp_h), not a second code path.
  */
 #ifndef PGL_DRV_H
 #define PGL_DRV_H
@@ -59,6 +64,9 @@ typedef struct pgl_draw_state {
     u16   poly_front, poly_back;             /* GL_FILL / GL_LINE / GL_POINT */
     u8    offset_fill, offset_line, offset_point, point_sprite, program_point_size, depth_clamp;
     u8    clip_planes;                       /* mask of enabled gl_ClipDistance[] */
+    u8    clip_z01;                          /* clip space z in [0, w] (Direct3D) instead of [-w, w] (OpenGL): the near plane is z = 0,
+                                                window z = z/w * (far - near) + near */
+    u8    flat_first;                        /* flat shading takes the first vertex of a primitive (Direct3D), not the last (OpenGL) */
     float offset_factor, offset_units, point_size, line_width;
     /* per-fragment */
     u8    alpha_test; u16 alpha_func; float alpha_ref;
@@ -97,7 +105,10 @@ struct pgl_driver {
     void (*image_destroy)(pgl_driver *d, drv_image *img);
     void (*image_write)(pgl_driver *d, drv_image *img, int x, int y, int w, int h, const u32 *px, int stride);   /* stride in pixels */
     void (*image_read)(pgl_driver *d, drv_image *img, int x, int y, int w, int h, u32 *px, int stride);
-    u32 *(*image_map)(pgl_driver *d, drv_image *img);    /* optional (NULL on GPUs): the pixels, row 0 = bottom, after a flush */
+    u32 *(*image_map)(pgl_driver *d, drv_image *img);    /* optional (NULL on GPUs): the pixels, row 0 first, after a flush; the caller may write them */
+    /* optional: an image whose pixels are the caller's memory (w * h u32, row 0 first) - a window surface the
+     * compositor reads (win32/gui "shared surfaces"); a GPU backend imports the scan-out buffer here or leaves it NULL */
+    drv_image *(*image_wrap)(pgl_driver *d, int w, int h, int fmt, u32 *pixels);
     /* textures */
     drv_texture *(*texture_create)(pgl_driver *d, int target);     /* PGL_TEX_* */
     void (*texture_destroy)(pgl_driver *d, drv_texture *t);
@@ -111,6 +122,7 @@ struct pgl_driver {
     void (*flush)(pgl_driver *d);            /* execute everything queued; returns when done */
     /* statistics for tests */
     u64 tris_in, tris_drawn, fragments;
+    u64 hiz_blocks, hiz_tiles;               /* 4x4 blocks / (triangle, tile) pairs the hierarchical depth test rejected */
 };
 
 pgl_driver *sw_driver_create(void);          /* the software rasteriser */

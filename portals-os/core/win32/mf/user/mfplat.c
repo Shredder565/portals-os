@@ -6,6 +6,7 @@
  * format conversions, MFGetSystemTime. The source reader is srcreader.c.
  */
 #include "mfint.h"
+#include "codec.h"
 
 #define MF_E_NO_SAMPLE_DURATION_ ((HRESULT)0xC00D36E4)
 #define MF_E_NO_SAMPLE_TIMESTAMP_ ((HRESULT)0xC00D36E5)
@@ -641,6 +642,23 @@ static HRESULT WINAPI MFCreateWaveFormatExFromMFMediaType(void *t, WAVEFORMATEX_
     if (size) *size = sz;
     return S_OK;
 }
+HRESULT mf_set_blob(mfobj *o, const GUID *k, const u8 *b, u32 n) { return at_setblob(o, k, b, n); }
+
+/* ---- the video decoder's helper thread (codec.h) ---- */
+typedef struct { void *(*fn)(void *); void *arg; } thread_start;
+static u32 WINAPI codec_thread_main(void *p) { thread_start s = *(thread_start *)p; proc_free(p); s.fn(s.arg); return 0; }
+int codec_thread_start(codec_thread_t *t, void *(*fn)(void *), void *arg)
+{
+    thread_start *s = proc_alloc(sizeof *s);
+    if (!s) return 0;
+    s->fn = fn; s->arg = arg;
+    t->h = m_thread(codec_thread_main, s, 0);
+    if (!t->h) proc_free(s);
+    return t->h != NULL;
+}
+void codec_thread_join(codec_thread_t *t) { m_wait(t->h, INFINITE_); m_close(t->h); }
+int codec_cpus(void) { return (int)sys_proc_info(0); }
+
 static HRESULT WINAPI MFCreateWaveFormatEx_stub(void) { return E_NOTIMPL; }
 
 #define E(n) { #n, (void *)n }

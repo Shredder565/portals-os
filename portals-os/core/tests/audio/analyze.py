@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""analyze.py OUT.WAV [--expect boot1|boot2] - checks what Portals played
+"""analyze.py OUT.WAV [--expect boot1|boot2|xaudio2] - checks what Portals played
 through QEMU's HD Audio device into a WAV file (QEMU -audiodev wav).
 
 Standard library only. The file is cut into 20 ms windows; for each window
@@ -16,6 +16,7 @@ waveOutSetVolume(0x80008000); sndbeep: Beep(1500, 500) and MessageBeep
 (half-scale tone: 16383, then about 8192).
 boot2 (STARTUP-AUDIO2.TXT, hda-output, device at 44.1 kHz): 2 kHz for 500 ms
 ("sound test 2000 500") and TONE1K.WAV again.
+xaudio2 (STARTUP-AUDIO4.TXT): the segments of apps/xa2.c.
 """
 import math, sys, wave
 
@@ -178,9 +179,36 @@ def boot2(path, c):
     else:
         c.check(False, "44.1 kHz device: PlaySound 1 kHz")
 
+def xaudio2(path, c):
+    F = [440, 880, 1000, 1500, 300, 3000, 700, 1200, 600, 2000]
+    rate, nw, amp, ampr = analyse(path, F)
+    print("   %s: %d Hz, %.1f s" % (path, rate, nw * WIN_MS / 1000))
+    def run(f, name, lo, hi, a=amp, dur=(700, 1000)):
+        s = tone_runs(a[f], 1500, 300 // WIN_MS, merge_gap=1)
+        if len(s) != 1:
+            c.check(False, "%s: one run of %d Hz, found %s" % (name, f, [(x * WIN_MS, l * WIN_MS) for x, l in s]))
+            return None
+        st, ln = s[0]
+        g, m = gaps(a[f], (st + 1, ln - 2), 0.8)
+        c.check(lo <= m <= hi and dur[0] <= ln * WIN_MS <= dur[1] and not g, "%s: %d Hz for %d ms, level %.0f, no dips" % (name, f, ln * WIN_MS, m))
+        return st, ln
+    def level(a, f, seg): return median(a[f][seg[0] + 2:seg[0] + seg[1] - 2])
+    s1 = run(440, "XAudio2 looping 16-bit source at volume 0.5", 7600, 8400)
+    if s1: c.check(abs(level(ampr, 440, s1) - level(amp, 440, s1)) < 200, "XAudio2: a mono source goes to both channels alike")
+    run(880, "XAudio2 frequency ratio 2", 7600, 8400)
+    s3 = run(1000, "XAudio2 output matrix, right channel", 11400, 12600, ampr)
+    if s3: c.check(level(amp, 1000, s3) < 50, "XAudio2 output matrix: the left channel is silent (%.0f)" % level(amp, 1000, s3))
+    run(1500, "XAudio2 through a 24 kHz submix voice at volume 0.5", 7700, 8600)
+    s5 = run(300, "XAudio2 low-pass filter at 500 Hz, below it", 8500, 10000)
+    if s5: c.check(100 <= level(amp, 3000, s5) <= 400, "XAudio2 low-pass filter: 3 kHz goes down from 8192 to %.0f (-31 dB)" % level(amp, 3000, s5))
+    a, b = run(700, "XAudio2 CommitChanges, first voice", 7600, 8400), run(1200, "XAudio2 CommitChanges, second voice", 7600, 8400)
+    if a and b: c.check(abs(a[0] - b[0]) <= 1, "XAudio2: both voices of an operation set start in the same window")
+    run(600, "XAudio2 Microsoft ADPCM source, 40000 samples", 7600, 8400, dur=(800, 880))
+    run(2000, "XAudio2 2.7 (CoCreateInstance)", 9400, 10600)
+
 if __name__ == "__main__":
     path = sys.argv[1]
     which = sys.argv[3] if len(sys.argv) > 3 and sys.argv[2] == "--expect" else "boot1"
     c = Checker()
-    (boot1 if which == "boot1" else boot2)(path, c)
+    {"boot1": boot1, "boot2": boot2, "xaudio2": xaudio2}[which](path, c)
     sys.exit(c.fail)

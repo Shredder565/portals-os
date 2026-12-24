@@ -1209,6 +1209,7 @@ glsl_program *glsl_link(glsl_shader *vs, glsl_shader *fs, const glsl_binding *at
                 p->vary[slot].flags = (u8)((y->qual | (o ? o->qual : 0)) & (Q_FLAT | Q_NOPERSP));
                 if (back) p->vary[slot].flags |= PGL_VARY_COLOR;
                 p->vary[slot].ncomp = y->ty.rows;
+                if (k == 0) pgl_snprintf(p->vary_name[slot], sizeof p->vary_name[slot], "%s", y->name);
                 p->fs_in[p->nfs_in].reg = (u16)(y->reg + k); p->fs_in[p->nfs_in].src = (s16)slot; p->nfs_in++;
             }
         }
@@ -1336,7 +1337,9 @@ static const char *const opnames[IR_COUNT] = {
     "SQRT", "EXP2", "LOG2", "POW", "EXP", "LOG", "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "ATAN2", "LRP", "CLAMP", "STEP", "SSTEP", "IDIV", "IMOD",
     "BAND", "BOR", "BXOR", "BNOT", "SHL", "SHR", "SLT", "SLE", "SGT", "SGE", "SEQ", "SNE", "AND", "OR", "XOR", "NOT", "SEL", "ISNAN", "ISINF",
     "DP2", "DP3", "DP4", "ANY2", "ANY3", "ANY4", "ALL2", "ALL3", "ALL4", "EQ2", "EQ3", "EQ4", "MATINV", "MATDET", "DDX", "DDY", "LDA", "STA", "LDU",
-    "TEX", "TXB", "TXL", "TXD", "TXF", "TXS", "IF", "ELSE", "ENDIF", "LOOP", "ENDLOOP", "BRK", "BRKIF", "CONT", "CONTJOIN", "FUNC", "ENDFUNC", "RET",
+    "TEX", "TXB", "TXL", "TXD", "TXF", "TXS",
+    "IADD", "ISUB", "IMUL", "INEG", "IMIN", "IMAX", "UMIN", "UMAX", "IAND", "IOR", "IXOR", "INOT", "ISHL", "ISHR", "USHR", "ILT", "IGE", "IEQ", "INE", "ULT", "UGE",
+    "FLT", "FGE", "FEQ", "FNE", "ITOF", "UTOF", "FTOI", "FTOU", "MOVC", "IF", "ELSE", "ENDIF", "LOOP", "ENDLOOP", "BRK", "BRKIF", "CONT", "CONTJOIN", "FUNC", "ENDFUNC", "RET",
     "KILL", "KILLIF",
 };
 const char *ir_op_name(int op) { return op >= 0 && op < IR_COUNT && opnames[op] ? opnames[op] : "?"; }

@@ -27,6 +27,8 @@ typedef struct {
     u64 bounce_phys, hdr_phys;
     kevent_t ev;
     int irq;                               /* vector, -1 = polled */
+    u8 *q; u64 qphys;                      /* desc | avail | used, a page each */
+    pm_dev_t pm;
 } vblk;
 
 /* common configuration registers */
@@ -104,6 +106,73 @@ static volatile u8 *cap_map(pci_dev_t *pd, u8 cap)
     return map_mmio(pd->bar[bar] + off, len);
 }
 
+/* Reset the device and bring it to FEATURES_OK; *flush: it has a write cache to flush. */
+static int vb_reset(vblk *v, int *flush)
+{
+    volatile u8 *c = v->common;
+    reg_w8(c, C_STATUS, 0);                                   /* reset */
+    sg_wait(reg_r8(c, C_STATUS) == 0, 1000);
+    reg_w8(c, C_STATUS, 1 | 2);                               /* ACKNOWLEDGE | DRIVER */
+    reg_w32(c, C_DFSEL, 1);
+    if (!(reg_r32(c, C_DF) & 1)) { sg_log("[storage] virtio-blk: no VERSION_1\n"); return -1; }
+    reg_w32(c, C_DFSEL, 0);
+    u32 f0 = reg_r32(c, C_DF) & (1u << 9);                    /* FLUSH, if offered */
+    reg_w32(c, C_GFSEL, 0); reg_w32(c, C_GF, f0);
+    reg_w32(c, C_GFSEL, 1); reg_w32(c, C_GF, 1);             /* VERSION_1 */
+    reg_w8(c, C_STATUS, 1 | 2 | 8);                           /* FEATURES_OK */
+    if (!(reg_r8(c, C_STATUS) & 8)) return -1;
+    *flush = f0 != 0;
+    return 0;
+}
+
+/* Tell it where the queue is. */
+static int vb_queue(vblk *v)
+{
+    volatile u8 *c = v->common;
+    reg_w16(c, C_QSEL, 0);
+    if (reg_r16(c, C_QSIZE) < QSIZE) return -1;
+    reg_w16(c, C_QSIZE, QSIZE);
+    memset(v->q, 0, 3 * 4096);
+    v->avail_idx = v->used_idx = 0;
+    reg_w64(c, C_QDESC, v->qphys);
+    reg_w64(c, C_QAVAIL, v->qphys + 4096);
+    reg_w64(c, C_QUSED, v->qphys + 8192);
+    return 0;
+}
+
+static void vb_irq_on(vblk *v)
+{
+    volatile u8 *c = v->common;
+    if (v->irq < 0) return;
+    reg_w16(c, C_MSIX_CONFIG, 0xFFFF);                         /* no config-change interrupts */
+    reg_w16(c, C_QMSIX, 0);
+    if (reg_r16(c, C_QMSIX) != 0) v->irq = -1;                 /* device refused: poll */
+}
+
+static void vb_go(vblk *v)
+{
+    reg_w16(v->common, C_QENABLE, 1);
+    reg_w8(v->common, C_STATUS, 1 | 2 | 8 | 4);               /* DRIVER_OK */
+}
+
+/* S3 (kapi.h): the VFS holds the disks still, so no request is on its way. */
+static int vb_pm_suspend(void *ctx)
+{
+    vblk *v = ctx;
+    if (v->blk.flush && v->blk.flush(&v->blk)) return -1;
+    reg_w8(v->common, C_STATUS, 0);
+    return 0;
+}
+static int vb_pm_resume(void *ctx)
+{
+    vblk *v = ctx;
+    int flush;
+    if (vb_reset(v, &flush) || vb_queue(v)) return -1;
+    vb_irq_on(v);
+    vb_go(v);
+    return 0;
+}
+
 static int unit;
 
 static int virtio_blk_probe(pci_dev_t *pd)
@@ -128,45 +197,26 @@ static int virtio_blk_probe(pci_dev_t *pd)
         return -1;
     }
     volatile u8 *c = v->common;
-    reg_w8(c, C_STATUS, 0);                                   /* reset */
-    sg_wait(reg_r8(c, C_STATUS) == 0, 1000);
-    reg_w8(c, C_STATUS, 1 | 2);                               /* ACKNOWLEDGE | DRIVER */
-    reg_w32(c, C_DFSEL, 1);
-    if (!(reg_r32(c, C_DF) & 1)) { sg_log("[storage] virtio-blk: no VERSION_1\n"); goto fail; }
-    reg_w32(c, C_DFSEL, 0);
-    u32 f0 = reg_r32(c, C_DF) & (1u << 9);                    /* FLUSH, if offered */
-    reg_w32(c, C_GFSEL, 0); reg_w32(c, C_GF, f0);
-    reg_w32(c, C_GFSEL, 1); reg_w32(c, C_GF, 1);             /* VERSION_1 */
-    reg_w8(c, C_STATUS, 1 | 2 | 8);                           /* FEATURES_OK */
-    if (!(reg_r8(c, C_STATUS) & 8)) goto fail;
-
-    reg_w16(c, C_QSEL, 0);
-    if (reg_r16(c, C_QSIZE) < QSIZE) goto fail;
-    reg_w16(c, C_QSIZE, QSIZE);
+    int f0;
+    if (vb_reset(v, &f0)) goto fail;
     u64 qphys;
     u8 *q = sg_dma_alloc(3 * 4096, &qphys);                    /* desc | avail | used, a page each */
     v->bounce = sg_dma_alloc(CHUNK * 512, &v->bounce_phys);
     if (!q || !v->bounce) goto fail;
+    v->q = q; v->qphys = qphys;
+    if (vb_queue(v)) goto fail;
     v->desc = (vq_desc *)q;
     v->avail = (volatile u16 *)(q + 4096);
     v->used = q + 8192;
     v->hdr = (void *)(q + 2048);                               /* header + status byte live in the desc page */
     v->hdr_phys = qphys + 2048;
     v->status = q + 2048 + 16;
-    reg_w64(c, C_QDESC, qphys);
-    reg_w64(c, C_QAVAIL, qphys + 4096);
-    reg_w64(c, C_QUSED, qphys + 8192);
     qnotify_off = reg_r16(c, C_QNOTIFY);
     v->notify += (u32)qnotify_off * notify_mult;
     kevent_init(&v->ev, 0, 0);
     v->irq = sg_pci_cap(pd, 0x11, 0) ? sg_irq_setup(pd, vb_irq, v) : -1;     /* MSI-X entry 0: the queue */
-    if (v->irq >= 0) {
-        reg_w16(c, C_MSIX_CONFIG, 0xFFFF);                     /* no config-change interrupts */
-        reg_w16(c, C_QMSIX, 0);
-        if (reg_r16(c, C_QMSIX) != 0) v->irq = -1;             /* device refused: poll */
-    }
-    reg_w16(c, C_QENABLE, 1);
-    reg_w8(c, C_STATUS, 1 | 2 | 8 | 4);                       /* DRIVER_OK */
+    vb_irq_on(v);
+    vb_go(v);
 
     blkdev *b = &v->blk;
     fmt_snprintf(b->name, sizeof b->name, "vblk%d", unit++);
@@ -176,6 +226,8 @@ static int virtio_blk_probe(pci_dev_t *pd)
     b->flush = f0 ? vb_flush : NULL;
     b->priv = v;
     sg_log("[storage] virtio-blk at %02x:%02x.%x, %s\n", pd->bus, pd->dev, pd->fn, v->irq >= 0 ? "MSI-X" : "polled");
+    v->pm = (pm_dev_t){ .name = b->name, .pci = pd, .order = PM_STORAGE, .suspend = vb_pm_suspend, .resume = vb_pm_resume, .ctx = v };
+    pm_register(&v->pm);
     blk_register(b);
     return 0;
 fail:

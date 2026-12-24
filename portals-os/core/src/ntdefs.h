@@ -41,8 +41,13 @@
 #define SYS_GET_ID         29   /* (h) -> pid or tid of the object */
 #define SYS_SUSPEND        30   /* (h, resume) -> previous suspend count */
 #define SYS_PRIORITY       31   /* (h, set, prio) -> priority */
-#define SYS_PROC_INFO      32   /* (op) 0 number of CPUs, 1 current CPU, 2 RAM pages, 3 free pages */
+#define SYS_PROC_INFO      32   /* (op) 0 number of CPUs, 1 current CPU, 2 RAM pages, 3 free pages, 4 idle ms (all CPUs), 5 (out, max) process snapshot */
 #define SYS_MAP_IMAGE      33   /* (path utf-8, u64 out[2] = base, size) -> 0 or Win32 error: map a DLL/EXE file */
+/* SYS_PROC_INFO 5: one process of the snapshot (sizes in 4 KB pages, times in ms since boot) */
+#ifndef __ASSEMBLER__
+typedef struct kproc_info { unsigned int pid, parent_pid, threads, prio; unsigned long long cpu_ms, start_ms, ws_pages, commit_pages, handles;
+                 char name[64]; char path[260]; } kproc_info;
+#endif
 #define SYS_COUNT          34
 
 #ifndef __ASSEMBLER__

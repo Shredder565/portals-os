@@ -405,6 +405,65 @@ static inline void sb_layout(int len, int thick, const int *sb, int *arrow, int 
     *t1 = *t0 + th;
 }
 
+/* ==== the shell interface (kernel/shell.c, user/shellapi.c) ===============
+ * What a shell program (explorer.exe) needs from win32k, as on Windows:
+ * shell hook windows (RegisterShellHookWindow: HSHELL_* through the registered
+ * message "SHELLHOOK"), the taskman / shell (Progman) windows, the work area,
+ * application desktop toolbars, hot keys, layered windows, DWM-style rounded
+ * corners for popups, and the notification area's icons. While a taskman
+ * window exists the kernel's built-in taskbar and Start menu are off (wm.c). */
+#define NR_Uipi  0x1030         /* (op UI_*, a, b, c, d): integrity levels between windows (kernel/uipi.c) */
+enum { UI_FILTER,               /* (hwnd, message, 1 allow / 2 disallow / 0 reset) -> 1: ChangeWindowMessageFilterEx (the window's own process) */
+       UI_PROC_FILTER,          /* (message, 1 add / 2 remove) -> 1: ChangeWindowMessageFilter (all windows of the process) */
+       UI_HOOK,                 /* (thread id, 0 = every thread) -> 1 if this process may hook it, 0 = a higher integrity level */
+       UI_SENDINPUT,            /* (INPUT *, count, sizeof(INPUT)) -> events inserted; 0 when the foreground window is of a higher level */
+       UI_WINDOW_IL,            /* (hwnd) -> the integrity level (RID) of the window's process */
+       UI_CLIP_IL };            /* () -> the integrity level of the process that last wrote the clipboard */
+#define NR_Shell 0x1024         /* (op SH_*, a, b, c, d) */
+enum { SH_HOOK,                 /* (hwnd, add, message id) -> 1 */
+       SH_TASKMAN,              /* (set, hwnd) -> the taskman window (the taskbar; set 1 = SetTaskmanWindow) */
+       SH_SHELLWND,             /* (set, hwnd) -> the shell window (the desktop, kept at the bottom of the z-order) */
+       SH_WORKAREA,             /* (const RECT * or NULL = default) -> 1: SPI_SETWORKAREA */
+       SH_HOTKEY,               /* (hwnd, id, mods | vk << 16, add) -> 1 */
+       SH_LAYERED,              /* (hwnd, set, colour key 0x00RRGGBB, alpha | LWA flags << 8) -> key | alpha << 32 | flags << 40 */
+       SH_TRAY,                 /* (NIM_*, const tray_item *) -> 1 */
+       SH_TRAY_ENUM,            /* (index, tray_item *out) -> 1 while there are icons */
+       SH_APPBAR,               /* (ABM_*, appbar_data *) */
+       SH_DWM,                  /* (hwnd, DWMWA_*, value) -> 1 */
+       SH_POWER,                /* (1 shut down, 2 restart, 3 back to the text console) */
+       SH_INFO,                 /* (what SHI_*) */
+       SH_SWITCH,               /* (hwnd): restore if minimised and bring to the front (SwitchToThisWindow) */
+       SH_TIMEZONE,             /* (bias in minutes, const wchar *standard name): SetTimeZoneInformation (HKLM ...\TimeZoneInformation, KUSER_SHARED_DATA) */
+       SH_LID,                  /* (action 0 do nothing, 1 display off; ~0 = only ask) -> the action: what closing the lid does */
+       SH_THEME };              /* (set, accent 0x00RRGGBB | dark << 24) -> the same: the user's accent colour and dark mode (Settings >
+                                   Personalisation through the shell program): menu bars, popup menus, focus and drag marks follow */
+enum { SHI_BUILTIN,             /* 1 while the kernel's built-in taskbar is the shell */
+       SHI_LASTINPUT,           /* tick (ms) of the last keyboard or mouse event */
+       SHI_TRAYGEN };           /* changes whenever the tray icons change */
+typedef struct { HWND hwnd; UINT id, flags, cbmsg, state, has_icon; wchar tip[128]; u32 icon[16 * 16]; } tray_item;   /* icon: straight ARGB */
+typedef struct { HWND hwnd; UINT cbmsg, edge; RECT rc; LPARAM lparam; } appbar_data;
+#define HSHELL_WINDOWCREATED 1
+#define HSHELL_WINDOWDESTROYED 2
+#define HSHELL_WINDOWACTIVATED 4
+#define HSHELL_REDRAW 6
+#define HSHELL_RUDEAPPACTIVATED 0x8004
+#define HSHELL_PORTALS_TRAY 0x7001      /* private: the notification area changed (lParam = generation) */
+#define WM_HOTKEY 0x0312
+#define WM_SETTINGCHANGE 0x001A
+#define WM_DISPLAYCHANGE 0x007E
+#define MOD_ALT 1
+#define MOD_CONTROL 2
+#define MOD_SHIFT 4
+#define MOD_WIN 8
+#define MOD_NOREPEAT 0x4000
+#define SC_TASKLIST 0xF130
+#define WS_EX_LAYERED 0x00080000u
+#define WS_EX_NOACTIVATE 0x08000000u
+#define LWA_COLORKEY 1
+#define LWA_ALPHA 2
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#define DWMWA_BORDER_COLOR 34
+
 /* Display settings (kernel/display.c, user/display.c): ChangeDisplaySettingsEx,
  * EnumDisplaySettings(Ex), EnumDisplayDevices over the kapi.h displays. */
 #define NR_Display 0x10C0       /* (op DSP_*, device index, arg, void *out) */
@@ -427,6 +486,44 @@ typedef struct { u32 width, height, refresh, bpp, flags; } dsp_mode;            
 #define NR_Clipboard 0x10D0     /* (op CB_*, a, b, c, d) */
 #define NR_DragDrop  0x10D1     /* (op DD_*, a, b, c, d) */
 #define NR_Font      0x10D2     /* (op FONT_*, a, b, c, d): see kernel/font.c */
+
+/* Shared window surfaces (kernel/share.c; gdi32's GdiSurfaceCreate / GdiSurfaceFlip / GdiSurfaceFree, used by
+ * opengl32.dll, d3d9.dll and dxgi.dll): present buffers of a window that the process renders into and the
+ * compositor reads - SwapBuffers / Present without a copy. */
+#define NR_Surface   0x10D3     /* (op SF_*, hwnd, a, b, c) */
+/* Laid out text (kernel/textlay.h): bidirectional levels, carets, shaping. (op TL_*, const tl_args *) */
+#define NR_TextLayout 0x10D4
+enum { TL_CARETS,               /* (hdc, s, n, TL_RTL; int out[3][n]: left edge, right edge, level of each UTF-16 unit) -> width + 1 */
+       TL_LEVELS,               /* (s, n, TL_RTL | TL_AUTO; u8 out[2][n]: level, SHAPE_* + 1 or 0 for common characters) -> paragraph level + 1 */
+       TL_SHAPE,                /* (hdc, s, n, TL_RTL | TL_LOGICAL, script; tl_glyph out[max]) -> glyphs + 2; 1: a character is not in the font */
+       TL_GADV,                 /* (hdc, s: glyph ids, n; int out[n]: their advances) -> n + 1 */
+       TL_GIDX,                 /* (hdc, s, n, 1: 0xFFFF for missing ones; u16 out[n]) -> n + 1 */
+       TL_GLYPHOUT };           /* (hdc, x, y, opts ETO_*, rc, s: glyph ids, n, adv or NULL, off (x, y) pairs or NULL) -> BOOL */
+#define TL_RTL 1                /* a right-to-left paragraph (TL_SHAPE: run) */
+#define TL_AUTO 2               /* the paragraph direction from the text */
+#define TL_LOGICAL 4            /* glyphs in logical order */
+#define TL_NOTDEF 8             /* TL_SHAPE: glyph 0 for characters the font has not */
+typedef struct { HDC hdc; const wchar *s; int n, flags, script, max; void *out; int x, y; UINT opts; const RECT *rc; const int *adv, *off; } tl_args;
+static inline int w32_text_complex(const wchar *s, int n)      /* right-to-left letters, combining marks or direction controls: laid out by textlay.h */
+{
+    for (int i = 0; i < n; i++) {
+        const unsigned c = s[i];
+        if (c < 0x300) continue;
+        if (c < 0x370 || (c >= 0x483 && c < 0x48A) || (c >= 0x590 && c < 0x900)) return 1;
+        if (c < 0x1AB0) continue;
+        if (c < 0x1B00 || (c >= 0x1DC0 && c < 0x1E00) || (c >= 0x200B && c < 0x2010) || (c >= 0x202A && c < 0x202F) || (c >= 0x2066 && c < 0x206A) || (c >= 0x20D0 && c < 0x2100)) return 1;
+        if (c == 0xD802 || c == 0xD803 || c == 0xD83A || c == 0xD83B) return 1;               /* the right-to-left blocks of plane 1 */
+        if ((c >= 0xFB1D && c < 0xFE00) || (c >= 0xFE20 && c < 0xFE30) || (c >= 0xFE70 && c < 0xFEFF)) return 1;
+    }
+    return 0;
+}
+typedef struct { u16 gid, flags; int cluster, adv, x, y; } tl_glyph;      /* pixels; flags 1: a mark, 2: no shape of its own */
+enum { SF_CREATE,               /* (hwnd, index 0|1, w, h) -> address of the buffer (w * h u32) in the process, 0: use SetDIBitsToDevice */
+       SF_FLIP,                 /* (hwnd, index, flags SFF_*) -> 1 shown from the buffer, 2 copied into the window's surface, 0 failed */
+       SF_FREE,                 /* (0, address) -> 1: unmap and free a buffer (its window may be gone) */
+       SF_STATS };              /* (0, 0 flips without a copy | 1 copies) */
+#define SFF_BOTTOM_UP 1         /* row 0 of the buffer is the bottom line (OpenGL) */
+#define SFF_COPY 2              /* copy into the window's surface in any case */
 enum { CB_OPEN,                 /* (hwnd) -> 1, 0 if another thread has it open */
        CB_CLOSE,                /* () -> 1: if it changed, sequence + 1 and listeners/viewers told */
        CB_EMPTY,                /* () -> 1: all formats go, the open window becomes the owner */
@@ -517,6 +614,6 @@ typedef struct { HDC dst; int x, y, w, h; HDC src; int sx, sy, sw, sh; DWORD rop
 typedef struct { HDC hdc; int x, y, w, h, sx, sy, sw, sh; const void *bits; const BITMAPINFO *bi; UINT usage; DWORD rop;
                  UINT start, lines; HBITMAP bmp; void *out; } dib_args;
 enum { DIB_STRETCH, DIB_TODEVICE, DIB_GETBITS, DIB_SETBITS };
-typedef struct { HDC hdc; int x, y; UINT opts; const RECT *rc; const wchar *s; int n; } text_args;
+typedef struct { HDC hdc; int x, y; UINT opts; const RECT *rc; const wchar *s; int n; const int *dx; } text_args;
 
 #endif

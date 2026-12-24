@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run.sh [OUT_DIR] - sound tests of Portals Core (drivers/audio, win32/winmm).
 #   1. host unit tests (run-host.sh): mixer, resampler, codec graph parsing;
-#   2. three QEMU boots (OVMF, no KVM needed) with the kernel build.sh made:
+#   2. four QEMU boots (OVMF, no KVM needed) with the kernel build.sh made:
 #      boot 1: intel-hda + hda-duplex, output recorded with -audiodev wav:
 #              PlaySound of a WAV (sndwav, in the background) and a waveOut
 #              sine (sndtone) at the same time, Beep + MessageBeep (sndbeep),
@@ -14,7 +14,9 @@
 #      boot 3: intel-hda + hda-micro with -audiodev none, whose input is
 #              silence in real time: capture through waveIn (sndrec). The wav
 #              audiodev cannot record, so captured content is not compared.
-#   3. the codec verb dumps ("sound dump") of all three boots are parsed by
+#      boot 4: intel-hda + hda-duplex: XAudio2, X3DAudio and XInput (xa2), the
+#              WAV's segments measured by frequency.
+#   3. the codec verb dumps ("sound dump") of the first three boots are parsed by
 #      the host test again.
 # Work files, WAVs and serial logs: $W (default /tmp/audio-test).
 set -uo pipefail
@@ -36,7 +38,7 @@ rm -rf "$W"; mkdir -p "$W/apps"
 
 echo "== audio: test programs and boot images in $W"
 for f in "$here"/apps/*.c; do
-    "$CC" -O2 -s -Wall -o "$W/apps/$(basename "${f%.c}").exe" "$f" -lwinmm || { echo "FAIL audio: $f does not compile"; exit 1; }
+    "$CC" -O2 -s -Wall -o "$W/apps/$(basename "${f%.c}").exe" "$f" -lwinmm -lole32 || { echo "FAIL audio: $f does not compile"; exit 1; }
 done
 python3 "$here/mkwav.py" "$W/apps/TONE1K.WAV" 1000 3 22050 1 16 12000
 mkimg() {   # mkimg IMAGE STARTUP
@@ -66,6 +68,8 @@ lc() {      # lc N TEXT DESCRIPTION: a line in boot N's serial log
     if grep -qF -- "$2" "$W/clean$1.log"; then echo "PASS $3"; else echo "FAIL $3 (no \"$2\")"; rc=1; fi
 }
 
+ONLY=${AUDIO_ONLY:-1,2,3,4}
+if [[ ,$ONLY, == *,1,* ]]; then
 echo "== audio boot 1: intel-hda + hda-duplex -> $W/out1.wav"
 boot 1 "$here/STARTUP-AUDIO.TXT" "-audiodev wav,id=a,path=$W/out1.wav,out.frequency=48000 -device intel-hda -device hda-duplex,audiodev=a"
 lc 1 "codec 0: QEMU codec 0022, 1 outputs, 1 inputs" "hda: controller reset, CORB/RIRB, codec found and parsed"
@@ -83,7 +87,9 @@ lc 1 "[portals] ACPI power off" "boot 1 finished"
 grep -E "xruns|interrupts" "$W/clean1.log" | tail -1 | sed 's/^ */   /'
 if [ -s "$W/out1.wav" ]; then python3 "$here/analyze.py" "$W/out1.wav" --expect boot1 || rc=1
 else echo "FAIL audio boot 1: no WAV written"; rc=1; fi
+fi
 
+if [[ ,$ONLY, == *,2,* ]]; then
 echo "== audio boot 2: ich9-intel-hda + hda-output at 44.1 kHz -> $W/out2.wav"
 boot 2 "$here/STARTUP-AUDIO2.TXT" "-audiodev wav,id=b,path=$W/out2.wav,out.frequency=44100 -device ich9-intel-hda -device hda-output,audiodev=b"
 lc 2 "sound: device rate 44100 Hz" "sound rate 44100: device switched to 44.1 kHz"
@@ -92,12 +98,25 @@ lc 2 "RESULT sndwav OK" "PlaySound on the 44.1 kHz device"
 lc 2 "RESULT sndrec NODEV" "waveInGetNumDevs is 0 on an output-only codec"
 if [ -s "$W/out2.wav" ]; then python3 "$here/analyze.py" "$W/out2.wav" --expect boot2 || rc=1
 else echo "FAIL audio boot 2: no WAV written"; rc=1; fi
+fi
 
+if [[ ,$ONLY, == *,3,* ]]; then
 echo "== audio boot 3: intel-hda + hda-micro, -audiodev none (silent input): capture"
 boot 3 "$here/STARTUP-AUDIO3.TXT" "-audiodev none,id=c -device intel-hda -device hda-micro,audiodev=c"
 lc 3 "input 0: mic (jack), recording: 0x04 ADC <- 0x05 pin" "hda: input path mic -> ADC"
 lc 3 "RESULT sndrec OK buffers=4 bytes=32000" "waveIn: 1 s at 16 kHz mono captured (resampled from 48 kHz) into 4 buffers"
+fi
 
+if [[ ,$ONLY, == *,4,* ]]; then
+echo "== audio boot 4: XAudio2, X3DAudio and XInput -> $W/out4.wav"
+boot 4 "$here/STARTUP-AUDIO4.TXT" "-audiodev wav,id=a,path=$W/out4.wav,out.frequency=48000 -device intel-hda -device hda-duplex,audiodev=a"
+lc 4 "RESULT xa2 OK" "XAudio2 2.9 and 2.7: voices, loops, callbacks, SamplesPlayed, operation sets, volume meter, ADPCM; X3DAudioCalculate; XInput without a pad"
+grep "xa2: " "$W/clean4.log" | sed 's/^/   /'
+if [ -s "$W/out4.wav" ]; then python3 "$here/analyze.py" "$W/out4.wav" --expect xaudio2 || rc=1
+else echo "FAIL audio boot 4: no WAV written"; rc=1; fi
+fi
+
+if [ "$ONLY" = 1,2,3,4 ]; then
 echo "== audio: codec verb dumps of the three boots, parsed on the host"
 B=${B:-/tmp/audio-host}
 if [ -x "$B/test_host" ]; then
@@ -107,6 +126,7 @@ if [ -x "$B/test_host" ]; then
     r=$?
     grep -E "verbs ->|FAIL" "$W/dumps.txt" | sed 's/^ */   /'
     if [ $r = 0 ]; then echo "PASS codec dumps captured in QEMU parse to the same paths on the host"; else echo "FAIL codec dumps"; rc=1; fi
+fi
 fi
 [ $rc = 0 ] && echo "== audio tests passed" || echo "== audio tests FAILED"
 exit $rc

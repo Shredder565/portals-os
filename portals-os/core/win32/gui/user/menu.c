@@ -616,15 +616,16 @@ static LRESULT WINAPI PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     plevel *L = NULL;
     for (int i = 0; i < T.nlv; i++) if (T.lv[i].w == h) L = &T.lv[i];
     if (dc && L) {
-        pd_fill(dc, 0, 0, L->cw, L->ch, 0xFBF8F5);
+        int dark = (int)((SYS(NtShell, SH_THEME, 0, 0) >> 24) & 1);       /* the user's dark mode (Settings > Personalisation) */
+        pd_fill(dc, 0, 0, L->cw, L->ch, dark ? 0x2B1E15 : 0xFBF8F5);
         SetBkMode(dc, 1);
         for (int i = 0; i < L->m->n; i++) {
             mitem *it = &L->m->it[i];
             int y = L->tops[i], ih = item_h(it);
-            if (it->type & MF_SEPARATOR) { pd_fill(dc, 12, y + 4, L->cw - 12, y + 5, 0xE2D8CE); continue; }
+            if (it->type & MF_SEPARATOR) { pd_fill(dc, 12, y + 4, L->cw - 12, y + 5, dark ? 0x4A382B : 0xE2D8CE); continue; }
             int grayed = (it->state & (MF_GRAYED | MF_DISABLED)) != 0;
-            if (i == L->hot && !grayed) pd_round(dc, PD_FILL_ROUND, 4, y + 2, L->cw - 4, y + ih - 2, 4, 0xEDE2D7);
-            u32 fg = grayed ? 0xA89C90 : TH_CTRL_TEXT;
+            if (i == L->hot && !grayed) pd_round(dc, PD_FILL_ROUND, 4, y + 2, L->cw - 4, y + ih - 2, 4, dark ? 0x45322A : 0xEDE2D7);
+            u32 fg = grayed ? (dark ? 0x8A7868 : 0xA89C90) : dark ? TH_TEXT : TH_CTRL_TEXT;
             if (it->state & MF_CHECKED) {
                 if (it->type & MFT_RADIOCHECK) pd_circle(dc, 16, y + ih / 2.0f, 3.5f, fg);
                 else { pd_line(dc, 11, y + 14, 15, y + 18, fg); pd_line(dc, 15, y + 18, 22, y + 10, fg); }

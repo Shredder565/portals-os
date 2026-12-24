@@ -76,30 +76,31 @@ static void sg_lock_setup(sg_lock_t *l)
     } else while (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 2) cpu_relax();
 }
 
+/* First come, first served: tickets. (Otherwise a program that writes all the
+ * time takes the lock again right after letting it go, and those who waited -
+ * awake by then, but not on a CPU yet - never get it.) */
 void sg_lock(sg_lock_t *l)
 {
     if (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 2) sg_lock_setup(l);
     u32 me = current_tid();
     if (!me) me = 0xFFFFFFFFu;                           /* no thread yet (boot) */
     if (l->owner == me) { l->depth++; return; }
-    for (;;) {
-        u32 z = 0;
-        if (__atomic_compare_exchange_n(&l->owner, &z, me, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+    u32 mine = __atomic_fetch_add(&l->next, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&l->serving, __ATOMIC_SEQ_CST) != mine) {
         /* Sleep until a release (the 10 ms timeout covers a wake-up that
-         * raced with us). A thread being terminated is not put to sleep
-         * (kevent_wait returns -1 at once): it yields instead, since it may
-         * be closing its files. */
-        __atomic_add_fetch(&l->waiters, 1, __ATOMIC_SEQ_CST);
-        int r = __atomic_load_n(&l->owner, __ATOMIC_SEQ_CST) ? kevent_wait(&l->ev, 10) : 0;
-        __atomic_sub_fetch(&l->waiters, 1, __ATOMIC_SEQ_CST);
-        if (r < 0) kthread_yield();
+         * raced with us, or went to another one who waits). A thread being
+         * terminated is not put to sleep (kevent_wait returns -1 at once): it
+         * yields instead, since it may be closing its files. */
+        if (kevent_wait(&l->ev, 10) < 0) kthread_yield();
     }
+    l->owner = me;
     l->depth = 1;
 }
 
 void sg_unlock(sg_lock_t *l)
 {
     if (--l->depth > 0) return;
-    __atomic_store_n(&l->owner, 0, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&l->waiters, __ATOMIC_SEQ_CST)) kevent_set(&l->ev);
+    l->owner = 0;
+    u32 now = __atomic_add_fetch(&l->serving, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&l->next, __ATOMIC_SEQ_CST) != now) kevent_set(&l->ev);
 }

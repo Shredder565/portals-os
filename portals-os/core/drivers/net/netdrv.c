@@ -41,6 +41,27 @@ void netdrv_register(netif *n)
     NET_UNLOCK();
 }
 
+typedef struct { pm_dev_t pm; netif *nif; void (*stop)(netif *); int (*start)(netif *); } net_pm;
+static int net_pm_suspend(void *ctx) { net_pm *p = ctx; NET_LOCK(); p->stop(p->nif); NET_UNLOCK(); return 0; }
+static int net_pm_resume(void *ctx)
+{
+    net_pm *p = ctx;
+    NET_LOCK();
+    int r = p->start(p->nif);
+    if (!r && p->nif->set_rx_filter) p->nif->set_rx_filter(p->nif);
+    NET_UNLOCK();
+    ng_wake();
+    return r;
+}
+void netdrv_pm(netif *nif, pci_dev_t *pci, void (*stop)(netif *nif), int (*start)(netif *nif))
+{
+    net_pm *p = kzalloc(sizeof *p);
+    if (!p) return;                                     /* (then S3 is refused: nobody registered for the card) */
+    p->nif = nif; p->stop = stop; p->start = start;
+    p->pm = (pm_dev_t){ .name = nif->name, .pci = pci, .order = PM_NET, .suspend = net_pm_suspend, .resume = net_pm_resume, .ctx = p };
+    pm_register(&p->pm);
+}
+
 void netdrv_irq(int vector, void *ctx) { (void)vector; (void)ctx; ng_wake(); }
 
 static int net_driver_init(void)

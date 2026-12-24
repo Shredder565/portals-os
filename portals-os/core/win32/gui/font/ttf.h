@@ -12,7 +12,7 @@
  * faces without those styles.
  *
  * Not done (documented): CFF/OpenType PostScript outlines, hinting
- * (bytecode), GPOS/GSUB (no shaping, no ligatures), vertical metrics,
+ * (bytecode), vertical metrics (GSUB/GPOS shaping: shape.h),
  * colour glyphs, variable fonts.
  *
  * Freestanding: the only dependencies are memset/memcpy and the allocator
@@ -26,6 +26,7 @@ typedef struct ttf_face {
     const unsigned char *data;
     unsigned int size;
     unsigned int glyf, loca, hmtx, kern, cmap_sub;   /* table offsets (0 = absent) */
+    unsigned int gsub, gpos, gdef;                   /* OpenType layout (shape.c) */
     int cmap_format;                                 /* 4 or 12 */
     int loca_long, num_glyphs, num_hmetrics, upem;
     int ascender, descender, line_gap;               /* hhea */

@@ -151,6 +151,20 @@ static int on_disk(blockdev_t *b, blockdev_t *disk)
     return 0;
 }
 
+/* Is this block device (or the disk it is a partition of) a USB one? (usb.c, before S3) */
+int usb_msc_is(blockdev_t *b, void *ctx)
+{
+    (void)ctx;
+    if (b->read == msc_read) return 1;
+    for (int i = 0; blk_count && blk_get && i < blk_count(); i++) {
+        blkdev *p = blk_get(i);
+        if (&p->kapi != b) continue;
+        while (p->parent) p = p->parent;
+        return p->foreign && ((blockdev_t *)p->priv)->read == msc_read;
+    }
+    return 0;
+}
+
 static void remove_volumes(blockdev_t *disk)
 {
     for (int i = 0; blk_count && blk_get && i < blk_count(); i++) {

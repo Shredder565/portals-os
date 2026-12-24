@@ -90,6 +90,16 @@ void handles_close_all(process_t *p)
 void se_process_free(process_t *p) __attribute__((weak));
 void process_free(process_t *p) { if (se_process_free) se_process_free(p); kfree(p); }
 
+/* The ids of the running processes (se.c: ending a session). */
+u32 process_pids(u32 *out, u32 max)
+{
+    u32 n = 0;
+    u64 f = spin_lock_irqsave(&proc_lock);
+    for (process_t *p = all_procs; p && n < max; p = p->next) out[n++] = p->pid;
+    spin_unlock_irqrestore(&proc_lock, f);
+    return n;
+}
+
 process_t *process_by_pid(u32 pid)
 {
     u64 f = spin_lock_irqsave(&proc_lock);
@@ -365,6 +375,7 @@ const char *winfile_shell_cwd(void) __attribute__((weak));
  * and the manifest check; 0 or a Windows error. */
 u32 se_process_setup(process_t *p, struct token *tok, const u8 *exe, u64 size) __attribute__((weak));
 void se_token_drop(struct token *t) __attribute__((weak));
+u32 se_user_env(struct token *tok, char *out, u32 max) __attribute__((weak));   /* "USERNAME=x\0USERPROFILE=...\0": bytes written */
 process_t *process_create(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err)
 {
     return process_create_ex(cmdline, env, suspended, main_thread, err, NULL);
@@ -402,6 +413,7 @@ process_t *process_create_ex(const char *cmdline, const wchar *env, int suspende
     u64 dsize = 0;
     int found = winfile_find_program ? winfile_find_program(cwd, prog, path, sizeof path, &vdata, &dsize) : 2;
     if (found == 8) { kprintf("[portals] %s is larger than 2 MB; Portals only runs programs under 2 MB for now\n", name); *err = 8; if (tok && se_token_drop) se_token_drop(tok); return NULL; }
+    if (found == 5) { *err = 5; if (tok && se_token_drop) se_token_drop(tok); return NULL; }   /* no execute access to the file */
     if (found == 0) {                                  /* the process is named like the file on the disk */
         data = vdata;
         const char *b = path;
@@ -445,14 +457,33 @@ process_t *process_create_ex(const char *cmdline, const wchar *env, int suspende
 
     /* PEB, process parameters, command line, image path, environment */
     size_t envlen = 0;
+    char *kenv = NULL;                                 /* no block from the creator: the defaults, with the user's own folders (se.c) */
     if (env) { while (envlen < 16384 && (env[envlen] || env[envlen + 1])) envlen++; envlen += 2; }
-    else envlen = sizeof default_env;
+    else {
+        envlen = sizeof default_env;
+        char *uenv = se_user_env ? kmalloc(2048) : NULL;
+        u32 ul = uenv ? se_user_env(p->token, uenv, 2048) : 0;
+        if (ul && (kenv = kmalloc(sizeof default_env + ul + 2))) {
+            size_t o = 0;
+            for (const char *v = default_env; *v; v += strlen(v) + 1) {       /* the defaults the user part does not replace */
+                const char *eq = strchr(v, '=');
+                size_t nl = eq ? (size_t)(eq - v) + 1 : strlen(v);
+                int replaced = 0;
+                for (const char *u = uenv; *u; u += strlen(u) + 1) if (strlen(u) >= nl && !memcmp(u, v, nl)) { replaced = 1; break; }
+                if (!replaced) { memcpy(kenv + o, v, strlen(v) + 1); o += strlen(v) + 1; }
+            }
+            memcpy(kenv + o, uenv, ul); o += ul;
+            kenv[o++] = 0;
+            envlen = o;
+        }
+        kfree(uenv);
+    }
     size_t clen = strlen(cmdline);
     u64 psize = 0x1000 + 0x400 + (clen + 1) * 2 + 1100 + envlen * 2 + 64;   /* + current directory and image path */
     psize = (psize + 4095) & ~4095ull;
     u64 peb = uvm_alloc(p, 0, psize, MEM_RESERVE | MEM_COMMIT, 0x04, MEM_PRIVATE);
     u8 *pb = peb ? kzalloc(psize) : NULL;
-    if (!pb) { *err = 8; goto fail; }
+    if (!pb) { kfree(kenv); *err = 8; goto fail; }
     p->peb = peb;
     *(u64 *)(pb + 0x10) = exe.base;                    /* ImageBaseAddress */
     *(u64 *)(pb + 0x20) = peb + 0x1000;                /* ProcessParameters */
@@ -481,13 +512,16 @@ process_t *process_create_ex(const char *cmdline, const wchar *env, int suspende
     *(u64 *)(pp + 0x80) = wva;                         /* Environment */
     *(u64 *)(pp + 0x3F0) = envlen * 2;                 /* EnvironmentSize */
     if (env) memcpy(w, env, envlen * 2);
+    else if (kenv) { for (size_t i = 0; i < envlen; i++) w[i] = (u8)kenv[i]; }
     else for (size_t i = 0; i < envlen; i++) w[i] = (u8)default_env[i];
+    kfree(kenv);
     uvm_write(p, peb, pb, psize);
     kfree(pb);
 
     u64 f2 = spin_lock_irqsave(&proc_lock);
     p->pid = next_pid;
     next_pid += 4;
+    p->parent_pid = current_process() ? current_process()->pid : 0;
     p->start_ms = tick_ms();
     p->next = all_procs;
     all_procs = p;
@@ -503,6 +537,7 @@ process_t *process_create_ex(const char *cmdline, const wchar *env, int suspende
     }
     if (main_thread) { kobj_ref(&t->h); *main_thread = t; }
     *err = 0;
+    if (process_created_hook) process_created_hook(p->parent_pid, p->pid);    /* console sessions are inherited (win32/conhost) */
     return p;
 fail:
     as_destroy(p);
@@ -534,9 +569,11 @@ int kapi_on_thread_exit(kapi_thread_exit_fn fn)
 }
 
 struct token *se_desktop_token(void) __attribute__((weak));
+int se_session_none(void) __attribute__((weak));
 u32 kapi_process_start(const char *cmdline)
 {
-    u32 err = 0;                                       /* the desktop's programs: the filtered (UAC) token */
+    u32 err = 0;                                       /* the desktop's programs: the signed-in user's (filtered) token */
+    if (se_session_none && se_session_none()) return 0;   /* nobody is signed in: the desktop starts nothing */
     process_t *p = process_create_ex(cmdline, NULL, 0, NULL, &err, se_desktop_token ? se_desktop_token() : NULL);
     if (!p) return 0;
     u32 pid = p->pid;
@@ -550,6 +587,7 @@ void process_thread_exited(thread_t *t)
 {
     process_t *p = t->proc;
     if (t->imp_token && se_token_drop) { se_token_drop(t->imp_token); t->imp_token = NULL; }
+    if (t->create_sd) { kfree(t->create_sd); t->create_sd = NULL; t->create_sdlen = 0; }
     u64 fl = spin_lock_irqsave(&sched_lock);
     mutexes_abandon(t);
     spin_unlock_irqrestore(&sched_lock, fl);
@@ -579,6 +617,28 @@ void process_thread_exited(thread_t *t)
     t->proc = NULL;                                    /* from here on a kernel thread */
     kobj_unref(&p->h);                                 /* the thread's reference */
     kobj_unref(&p->h);                                 /* "alive" */
+}
+
+/* Task managers (SYS_PROC_INFO 5): every process with its CPU time and memory. */
+#include "ntdefs.h"                                    /* kproc_info */
+void (*process_created_hook)(u32 creator_pid, u32 pid);
+int process_snapshot(kproc_info *out, int max)
+{
+    int n = 0;
+    u64 f = spin_lock_irqsave(&proc_lock);             /* a listed process cannot lose its address space meanwhile */
+    for (process_t *p = all_procs; p; p = p->next, n++) {
+        if (n >= max) continue;
+        kproc_info *o = &out[n];
+        memset(o, 0, sizeof *o);
+        o->pid = p->pid; o->parent_pid = p->parent_pid; o->threads = (u32)p->n_threads; o->start_ms = p->start_ms;
+        for (thread_t *t = p->threads; t; t = t->next_in_proc) { o->cpu_ms += t->cpu_ms; if ((u32)t->prio > o->prio) o->prio = (u32)t->prio; }
+        for (int i = 0; i < MAX_HANDLES; i++) if (p->handles[i]) o->handles++;
+        strncpy(o->name, p->name, sizeof o->name - 1);
+        strncpy(o->path, p->path, sizeof o->path - 1);
+        uvm_usage(p, &o->ws_pages, &o->commit_pages);
+    }
+    spin_unlock_irqrestore(&proc_lock, f);
+    return n;
 }
 
 /* shell "ps" */

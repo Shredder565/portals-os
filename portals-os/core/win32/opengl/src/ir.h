@@ -55,6 +55,15 @@ enum ir_op {
     IR_TXD,   /* s1 = dPdx, s2 = dPdy */
     IR_TXF,   /* texelFetch: s0 = integer coordinate, s1.x = lod */
     IR_TXS,   /* textureSize: s0.x = lod */
+    /* raw 32-bit patterns kept in the float registers - the integers and comparison masks of Direct3D 10+
+     * byte code (dxbc_ir.c); per component, like the arithmetic above. MOD_NEG / MOD_ABS stay float
+     * modifiers: do not use them on integer operands */
+    IR_IADD, IR_ISUB, IR_IMUL, IR_INEG, IR_IMIN, IR_IMAX, IR_UMIN, IR_UMAX,
+    IR_IAND, IR_IOR, IR_IXOR, IR_INOT, IR_ISHL, IR_ISHR, IR_USHR,           /* shift counts: s1 & 31 */
+    IR_ILT, IR_IGE, IR_IEQ, IR_INE, IR_ULT, IR_UGE,                         /* -> 0xFFFFFFFF / 0 */
+    IR_FLT, IR_FGE, IR_FEQ, IR_FNE,                                         /* float comparisons -> 0xFFFFFFFF / 0 */
+    IR_ITOF, IR_UTOF, IR_FTOI, IR_FTOU,                                     /* int <-> float values */
+    IR_MOVC,                                                                /* s0 bits != 0 ? s1 : s2 */
     /* control flow (imm = index of the matching instruction) */
     IR_IF,    /* s0.x != 0 */
     IR_ELSE, IR_ENDIF,
@@ -74,6 +83,7 @@ enum { PGL_TEX_1D, PGL_TEX_2D, PGL_TEX_3D, PGL_TEX_CUBE, PGL_TEX_RECT, PGL_TEX_2
 #define PGL_TEX_SHADOW 0x10        /* or'ed into imm2: compare with s0.z (s0.w for cube) */
 #define PGL_TEX_PROJ   0x20        /* divide the coordinate by its last component */
 #define PGL_TEX_OFFSET 0x40        /* not used yet */
+#define PGL_TEX_INTCOORD 0x80      /* TXF / TXS: the coordinate and the lod are raw integers (Direct3D Load), the size is returned as integers */
 
 #define SWZ(s, c) (((s) >> ((c) * 2)) & 3)
 #define SWZ_XYZW 0xE4

@@ -58,8 +58,8 @@ typedef struct {
     kevent_t ev;                              /* auto-reset: "the lock was released" */
 #endif
     volatile u32 state;                       /* 0 = not set up yet, 1 = setting up, 2 = ready */
-    volatile u32 owner;                       /* thread id, 0 = free (taken with one atomic exchange) */
-    volatile u32 waiters;                     /* threads sleeping on ev */
+    volatile u32 owner;                       /* thread id, 0 = free */
+    volatile u32 next, serving;               /* tickets: the next one to give out, the one that has the lock */
     int depth;
 } sg_lock_t;
 #ifdef KG_HOST

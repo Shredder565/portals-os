@@ -44,6 +44,7 @@ typedef struct {
     spinlock_t lock;
     int cur_shown;
     u32 boot_w, boot_h;
+    pm_dev_t pm;
 } vmsvga;
 
 static int n_svga;
@@ -193,6 +194,36 @@ static void vs_cursor_move(display_t *d, int x, int y)
     spin_unlock(&s->lock);
 }
 
+/* FIFO: registers first, then the ring */
+static void fifo_init(vmsvga *s)
+{
+    u32 min = (s->caps & CAP_EXTENDED_FIFO) ? 293 * 4 : 4 * 4;
+    s->fifo[F_MIN] = min;
+    s->fifo[F_MAX] = s->fifo_size;
+    s->fifo[F_NEXT_CMD] = min;
+    s->fifo[F_STOP] = min;
+    mb();
+    wreg(s, R_GUEST_ID, 0x5010);                           /* "other 64-bit" */
+    wreg(s, R_CONFIG_DONE, 1);
+}
+
+/* S3 (kapi.h). The framebuffer must be where and as it was (console, desktop). */
+static int vs_pm_resume(void *ctx)
+{
+    vmsvga *s = ctx;
+    display_t *d = &s->d;
+    fb_info_t was = d->fb;
+    wreg(s, R_ID, SVGA_ID_2);
+    if (rreg(s, R_ID) != SVGA_ID_2) return -1;
+    fifo_init(s);
+    if (!was.width) return 0;
+    if (vs_set_mode(d, was.width, was.height, 0)) return -1;
+    if (d->fb.base == was.base && d->fb.stride == was.stride) return 0;
+    klog("gpu", "%s: the framebuffer moved during S3\n", d->name);
+    display_event(d, DISPLAY_EV_MODE);
+    return -1;
+}
+
 static int vs_probe(pci_dev_t *pci)
 {
     if (pci->vendor_id != 0x15AD || pci->device_id != 0x0405) return -1;
@@ -215,15 +246,7 @@ static int vs_probe(pci_dev_t *pci)
     s->fb_map = map_mmio_wc(s->fb_phys, s->vram);
     s->fifo = map_mmio(fifo_phys, s->fifo_size);
     if (!s->fb_map || !s->fifo) { kfree(s); return -1; }
-    /* FIFO: registers first, then the ring */
-    u32 min = (s->caps & CAP_EXTENDED_FIFO) ? 293 * 4 : 4 * 4;
-    s->fifo[F_MIN] = min;
-    s->fifo[F_MAX] = s->fifo_size;
-    s->fifo[F_NEXT_CMD] = min;
-    s->fifo[F_STOP] = min;
-    mb();
-    wreg(s, R_GUEST_ID, 0x5010);                           /* "other 64-bit" */
-    wreg(s, R_CONFIG_DONE, 1);
+    fifo_init(s);
 
     display_t *d = &s->d;
     fmt_snprintf(d->name, sizeof d->name, "vmsvga%d", n_svga++);
@@ -255,6 +278,8 @@ static int vs_probe(pci_dev_t *pci)
          d->name, d->desc, pci->bus, pci->dev, pci->fn, s->port, s->vram >> 10, s->fifo_size >> 10, s->caps,
          (s->caps & CAP_CURSOR) ? " (hardware cursor)" : "", d->mode.width, d->mode.height, d->max_width, d->max_height,
          d->boot_display ? ", firmware framebuffer" : "");
+    s->pm = (pm_dev_t){ .name = d->name, .pci = pci, .order = PM_DISPLAY, .resume = vs_pm_resume, .ctx = s };
+    pm_register(&s->pm);
     display_register(d);
     gpu_log_modes(d);
     return 0;

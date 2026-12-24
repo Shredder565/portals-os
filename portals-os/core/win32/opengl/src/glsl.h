@@ -67,6 +67,7 @@ typedef struct glsl_program {
     int clipvertex_reg;               /* gl_ClipVertex, -1 */
     int nvary;                        /* varying vec4 slots */
     struct { s16 reg; s16 back; u8 flags, ncomp; } vary[PGL_MAX_VARYING];   /* back: VS register of the back colour, -1 */
+    char vary_name[PGL_MAX_VARYING][24];                                     /* the fragment shader's name of each slot ("" for the 2nd.. slot of a matrix/array) */
     /* fragment stage inputs: register <- varying slot or PGL_FIN_* */
     struct { u16 reg; s16 src; } fs_in[PGL_MAX_VARYING + 4]; int nfs_in;
     int color_reg[PGL_MAX_DRAWBUFS];  /* -1 = not written */

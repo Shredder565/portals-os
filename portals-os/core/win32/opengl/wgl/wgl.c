@@ -19,12 +19,14 @@
 #define WINGDIAPI                 /* the wgl* functions are defined here, not imported */
 #include <windows.h>
 #include "gl_ctx.h"
+#include "winchain.h"
 
 #define MAX_WINDOWS 32
 typedef struct wsurf {
     HWND hwnd; HDC memdc_key;
     int pf;
-    drv_image *color, *depth;
+    drv_image *color, *depth;        /* color: the chain's back buffer */
+    pgl_winchain chain;              /* shared with the compositor where possible (winchain.h) */
     int w, h;
     u64 last_swap_us;
     u64 frames;
@@ -48,7 +50,7 @@ static void fill_pfd(int fmt, PIXELFORMATDESCRIPTOR *p)
 {
     memset(p, 0, sizeof *p);
     p->nSize = sizeof *p; p->nVersion = 1;
-    p->dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | (fmt == 1 ? PFD_DOUBLEBUFFER | PFD_SWAP_COPY : 0);
+    p->dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | (fmt == 1 ? PFD_DOUBLEBUFFER | (g_drv && winchain_can_share(g_drv) ? PFD_SWAP_EXCHANGE : PFD_SWAP_COPY) : 0);
     p->iPixelType = PFD_TYPE_RGBA;
     p->cColorBits = 32; p->cRedBits = 8; p->cRedShift = 16; p->cGreenBits = 8; p->cGreenShift = 8; p->cBlueBits = 8; p->cBlueShift = 0;
     p->cAlphaBits = 8; p->cAlphaShift = 24; p->cDepthBits = 24; p->cStencilBits = 8; p->iLayerType = PFD_MAIN_PLANE;
@@ -63,7 +65,7 @@ static wsurf *surf_for(HDC hdc, int create)
         if (s->pf && ((hwnd && s->hwnd == hwnd) || (!hwnd && s->memdc_key == hdc))) return s;
         if (!s->pf && !free_slot) free_slot = s;
         if (s->pf && s->hwnd && !IsWindow(s->hwnd) && !free_slot) {       /* the window is gone: reuse */
-            if (g_drv) { if (s->color) g_drv->image_destroy(g_drv, s->color); if (s->depth) g_drv->image_destroy(g_drv, s->depth); }
+            if (g_drv) { winchain_destroy(g_drv, &s->chain); if (s->depth) g_drv->image_destroy(g_drv, s->depth); }
             memset(s, 0, sizeof *s);
             free_slot = s;
         }
@@ -118,34 +120,23 @@ static int surf_resize(wsurf *s)
     if (w > 8192) w = 8192;
     if (h > 8192) h = 8192;
     if (s->color && s->w == w && s->h == h) return 0;
-    drv_image *nc = g_drv->image_create(g_drv, w, h, PGL_FMT_BGRA8), *nd = g_drv->image_create(g_drv, w, h, PGL_FMT_D24S8);
-    if (!nc || !nd) { if (nc) g_drv->image_destroy(g_drv, nc); if (nd) g_drv->image_destroy(g_drv, nd); return 0; }
-    if (s->color) g_drv->image_destroy(g_drv, s->color);
+    drv_image *nd = g_drv->image_create(g_drv, w, h, PGL_FMT_D24S8);
+    if (!nd) return 0;
+    /* double-buffered windows render into buffers the compositor reads; single-buffered ones (and bitmaps) are copied */
+    if (!winchain_create(g_drv, &s->chain, s->pf == 1 ? s->hwnd : NULL, w, h)) { g_drv->image_destroy(g_drv, nd); s->color = NULL; return 0; }
     if (s->depth) g_drv->image_destroy(g_drv, s->depth);
-    s->color = nc; s->depth = nd; s->w = w; s->h = h;
+    s->color = winchain_back(&s->chain); s->depth = nd; s->w = w; s->h = h;
     return 1;
 }
 
-static void present(wsurf *s, HDC hdc)
+/* the frame to the window; 1: the buffers were exchanged (s->color is the other one now) */
+static int present(wsurf *s, HDC hdc)
 {
-    if (!s || !s->color) return;
-    u32 *px = g_drv->image_map ? g_drv->image_map(g_drv, s->color) : NULL;
-    u32 *tmp = NULL;
-    if (!px) {                                      /* a backend without mappable images: read it back */
-        tmp = malloc((size_t)s->w * s->h * 4);
-        if (!tmp) return;
-        g_drv->image_read(g_drv, s->color, 0, 0, s->w, s->h, tmp, s->w);
-        px = tmp;
-    }
-    BITMAPINFO bi;
-    memset(&bi, 0, sizeof bi);
-    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = s->w; bi.bmiHeader.biHeight = s->h;   /* bottom-up: row 0 is the bottom line */
-    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
-    HDC dc = hdc;
-    if (!dc && s->hwnd) dc = GetDC(s->hwnd);
-    if (dc) SetDIBitsToDevice(dc, 0, 0, (DWORD)s->w, (DWORD)s->h, 0, 0, 0, (UINT)s->h, px, &bi, DIB_RGB_COLORS);
-    if (!hdc && dc) ReleaseDC(s->hwnd, dc);
-    free(tmp);
+    if (!s || !s->color) return 0;
+    if (!s->chain.hwnd) s->chain.hwnd = s->hwnd;
+    int x = winchain_present(g_drv, &s->chain, hdc, NULL, NULL, NULL, 1, s->pf != 1);
+    s->color = winchain_back(&s->chain);
+    return x;
 }
 
 static void bind_window(wctx *w)
@@ -245,7 +236,8 @@ BOOL WINAPI wglSwapBuffers(HDC hdc)
     if (!s) return FALSE;
     wctx *w = cur_w();
     if (w && w->draw == s) w->gl->drv->flush(w->gl->drv); else g_drv->flush(g_drv);
-    if (s->pf == 1) present(s, hdc);
+    int exchanged = s->pf == 1 ? present(s, hdc) : 0;
+    if (exchanged && w && w->draw == s) pgl_set_window(w->gl, s->color, s->depth, s->w, s->h, 1);
     s->frames++;
     int interval = w ? w->gl->swap_interval : g_swap_interval;
     u64 now = plat_usec();

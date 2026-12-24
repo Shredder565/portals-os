@@ -28,6 +28,8 @@ typedef struct {
     volatile u8 *used;                          /* flags, idx, {u32 id, u32 len}[size] */
     u16 avail_idx, last_used;
     u8 *bufs; u64 bufs_phys;
+    u64 desc_phys, ring_phys;
+    int index, msix;
     volatile u16 *notify;
 } vq;
 
@@ -36,6 +38,8 @@ typedef struct {
     int msix;                                   /* 1: MSI-X, no ISR register to read */
     vq rx, tx, ctrl;                            /* ctrl: queue 2, size 0 if the device has none */
     u32 tx_free;                                /* send slots not in use */
+    volatile u8 *notify_base; u32 notify_mul;
+    u32 f0;                                     /* features in use, bits 0..31 */
 } vnet;
 
 /* common configuration registers */
@@ -56,14 +60,29 @@ typedef struct {
 
 static u16 used_idx(vq *q) { return *(volatile u16 *)(q->used + 2); }
 
-static int setup_queue(vnet *v, int idx, vq *q, volatile u8 *notify_base, u32 notify_mul, int writable, int msix, u16 want)
+/* Tell the device where queue q is; it starts empty. */
+static void program_queue(vnet *v, vq *q)
+{
+    volatile u8 *c = v->common;
+    ng_wr16(c + C_QSELECT, (u16)q->index);
+    ng_wr16(c + C_QSIZE, q->size);
+    memset((void *)q->avail, 0, 4096);                        /* avail, used */
+    q->avail_idx = q->last_used = 0;
+    ng_wr32(c + C_QDESC, (u32)q->desc_phys);       ng_wr32(c + C_QDESC + 4, (u32)(q->desc_phys >> 32));
+    ng_wr32(c + C_QDRIVER, (u32)q->ring_phys);     ng_wr32(c + C_QDRIVER + 4, (u32)(q->ring_phys >> 32));
+    ng_wr32(c + C_QDEVICE, (u32)(q->ring_phys + 2048)); ng_wr32(c + C_QDEVICE + 4, (u32)((q->ring_phys + 2048) >> 32));
+    ng_wr16(c + C_QMSIX, q->msix ? 0 : 0xFFFF);
+    q->notify = (volatile u16 *)(v->notify_base + (u32)ng_rd16(c + C_QNOTIFY) * v->notify_mul);
+    ng_wr16(c + C_QENABLE, 1);
+}
+
+static int setup_queue(vnet *v, int idx, vq *q, int writable, int msix, u16 want)
 {
     volatile u8 *c = v->common;
     ng_wr16(c + C_QSELECT, (u16)idx);
     u16 max = ng_rd16(c + C_QSIZE);
     if (!max) return -1;
     q->size = max < want ? max : want;
-    ng_wr16(c + C_QSIZE, q->size);
     u64 ring_phys, desc_phys;
     q->desc = ng_dma_alloc(16 * QSIZE, &desc_phys);
     u8 *rings = ng_dma_alloc(4096, &ring_phys);             /* avail at 0, used at 2048 */
@@ -76,12 +95,9 @@ static int setup_queue(vnet *v, int idx, vq *q, volatile u8 *notify_base, u32 no
         q->desc[i].len = BUFSZ;
         q->desc[i].flags = writable ? 2 : 0;                  /* VIRTQ_DESC_F_WRITE */
     }
-    ng_wr32(c + C_QDESC, (u32)desc_phys);       ng_wr32(c + C_QDESC + 4, (u32)(desc_phys >> 32));
-    ng_wr32(c + C_QDRIVER, (u32)ring_phys);     ng_wr32(c + C_QDRIVER + 4, (u32)(ring_phys >> 32));
-    ng_wr32(c + C_QDEVICE, (u32)(ring_phys + 2048)); ng_wr32(c + C_QDEVICE + 4, (u32)((ring_phys + 2048) >> 32));
-    ng_wr16(c + C_QMSIX, msix ? 0 : 0xFFFF);
-    q->notify = (volatile u16 *)(notify_base + (u32)ng_rd16(c + C_QNOTIFY) * notify_mul);
-    ng_wr16(c + C_QENABLE, 1);
+    q->desc_phys = desc_phys; q->ring_phys = ring_phys;
+    q->index = idx; q->msix = msix;
+    program_queue(v, q);
     return 0;
 }
 
@@ -185,6 +201,53 @@ static void vnet_irq(int vector, void *ctx)
     if (v->msix || (ng_rd8(v->isr) & 1)) netdrv_irq(vector, ctx);
 }
 
+/* Reset and features (want: those we can use of bits 0..31): 0 when the queues may be set up. */
+static int vnet_reset(vnet *v)
+{
+    volatile u8 *c = v->common;
+    ng_wr8(c + C_STATUS, 0);                                   /* reset */
+    for (int i = 0; i < 100000 && ng_rd8(c + C_STATUS); i++) udelay(1);
+    ng_wr8(c + C_STATUS, 1 | 2);                               /* ACKNOWLEDGE | DRIVER */
+    ng_wr32(c + C_DFSELECT, 0);
+    u32 f0 = ng_rd32(c + C_DF);
+    ng_wr32(c + C_DFSELECT, 1);
+    u32 f1 = ng_rd32(c + C_DF);
+    if (!(f1 & 1)) { kprintf("[net] virtio-net: device lacks VIRTIO_F_VERSION_1\n"); return -1; }
+    u32 want = 1u << 5;                                        /* VIRTIO_NET_F_MAC */
+    if ((f0 & (1u << 17)) && (f0 & (1u << 18))) want |= 3u << 17;   /* CTRL_VQ + CTRL_RX */
+    v->f0 = f0 & want;
+    ng_wr32(c + C_GFSELECT, 0); ng_wr32(c + C_GF, v->f0);
+    ng_wr32(c + C_GFSELECT, 1); ng_wr32(c + C_GF, 1);                  /* VIRTIO_F_VERSION_1 */
+    ng_wr8(c + C_STATUS, 1 | 2 | 8);                           /* FEATURES_OK */
+    if (!(ng_rd8(c + C_STATUS) & 8)) { kprintf("[net] virtio-net: features refused\n"); return -1; }
+    return 0;
+}
+
+/* The queues are there and empty: give the device the receive buffers, go. */
+static void vnet_go(vnet *v)
+{
+    if (v->ctrl.size) v->ctrl.avail[0] = 1;                    /* no interrupts: commands are polled */
+    v->tx_free = v->tx.size;
+    v->tx.avail[0] = 1;                                        /* no interrupts for finished sends */
+    for (u16 i = 0; i < v->rx.size; i++) v->rx.avail[2 + i] = i;
+    v->rx.avail_idx = v->rx.size;
+    ng_wr8(v->common + C_STATUS, 1 | 2 | 8 | 4);               /* DRIVER_OK */
+    kick(&v->rx, 0);
+}
+
+static void vnet_pm_stop(netif *nif) { ng_wr8(((vnet *)nif->drv)->common + C_STATUS, 0); }
+static int vnet_pm_start(netif *nif)
+{
+    vnet *v = nif->drv;
+    if (vnet_reset(v)) return -1;
+    if (v->msix) ng_wr16(v->common + C_MSIX, 0xFFFF);
+    program_queue(v, &v->rx);
+    program_queue(v, &v->tx);
+    if (v->ctrl.size) program_queue(v, &v->ctrl);
+    vnet_go(v);
+    return 0;
+}
+
 int virtio_net_start(pci_dev_t *pci)
 {
     vnet *v = kzalloc(sizeof *v);
@@ -210,20 +273,8 @@ int virtio_net_start(pci_dev_t *pci)
     if (!v->common || !notify || !v->devcfg || !v->isr) { kprintf("[net] virtio-net: no modern (1.0) interface\n"); return -1; }
 
     volatile u8 *c = v->common;
-    ng_wr8(c + C_STATUS, 0);                                   /* reset */
-    for (int i = 0; i < 100000 && ng_rd8(c + C_STATUS); i++) udelay(1);
-    ng_wr8(c + C_STATUS, 1 | 2);                               /* ACKNOWLEDGE | DRIVER */
-    ng_wr32(c + C_DFSELECT, 0);
-    u32 f0 = ng_rd32(c + C_DF);
-    ng_wr32(c + C_DFSELECT, 1);
-    u32 f1 = ng_rd32(c + C_DF);
-    if (!(f1 & 1)) { kprintf("[net] virtio-net: device lacks VIRTIO_F_VERSION_1\n"); return -1; }
-    u32 want = 1u << 5;                                        /* VIRTIO_NET_F_MAC */
-    if ((f0 & (1u << 17)) && (f0 & (1u << 18))) want |= 3u << 17;   /* CTRL_VQ + CTRL_RX */
-    ng_wr32(c + C_GFSELECT, 0); ng_wr32(c + C_GF, f0 & want);
-    ng_wr32(c + C_GFSELECT, 1); ng_wr32(c + C_GF, 1);                  /* VIRTIO_F_VERSION_1 */
-    ng_wr8(c + C_STATUS, 1 | 2 | 8);                           /* FEATURES_OK */
-    if (!(ng_rd8(c + C_STATUS) & 8)) { kprintf("[net] virtio-net: features refused\n"); return -1; }
+    v->notify_base = notify; v->notify_mul = notify_mul;
+    if (vnet_reset(v)) return -1;
 
     netif *nif = netdrv_new_if("virtio-net", v);
     if (!nif) return -1;
@@ -231,26 +282,21 @@ int virtio_net_start(pci_dev_t *pci)
     int irq = ng_irq_pci(pci, vnet_irq, nif, 1);               /* MSI-X if possible, else INTx */
     v->msix = irq == 2;
     if (irq == 2) ng_wr16(c + C_MSIX, 0xFFFF);                 /* no config-change interrupts */
-    if (setup_queue(v, 0, &v->rx, notify, notify_mul, 1, irq == 2, QSIZE) ||
-        setup_queue(v, 1, &v->tx, notify, notify_mul, 0, 0, QSIZE)) {
+    if (setup_queue(v, 0, &v->rx, 1, irq == 2, QSIZE) ||
+        setup_queue(v, 1, &v->tx, 0, 0, QSIZE)) {
         kprintf("[net] virtio-net: queue setup failed\n");
         return -1;
     }
-    if ((f0 & want & (1u << 17)) && setup_queue(v, 2, &v->ctrl, notify, notify_mul, 0, 0, 4)) v->ctrl.size = 0;
-    if (v->ctrl.size) v->ctrl.avail[0] = 1;                    /* no interrupts: commands are polled */
-    v->tx_free = v->tx.size;
-    v->tx.avail[0] = 1;                                        /* no interrupts for finished sends */
-    for (u16 i = 0; i < v->rx.size; i++) v->rx.avail[2 + i] = i;
-    v->rx.avail_idx = v->rx.size;
-    ng_wr8(c + C_STATUS, 1 | 2 | 8 | 4);                       /* DRIVER_OK */
-    kick(&v->rx, 0);
+    if ((v->f0 & (1u << 17)) && setup_queue(v, 2, &v->ctrl, 0, 0, 4)) v->ctrl.size = 0;
+    vnet_go(v);
 
-    for (int i = 0; i < 6; i++) nif->mac[i] = (f0 & (1u << 5)) ? ng_rd8(v->devcfg + i) : (u8)(i ? ng_random() : 0x02);
+    for (int i = 0; i < 6; i++) nif->mac[i] = (v->f0 & (1u << 5)) ? ng_rd8(v->devcfg + i) : (u8)(i ? ng_random() : 0x02);
     nif->tx = vnet_tx;
     nif->poll = vnet_poll;
     nif->set_rx_filter = vnet_set_rx_filter;
     if (irq) nif->flags |= NETIF_IRQ;
     pci->driver_data = nif;
+    netdrv_pm(nif, pci, vnet_pm_stop, vnet_pm_start);
     netdrv_register(nif);
     return 0;
 }

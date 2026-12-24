@@ -1,9 +1,14 @@
 # OpenGL test run (tests/opengl/run.sh): each demo opens the desktop with its
 # window, renders its frames, prints "GLTEST ..." lines, holds the last frame
 # for the screenshot and exits; tests/opengl/gl-test.py watches the serial log.
+# "NAME 40 0 base" is the same demo with the interpreter instead of the JIT, no
+# hierarchical depth and a copying SwapBuffers: the frame rate before milestone 2.
 ver
 mode cursor sw
 glcube 40 7
+glcube 40 0 base
 gears 40 7
+gears 40 0 base
 gl33 40 7
+gl33 40 0 base
 shutdown

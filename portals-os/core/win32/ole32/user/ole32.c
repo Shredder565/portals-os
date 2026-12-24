@@ -463,12 +463,29 @@ static HRESULT WINAPI CoGetInterfaceAndReleaseStream(void *stm, const IID *iid, 
 static HRESULT WINAPI CoLockObjectExternal(IUnknown *u, BOOL lock, BOOL last) { (void)u; (void)lock; (void)last; return S_OK; }
 static HRESULT WINAPI CoDisconnectObject(IUnknown *u, u32 r) { (void)u; (void)r; return S_OK; }
 static BOOL WINAPI CoIsHandlerConnected(IUnknown *u) { (void)u; return TRUE; }
+/* remote.c: process-wide access permission, the caller of the running call */
+HRESULT com_init_security(void *sd, u32 caps);
+HRESULT com_impersonate_client(void);
+HRESULT com_revert(void);
+HRESULT WINAPI com_query_client_blanket(u32 *authn, u32 *authz, wchar **server, u32 *level, u32 *imp, void **privs, u32 *caps);
 static HRESULT WINAPI CoInitializeSecurity(void *a, int b, void *c, void *d, u32 e, u32 f, void *g, u32 h, void *i)
-{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return S_OK; }
+{ (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)i; return com_init_security(a, h); }
 static HRESULT WINAPI CoSetProxyBlanket(void *p, u32 a, u32 b, wchar *c, u32 d, u32 e, void *f, u32 g)
 { (void)p; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return S_OK; }
-static HRESULT WINAPI CoImpersonateClient(void) { return S_OK; }
-static HRESULT WINAPI CoRevertToSelf(void) { return S_OK; }
+static HRESULT WINAPI CoImpersonateClient(void) { return com_impersonate_client(); }
+static HRESULT WINAPI CoRevertToSelf(void) { return com_revert(); }
+static HRESULT WINAPI CoQueryProxyBlanket(void *p, u32 *authn, u32 *authz, wchar **server, u32 *level, u32 *imp, void **auth, u32 *caps)
+{
+    (void)p;
+    if (authn) *authn = 10;                                   /* RPC_C_AUTHN_WINNT: the kernel names the caller */
+    if (authz) *authz = 0;
+    if (server) *server = NULL;
+    if (level) *level = 6;                                    /* PKT_PRIVACY: messages never leave the machine's kernel */
+    if (imp) *imp = 3;                                        /* IMPERSONATE */
+    if (auth) *auth = NULL;
+    if (caps) *caps = 0;
+    return S_OK;
+}
 typedef u32 (WINAPI *waitmulti_fn)(u32, const void *const *, BOOL, u32);
 static HRESULT WINAPI CoWaitForMultipleHandles(u32 flags, u32 ms, u32 n, void *const *h, u32 *index) { return com_CoWaitForMultipleHandles(flags, ms, n, h, index); }
 
@@ -689,7 +706,7 @@ static const export_t ole32_exports[] = {
     E(CoDecrementMTAUsage), E(CoDisconnectObject), E(CoFileTimeNow), E(CoFreeAllLibraries), E(CoFreeLibrary),
     E(CoFreeUnusedLibraries), E(CoFreeUnusedLibrariesEx), E(CoGetApartmentType), E(CoGetCallContext), E(CoGetClassObject),
     E(CoGetCurrentProcess), E(CoGetInterfaceAndReleaseStream), E(CoGetMalloc), E(CoGetObject), E(CoGetObjectContext),
-    E(CoGetTreatAsClass), E(CoImpersonateClient), E(CoIncrementMTAUsage), E(CoInitialize), E(CoInitializeEx),
+    E(CoGetTreatAsClass), E(CoImpersonateClient), E(CoQueryProxyBlanket), { "CoQueryClientBlanket", (void *)com_query_client_blanket }, E(CoIncrementMTAUsage), E(CoInitialize), E(CoInitializeEx),
     E(CoInitializeSecurity), E(CoIsHandlerConnected), E(CoLoadLibrary), E(CoLockObjectExternal), E(CoMarshalInterThreadInterfaceInStream),
     E(CoMarshalInterface), E(CoRegisterClassObject), E(CoRegisterMessageFilter), E(CoReleaseServerProcess),
     E(CoResumeClassObjects), E(CoRevertToSelf), E(CoRevokeClassObject), E(CoSetProxyBlanket), E(CoSuspendClassObjects),
