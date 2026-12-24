@@ -35,7 +35,8 @@ jobs:
             mingw-w64 g++-mingw-w64-x86-64 mtools qemu-system-x86 ovmf xorriso python3 \
             gcc dosfstools ntfs-3g exfatprogs exfat-fuse acpica-tools openssl ca-certificates \
             fonts-liberation2 fonts-dejavu-core fonts-noto-cjk python3-fonttools python3-pil \
-            python3-cryptography ffmpeg lame libegl1 libgl1-mesa-dri libegl-dev libgl-dev
+            python3-cryptography ffmpeg lame libegl1 libgl1-mesa-dri libegl-dev libgl-dev \
+            wine64 python3-numpy libharfbuzz-bin python3-uharfbuzz unicode-data fonts-hosny-amiri
 
       - name: Allow QEMU to use KVM (faster; test.sh falls back to emulation)
         run: |
@@ -145,7 +146,7 @@ jobs:
           cat > notes.md <<EOF
           WARNING: Portals is in early development and not meant to be used. Test in a virtual machine only.
 
-          Portals Core milestone 5, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
+          Portals Core milestone 6, build ${{ github.run_number }} (commit ${GITHUB_SHA::7}).
           Boots on x86-64 UEFI with its own kernel (memory management, interrupts, APIC timer,
           SMP, PCI, PS/2 keyboard, framebuffer console, ACPI power off) and runs small 64-bit
           Windows console programs (under 2 MB) as processes in user mode: threads, waits,
@@ -159,6 +160,10 @@ jobs:
           memory-mapped files, HTTPS (TLS 1.2/1.3, WinHTTP/WinINet) and a firewall, WASAPI/DirectSound
           and MP3/Motion JPEG playback, users with access checks and an elevation prompt, services,
           out-of-process COM, ACPI (battery, lid, power button), touchpads and software OpenGL.
+          Milestone 6 adds the Portals desktop on Core (Start, taskbar, Files, Settings, Task Manager,
+          Notepad, Terminal), sign-in and per-user profiles, Direct3D 9/11 (drawn in software), an
+          Intel Wi-Fi driver (not yet tried on a real card), S3 sleep, crash-safe NTFS writing,
+          H.264/AAC video, XAudio2 and right-to-left text. It also fixes a freeze on AMD processors.
 
           - portals-core.img: GPT disk image (FAT EFI system partition). Attach it as a disk.
           - portals-core.iso: UEFI-bootable ISO.
