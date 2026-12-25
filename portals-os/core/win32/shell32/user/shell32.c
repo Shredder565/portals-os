@@ -786,6 +786,7 @@ typedef struct { HICON hIcon; int iIcon; DWORD dwAttributes; wchar szDisplayName
 #define SHGFI_ATTRIBUTES 0x800
 #define SHGFI_USEFILEATTRIBUTES 0x10
 #define SHGFI_PIDL 0x8
+HICON shell_file_icon(const wchar *path, DWORD attr, int small);
 static ULONG_PTR WINAPI SHGetFileInfoW(const wchar *path, DWORD fattr, SHFILEINFOW_ *out, UINT cb, UINT flags)
 {
     (void)cb;
@@ -807,7 +808,7 @@ static ULONG_PTR WINAPI SHGetFileInfoW(const wchar *path, DWORD fattr, SHFILEINF
         }
     }
     if (flags & SHGFI_ATTRIBUTES) out->dwAttributes = (a & 0x10) ? 0x20000000 | 0x40000000 : 0x40000000;   /* SFGAO_FOLDER, SFGAO_FILESYSTEM */
-    if (flags & SHGFI_ICON) out->hIcon = NULL;
+    if (flags & SHGFI_ICON) out->hIcon = shell_file_icon(p, a, flags & 1);                               /* shmore.c */
     return 1;
 }
 
@@ -819,8 +820,6 @@ static HRESULT WINAPI SHEmptyRecycleBinW(HWND h, const wchar *root, DWORD flags)
 static HRESULT WINAPI SHQueryRecycleBinW(const wchar *root, void *info) { (void)root; if (info) memset((u8 *)info + 8, 0, 16); return S_OK; }
 typedef BOOL (WINAPI *isadmin_fn)(void);
 static BOOL WINAPI IsUserAnAdmin(void) { DLLFN(f, "advpack.dll", "IsUserAnAdmin", isadmin_fn); return f ? f() : FALSE; }   /* src/user/security.c: the token */
-static HICON WINAPI ExtractIconW(HINSTANCE i, const wchar *f, UINT idx) { (void)i; (void)f; (void)idx; return NULL; }
-static UINT WINAPI ExtractIconExW(const wchar *f, int idx, HICON *l, HICON *s, UINT n) { (void)f; (void)idx; (void)n; if (l) *l = NULL; if (s) *s = NULL; return 0; }
 static int WINAPI ShellAboutW(HWND h, const wchar *app, const wchar *other, HICON icon)
 {
     (void)icon;
@@ -882,7 +881,7 @@ static wchar *WINAPI StrStrIW(const wchar *h, const wchar *n)
 extern HRESULT WINAPI SHCreateItemFromParsingName(const wchar *path, void *bc, const IID *iid, void **out);
 #define E(n) { #n, (void *)n }
 static const export_t shell32_exports[] = {
-    E(CommandLineToArgvW), E(ExtractIconExW), E(ExtractIconW), { "ExtractIconA", (void *)ExtractIconW },
+    E(CommandLineToArgvW),
     E(FindExecutableW), E(ILClone), E(ILCreateFromPathA), E(ILCreateFromPathW), { "ILCreateFromPath", (void *)ILCreateFromPathW },
     E(ILFindLastID), E(ILFree), E(ILGetSize), E(ILIsEqual), E(ILRemoveLastID), E(IsUserAnAdmin), E(SHAddToRecentDocs),
     E(SHBrowseForFolderA), E(SHBrowseForFolderW), { "SHBrowseForFolder", (void *)SHBrowseForFolderA }, E(SHChangeNotify),

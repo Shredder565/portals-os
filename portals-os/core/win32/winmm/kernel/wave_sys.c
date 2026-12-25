@@ -1,6 +1,6 @@
 /*
  * wave_sys.c - the kernel half of winmm.dll (and of kernel32 Beep / user32
- * MessageBeep): system calls 0x1C00..0x1C08 (../wave_abi.h) over the kernel
+ * MessageBeep): system calls 0x1C00..0x1C0C (../wave_abi.h) over the kernel
  * mixer (core/drivers/audio/mixer.c).
  *
  * A stream is a kobj_ext in the process handle table: CloseHandle (or the
@@ -42,19 +42,16 @@ static snd_obj *snd_get(u64 h)
 }
 static void snd_put(snd_obj *o) { kobj_unref(&o->x.h); }
 
-static u64 k_open(u64 dir, u64 ufmt, u64 ms, u64 uh, u64 a5, u64 a6)
+static u64 k_openon(u64 dir, u64 ufmt, u64 ms, u64 uh, u64 dev, u64 a6)
 {
-    (void)a5; (void)a6;
+    (void)a6;
     snd_fmt sf;
     if (copy_from_user(&sf, (void *)ufmt, sizeof sf)) return MMSYSERR_INVALPARAM;
     audio_fmt_t f = { sf.rate, sf.channels, sf.bits, sf.is_float, sf.block };
     if (!dsp_fmt_ok(&f)) return WAVERR_BADFORMAT;
-    audio_info_t inf;
-    audio_get_info(&inf);
-    if (dir && !inf.capture) return MMSYSERR_NODRIVER;
     snd_obj *o = kzalloc(sizeof *o);
     if (!o) return MMSYSERR_NOMEM;
-    o->s = audio_stream_open(dir ? AUDIO_IN : AUDIO_OUT, &f, (u32)ms);
+    o->s = audio_stream_open_on((u32)dev, dir ? AUDIO_IN : AUDIO_OUT, &f, (u32)ms);
     if (!o->s) { kfree(o); return MMSYSERR_NODRIVER; }
     o->dir = (int)dir;
     o->block = f.block;
@@ -67,6 +64,8 @@ static u64 k_open(u64 dir, u64 ufmt, u64 ms, u64 uh, u64 a5, u64 a6)
     if (copy_to_user((void *)uh, &h, 8)) { handle_close(current_process(), h); return MMSYSERR_INVALPARAM; }
     return 0;
 }
+
+static u64 k_open(u64 dir, u64 ufmt, u64 ms, u64 uh, u64 a5, u64 a6) { (void)a5; return k_openon(dir, ufmt, ms, uh, 0, a6); }
 
 static u64 k_write(u64 h, u64 ubuf, u64 len, u64 timeout, u64 a5, u64 a6)
 {
@@ -152,6 +151,7 @@ static u64 k_ctl(u64 h, u64 op, u64 arg, u64 uout, u64 a5, u64 a6)
     case SNDCTL_KICK:   audio_stream_kick(o->s); break;
     case SNDCTL_SETVOL: audio_stream_volume(o->s, (u32)arg, 1, &v); break;
     case SNDCTL_GETVOL: audio_stream_volume(o->s, 0, 0, &v); break;
+    case SNDCTL_LOST:   v = (u32)audio_stream_lost(o->s); break;
     case SNDCTL_START:  audio_stream_start(o->s, 1); break;
     case SNDCTL_STOP:   audio_stream_start(o->s, 0); break;
     case SNDCTL_SETEVENT: {
@@ -180,6 +180,20 @@ static u64 k_info(u64 up, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
     memcpy(si.desc, i.desc, sizeof si.desc);
     return copy_to_user((void *)up, &si, sizeof si) ? MMSYSERR_INVALPARAM : 0;
 }
+
+static u64 k_devs(u64 index, u64 up, u64 a3, u64 a4, u64 a5, u64 a6)
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    audio_devinfo_t i;
+    if (index > 1000 || audio_dev_info((int)index, &i)) return 1;
+    snd_dev d;
+    memset(&d, 0, sizeof d);
+    d.id = i.id; d.dirs = (u32)i.dirs; d.deflt = (u32)i.deflt; d.rate = i.rate; d.form[0] = i.form[0]; d.form[1] = i.form[1];
+    memcpy(d.key, i.key, sizeof d.key - 1); memcpy(d.desc, i.desc, sizeof d.desc - 1);
+    return copy_to_user((void *)up, &d, sizeof d) ? MMSYSERR_INVALPARAM : 0;
+}
+static u64 k_setdef(u64 dir, u64 id, u64 a3, u64 a4, u64 a5, u64 a6) { (void)a3; (void)a4; (void)a5; (void)a6; return audio_set_default(dir != 0, (u32)id) ? 1 : 0; }
+static u64 k_gen(u64 seen, u64 ms, u64 a3, u64 a4, u64 a5, u64 a6) { (void)a3; (void)a4; (void)a5; (void)a6; return audio_generation((u32)seen, ms > 60000 ? 60000 : ms); }
 
 static u64 k_beep(u64 freq, u64 ms, u64 flags, u64 a4, u64 a5, u64 a6)
 {
@@ -212,7 +226,7 @@ static int wave_sys_init(void)
     static const struct { u32 nr; ksyscall_fn fn; } t[] = {
         { SNDSYS_OPEN, k_open }, { SNDSYS_WRITE, k_write }, { SNDSYS_READ, k_read }, { SNDSYS_POS, k_pos },
         { SNDSYS_WAIT, k_wait }, { SNDSYS_CTL, k_ctl }, { SNDSYS_INFO, k_info }, { SNDSYS_BEEP, k_beep },
-        { SNDSYS_MASTER, k_master },
+        { SNDSYS_MASTER, k_master }, { SNDSYS_DEVS, k_devs }, { SNDSYS_SETDEF, k_setdef }, { SNDSYS_GEN, k_gen }, { SNDSYS_OPENON, k_openon },
     };
     for (u64 i = 0; i < sizeof t / sizeof t[0]; i++)
         if (ksyscall_register(t[i].nr, t[i].fn)) klog("winmm", "system call %x is taken\n", t[i].nr);

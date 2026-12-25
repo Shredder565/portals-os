@@ -43,7 +43,9 @@
  * mode, snapshot = "Restore from a snapshot", efi = "Other boot menu" (GRUB),
  * app = another EFI application with its own line in "Choose an option"
  * (Portals Core, our own OS: \EFI\PortalsCore\BOOTX64.EFI). An app is
- * started with LoadImage + StartImage and no command line, never by default,
+ * started with LoadImage + StartImage and no command line, never by default
+ * where there is a Linux entry (Portals Core installed on its own is the default,
+ * and a Windows on another EFI system partition is added to the menu),
  * and is not counted by boot counting (it does not confirm start-ups).
  *
  * Built freestanding with x86_64-w64-mingw32-gcc (see build.sh), no EFI
@@ -76,6 +78,7 @@ typedef struct {
     char initrd[MAX_INITRD][PATH_LEN];
     int ninitrd;
     char options[OPT_LEN];
+    EFI_HANDLE dev;                          /* on another volume (0: ours) */
 } Entry;
 
 static EFI_SYSTEM_TABLE *ST;
@@ -401,6 +404,39 @@ static void fallback_entries(void)
     scopy(e->kernel, p, PATH_LEN);
 }
 
+/* A Windows on another EFI system partition (Portals Core has one of its own): offer it in
+ * the menu, so that nobody needs the firmware's boot menu to get back to it. */
+#define WINDOWS_EFI "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"
+static void find_windows(void)
+{
+    EFI_GUID fs_guid = SIMPLE_FS_GUID;
+    EFI_HANDLE *hs;
+    UINTN n;
+    int found = 0;
+    for (int i = 0; i < nentries; i++) if (entries[i].kind != K_APP) return;      /* Linux Portals has its own list */
+    if (!nentries || EFI_ERROR(BS->LocateHandleBuffer(ByProtocol, &fs_guid, 0, &n, &hs))) return;
+    for (UINTN i = 0; i < n && nentries < MAX_ENTRIES && found < 3; i++) {
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs;
+        EFI_FILE_PROTOCOL *r, *f;
+        CHAR16 w[PATH_LEN];
+        if (EFI_ERROR(BS->HandleProtocol(hs[i], &fs_guid, (void **)&sfs)) || EFI_ERROR(sfs->OpenVolume(sfs, &r))) continue;
+        to16(WINDOWS_EFI, w, PATH_LEN);
+        if (!EFI_ERROR(r->Open(r, &f, w, EFI_FILE_MODE_READ, 0))) {
+            f->Close(f);
+            Entry *e = &entries[nentries++];
+            memset(e, 0, sizeof *e);
+            scopy(e->id, "windows", ID_LEN);
+            scopy(e->title, found ? "Windows (another disk)" : "Windows", TITLE_LEN);
+            e->kind = K_APP;
+            scopy(e->kernel, WINDOWS_EFI, PATH_LEN);
+            e->dev = hs[i];
+            found++;
+        }
+        r->Close(r);
+    }
+    BS->FreePool(hs);
+}
+
 static int find_entry(const char *id)
 {
     if (!id || !id[0]) return -1;
@@ -408,12 +444,16 @@ static int find_entry(const char *id)
     return -1;
 }
 
+/* An app is never started by itself next to a Linux Portals. Where Portals Core was
+ * installed on its own (its setup program writes "default portals-core" and there is no
+ * Linux entry), it is what this computer starts. */
 static int default_entry(void)
 {
-    int i = find_entry(conf_default);
-    if (i >= 0 && entries[i].kind != K_APP) return i;
+    int i = find_entry(conf_default), linux_ = 0;
+    for (int k = 0; k < nentries; k++) if (entries[k].kind != K_APP && entries[k].kind != K_EFI) linux_ = 1;
+    if (i >= 0 && (entries[i].kind != K_APP || !linux_)) return i;
     for (i = 0; i < nentries; i++) if (entries[i].kind == K_PORTALS) return i;
-    for (i = 0; i < nentries; i++) if (entries[i].kind != K_APP) return i;   /* never an app */
+    for (i = 0; i < nentries; i++) if (entries[i].kind != K_APP) return i;   /* not an app */
     return -1;
 }
 
@@ -563,12 +603,12 @@ static int run_menu(const char *title, const char *msg, int msg_err, const Item 
 }
 
 /* ---- starting an entry ------------------------------------------------- */
-static EFI_DEVICE_PATH_PROTOCOL *file_device_path(const char *path)
+static EFI_DEVICE_PATH_PROTOCOL *file_device_path(EFI_HANDLE volume, const char *path)
 {
     EFI_GUID dp_guid = DEVICE_PATH_GUID;
     EFI_DEVICE_PATH_PROTOCOL *dev = 0;
     UINTN devlen = 0;
-    if (!EFI_ERROR(BS->HandleProtocol(Device, &dp_guid, (void **)&dev)) && dev) {
+    if (!EFI_ERROR(BS->HandleProtocol(volume, &dp_guid, (void **)&dev)) && dev) {
         EFI_DEVICE_PATH_PROTOCOL *n = dev;
         while (!(n->Type == DP_TYPE_END && n->SubType == DP_SUBTYPE_END)) {
             UINTN l = n->Length[0] | (n->Length[1] << 8);
@@ -610,7 +650,7 @@ static void start_entry(Entry *e)
     static CHAR16 wcmd[sizeof cmd];
     EFI_GUID li_guid = LOADED_IMAGE_GUID, vg = PORTALS_VENDOR_GUID;
 
-    if (!file_exists(e->kernel)) {
+    if (!e->dev && !file_exists(e->kernel)) {
         set_error("Portals could not start \"", e->title, "\": ");
         scat(errbuf, "the file ", sizeof errbuf);
         scat(errbuf, e->kernel, sizeof errbuf);
@@ -636,7 +676,7 @@ static void start_entry(Entry *e)
     if (e->kind == K_APP) cmd[0] = 0;          /* an EFI application: no command line */
     UINTN wlen = to16(cmd, wcmd, sizeof wcmd / sizeof wcmd[0]);
 
-    EFI_DEVICE_PATH_PROTOCOL *dp = file_device_path(e->kernel);
+    EFI_DEVICE_PATH_PROTOCOL *dp = file_device_path(e->dev ? e->dev : Device, e->kernel);
     EFI_HANDLE h = 0;
     EFI_STATUS s = dp ? BS->LoadImage(0, Self, dp, 0, 0, &h) : EFI_OUT_OF_RESOURCES;
     if (dp) BS->FreePool(dp);
@@ -766,12 +806,12 @@ static void main_menu(const char *reason, int target, int timeout)
         }
         if (has_kind(K_PREVIOUS))
             items[n++] = (Item){ "Previous version of Portals", "Start an earlier kernel", A_PREVIOUS };
-        if (conf_ok)
+        if (conf_ok && (has_kind(K_PORTALS) || has_kind(K_SNAPSHOT)))
             items[n++] = (Item){ "Restore from a snapshot", "Start Portals as it was before an update", A_SNAPSHOTS };
         if (has_kind(K_SAFE))
             items[n++] = (Item){ "Safe mode", "Start with a text console to repair problems", A_SAFE };
         for (int i = 0, apps = 0; i < nentries && apps < MAX_APPS; i++)
-            if (entries[i].kind == K_APP) {
+            if (entries[i].kind == K_APP && i != target) {
                 items[n++] = (Item){ entries[i].title, "Start a different operating system (UEFI program)", A_APP + i };
                 apps++;
             }
@@ -835,6 +875,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     load_conf();
     set_colors();
     if (!conf_ok) fallback_entries();
+    else find_windows();
     load_state();
 
     int show = 0;
@@ -864,6 +905,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         /* a key held at start: wait for a choice instead of counting down */
         main_menu(reason, target, show ? 0 : (fail_timeout > 0 ? fail_timeout : 30));
     }
+    if (def >= 0 && entries[def].kind == K_APP && nentries > 1 && menu_timeout > 0) show = 2;   /* two systems: a few seconds to choose */
     if (show || def < 0) main_menu(0, def, def < 0 ? 0 : menu_timeout);
 
     start_entry(&entries[def]);

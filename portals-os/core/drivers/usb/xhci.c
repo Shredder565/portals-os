@@ -22,7 +22,10 @@
  * synchronous transfers wake their waiter (a kevent), port status changes
  * go to the USB thread (usb.c), and finished interrupt-IN TDs call the
  * class driver's callback and are queued again (4 per endpoint). A halted
- * interrupt endpoint is reset from the USB thread. Waiters also look at the
+ * interrupt endpoint is reset from the USB thread. Isochronous endpoints (audio)
+ * keep their packets - one TD each, "start as soon as possible" - queued the
+ * same way: every event ends all TDs up to its own, and as many new ones go on
+ * the ring. Waiters also look at the
  * event ring themselves every 50 ms while they wait, in case an interrupt
  * got lost; at idle nothing polls.
  */
@@ -34,10 +37,13 @@
 #define IBUF_STRIDE 1024
 #define BOUNCE    65536
 
+#define ISO_MAX   192                /* isochronous packets queued per endpoint (the ring holds 255) */
+
 #define TRB_NORMAL 1
 #define TRB_SETUP  2
 #define TRB_DATA   3
 #define TRB_STATUS 4
+#define TRB_ISOCH  5
 #define TRB_LINK   6
 #define TRB_ENABLE_SLOT  9
 #define TRB_DISABLE_SLOT 10
@@ -60,6 +66,8 @@
 #define CC_SUCCESS 1
 #define CC_STALL   6
 #define CC_SHORT   13
+#define CC_UNDERRUN 14
+#define CC_OVERRUN 15
 #define CC_GONE    (-100)           /* ours: the device was unplugged */
 
 #define USBCMD 0x00
@@ -110,6 +118,9 @@ typedef struct xep {
     xfer itd[NPEND];
     u8 *bounce; u64 bounce_base;     /* bulk */
     kevent_t lock;
+    const usb_iso_client *iso;       /* isochronous: packets in flight, in order */
+    u8 *iso_buf; u32 iso_pages, iso_stride, iso_max, iso_burst; int iso_n, iso_ioc;
+    struct { u16 trb, slot, len; } iq[ISO_MAX]; u32 iq_h, iq_t;
 } xep;
 
 typedef struct xdev {
@@ -190,6 +201,38 @@ static void iqueue(xep *ep, xfer *t)
 
 static void intr_recover(void *arg);
 
+/* ---- isochronous packets (x->lock held) ---- */
+static void iso_queue(xep *ep, int slot)
+{
+    u8 *b = ep->iso_buf + (u32)slot * ep->iso_stride;
+    int len = ep->in ? (int)ep->iso_max : ep->iso->fill(ep->iso->ctx, b, (int)ep->iso_max);
+    if (len < 0) len = 0;
+    u32 mps = ep->uep->mps, pk = len ? ((u32)len + mps - 1) / mps : 1, bn = ep->iso_burst + 1;
+    u32 tbc = (pk + bn - 1) / bn - 1, last = pk % bn ? pk % bn - 1 : bn - 1;
+    u32 k = ep->iq_t++ % ISO_MAX;
+    ep->iq[k].trb = (u16)ep->ring.enq; ep->iq[k].slot = (u16)slot; ep->iq[k].len = (u16)len;
+    int ioc = ep->in || slot % ep->iso_ioc == ep->iso_ioc - 1;
+    ring_push(&ep->ring, (u64)b, (u32)len, TRB_TYPE(TRB_ISOCH) | 1u << 31 /* as soon as possible */ | tbc << 7 | last << 16 | (ioc ? TRB_IOC : 0) | (ep->in ? TRB_ISP : 0));
+}
+static void iso_event(xhc *x, xep *ep, u64 p, int code, u32 resid)
+{
+    u64 off = p - ep->ring.phys;
+    int idx = p >= ep->ring.phys && off < RING_TRBS * 16 ? (int)(off / 16) : -1, n = 0;
+    if (code == CC_UNDERRUN || code == CC_OVERRUN) n = (int)(ep->iq_t - ep->iq_h);        /* the ring ran dry: everything on it is done */
+    else for (u32 k = ep->iq_h; k != ep->iq_t; k++) if (ep->iq[k % ISO_MAX].trb == idx) { n = (int)(k - ep->iq_h) + 1; break; }
+    if (!n) return;
+    for (int i = 0; i < n; i++) {
+        u32 k = ep->iq_h++ % ISO_MAX;
+        int mine = ep->iq[k].trb == idx, len = ep->iq[k].len, slot = ep->iq[k].slot;
+        if (ep->in) {
+            int got = !mine || (code != CC_SUCCESS && code != CC_SHORT) ? -1 : resid > (u32)len ? 0 : len - (int)resid;
+            ep->iso->done(ep->iso->ctx, ep->iso_buf + (u32)slot * ep->iso_stride, got);
+        } else ep->iso->done(ep->iso->ctx, NULL, len);
+        iso_queue(ep, slot);
+    }
+    doorbell(x, ep->uep->dev->hcaddr, ep->dci);
+}
+
 static void transfer_event(xhc *x, u64 p, u32 s, u32 c)
 {
     xdev *d = x->slots[(c >> 24) & 0xFF];
@@ -197,6 +240,7 @@ static void transfer_event(xhc *x, u64 p, u32 s, u32 c)
     if (!ep || (c & 4)) return;                     /* unknown, or an event data TRB (not used) */
     int code = (int)(s >> 24);
     u32 resid = s & 0xFFFFFF;
+    if (ep->iso) { iso_event(x, ep, p, code, resid); return; }
     for (int i = 0; i < NPEND; i++) {               /* synchronous transfers */
         xfer *t = ep->pend[i];
         if (!t) continue;
@@ -529,7 +573,7 @@ static int x_configure(usb_dev *ud)
     int maxdci = 1;
     for (int i = 0; i < ud->n_eps; i++) {
         usb_ep *e = &ud->eps[i];
-        if (e->type != USB_EP_BULK && e->type != USB_EP_INTR) continue;    /* isochronous: later */
+        if (e->type != USB_EP_BULK && e->type != USB_EP_INTR) continue;    /* isochronous: x_iso_open */
         int in = e->addr >> 7, dci = (e->addr & 15) * 2 + in;
         if (dci < 2 || d->ep[dci]) continue;
         xep *ep = new_ep(d, e, dci);
@@ -549,6 +593,87 @@ static int x_configure(usb_dev *ud)
     int cc = command(x, (u64)d->in_ctx, TRB_TYPE(TRB_CONFIG_EP) | (u32)ud->hcaddr << 24, NULL);
     if (cc != CC_SUCCESS) klog("usb", "device %d: configure endpoint failed (code %d)\n", ud->id, cc);
     return cc == CC_SUCCESS ? 0 : -1;
+}
+
+/* Isochronous endpoints come with an alternate setting: they are added to (and taken from) the device's configuration alone. */
+static int iso_config(xhc *x, usb_dev *ud, xep *ep, int add)
+{
+    xdev *d = ud->hcpriv;
+    usb_ep *e = ep->uep;
+    memset(d->in_ctx, 0, PAGE_SIZE);
+    u32 *ic = ctx(x, d->in_ctx, 0), *sc = ctx(x, d->in_ctx, 1);
+    memcpy(sc, ctx(x, d->out_ctx, 0), 32);
+    int maxdci = 1;
+    for (int i = 1; i < 32; i++) if (d->ep[i] && (add || d->ep[i] != ep)) maxdci = i;
+    sc[0] = (sc[0] & ~(31u << 27)) | (u32)maxdci << 27;
+    ic[1] = 1;
+    if (add) {
+        ic[1] |= 1u << ep->dci;
+        u32 *ec = ctx(x, d->in_ctx, ep->dci + 1), esit = ep->iso_max;
+        ec[0] = (u32)ep_interval(ud, e) << 16 | (ud->speed >= USB_SPEED_SUPER ? (u32)e->mult << 8 : 0);
+        ec[1] = (ep->in ? 5u : 1u) << 3 | ep->iso_burst << 8 | (u32)e->mps << 16;
+        ec[2] = (u32)ep->ring.phys | 1; ec[3] = (u32)(ep->ring.phys >> 32);
+        ec[4] = esit | esit << 16;
+    } else ic[0] = 1u << ep->dci;
+    int cc = command(x, (u64)d->in_ctx, TRB_TYPE(TRB_CONFIG_EP) | (u32)ud->hcaddr << 24, NULL);
+    if (cc != CC_SUCCESS && add) klog("usb", "device %d: no bandwidth for endpoint %02x (code %d)\n", ud->id, e->addr, cc);
+    return cc == CC_SUCCESS ? 0 : -1;
+}
+static void iso_free(xdev *d, xep *ep)
+{
+    if (d) d->ep[ep->dci] = NULL;
+    ep->uep->hcpriv = NULL;
+    if (ep->ring.trb) page_free(ep->ring.phys, 1);
+    if (ep->iso_buf) page_free((u64)ep->iso_buf, ep->iso_pages);
+    kfree(ep);
+}
+static int x_iso_open(usb_ep *uep, int packets, const usb_iso_client *c)
+{
+    usb_dev *ud = uep->dev;
+    xhc *x = ud->hc->priv;
+    xdev *d = ud->hcpriv;
+    int in = uep->addr >> 7, dci = (uep->addr & 15) * 2 + in;
+    if (!d || dci < 2 || d->ep[dci]) return USB_EIO;
+    if (packets > ISO_MAX) packets = ISO_MAX;
+    xep *ep = new_ep(d, uep, dci);
+    if (!ep) return USB_ENOMEM;
+    ep->iso_burst = ud->speed == USB_SPEED_HIGH ? uep->mult : uep->burst;
+    ep->iso_max = (u32)uep->mps * (ep->iso_burst + 1) * (ud->speed >= USB_SPEED_SUPER ? uep->mult + 1u : 1u);
+    ep->iso_stride = 64;                                       /* a power of two: no packet crosses a 64 KB boundary */
+    while (ep->iso_stride < ep->iso_max) ep->iso_stride *= 2;
+    ep->iso_n = packets;
+    int perms = ep_interval(ud, uep) < 3 ? 8 >> ep_interval(ud, uep) : 1;      /* packets per millisecond: one interrupt for them */
+    ep->iso_ioc = perms;
+    ep->iso_pages = (u32)(((u64)packets * ep->iso_stride + PAGE_SIZE - 1) / PAGE_SIZE);
+    ep->iso_buf = ep->iso_max <= 32768 ? (u8 *)page_alloc(ep->iso_pages) : NULL;
+    if (!ep->iso_buf) { iso_free(d, ep); return USB_ENOMEM; }
+    if (iso_config(x, ud, ep, 1)) { iso_free(d, ep); return USB_EIO; }
+    u64 f = spin_lock_irqsave(&x->lock);
+    if (!ud->gone) {
+        ep->iso = c;
+        for (int i = 0; i < packets; i++) iso_queue(ep, i);
+        doorbell(x, ud->hcaddr, dci);
+    }
+    spin_unlock_irqrestore(&x->lock, f);
+    return 0;
+}
+static void x_iso_close(usb_ep *uep)
+{
+    usb_dev *ud = uep->dev;
+    xhc *x = ud->hc->priv;
+    xep *ep = uep->hcpriv;
+    if (!ep) return;
+    u64 f = spin_lock_irqsave(&x->lock);
+    ep->iso = NULL;
+    spin_unlock_irqrestore(&x->lock, f);
+    /* also when the device is gone: the controller must let go of the ring and the buffers before they are freed */
+    command(x, 0, TRB_TYPE(TRB_STOP_EP) | (u32)ud->hcaddr << 24 | (u32)ep->dci << 16, NULL);
+    iso_config(x, ud, ep, 0);
+    f = spin_lock_irqsave(&x->lock);
+    xdev *d = ud->hcpriv;
+    if (d) d->ep[ep->dci] = NULL;
+    spin_unlock_irqrestore(&x->lock, f);
+    iso_free(d, ep);
 }
 
 static int x_hub_set(usb_dev *ud, int nports, int ttt, int mtt)
@@ -578,6 +703,7 @@ static void x_dev_gone(usb_dev *ud)
         xep *ep = d->ep[i];
         if (!ep) continue;
         ep->running = 0;
+        ep->iso = NULL;
         for (int k = 0; k < NPEND; k++) if (ep->pend[k]) td_done(ep, k, CC_GONE);
     }
     spin_unlock_irqrestore(&x->lock, f);
@@ -606,6 +732,7 @@ static void x_dev_remove(usb_dev *ud)
         if (ep->ring.trb) page_free(ep->ring.phys, 1);
         if (ep->ibuf) page_free((u64)ep->ibuf, 1);
         if (ep->bounce) page_free(ep->bounce_base, BOUNCE / PAGE_SIZE);
+        if (ep->iso_buf) page_free((u64)ep->iso_buf, ep->iso_pages);
         if (ep->uep) ep->uep->hcpriv = NULL;
         kfree(ep);
     }
@@ -655,7 +782,7 @@ static int x_start(usb_hc *hc);
 
 static const usb_hc_ops xhci_ops = {
     x_port_status, x_port_reset, x_dev_add, x_ep0_mps, x_configure, x_hub_set,
-    x_control, x_bulk, x_intr_start, x_dev_gone, x_dev_remove, x_stop, x_start,
+    x_control, x_bulk, x_intr_start, x_dev_gone, x_dev_remove, x_iso_open, x_iso_close, x_stop, x_start,
 };
 
 /* ---- set-up ----------------------------------------------------------- */

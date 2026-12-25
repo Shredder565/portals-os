@@ -40,6 +40,19 @@ def connect(path, timeout=30):
             time.sleep(0.05)
 
 
+def settle(text, pos):
+    """The guest's log arrives character by character: once something was found, let its line end
+    (or, for a prompt, let it stay quiet for a moment) before anybody reads the rest of the line."""
+    size, quiet, end = -1, time.time(), time.time() + 2
+    while time.time() < end:
+        t = text()
+        if "\n" in t[pos:] or (len(t) == size and time.time() - quiet > 0.25):
+            return
+        if len(t) != size:
+            size, quiet = len(t), time.time()
+        time.sleep(0.02)
+
+
 class Serial:
     def __init__(self, path, log):
         self.sock = connect(path)
@@ -74,6 +87,8 @@ class Serial:
         while time.time() < end:
             m = rx.search(self.text(), start)
             if m:
+                settle(self.text, m.end())
+                m = rx.search(self.text(), start) or m
                 return m
             time.sleep(0.1)
         return None
@@ -255,6 +270,9 @@ def main():
             quiet = "[power] status" not in ser.text()[p:]
             check(quiet, "q35: with polling off the change is not seen by itself", ser.text()[p:])
             r = mon.cmd("device_add virtio-rng-pci,id=hp0,bus=rp1")
+            for _ in range(10):                              # wakes QEMU's main loop, which feeds the fake battery's UART
+                mon.cmd("info status")
+                time.sleep(0.1)
             m = ser.wait_re(r"\[power\] status: AC online, battery 50% charging \(2:00 to full\), lid open", left(20), p)
             check(m is not None, "q35: hot-plug -> SCI -> GPE 1 -> \\_GPE._E01 -> Notify(device check) -> power devices re-read", r + ser.text()[p:])
             if m is None:                                    # what does it see when asked? (an event that got lost, or a wrong reading)

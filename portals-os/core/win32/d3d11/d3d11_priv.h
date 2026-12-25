@@ -24,7 +24,7 @@
 #define CINTERFACE
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_2.h>
 #include "drv.h"
 #include "ir_build.h"
 #include "dxbc_ir.h"
@@ -66,6 +66,7 @@ typedef struct d3d11_tex2d {
     int img_borrowed;                        /* img[0] is a swap chain's buffer (winchain.h) */
     drv_texture *drv;                        /* for sampling: created with the first shader resource view */
     u8 *map_mem[D3D11_MAX_SUB]; UINT map_pitch[D3D11_MAX_SUB]; u8 map_write[D3D11_MAX_SUB];
+    struct { void *const *vtbl; struct d3d11_tex2d *tex; int mapped; } surface;      /* its IDXGISurface1 face (../dxgi/dxgi_impl.c) */
 } d3d11_tex2d;
 
 typedef struct d3d11_view {                  /* SRV, RTV, DSV */
@@ -148,7 +149,7 @@ extern const GUID IID_PortalsD3D11Object;
 void    d3d11_init_context_vtbl(ID3D11DeviceContextVtbl *v);
 void    d3d11_pipeline_release(d3d11_device *dev);
 /* ../dxgi/dxgi_impl.c */
-extern void *const dxgi_device_vtbl[];
+extern void *const dxgi_device_vtbl[], *const dxgi_surface_vtbl[];
 HRESULT dxgi_factory_create(REFIID iid, void **out);
 HRESULT dxgi_default_adapter(IUnknown **out);
 HRESULT dxgi_swapchain_create(IUnknown *factory, d3d11_device *dev, DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **out);

@@ -107,7 +107,7 @@ static IClassFactory factory = { &cf_vtbl };
 
 int main(int argc, char **argv)
 {
-    setvbuf(stdout, NULL, _IONBF, 0);
+    /* stdout stays as it is: Portals writes it line by line, so other output cannot land inside a line */
     const wchar_t *key = L"CLSID\\" CLSID_STR L"\\LocalServer32";
     if (argc > 1 && !_stricmp(argv[1], "/RegServer")) {
         wchar_t path[MAX_PATH];

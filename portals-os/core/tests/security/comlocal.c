@@ -258,7 +258,7 @@ static int kill_test(void)
 
 int main(int argc, char **argv)
 {
-    setvbuf(stdout, NULL, _IONBF, 0);
+    /* stdout stays as it is: Portals writes it line by line, so other output cannot land inside a line */
     if (argc > 1 && !strcmp(argv[1], "sta")) return sta_test();
     if (argc > 1 && !strcmp(argv[1], "kill")) return kill_test();
     if (argc > 1 && !strcmp(argv[1], "holder")) return holder();

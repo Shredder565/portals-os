@@ -87,7 +87,9 @@ check(r.returncode == 0 and np.abs(ours - ref).max() <= 3, "JPEG without DHT (Mo
 prog = os.path.join(B, "j_prog.jpg")
 im.save(prog, quality=80, progressive=True)
 r = run("jpeg", prog, prog + ".raw")
-check(r.returncode != 0, "progressive JPEG is refused (not decoded wrongly)")
+ref = np.asarray(Image.open(prog).convert("RGB")).astype(int)
+ours = np.fromfile(prog + ".raw", np.uint8).reshape(h, w, 4)[:, :, [2, 1, 0]].astype(int) if r.returncode == 0 else ref + 255
+check(r.returncode == 0 and np.abs(ours - ref).max() <= 3, "progressive JPEG against Pillow: max difference %d" % np.abs(ours - ref).max())
 
 # ---- AVI ----
 avi = os.path.join(B, "test.avi")

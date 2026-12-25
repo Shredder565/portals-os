@@ -6,7 +6,7 @@
 Enough of Media Foundation for a simple player, inside `portals.dll`, with
 decoders written for Portals (no third-party code). The formats are chosen to
 be realistic to implement ourselves: PCM WAV, **MP3** (MPEG-1/2/2.5 Layer III;
-the patents have expired) and **Motion JPEG in AVI** (baseline JPEG), and ordinary **MP4/MOV files with
+the patents have expired) and **Motion JPEG in AVI** (JPEG, baseline or progressive), and ordinary **MP4/MOV files with
 H.264 video and AAC-LC sound**.
 
 H.264 and AAC are covered by patents in some countries, for which licences may
@@ -102,7 +102,7 @@ DirectShow.
   8 kHz, mono/stereo/joint stereo, CBR/VBR, transients (short blocks): every one
   within 1 LSB (SNR 90-104 dB); the JPEG decoder against Pillow (4:2:0, 4:2:2,
   4:4:4, grey, restart markers, a frame without DHT): within 2-3 levels;
-  progressive JPEG refused. Intensity stereo and mixed blocks are decoded but not
+  progressive JPEG is decoded too (for the browser, `apps/dimensions`). Intensity stereo and mixed blocks are decoded but not
   covered (LAME never writes them). The AVI parser against ffprobe, its frames against
   Pillow (with the timecodes) and its MP3 track against ffmpeg.
 * The same script runs `h264_check.py`: 35 clips made by libx264 (profiles,

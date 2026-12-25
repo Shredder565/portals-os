@@ -295,6 +295,7 @@ __attribute__((used, section(".kdrv$z"))) static driver_t *const kdrv_end = NULL
 static blockdev_t *bdevs[32];
 static int n_bdevs;
 int blockdev_register(blockdev_t *bd) { bdevs[n_bdevs] = bd; return n_bdevs++; }
+void blockdev_remove(blockdev_t *bd) { for (int i = 0; i < n_bdevs; i++) if (bdevs[i] == bd) { while (++i < n_bdevs) bdevs[i - 1] = bdevs[i]; n_bdevs--; } }
 int blockdev_count(void) { return n_bdevs; }
 blockdev_t *blockdev_get(int i) { return i < n_bdevs ? bdevs[i] : NULL; }
 

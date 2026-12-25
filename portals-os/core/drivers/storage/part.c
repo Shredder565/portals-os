@@ -25,7 +25,7 @@ static int part_read(blkdev *d, u64 lba, u32 n, void *buf) { return blk_read(d->
 static int part_write(blkdev *d, u64 lba, u32 n, const void *buf) { return blk_write(d->parent, d->start + lba, n, buf); }
 static int part_flush(blkdev *d) { return blk_flush(d->parent); }
 
-static blkdev *add_part(blkdev *disk, int no, u64 start, u64 count)
+blkdev *part_add(blkdev *disk, int no, u64 start, u64 count)
 {
     if (!count || start >= disk->sectors || start + count > disk->sectors) return NULL;
     blkdev *p = sg_malloc(sizeof *p);
@@ -42,10 +42,11 @@ static blkdev *add_part(blkdev *disk, int no, u64 start, u64 count)
     return p;
 }
 
-static int scan_gpt(blkdev *disk, u8 *buf)
+/* The table's first copy (lba 1) or its second one (the last sector). */
+static int scan_gpt_at(blkdev *disk, u8 *buf, u64 lba)
 {
     u32 ss = disk->sector_size;
-    if (blk_read(disk, 1, 1, buf) || memcmp(buf, "EFI PART", 8)) return -1;
+    if (blk_read(disk, lba, 1, buf) || memcmp(buf, "EFI PART", 8)) return -1;
     u32 hsize = le32(buf + 12), hcrc = le32(buf + 16);
     if (hsize < 92 || hsize > ss) return -1;
     memset(buf + 16, 0, 4);
@@ -62,15 +63,23 @@ static int scan_gpt(blkdev *disk, u8 *buf)
             u8 *e = tab + (u64)i * esize, zero[16] = {0};
             if (!memcmp(e, zero, 16)) continue;               /* unused entry */
             u64 first = le64(e + 32), last = le64(e + 40);
-            blkdev *p = add_part(disk, (int)i + 1, first, last - first + 1);
+            blkdev *p = part_add(disk, (int)i + 1, first, last - first + 1);
             if (!p) continue;
             memcpy(p->type_guid, e, 16);
             memcpy(p->uniq_guid, e + 16, 16);
             blk_register(p);
             found++;
         }
-    } else sg_log("[storage] %s: GPT partition table unreadable or checksum wrong\n", disk->name);
+    } else { sg_log("[storage] %s: GPT partition table unreadable or checksum wrong\n", disk->name); found = -1; }
     sg_free(tab);
+    return found;
+}
+static int scan_gpt(blkdev *disk, u8 *buf, int protective)
+{
+    int found = scan_gpt_at(disk, buf, 1);
+    if (found >= 0 || !protective) return found;
+    found = scan_gpt_at(disk, buf, disk->sectors - 1);       /* a power cut while the table was written, a bad sector ... */
+    if (found >= 0) sg_log("[storage] %s: the first copy of the partition table is damaged; using the second one\n", disk->name);
     return found;
 }
 
@@ -99,7 +108,7 @@ static int scan_mbr(blkdev *disk, u8 *buf)
             for (int guard = 0; guard < 64; guard++) {
                 if (blk_read(disk, start + ebr, 1, buf) || buf[510] != 0x55 || buf[511] != 0xAA) break;
                 u8 *l = buf + 446, *next = buf + 462;
-                blkdev *p = l[4] ? add_part(disk, logical, (u64)start + ebr + le32(l + 8), le32(l + 12)) : NULL;
+                blkdev *p = l[4] ? part_add(disk, logical, (u64)start + ebr + le32(l + 8), le32(l + 12)) : NULL;
                 u32 nstart = le32(next + 8);
                 if (p) { p->mbr_type = l[4]; blk_register(p); found++; logical++; }
                 if (!next[4] || !nstart) break;
@@ -107,7 +116,7 @@ static int scan_mbr(blkdev *disk, u8 *buf)
             }
             continue;
         }
-        blkdev *p = add_part(disk, i + 1, start, count);
+        blkdev *p = part_add(disk, i + 1, start, count);
         if (p) { p->mbr_type = type; blk_register(p); found++; }
     }
     return found;
@@ -121,7 +130,7 @@ int part_scan(blkdev *disk)
     if (blk_read(disk, 0, 1, buf) == 0) {
         int protective = buf[510] == 0x55 && buf[511] == 0xAA && buf[446 + 4] == 0xEE;
         if (protective || !is_boot_sector(buf)) {
-            found = scan_gpt(disk, buf);
+            found = scan_gpt(disk, buf, protective);
             if (found >= 0) sg_log("[storage] %s: GPT, %d partition(s)\n", disk->name, found);
             else if (!protective) {
                 found = scan_mbr(disk, buf);

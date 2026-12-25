@@ -16,7 +16,7 @@
  */
 #ifndef PORTALS_HIDPARSE_H
 #define PORTALS_HIDPARSE_H
-#include "kapi.h"
+#include "../../src/kapi.h"
 
 #ifdef HIDPARSE_IMPL
 #define HID_API

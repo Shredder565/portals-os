@@ -220,6 +220,7 @@ static int virtio_blk_probe(pci_dev_t *pd)
 
     blkdev *b = &v->blk;
     fmt_snprintf(b->name, sizeof b->name, "vblk%d", unit++);
+    strcpy(b->model, "Virtual disk (virtio)");
     b->sector_size = 512;                                      /* virtio sectors are always 512 bytes */
     b->sectors = reg_r64(v->devcfg, 0);
     b->read = vb_read; b->write = vb_write;

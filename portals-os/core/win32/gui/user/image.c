@@ -9,14 +9,14 @@
  * pixels as straight (not premultiplied) ARGB, plus its hot spot. HICON is
  * a pointer to it (process heap, far above the small CURSOR_TAG / ICON_TAG
  * values of the built-in shapes, which the kernel still draws itself).
- * DrawIconEx blends it into the DC in user mode: the destination is read
- * into a 32-bit DIB section, blended, and written back (three BitBlts).
- * Formats: 1/4/8/24/32-bit DIBs with AND masks, 32-bit with alpha. PNG icons
- * (Vista "compressed" entries) are not decoded yet: such an icon falls back
- * to the generic one. The window manager still draws its own generic icon
- * in title bars and the taskbar.
+ * DrawIconEx scales it to the wanted size and draws it with GdiAlphaBlend.
+ * Formats: 1/4/8/24/32-bit DIBs with AND masks, 32-bit with alpha, PNG
+ * (png.c). The system's own icons (IDI_*) become such objects too when a
+ * program loads them. WM_SETICON and class icons go to the window manager
+ * (wnd_icon_changed) for title bars and the taskbar.
  */
 #include "u.h"
+#include "png.h"
 
 #define IMAGE_BITMAP 0
 #define IMAGE_ICON 1
@@ -146,8 +146,13 @@ static HICON icon_from_dib(const u8 *bits, u32 size, int is_icon)
         bits += 4; size -= 4;
     }
     if (size >= 8 && bits[0] == 0x89 && bits[1] == 'P' && bits[2] == 'N' && bits[3] == 'G') {
-        gui_log("[gui] PNG icons are not decoded yet; using the generic icon\n");
-        return NULL;
+        int w, h;
+        u32 *px;
+        if (png_decode(bits, size, 1024, &w, &h, &px)) return NULL;
+        uicon *ic = icon_new(w, h);
+        if (ic) { memcpy(ic->px, px, (size_t)w * (size_t)h * 4); ic->is_icon = is_icon; ic->hotx = hx; ic->hoty = hy; }
+        proc_free(px);
+        return (HICON)ic;
     }
     if (size < 40) return NULL;
     const BITMAPINFOHEADER *bh = (const BITMAPINFOHEADER *)bits;
@@ -174,11 +179,42 @@ static HICON icon_from_dib(const u8 *bits, u32 size, int is_icon)
     return (HICON)ic;
 }
 
+/* a scaled copy of the pixels (premultiplied while averaging: no dark edges); smaller: the average, bigger: the nearest */
+static void scale_px(const u32 *s, int sw, int sh, u32 *d, int w, int h, int premul)
+{
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        int x0 = x * sw / w, x1 = (x + 1) * sw / w, y0 = y * sh / h, y1 = (y + 1) * sh / h;
+        if (x1 <= x0) x1 = x0 + 1;
+        if (y1 <= y0) y1 = y0 + 1;
+        u32 a = 0, r = 0, g = 0, b = 0;
+        const u32 n = (u32)(x1 - x0) * (u32)(y1 - y0);
+        for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) { const u32 p = s[yy * sw + xx], pa = p >> 24; a += pa; r += (p >> 16 & 255) * pa; g += (p >> 8 & 255) * pa; b += (p & 255) * pa; }
+        if (!a) { d[y * w + x] = 0; continue; }
+        const u32 q = premul ? 255 * n : a;
+        d[y * w + x] = (a + n / 2) / n << 24 | (r + q / 2) / q << 16 | (g + q / 2) / q << 8 | (b + q / 2) / q;
+    }
+}
+static HICON resized(HICON h, int cx, int cy)              /* takes h over */
+{
+    uicon *i = (uicon *)h;
+    if (!i || (!cx && !cy) || cx < 0 || cy < 0) return h;
+    if (!cx) cx = i->w;
+    if (!cy) cy = i->h;
+    if (cx == i->w && cy == i->h) return h;
+    uicon *n = icon_new(cx, cy);
+    if (!n) return h;
+    scale_px(i->px, i->w, i->h, n->px, cx, cy, 0);
+    n->is_icon = i->is_icon; n->hotx = i->hotx * cx / i->w; n->hoty = i->hoty * cy / i->h;
+    icon_free(i);
+    return (HICON)n;
+}
+
 static HICON WINAPI CreateIconFromResourceEx(const u8 *bits, DWORD size, BOOL icon, DWORD ver, int cx, int cy, UINT flags)
 {
-    (void)ver; (void)cx; (void)cy; (void)flags;
+    (void)ver;
     if (!bits) { set_err(87); return NULL; }
-    return icon_from_dib(bits, size, icon);
+    if (!cx && (flags & LR_DEFAULTSIZE)) cx = cy = 32;
+    return resized(icon_from_dib(bits, size, icon), cx, cy);
 }
 static HICON WINAPI CreateIconFromResource(const u8 *bits, DWORD size, BOOL icon, DWORD ver)
 {
@@ -244,15 +280,47 @@ static HICON stock(int is_icon, const wchar *name)
     return (HICON)(ULONG_PTR)((is_icon ? ICON_TAG : CURSOR_TAG) | id);
 }
 
+/* a system icon: drawn by the kernel once on black and once on white; the difference is its alpha channel */
+static HBITMAP make_dib(int w, int h, u32 **bits);
+static HICON stock_icon(const wchar *name)
+{
+    const ULONG_PTR id = IS_INTRES(name) ? (ULONG_PTR)name & 0xFFFF : 0;
+    if (id < 32512 || id > 32518) { set_err(1813); return NULL; }
+    enum { N = 32 };
+    typedef HDC (WINAPI *ccdc_t)(HDC); typedef BOOL (WINAPI *del_t)(void *);
+    u32 *px;
+    uicon *ic = icon_new(N, N);
+    HBITMAP bm = make_dib(2 * N, N, &px);
+    HDC dc = ((ccdc_t)gdi("CreateCompatibleDC"))(NULL);
+    if (ic && bm && dc) {
+        HGDIOBJ old = SelectObject(dc, bm);
+        for (int i = 0; i < 2 * N * N; i++) px[i] = i % (2 * N) < N ? 0 : 0xFFFFFF;
+        int a[3] = { 0, 0, N }, b[3] = { N, 0, N };
+        SYS(NtDraw, dc, DR_ICON, a, 3, ICON_TAG | id); SYS(NtDraw, dc, DR_ICON, b, 3, ICON_TAG | id);
+        for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+            const u32 k = px[y * 2 * N + x], w = px[y * 2 * N + N + x], al = 255 - ((w >> 8 & 255) - (k >> 8 & 255));
+            u32 o = al << 24;
+            for (int s = 0; al && s < 24; s += 8) { const u32 v = (k >> s & 255) * 255 / al; o |= (v > 255 ? 255 : v) << s; }
+            ic->px[y * N + x] = al ? o : 0;
+        }
+        SelectObject(dc, old);
+        shared_put(NULL, name, 1, (HICON)ic);
+    }
+    if (dc) ((del_t)gdi("DeleteDC"))(dc);
+    if (bm) ((del_t)gdi("DeleteObject"))(bm);
+    return (HICON)ic;
+}
+
 static HICON WINAPI LoadIconW(HINSTANCE inst, const wchar *name)
 {
-    if (!inst) return stock(1, name);                             /* IDI_APPLICATION, IDI_ERROR, ... */
     HICON h = shared_get(inst, name, 1);
+    if (!inst) return h ? h : stock_icon(name);                   /* IDI_APPLICATION, IDI_ERROR, ... */
     if (h) return h;
     h = load_group(inst, name, 1, 32, 32);
     if (h) { shared_put(inst, name, 1, h); return h; }
-    if (IS_INTRES(name) && (ULONG_PTR)name >= 32512 && (ULONG_PTR)name <= 32518) return stock(1, name);
-    return stock(1, NULL);                                        /* not found: the generic icon rather than nothing */
+    if (IS_INTRES(name) && (ULONG_PTR)name >= 32512 && (ULONG_PTR)name <= 32518) return stock_icon(name);
+    set_err(1814);                                                /* ERROR_RESOURCE_NAME_NOT_FOUND */
+    return NULL;
 }
 static HICON WINAPI LoadIconA(HINSTANCE inst, const char *name)
 {
@@ -408,12 +476,12 @@ static HANDLE WINAPI LoadImageW(HINSTANCE inst, const wchar *name, UINT type, in
     if (type == IMAGE_BITMAP) return LoadBitmapW(inst, name);
     if (type != IMAGE_ICON && type != IMAGE_CURSOR) { set_err(87); return NULL; }
     int is_icon = type == IMAGE_ICON;
-    if (!inst) return stock(is_icon, name);
+    if (!inst) return is_icon ? LoadIconW(NULL, name) : stock(0, name);
     if (!cx && !cy && !(fl & LR_DEFAULTSIZE)) { cx = 32; cy = 32; }
     if (fl & LR_SHARED) { HICON h = shared_get(inst, name, is_icon ? 1 : 2); if (h) return h; }
-    HICON h = load_group(inst, name, is_icon, cx ? cx : 32, cy ? cy : 32);
+    HICON h = resized(load_group(inst, name, is_icon, cx ? cx : 32, cy ? cy : 32), cx, cy);
     if (h && (fl & LR_SHARED)) shared_put(inst, name, is_icon ? 1 : 2, h);
-    if (!h && IS_INTRES(name) && (ULONG_PTR)name >= 32512) return stock(is_icon, name);
+    if (!h && IS_INTRES(name) && (ULONG_PTR)name >= 32512) return is_icon ? stock_icon(name) : stock(0, name);
     return h;
 }
 static HANDLE WINAPI LoadImageA(HINSTANCE inst, const char *name, UINT type, int cx, int cy, UINT fl)
@@ -442,24 +510,53 @@ static HICON WINAPI CopyIcon(HICON h)
 }
 static HANDLE WINAPI CopyImage(HANDLE h, UINT type, int cx, int cy, UINT fl)
 {
-    (void)cx; (void)cy; (void)fl;
-    return type == IMAGE_BITMAP ? NULL : CopyIcon(h);
+    if (type != IMAGE_BITMAP) {
+        if ((fl & 4) && uicon_is(h) && (!cx || cx == ((uicon *)h)->w) && (!cy || cy == ((uicon *)h)->h)) return h;       /* LR_COPYRETURNORG */
+        HICON n = CopyIcon(h);
+        HANDLE r = uicon_is(n) ? resized(n, cx, cy) : n;
+        if (r && (fl & 8)) DestroyIcon(h);                 /* LR_COPYDELETEORG */
+        return r;
+    }
+    BITMAP b;
+    if (GetObjectW(h, sizeof b, &b) != sizeof b) { set_err(6); return NULL; }
+    if (!cx) cx = b.bmWidth;
+    if (!cy) cy = b.bmHeight;
+    typedef HDC (WINAPI *ccdc_t)(HDC); typedef BOOL (WINAPI *del_t)(void *); typedef HBITMAP (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
+    typedef BOOL (WINAPI *sb_t)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
+    u32 *px;
+    HBITMAP n = (fl & 0x2000) ? make_dib(cx, cy, &px) : ((cb_t)gdi("CreateBitmap"))(cx, cy, 1, b.bmBitsPixel == 1 ? 1 : 32, NULL);        /* LR_CREATEDIBSECTION */
+    HDC s = ((ccdc_t)gdi("CreateCompatibleDC"))(NULL), d = ((ccdc_t)gdi("CreateCompatibleDC"))(NULL);
+    HGDIOBJ so = SelectObject(s, h), dold = SelectObject(d, n);
+    BOOL ok = n && so && dold && ((sb_t)gdi("StretchBlt"))(d, 0, 0, cx, cy, s, 0, 0, b.bmWidth, b.bmHeight, 0xCC0020);
+    if (so) SelectObject(s, so);
+    if (dold) SelectObject(d, dold);
+    ((del_t)gdi("DeleteDC"))(s); ((del_t)gdi("DeleteDC"))(d);
+    if (!ok) { if (n) ((del_t)gdi("DeleteObject"))(n); return NULL; }
+    if (fl & 8) ((del_t)gdi("DeleteObject"))(h);
+    return n;
 }
 typedef struct { BOOL fIcon; DWORD xHotspot, yHotspot; HBITMAP hbmMask, hbmColor; } ICONINFO_;
 static BOOL WINAPI GetIconInfo(HICON h, ICONINFO_ *ii)
 {
     if (!ii) return FALSE;
     memset(ii, 0, sizeof *ii);
-    if (!uicon_is(h)) { ii->fIcon = TRUE; ii->xHotspot = ii->yHotspot = 16; return TRUE; }
+    if (((ULONG_PTR)h & ~0xFFFFull) == ICON_TAG) h = LoadIconW(NULL, (const wchar *)((ULONG_PTR)h & 0xFFFF));
+    if (!uicon_is(h)) { set_err(1402); return FALSE; }              /* the system's pointers have no pixels a program could read */
     uicon *i = (uicon *)h;
     u32 *px;
     ii->fIcon = i->is_icon; ii->xHotspot = (DWORD)i->hotx; ii->yHotspot = (DWORD)i->hoty;
     ii->hbmColor = make_dib(i->w, i->h, &px);
     if (px) memcpy(px, i->px, (size_t)i->w * i->h * 4);
-    u32 *mk;
-    ii->hbmMask = make_dib(i->w, i->h, &mk);
-    if (mk) for (int k = 0; k < i->w * i->h; k++) mk[k] = (i->px[k] >> 24) ? 0 : 0xFFFFFF;
-    return ii->hbmColor != NULL;
+    typedef HBITMAP (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
+    const int row = (i->w + 15) / 16 * 2;                  /* the mask: monochrome, 1 = transparent */
+    u8 *mk = proc_alloc((size_t)row * (size_t)i->h);
+    if (mk) {
+        memset(mk, 0, (size_t)row * (size_t)i->h);
+        for (int y = 0; y < i->h; y++) for (int x = 0; x < i->w; x++) if (!(i->px[y * i->w + x] >> 24)) mk[y * row + x / 8] |= (u8)(0x80 >> (x & 7));
+        ii->hbmMask = ((cb_t)gdi("CreateBitmap"))(i->w, i->h, 1, 1, mk);
+        proc_free(mk);
+    }
+    return ii->hbmColor && ii->hbmMask;
 }
 
 /* ---- drawing (gdi32 DrawIconEx calls this first) ---------------------------------------- */
@@ -467,38 +564,42 @@ typedef HDC (WINAPI *ccdc_fn)(HDC);
 typedef BOOL (WINAPI *deldc_fn)(HDC);
 typedef BOOL (WINAPI *delobj_fn)(HGDIOBJ);
 typedef BOOL (WINAPI *bitblt_fn)(HDC, int, int, int, int, HDC, int, int, DWORD);
-int uicon_draw(HDC dc, int x, int y, HICON h, int cx, int cy)
+int uicon_draw_ex(HDC dc, int x, int y, HICON h, int cx, int cy, UINT fl)        /* fl: DI_MASK 1, DI_IMAGE 2, DI_NORMAL 3 */
 {
     if (!uicon_is(h)) return 0;
     uicon *ic = (uicon *)h;
     if (cx <= 0) cx = ic->w;
     if (cy <= 0) cy = ic->h;
+    if (cx > 2048 || cy > 2048) return 0;
     static ccdc_fn ccdc; static deldc_fn deldc; static delobj_fn delobj; static bitblt_fn bitblt;
-    if (!ccdc) { ccdc = (ccdc_fn)gdi("CreateCompatibleDC"); deldc = (deldc_fn)gdi("DeleteDC"); delobj = (delobj_fn)gdi("DeleteObject"); bitblt = (bitblt_fn)gdi("BitBlt"); }
-    if (!ccdc || !bitblt) return 0;
+    static BOOL (WINAPI *ab)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
+    if (!ab) { ccdc = (ccdc_fn)gdi("CreateCompatibleDC"); deldc = (deldc_fn)gdi("DeleteDC"); delobj = (delobj_fn)gdi("DeleteObject"); bitblt = (bitblt_fn)gdi("BitBlt"); ab = (__typeof__(ab))gdi("GdiAlphaBlend"); }
+    if (!ab) return 0;
     u32 *px;
     HBITMAP bm = make_dib(cx, cy, &px);
     if (!bm) return 0;
+    scale_px(ic->px, ic->w, ic->h, px, cx, cy, 1);
+    if ((fl & 3) == 1) for (int i = 0; i < cx * cy; i++) px[i] = px[i] >> 24 ? 0 : 0xFFFFFF;           /* the mask alone: white is transparent */
     HDC mem = ccdc(dc);
     HGDIOBJ old = SelectObject(mem, bm);
-    bitblt(mem, 0, 0, cx, cy, dc, x, y, 0x00CC0020);                 /* what is under the icon */
-    for (int yy = 0; yy < cy; yy++) {
-        int sy = yy * ic->h / cy;
-        for (int xx = 0; xx < cx; xx++) {
-            u32 s = ic->px[sy * ic->w + xx * ic->w / cx], a = s >> 24, *d = &px[yy * cx + xx];
-            if (a == 255) *d = s & 0xFFFFFF;
-            else if (a) {
-                u32 rb = (((s & 0xFF00FF) * a + (*d & 0xFF00FF) * (255 - a)) / 255) & 0xFF00FF;
-                u32 g = (((s & 0xFF00) * a + (*d & 0xFF00) * (255 - a)) / 255) & 0xFF00;
-                *d = rb | g;
-            }
-        }
-    }
-    bitblt(dc, x, y, cx, cy, mem, 0, 0, 0x00CC0020);
+    if ((fl & 3) == 3 || !(fl & 3)) ab(dc, x, y, cx, cy, mem, 0, 0, cx, cy, 0x01FF0000u);
+    else bitblt(dc, x, y, cx, cy, mem, 0, 0, 0x00CC0020);
     SelectObject(mem, old);
     deldc(mem);
     delobj(bm);
     return 1;
+}
+int uicon_draw(HDC dc, int x, int y, HICON h, int cx, int cy) { return uicon_draw_ex(dc, x, y, h, cx, cy, 3); }
+u32 *uicon_cursor(HICON h, int *w, int *hh, int *hx, int *hy)        /* for the kernel: premultiplied, proc_alloc'd */
+{
+    if (!uicon_is(h)) return NULL;
+    const uicon *i = (uicon *)h;
+    const size_t n = (size_t)i->w * (size_t)i->h;
+    u32 *o = i->w <= 256 && i->h <= 256 ? proc_alloc(n * 4) : NULL;
+    if (!o) return NULL;
+    for (size_t k = 0; k < n; k++) { const u32 p = i->px[k], a = p >> 24; o[k] = a << 24 | (p >> 16 & 255) * a / 255 << 16 | (p >> 8 & 255) * a / 255 << 8 | (p & 255) * a / 255; }
+    *w = i->w; *hh = i->h; *hx = i->is_icon ? i->w / 2 : i->hotx; *hy = i->is_icon ? i->h / 2 : i->hoty;
+    return o;
 }
 const u32 *uicon_pixels(HICON h, int *w, int *hh)          /* straight ARGB, for comctl32 image lists */
 {
@@ -506,6 +607,38 @@ const u32 *uicon_pixels(HICON h, int *w, int *hh)          /* straight ARGB, for
     *w = ((uicon *)h)->w; *hh = ((uicon *)h)->h;
     return ((uicon *)h)->px;
 }
+/* the icon of a top-level window goes to the window manager, 32 x 32: WM_SETICON's small or big one, else the class's. The
+ * ones the kernel draws itself (IDI_*) and none at all leave the tile with the first letter of the title. */
+void wnd_icon_changed(HWND h)
+{
+    typedef HANDLE (WINAPI *gp_fn)(HWND, const wchar *); static gp_fn gp;
+    static const wchar big[] = { 'P', 'o', 'r', 't', 'a', 'l', 's', 'B', 'i', 'g', 'I', 'c', 'o', 'n', 0 };
+    if (!gp) gp = (gp_fn)find_export(find_dll("user32.dll"), "GetPropW");
+    const HICON k[4] = { gp ? (HICON)gp(h, big) : NULL, (HICON)SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_ICON, 8), (HICON)SYS(NtClassLong, h, -14, 0, 0), (HICON)SYS(NtClassLong, h, -34, 0, 0) };
+    static u8 had[64];                                       /* whether a window of this slot ever had one: most never do */
+    const uicon *c = NULL;
+    for (int i = 0; i < 4 && !c; i++) if (uicon_is(k[i]) && ((uicon *)k[i])->px && ((uicon *)k[i])->w > 0) c = (uicon *)k[i];
+    u8 *mark = &had[(ULONG_PTR)h & 63];
+    if (!c) { if (*mark) SYS(NtShell, SH_WNDICON, h, 1, 0); return; }
+    u32 *px = proc_alloc(32 * 32 * 4);
+    if (!px) return;
+    for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) {
+        const int x0 = x * c->w / 32, y0 = y * c->h / 32; int x1 = (x + 1) * c->w / 32, y1 = (y + 1) * c->h / 32;
+        if (x1 <= x0) x1 = x0 + 1;
+        if (y1 <= y0) y1 = y0 + 1;
+        u32 a = 0, r = 0, g = 0, b = 0, n = 0;
+        for (int v = y0; v < y1; v++) for (int u = x0; u < x1; u++) { const u32 p = c->px[v * c->w + u], q = p >> 24; a += q; r += (p >> 16 & 255) * q; g += (p >> 8 & 255) * q; b += (p & 255) * q; n++; }
+        px[y * 32 + x] = a ? (a / n) << 24 | (r / a) << 16 | (g / a) << 8 | b / a : 0;
+    }
+    *mark = 1;
+    SYS(NtShell, SH_WNDICON, h, 1, px);
+    proc_free(px);
+}
+/* private: the shell program asks for the pixels (its taskbar) */
+static BOOL WINAPI PortalsWindowIcon(HWND h, u32 *px) { return (BOOL)SYS(NtShell, SH_WNDICON, h, 0, px); }
+static const export_t icon_x[] = { { "PortalsWindowIcon", (void *)PortalsWindowIcon }, { NULL, NULL } };
+USER_DLL(user32_wndicon, "user32.dll", icon_x);
+
 int uicon_size(HICON h, int *w, int *hh)
 {
     if (!uicon_is(h)) return 0;

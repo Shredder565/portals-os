@@ -32,6 +32,7 @@ typedef UINT64             EFI_PHYSICAL_ADDRESS;
 #define EFI_INVALID_PARAMETER (EFI_ERR | 2)
 #define EFI_BUFFER_TOO_SMALL  (EFI_ERR | 5)
 #define EFI_NOT_READY         (EFI_ERR | 6)
+#define EFI_UNSUPPORTED       (EFI_ERR | 3)
 #define EFI_NOT_FOUND         (EFI_ERR | 14)
 #define EFI_ERROR(s)          (((INT64)(s)) < 0)
 
@@ -85,7 +86,9 @@ typedef struct {
     EFI_STATUS (EFIAPI *GetTime)(EFI_TIME *, void *);
     void *SetTime, *GetWakeupTime, *SetWakeupTime;
     void *SetVirtualAddressMap, *ConvertPointer;
-    void *GetVariable, *GetNextVariableName, *SetVariable;
+    EFI_STATUS (EFIAPI *GetVariable)(CHAR16 *, EFI_GUID *, UINT32 *, UINTN *, void *);
+    void *GetNextVariableName;
+    EFI_STATUS (EFIAPI *SetVariable)(CHAR16 *, EFI_GUID *, UINT32, UINTN, void *);
     void *GetNextHighMonotonicCount;
     void (EFIAPI *ResetSystem)(EFI_RESET_TYPE, EFI_STATUS, UINTN, void *);
 } EFI_RUNTIME_SERVICES;

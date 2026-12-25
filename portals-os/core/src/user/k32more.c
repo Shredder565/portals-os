@@ -1,6 +1,5 @@
 /*
- * k32more.c - more of kernel32: dates and times as text, MS-DOS times,
- * locale enumeration, modules of a process (psapi), processor information,
+ * k32more.c - more of kernel32: MS-DOS times, modules of a process (psapi), processor information,
  * error reporting flags, volumes, snapshots of the own process, PathCch, and
  * a small dbghelp (symbols are not read: names are "not found").
  */
@@ -16,98 +15,10 @@ typedef void *HANDLE;
 #define E_NOTSUP 50
 static BOOL fail(DWORD e) { TEB_LAST_ERROR(teb()) = e; return 0; }
 static void *k32(const char *name) { return find_export(find_dll("kernel32.dll"), name); }
-static void put8(wchar *d, const char *s) { while ((*d++ = (u8)*s++)) { } }
 
 typedef struct { u16 y, mo, wd, d, h, mi, s, ms; } SYSTIME;
 
-/* ==== dates and times as text ============================================== */
-static const char *const mon[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
-static const char *const day[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
-static int picture(const wchar *p, const SYSTIME *t, wchar *out, int max, int date)
-{
-    int n = 0;
-#define PUT(c) do { if (n < max) out[n] = (wchar)(c); n++; } while (0)
-    while (*p) {
-        wchar c = *p;
-        if (c == '\'') {                       /* quoted text; '' is one quote */
-            p++;
-            if (*p == '\'') { PUT('\''); p++; continue; }
-            while (*p) { if (*p == '\'') { if (p[1] == '\'') p++; else break; } PUT(*p); p++; }
-            if (*p) p++;
-            continue;
-        }
-        int k = 1;
-        while (p[k] == c) k++;
-        char b[40];
-        b[0] = 0;
-        int known = 1;
-        if (date) switch (c) {
-            case 'd': if (k <= 2) fmt_snprintf(b, sizeof b, k == 2 ? "%02d" : "%d", t->d); else fmt_snprintf(b, sizeof b, k == 3 ? "%.3s" : "%s", day[t->wd % 7]); break;
-            case 'M': if (k <= 2) fmt_snprintf(b, sizeof b, k == 2 ? "%02d" : "%d", t->mo); else fmt_snprintf(b, sizeof b, k == 3 ? "%.3s" : "%s", mon[(t->mo + 11) % 12]); break;
-            case 'y': if (k == 1) fmt_snprintf(b, sizeof b, "%d", t->y % 100); else if (k == 2) fmt_snprintf(b, sizeof b, "%02d", t->y % 100); else fmt_snprintf(b, sizeof b, "%04d", t->y); break;
-            case 'g': if (k == 2) put8((wchar *)(void *)b, ""), fmt_snprintf(b, sizeof b, "A.D."); break;
-            default: known = 0;
-        } else switch (c) {
-            case 'h': fmt_snprintf(b, sizeof b, k > 1 ? "%02d" : "%d", t->h % 12 ? t->h % 12 : 12); break;
-            case 'H': fmt_snprintf(b, sizeof b, k > 1 ? "%02d" : "%d", t->h); break;
-            case 'm': fmt_snprintf(b, sizeof b, k > 1 ? "%02d" : "%d", t->mi); break;
-            case 's': fmt_snprintf(b, sizeof b, k > 1 ? "%02d" : "%d", t->s); break;
-            case 't': fmt_snprintf(b, sizeof b, k > 1 ? "%s" : "%.1s", t->h < 12 ? "AM" : "PM"); break;
-            default: known = 0;
-        }
-        if (!known) { PUT(c); p++; continue; }
-        for (const char *q = b; *q; q++) PUT(*q);
-        p += k;
-    }
-    PUT(0);
-#undef PUT
-    return n;
-}
-static int fmt_dt(DWORD flags, const SYSTIME *t, const wchar *pic, wchar *out, int n, int date)
-{
-    SYSTIME now;
-    if (n < 0 || (n && !out)) return fail(E_PARAM);
-    if (!t) { ((void (WINAPI *)(SYSTIME *))k32("GetLocalTime"))(&now); t = &now; }
-    else if (date ? t->mo < 1 || t->mo > 12 || t->d < 1 || t->d > 31 : t->h > 23 || t->mi > 59 || t->s > 59) return fail(E_PARAM);
-    if (date) {                                /* the day of the week comes from the date */
-        SYSTIME u = *t;
-        u64 ft;
-        u.h = u.mi = u.s = u.ms = 0;
-        if (!((BOOL (WINAPI *)(const SYSTIME *, u64 *))k32("SystemTimeToFileTime"))(&u, &ft)) return 0;
-        ((BOOL (WINAPI *)(const u64 *, SYSTIME *))k32("FileTimeToSystemTime"))(&ft, &u);
-        now = u;
-        t = &now;
-    }
-    wchar def[40];
-    if (!pic) {
-        put8(def, date ? flags & 2 ? "dddd, MMMM d, yyyy" : flags & 8 ? "MMMM yyyy" : "M/d/yyyy"
-                       : flags & 8 ? flags & 3 ? "HH:mm" : "HH:mm:ss" : flags & 1 ? "h tt" : flags & 2 ? "h:mm tt" : "h:mm:ss tt");
-        pic = def;
-    }
-    int need = picture(pic, t, out, n, date);
-    if (n && need > n) return fail(E_SMALL);
-    return need;
-}
-static int WINAPI GetDateFormatW(u32 lc, DWORD f, const SYSTIME *t, const wchar *p, wchar *o, int n) { (void)lc; return fmt_dt(f, t, p, o, n, 1); }
-static int WINAPI GetTimeFormatW(u32 lc, DWORD f, const SYSTIME *t, const wchar *p, wchar *o, int n) { (void)lc; return fmt_dt(f, t, p, o, n, 0); }
-static int WINAPI GetDateFormatEx(const wchar *lc, DWORD f, const SYSTIME *t, const wchar *p, wchar *o, int n, const wchar *cal) { (void)lc; (void)cal; return fmt_dt(f, t, p, o, n, 1); }
-static int WINAPI GetTimeFormatEx(const wchar *lc, DWORD f, const SYSTIME *t, const wchar *p, wchar *o, int n) { (void)lc; return fmt_dt(f, t, p, o, n, 0); }
-static int fmt_dt_a(DWORD f, const SYSTIME *t, const char *p, char *o, int n, int date)
-{
-    wchar wp[128], w[256];
-    if (p) wp[utf8_to_utf16(p, strlen(p), wp, 127)] = 0;
-    int k = fmt_dt(f, t, p ? wp : NULL, w, 256, date);
-    if (!k) return 0;
-    int l = (int)utf16_to_utf8(w, (size_t)k - 1, NULL, 0) + 1;
-    if (!n) return l;
-    if (l > n) return fail(E_SMALL);
-    utf16_to_utf8(w, (size_t)k - 1, o, (size_t)n);
-    o[l - 1] = 0;
-    return l;
-}
-static int WINAPI GetDateFormatA(u32 lc, DWORD f, const SYSTIME *t, const char *p, char *o, int n) { (void)lc; return fmt_dt_a(f, t, p, o, n, 1); }
-static int WINAPI GetTimeFormatA(u32 lc, DWORD f, const SYSTIME *t, const char *p, char *o, int n) { (void)lc; return fmt_dt_a(f, t, p, o, n, 0); }
-
+/* ==== MS-DOS times ========================================================= */
 static BOOL WINAPI FileTimeToDosDateTime(const u64 *ft, u16 *d, u16 *t)
 {
     SYSTIME s;
@@ -123,93 +34,8 @@ static BOOL WINAPI DosDateTimeToFileTime(u16 d, u16 t, u64 *ft)
     SYSTIME s = { (u16)(1980 + (d >> 9)), (u16)((d >> 5) & 15), 0, (u16)(d & 31), (u16)(t >> 11), (u16)((t >> 5) & 63), (u16)((t & 31) * 2), 0 };
     return ((BOOL (WINAPI *)(const SYSTIME *, u64 *))k32("SystemTimeToFileTime"))(&s, ft);
 }
-static BOOL WINAPI GetTimeZoneInformationForYear(u16 year, void *dtz, void *tz)
-{
-    (void)year; (void)dtz;
-    ((DWORD (WINAPI *)(void *))k32("GetTimeZoneInformation"))(tz);
-    return 1;
-}
-static BOOL WINAPI SystemTimeToTzSpecificLocalTimeEx(const void *dtz, const SYSTIME *a, SYSTIME *b) { return ((BOOL (WINAPI *)(const void *, const SYSTIME *, SYSTIME *))k32("SystemTimeToTzSpecificLocalTime"))(dtz, a, b); }
-static BOOL WINAPI TzSpecificLocalTimeToSystemTimeEx(const void *dtz, const SYSTIME *a, SYSTIME *b) { return ((BOOL (WINAPI *)(const void *, const SYSTIME *, SYSTIME *))k32("TzSpecificLocalTimeToSystemTime"))(dtz, a, b); }
 static BOOL WINAPI GetSystemTimeAdjustment(DWORD *adj, DWORD *inc, BOOL *off) { if (adj) *adj = 156250; if (inc) *inc = 156250; if (off) *off = 1; return 1; }
 static BOOL WINAPI SetSystemTimeAdjustment(DWORD adj, BOOL off) { (void)adj; if (off) return 1; return fail(1314); }
-
-/* ==== locales: there is one, en-US ========================================== */
-static BOOL WINAPI EnumSystemLocalesW(BOOL (WINAPI *cb)(wchar *), DWORD flags) { wchar s[12]; (void)flags; if (!cb) return fail(E_PARAM); put8(s, "00000409"); cb(s); return 1; }
-static BOOL WINAPI EnumSystemLocalesA(BOOL (WINAPI *cb)(char *), DWORD flags) { char s[12]; (void)flags; if (!cb) return fail(E_PARAM); strcpy(s, "00000409"); cb(s); return 1; }
-static BOOL WINAPI EnumSystemLocalesEx(BOOL (WINAPI *cb)(wchar *, DWORD, s64), DWORD flags, s64 lp, void *r)
-{
-    (void)flags; (void)r;
-    wchar s[12];
-    if (!cb) return fail(E_PARAM);
-    put8(s, "");
-    if (!cb(s, 1, lp)) return 1;
-    put8(s, "en-US");
-    cb(s, 1 | 0x20, lp);
-    return 1;
-}
-static int WINAPI ResolveLocaleName(const wchar *in, wchar *out, int n)
-{
-    (void)in;
-    if (n && n < 6) return fail(E_SMALL);
-    if (n) put8(out, "en-US");
-    return 6;
-}
-static int WINAPI GetUserGeoID(DWORD cls) { return cls == 16 ? 244 : -1; }      /* United States */
-static int WINAPI GetGeoInfoW(int id, DWORD type, wchar *out, int n, u16 lang)
-{
-    (void)lang;
-    const char *s = id != 244 ? NULL : type == 1 ? "244" : type == 2 ? "38.0" : type == 3 ? "-98.5" : type == 4 ? "US" : type == 5 ? "USA" : type == 8 ? "United States" : type == 9 ? "United States" : NULL;
-    if (!s) return fail(E_PARAM);
-    int l = (int)strlen(s) + 1;
-    if (!n) return l;
-    if (n < l) return fail(E_SMALL);
-    put8(out, s);
-    return l;
-}
-/* a plain number ("-1234.5") with thousands separators and two decimals */
-static int WINAPI GetNumberFormatEx(const wchar *lc, DWORD fl, const wchar *v, const void *f, wchar *out, int n)
-{
-    (void)lc; (void)fl;
-    int dec = 2;
-    if (f) dec = (int)*(const u32 *)f;
-    if (!v || dec < 0 || dec > 9) return fail(E_PARAM);
-    char b[160];
-    int k = 0, neg = *v == '-', len = 0;
-    if (neg) v++;
-    while (v[len] >= '0' && v[len] <= '9') len++;
-    if (len > 60 || (v[len] && v[len] != '.')) return fail(E_PARAM);
-    char dig[80];                              /* the integer part and dec digits, rounded */
-    int nd = 0;
-    dig[nd++] = '0';
-    for (int i = 0; i < len; i++) dig[nd++] = (char)v[i];
-    const wchar *fr = v[len] == '.' ? v + len + 1 : v + len;
-    for (int i = 0; i < dec; i++) dig[nd++] = *fr ? (char)*fr++ : '0';
-    if (*fr >= '5') for (int i = nd - 1; i >= 0; i--) { if (dig[i] == '9') dig[i] = '0'; else { dig[i]++; break; } }
-    int ip = nd - dec, st = 0;
-    while (st < ip - 1 && dig[st] == '0') st++;
-    if (neg) b[k++] = '-';
-    for (int i = st; i < ip; i++) { b[k++] = dig[i]; if ((ip - i - 1) % 3 == 0 && i + 1 < ip) b[k++] = ','; }
-    if (dec) { b[k++] = '.'; for (int i = ip; i < nd; i++) b[k++] = dig[i]; }
-    b[k++] = 0;
-    if (!n) return k;
-    if (n < k) return fail(E_SMALL);
-    put8(out, b);
-    return k;
-}
-static int WINAPI GetNumberFormatW(u32 lc, DWORD fl, const wchar *v, const void *f, wchar *out, int n) { (void)lc; return GetNumberFormatEx(NULL, fl, v, f, out, n); }
-static int WINAPI GetCurrencyFormatEx(const wchar *lc, DWORD fl, const wchar *v, const void *f, wchar *out, int n)
-{
-    wchar b[160];
-    int k = GetNumberFormatEx(lc, fl, v, f, b + 1, 159);
-    if (!k) return 0;
-    if (b[1] == '-') { b[0] = '-'; b[1] = '$'; } else b[0] = '$';
-    if (!n) return k + 1;
-    if (n < k + 1) return fail(E_SMALL);
-    memcpy(out, b, (size_t)(k + 1) * 2);
-    return k + 1;
-}
-static int WINAPI GetCurrencyFormatW(u32 lc, DWORD fl, const wchar *v, const void *f, wchar *out, int n) { (void)lc; return GetCurrencyFormatEx(NULL, fl, v, f, out, n); }
 
 /* ==== modules of a process (the list in its PEB) ============================ */
 typedef struct { u64 base; u32 size; u64 entry; wchar path[261]; } modinfo;
@@ -582,11 +408,8 @@ static void *WINAPI ImageNtHeader(u8 *b) { return b && *(u16 *)b == 0x5A4D ? b +
 
 #define E(f) { #f, (void *)f }
 static const export_t k32more_exports[] = {
-    E(GetDateFormatW), E(GetDateFormatA), E(GetDateFormatEx), E(GetTimeFormatW), E(GetTimeFormatA), E(GetTimeFormatEx),
-    E(FileTimeToDosDateTime), E(DosDateTimeToFileTime), E(GetTimeZoneInformationForYear), E(SystemTimeToTzSpecificLocalTimeEx),
-    E(TzSpecificLocalTimeToSystemTimeEx), E(GetSystemTimeAdjustment), E(SetSystemTimeAdjustment),
-    E(EnumSystemLocalesW), E(EnumSystemLocalesA), E(EnumSystemLocalesEx), E(ResolveLocaleName), E(GetUserGeoID), E(GetGeoInfoW),
-    E(GetNumberFormatEx), E(GetNumberFormatW), E(GetCurrencyFormatEx), E(GetCurrencyFormatW),
+    E(FileTimeToDosDateTime), E(DosDateTimeToFileTime), 
+    E(GetSystemTimeAdjustment), E(SetSystemTimeAdjustment),
     E(K32EnumProcessModules), E(K32EnumProcessModulesEx), E(K32GetModuleInformation), E(K32GetModuleBaseNameW), E(K32GetModuleBaseNameA),
     E(K32GetModuleFileNameExW), E(K32GetModuleFileNameExA), E(K32EmptyWorkingSet), E(GetLogicalProcessorInformationEx), E(FlushProcessWriteBuffers),
     E(WerGetFlags), E(WerSetFlags), E(WerRegisterMemoryBlock), E(WerUnregisterMemoryBlock), E(WerRegisterRuntimeExceptionModule),

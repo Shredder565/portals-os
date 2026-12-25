@@ -24,22 +24,16 @@ static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
 #define ERROR_RESOURCE_TYPE_NOT_FOUND 1813
 
 /* ==== code pages =============================================================
- * UTF-8 (65001, also CP_ACP and CP_OEMCP: PORTALS_ACP in user.h),
- * Windows-1252, 437, 850, Latin-1, US-ASCII. Shared with ntapi.c
+ * UTF-8 (65001, also CP_ACP and CP_OEMCP: PORTALS_ACP in user.h); the others
+ * are in win32/nls/user/codepage.c. Shared with ntapi.c
  * (RtlMultiByteToUnicodeN ...). */
-static const u16 cp1252_hi[32] = {
-    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
-    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178 };
-static const u16 cp437_hi[128] = {
-    0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7, 0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x00EC, 0x00C4, 0x00C5,
-    0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00F2, 0x00FB, 0x00F9, 0x00FF, 0x00D6, 0x00DC, 0x00A2, 0x00A3, 0x00A5, 0x20A7, 0x0192,
-    0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA, 0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
-    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
-    0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F, 0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
-    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B, 0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
-    0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4, 0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
-    0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248, 0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0 };
-
+int   nls_cp_known(u32 cp);                                 /* win32/nls/user */
+int   nls_cp_max(u32 cp);
+const char *nls_cp_name(u32 cp);
+int   nls_cp_lead(u32 cp, u8 b);
+int   nls_cp_in(u32 cp, const u8 *s, int left, u32 *c);
+int   nls_cp_out(u32 cp, wchar c, u8 o[2]);
+wchar nls_upper(wchar c), nls_lower(wchar c);
 static u32 real_cp(u32 cp)
 {
     switch (cp) {
@@ -49,29 +43,6 @@ static u32 real_cp(u32 cp)
     }
     return cp;
 }
-static int cp_known(u32 cp) { return cp == 65001 || cp == 1252 || cp == 437 || cp == 28591 || cp == 20127 || cp == 42 || cp == 850; }
-
-static wchar byte_to_wc(u32 cp, u8 c)
-{
-    if (c < 0x80) return c;
-    if (cp == 1252) return c < 0xA0 ? cp1252_hi[c - 0x80] : c;
-    if (cp == 437 || cp == 850) return cp437_hi[c - 0x80];
-    if (cp == 20127) return 0xFFFD;
-    return c;                                              /* Latin-1, symbol */
-}
-static int wc_to_byte(u32 cp, wchar w)
-{
-    if (w < 0x80) return w;
-    if (cp == 1252) {
-        if (w >= 0xA0 && w <= 0xFF) return w;
-        for (int i = 0; i < 32; i++) if (cp1252_hi[i] == w) return 0x80 + i;
-        return -1;
-    }
-    if (cp == 437 || cp == 850) { for (int i = 0; i < 128; i++) if (cp437_hi[i] == w) return 0x80 + i; return -1; }
-    if (cp == 20127) return -1;
-    return w <= 0xFF ? w : -1;
-}
-
 /* Returns the number of UTF-16 units (written, or needed if out is NULL);
  * 0 and the error set on failure. strict: fail on invalid UTF-8. */
 int cp_mb_to_wc(u32 cp, const char *s, int n, wchar *out, int outn, int strict)
@@ -81,7 +52,10 @@ int cp_mb_to_wc(u32 cp, const char *s, int n, wchar *out, int outn, int strict)
     const u8 *p = (const u8 *)s, *e = p + n;
     while (p < e) {
         u32 c;
-        if (cp != 65001) c = byte_to_wc(cp, *p++);
+        if (cp != 65001) {
+            p += nls_cp_in(cp, p, (int)(e - p), &c);
+            if (c == 0xFFFFFFFF) { if (strict) { set_err(ERROR_NO_UNICODE_TRANSLATION); return 0; } c = 0xFFFD; }
+        }
         else {
             u8 b = *p;
             int len = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 0;
@@ -126,13 +100,13 @@ int cp_wc_to_mb(u32 cp, const wchar *s, int n, char *out, int outn, const char *
             else if (c < 0x10000) { b[0] = (u8)(0xE0 | (c >> 12)); b[1] = (u8)(0x80 | ((c >> 6) & 0x3F)); b[2] = (u8)(0x80 | (c & 0x3F)); len = 3; }
             else { b[0] = (u8)(0xF0 | (c >> 18)); b[1] = (u8)(0x80 | ((c >> 12) & 0x3F)); b[2] = (u8)(0x80 | ((c >> 6) & 0x3F)); b[3] = (u8)(0x80 | (c & 0x3F)); len = 4; }
         } else {
-            int v = wc_to_byte(cp, (wchar)c);
-            if (v < 0) {
+            len = nls_cp_out(cp, (wchar)c, b);
+            if (!len) {
                 if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) i++;
-                v = defc ? (u8)*defc : '?';
+                b[0] = defc ? (u8)*defc : '?'; len = 1;
+                if (defc && nls_cp_lead(cp, b[0]) && defc[1]) { b[1] = (u8)defc[1]; len = 2; }
                 if (used) *used = 1;
             }
-            b[0] = (u8)v; len = 1;
         }
         if (out) {
             if (k + len > outn) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -145,7 +119,7 @@ int cp_wc_to_mb(u32 cp, const wchar *s, int n, char *out, int outn, const char *
 
 static int WINAPI MultiByteToWideChar(u32 cp, DWORD fl, const char *s, int n, wchar *out, int outn)
 {
-    if (!s || outn < 0 || (outn && !out) || !cp_known(real_cp(cp))) { set_err(ERROR_INVALID_PARAMETER); return 0; }
+    if (!s || outn < 0 || (outn && !out) || !nls_cp_known(real_cp(cp))) { set_err(ERROR_INVALID_PARAMETER); return 0; }
     if (n < -1 || n == 0) { set_err(ERROR_INVALID_PARAMETER); return 0; }
     int len = n < 0 ? (int)strlen(s) + 1 : n;
     int strict = (fl & 8) != 0;                            /* MB_ERR_INVALID_CHARS */
@@ -158,11 +132,15 @@ static int WINAPI MultiByteToWideChar(u32 cp, DWORD fl, const char *s, int n, wc
 
 static int WINAPI WideCharToMultiByte(u32 cp, DWORD fl, const wchar *s, int n, char *out, int outn, const char *defc, BOOL *used)
 {
-    (void)fl;
     u32 rc = real_cp(cp);
-    if (!s || outn < 0 || (outn && !out) || !cp_known(rc) || n < -1 || n == 0) { set_err(ERROR_INVALID_PARAMETER); return 0; }
+    if (!s || outn < 0 || (outn && !out) || !nls_cp_known(rc) || n < -1 || n == 0) { set_err(ERROR_INVALID_PARAMETER); return 0; }
     if (cp == 65001 && (defc || used)) { set_err(ERROR_INVALID_PARAMETER); return 0; }
     int len = n < 0 ? (int)wcslen(s) + 1 : n;
+    if (rc == 65001 && (fl & 0x80)) for (int i = 0; i < len; i++) {      /* WC_ERR_INVALID_CHARS: a surrogate alone */
+        if (s[i] < 0xD800 || s[i] > 0xDFFF) continue;
+        if (s[i] > 0xDBFF || i + 1 >= len || s[i + 1] < 0xDC00 || s[i + 1] > 0xDFFF) { set_err(ERROR_NO_UNICODE_TRANSLATION); return 0; }
+        i++;
+    }
     int u = 0;
     int need = cp_wc_to_mb(cp, s, len, NULL, 0, defc, &u);
     if (used) *used = u;
@@ -173,30 +151,24 @@ static int WINAPI WideCharToMultiByte(u32 cp, DWORD fl, const wchar *s, int n, c
 
 static u32 WINAPI GetACP(void) { return PORTALS_ACP; }
 static u32 WINAPI GetOEMCP(void) { return PORTALS_OEMCP; }
-static BOOL WINAPI IsValidCodePage(u32 cp) { return cp_known(cp); }
+static BOOL WINAPI IsValidCodePage(u32 cp) { return nls_cp_known(cp); }
 typedef struct { u32 MaxCharSize; u8 DefaultChar[2]; u8 LeadByte[12]; } CPINFO;
 typedef struct { u32 MaxCharSize; u8 DefaultChar[2]; u8 LeadByte[12]; wchar UnicodeDefaultChar; u32 CodePage; wchar CodePageName[260]; } CPINFOEXW;
 typedef struct { u32 MaxCharSize; u8 DefaultChar[2]; u8 LeadByte[12]; wchar UnicodeDefaultChar; u32 CodePage; char CodePageName[260]; } CPINFOEXA;
 static BOOL WINAPI GetCPInfo(u32 cp, CPINFO *ci)
 {
     u32 r = real_cp(cp);
-    if (!ci || !cp_known(r)) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!ci || !nls_cp_known(r)) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
     memset(ci, 0, sizeof *ci);
-    ci->MaxCharSize = r == 65001 ? 4 : 1;
+    ci->MaxCharSize = (u32)nls_cp_max(r);
     ci->DefaultChar[0] = '?';
-    return TRUE;
-}
-static const char *cp_name(u32 cp)
-{
-    switch (cp) {
-    case 65001: return "65001 (UTF-8)";
-    case 1252: return "1252  (ANSI - Latin I)";
-    case 437: return "437   (OEM - United States)";
-    case 850: return "850   (OEM - Multilingual Latin I)";
-    case 28591: return "28591 (ISO 8859-1 Latin I)";
-    case 20127: return "20127 (US-ASCII)";
+    for (int b = 0x80, k = 0; b <= 0xFF; b++) if (nls_cp_lead(r, (u8)b)) {  /* ranges of lead bytes */
+        if (k >= 10) break;
+        ci->LeadByte[k++] = (u8)b;
+        while (b < 0xFF && nls_cp_lead(r, (u8)(b + 1))) b++;
+        ci->LeadByte[k++] = (u8)b;
     }
-    return "42    (Symbol)";
+    return TRUE;
 }
 static BOOL WINAPI GetCPInfoExW(u32 cp, DWORD fl, CPINFOEXW *ci)
 {
@@ -204,7 +176,7 @@ static BOOL WINAPI GetCPInfoExW(u32 cp, DWORD fl, CPINFOEXW *ci)
     if (!GetCPInfo(cp, (CPINFO *)ci)) return FALSE;
     ci->UnicodeDefaultChar = 0x3F;
     ci->CodePage = real_cp(cp);
-    const char *nm = cp_name(ci->CodePage);
+    const char *nm = nls_cp_name(ci->CodePage);
     size_t i = 0;
     for (; nm[i]; i++) ci->CodePageName[i] = (u8)nm[i];
     ci->CodePageName[i] = 0;
@@ -216,43 +188,13 @@ static BOOL WINAPI GetCPInfoExA(u32 cp, DWORD fl, CPINFOEXA *ci)
     if (!GetCPInfo(cp, (CPINFO *)ci)) return FALSE;
     ci->UnicodeDefaultChar = 0x3F;
     ci->CodePage = real_cp(cp);
-    strcpy(ci->CodePageName, cp_name(ci->CodePage));
+    strcpy(ci->CodePageName, nls_cp_name(ci->CodePage));
     return TRUE;
 }
 
-/* simple case mapping: Latin-1, Latin Extended-A, Greek, Cyrillic */
-wchar ucase_w(wchar c)
-{
-    if (c >= 'a' && c <= 'z') return c - 32;
-    if (c < 0x80) return c;
-    if ((c >= 0xE0 && c <= 0xFE && c != 0xF7)) return c - 32;
-    if (c == 0xFF) return 0x178;
-    if (c >= 0x100 && c <= 0x17F) {
-        if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return (c & 1) ? c : c - 1;
-        if (c == 0x131) return 'I';
-        return (c & 1) ? c - 1 : c;
-    }
-    if (c >= 0x3B1 && c <= 0x3C9 && c != 0x3C2) return c - 32;
-    if (c >= 0x430 && c <= 0x44F) return c - 32;
-    if (c >= 0x450 && c <= 0x45F) return c - 80;
-    return c;
-}
-wchar lcase_w(wchar c)
-{
-    if (c >= 'A' && c <= 'Z') return c + 32;
-    if (c < 0x80) return c;
-    if (c >= 0xC0 && c <= 0xDE && c != 0xD7) return c + 32;
-    if (c == 0x178) return 0xFF;
-    if (c >= 0x100 && c <= 0x17F) {
-        if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return (c & 1) ? c + 1 : c;
-        if (c == 0x130) return 'i';
-        return (c & 1) ? c : c + 1;
-    }
-    if (c >= 0x391 && c <= 0x3A9 && c != 0x3A2) return c + 32;
-    if (c >= 0x410 && c <= 0x42F) return c + 32;
-    if (c >= 0x400 && c <= 0x40F) return c + 80;
-    return c;
-}
+/* upper and lower case (win32/nls/chardata.inc) */
+wchar ucase_w(wchar c) { return nls_upper(c); }
+wchar lcase_w(wchar c) { return nls_lower(c); }
 
 /* ==== system information ===================================================== */
 typedef struct {
@@ -375,7 +317,7 @@ static BOOL WINAPI VerifyVersionInfoA(void *va, u32 type, u64 mask)
 /* ==== time ===================================================================== */
 typedef struct { u16 wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; } SYSTEMTIME;
 typedef struct { s16 Year, Month, Day, Hour, Minute, Second, Milliseconds, Weekday; } TIME_FIELDS;
-static void ft_to_st(u64 ft, SYSTEMTIME *st)
+void ft_to_st(u64 ft, SYSTEMTIME *st)
 {
     u64 ms = ft / 10000, days = ms / 86400000ull, rem = ms % 86400000ull;
     long long z = (long long)days - 134774 + 719468;
@@ -389,9 +331,8 @@ static void ft_to_st(u64 ft, SYSTEMTIME *st)
     st->wSecond = (u16)(rem / 1000 % 60); st->wMilliseconds = (u16)(rem % 1000);
 }
 static void WINAPI GetSystemTime(SYSTEMTIME *st) { ft_to_st(filetime_now(), st); }
-/* The time zone: KUSER_SHARED_DATA.TimeZoneBias (100 ns units, UTC = local + bias), set by
- * SetTimeZoneInformation (Settings) through win32k's shell call and loaded from the registry
- * (HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation) when the desktop starts. No daylight saving. */
+/* The offset of local time now, daylight saving included: KUSER_SHARED_DATA.TimeZoneBias (100 ns units, UTC = local + bias),
+ * kept by win32/nls/kernel/time_sys.c. Everything about other times and zones: win32/nls/user/tz.c. */
 static s64 tz_bias(void)
 {
     const volatile u32 *k = (const volatile u32 *)0x7FFE0020;
@@ -417,7 +358,7 @@ static BOOL WINAPI FileTimeToSystemTime(const u64 *ft, SYSTEMTIME *st)
     ft_to_st(*ft, st);
     return TRUE;
 }
-static BOOL WINAPI SystemTimeToFileTime(const SYSTEMTIME *st, u64 *ft)
+BOOL WINAPI SystemTimeToFileTime(const SYSTEMTIME *st, u64 *ft)
 {
     if (st->wMonth < 1 || st->wMonth > 12 || st->wDay < 1 || st->wDay > 31 || st->wHour > 23 || st->wMinute > 59 ||
         st->wSecond > 59 || st->wMilliseconds > 999 || st->wYear < 1601 || st->wYear > 30827) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -433,24 +374,14 @@ static BOOL WINAPI SystemTimeToFileTime(const SYSTEMTIME *st, u64 *ft)
 }
 static BOOL WINAPI FileTimeToLocalFileTime(const u64 *a, u64 *b) { *b = *a - (u64)tz_bias(); return TRUE; }
 static BOOL WINAPI LocalFileTimeToFileTime(const u64 *a, u64 *b) { *b = *a + (u64)tz_bias(); return TRUE; }
-static BOOL WINAPI SystemTimeToFileTime(const SYSTEMTIME *st, u64 *ft);
-static BOOL tz_shift(const s32 *tz, const SYSTEMTIME *in, SYSTEMTIME *out, int to_local)
-{
-    u64 ft;
-    s64 bias = tz ? (s64)*tz * 600000000ll : tz_bias();                  /* TIME_ZONE_INFORMATION.Bias (minutes) comes first */
-    if (!SystemTimeToFileTime(in, &ft)) return FALSE;
-    ft_to_st(to_local ? ft - (u64)bias : ft + (u64)bias, out);
-    return TRUE;
-}
-static BOOL WINAPI SystemTimeToTzSpecificLocalTime(void *tz, const SYSTEMTIME *u, SYSTEMTIME *l) { return tz_shift(tz, u, l, 1); }
-static BOOL WINAPI TzSpecificLocalTimeToSystemTime(void *tz, const SYSTEMTIME *l, SYSTEMTIME *u) { return tz_shift(tz, l, u, 0); }
-/* SetSystemTime / SetLocalTime (the time zone is UTC): SeSystemtimePrivilege, checked in the kernel (src/se.c) */
+/* SetSystemTime / SetLocalTime: SeSystemtimePrivilege, checked in the kernel (src/se.c) */
 USER_SYSCALL(k32_se_priv, 0x1B12);
+u64 tz_local_to_utc(u64 ft);                               /* win32/nls/user/tz.c */
 static BOOL set_time(const SYSTEMTIME *st, int local)
 {
     u64 ft = 0;
     if (!st || !SystemTimeToFileTime(st, &ft)) { set_err(87); return FALSE; }
-    if (local) ft += (u64)tz_bias();
+    if (local) ft = tz_local_to_utc(ft);
     u64 e = k32_se_priv(2 /* SEP_SET_TIME */, ft);
     if (e) { set_err((u32)e); return FALSE; }
     return TRUE;
@@ -459,36 +390,6 @@ static BOOL WINAPI SetLocalTime(const SYSTEMTIME *st) { return set_time(st, 1); 
 static BOOL WINAPI SetSystemTime(const SYSTEMTIME *st) { return set_time(st, 0); }
 static long WINAPI CompareFileTime(const u64 *a, const u64 *b) { return *a < *b ? -1 : *a > *b; }
 
-typedef struct { s32 Bias; wchar StdName[32]; SYSTEMTIME StdDate; s32 StdBias; wchar DayName[32]; SYSTEMTIME DayDate; s32 DayBias; } TZI;
-typedef struct { TZI tzi; wchar KeyName[128]; u8 DynamicDaylightTimeDisabled, pad[3]; } DTZI;
-static void wset(wchar *d, const char *s) { while ((*d++ = (u8)*s++)) ; }
-USER_SYSCALL(k32_shell, 0x1024);                           /* win32k NR_Shell: SH_TIMEZONE = 13 */
-typedef long (WINAPI *tz_regget_fn)(void *, const wchar *, const wchar *, u32, u32 *, void *, u32 *);
-static DWORD WINAPI GetTimeZoneInformation(TZI *tz)
-{
-    memset(tz, 0, sizeof *tz);
-    tz->Bias = (s32)(tz_bias() / 600000000ll);
-    wset(tz->StdName, "Coordinated Universal Time");
-    static tz_regget_fn rg;
-    if (!rg) rg = (tz_regget_fn)find_export(find_dll("advapi32.dll"), "RegGetValueW");
-    u32 cb = sizeof tz->StdName - 2;
-    if (rg) rg((void *)(s64)(s32)0x80000002, (const wchar *)L"SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation", (const wchar *)L"StandardName", 2, NULL, tz->StdName, &cb);
-    memcpy(tz->DayName, tz->StdName, sizeof tz->DayName);
-    return 0;                                              /* TIME_ZONE_ID_UNKNOWN: no daylight saving */
-}
-static BOOL WINAPI SetTimeZoneInformation(const TZI *tz)
-{
-    if (!tz) { set_err(87); return FALSE; }
-    if (!k32_shell(13, (u64)(s64)tz->Bias, (u64)tz->StdName, 0, 0)) { set_err(87); return FALSE; }
-    return TRUE;
-}
-static DWORD WINAPI GetDynamicTimeZoneInformation(DTZI *d)
-{
-    memset(d, 0, sizeof *d);
-    GetTimeZoneInformation(&d->tzi);
-    wset(d->KeyName, "UTC");
-    return 0;
-}
 static BOOL WINAPI GetSystemTimes(u64 *idle, u64 *kern, u64 *user)
 {
     u64 up = tick_ms() * 10000 * sys_proc_info(0), id = sys_proc_info(4) * 10000;   /* idle ticks of all CPUs (sched.c) */
@@ -650,6 +551,25 @@ static const struct { u32 id; const char *msg; } sys_msgs[] = {
     { 1150, "The specified program requires a newer version of Windows." }, { 1168, "Element not found." },
     { 1314, "A required privilege is not held by the client." }, { 1450, "Insufficient system resources exist to complete the requested service." },
     { 1460, "This operation returned because the timeout period expired." },
+    { 86, "The specified network password is not correct." },
+    /* certificates, TLS, keys */
+    { 0x80090005, "Bad data." }, { 0x8009000E, "There is not enough memory for this operation." }, { 0x80090016, "The key does not exist, or this user may not use it." },
+    { 0x80090029, "The requested operation is not supported." },
+    { 0x8009030C, "The logon attempt failed." }, { 0x8009030D, "The certificate has no private key that can be used." }, { 0x8009030E, "There are no credentials for this." },
+    { 0x8009030F, "The message was changed on its way." }, { 0x80090308, "The token supplied to the function is invalid." }, { 0x80090317, "The security context has expired and can no longer be used." },
+    { 0x80090318, "The message is incomplete; more data must be read." }, { 0x80090321, "The buffer supplied to the function is too small." },
+    { 0x80090322, "The certificate is for another name than the one that was asked for." }, { 0x80090325, "The certificate chain was issued by an authority that is not trusted." },
+    { 0x80090326, "The message received was unexpected or badly formatted." }, { 0x80090327, "An unknown error occurred while processing the certificate." },
+    { 0x80090328, "The received certificate has expired." }, { 0x80090330, "The specified data could not be decrypted." },
+    { 0x80090331, "The client and the server have no algorithm or protocol version in common." },
+    { 0x80092002, "An error occurred during encode or decode operation." }, { 0x80092004, "Cannot find object or property." }, { 0x80092005, "The object or property already exists." },
+    { 0x8009200B, "The certificate has no private key." }, { 0x80092010, "The certificate is revoked." },
+    { 0x80092012, "The issuer does not say whether the certificate is revoked." }, { 0x80092013, "Whether the certificate is revoked could not be found out: the server that knows did not answer." },
+    { 0x8009310B, "The data is not encoded as expected (ASN.1)." }, { 0x80096004, "The signature of the certificate cannot be verified." },
+    { 0x80096019, "A certificate in the chain may not issue certificates." },
+    { 0x800B0100, "No signature was present in the subject." }, { 0x800B0101, "A required certificate is not within its validity period." }, { 0x800B0109, "The certificate chain ends in a root certificate that is not trusted." },
+    { 0x800B010A, "A certificate chain could not be built to a trusted root." }, { 0x800B010C, "A certificate was revoked by its issuer." }, { 0x800B010F, "The name in the certificate is not the one that was asked for." },
+    { 0x800B0110, "The certificate is not valid for the requested usage." }, { 0x800B0114, "The certificate has a name that its issuer may not certify." },
     { 1813, "The specified resource type cannot be found in the image file." },
     { 10004, "A blocking operation was interrupted by a call to WSACancelBlockingCall." },
     { 10009, "The file handle supplied is not valid." }, { 10013, "An attempt was made to access a socket in a way forbidden by its access permissions." },
@@ -846,252 +766,7 @@ static u32 WINAPI FormatMessageW(u32 flags, const void *src, u32 id, u32 lang, w
     return format_message(flags, src, id, out, size, args, 1);
 }
 
-/* ==== locales: en-US ======================================================================= */
-#define LCID_EN_US 0x409
-static u32 WINAPI GetUserDefaultLCID(void) { return LCID_EN_US; }
-static u16 WINAPI GetUserDefaultLangID(void) { return LCID_EN_US; }
-static u16 WINAPI GetUserDefaultUILanguage(void) { return LCID_EN_US; }
-static BOOL WINAPI SetThreadLocale(u32 l) { (void)l; return TRUE; }
-static u16 WINAPI SetThreadUILanguage(u16 l) { (void)l; return LCID_EN_US; }
-static int put_w(wchar *out, int n, const char *s)
-{
-    int l = (int)strlen(s);
-    if (!n) return l + 1;
-    if (n < l + 1) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    for (int i = 0; i <= l; i++) out[i] = (u8)s[i];
-    return l + 1;
-}
-static int put_a(char *out, int n, const char *s)
-{
-    int l = (int)strlen(s);
-    if (!n) return l + 1;
-    if (n < l + 1) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(out, s, (size_t)l + 1);
-    return l + 1;
-}
-static int WINAPI GetUserDefaultLocaleName(wchar *out, int n) { return put_w(out, n, "en-US"); }
-static int WINAPI GetSystemDefaultLocaleName(wchar *out, int n) { return put_w(out, n, "en-US"); }
-static u32 WINAPI LocaleNameToLCID(const wchar *name, u32 fl) { (void)name; (void)fl; return LCID_EN_US; }
-static int WINAPI LCIDToLocaleName(u32 lcid, wchar *out, int n, u32 fl) { (void)lcid; (void)fl; return put_w(out, n, "en-US"); }
-static BOOL WINAPI IsValidLocale(u32 lcid, u32 fl) { (void)fl; return lcid == LCID_EN_US || lcid == 0x400 || lcid == 0x800 || lcid == 0x7F; }
-static BOOL WINAPI IsValidLocaleName(const wchar *n) { return n && (!*n || (n[0] == 'e' && n[1] == 'n')); }
-
-static const char *locale_info(u32 type)
-{
-    switch (type & 0x0FFFFFFF & ~0x80000000u) {
-    case 0x01: return "0409";                 /* LOCALE_ILANGUAGE */
-    case 0x02: return "English (United States)";   /* LOCALE_SLANGUAGE */
-    case 0x1001: return "English";            /* LOCALE_SENGLANGUAGE */
-    case 0x1002: return "United States";      /* LOCALE_SENGCOUNTRY */
-    case 0x03: return "ENU";                  /* SABBREVLANGNAME */
-    case 0x04: return "English";              /* SNATIVELANGNAME */
-    case 0x05: return "1";                    /* ICOUNTRY */
-    case 0x06: return "United States";        /* SCOUNTRY */
-    case 0x07: return "USA";                  /* SABBREVCTRYNAME */
-    case 0x08: return "United States";        /* SNATIVECTRYNAME */
-    case 0x09: return "0409";                 /* IDEFAULTLANGUAGE */
-    case 0x0A: return "1";                    /* IDEFAULTCOUNTRY */
-    case 0x0B: return "65001";                /* IDEFAULTCODEPAGE (OEM) */
-    case 0x1004: return "65001";              /* IDEFAULTANSICODEPAGE */
-    case 0x0C: return ",";                    /* SLIST */
-    case 0x0D: return "1";                    /* IMEASURE: US */
-    case 0x0E: return ".";                    /* SDECIMAL */
-    case 0x0F: return ",";                    /* STHOUSAND */
-    case 0x10: return "3;0";                  /* SGROUPING */
-    case 0x11: return "2";                    /* IDIGITS */
-    case 0x12: return "1";                    /* ILZERO */
-    case 0x13: return "0123456789";           /* SNATIVEDIGITS */
-    case 0x14: return "$";                    /* SCURRENCY */
-    case 0x15: return "USD";                  /* SINTLSYMBOL */
-    case 0x16: return ".";                    /* SMONDECIMALSEP */
-    case 0x17: return ",";                    /* SMONTHOUSANDSEP */
-    case 0x18: return "3;0";                  /* SMONGROUPING */
-    case 0x19: return "2";                    /* ICURRDIGITS */
-    case 0x1B: return "0";                    /* ICURRENCY */
-    case 0x1C: return "0";                    /* INEGCURR */
-    case 0x1D: return "/";                    /* SDATE */
-    case 0x1E: return ":";                    /* STIME */
-    case 0x1F: return "M/d/yyyy";             /* SSHORTDATE */
-    case 0x20: return "dddd, MMMM d, yyyy";   /* SLONGDATE */
-    case 0x1003: return "h:mm:ss tt";         /* STIMEFORMAT */
-    case 0x21: return "0";                    /* IDATE */
-    case 0x23: return "0";                    /* ITIME */
-    case 0x28: return "AM";                   /* S1159 */
-    case 0x29: return "PM";                   /* S2359 */
-    case 0x50: return "";                     /* SPOSITIVESIGN */
-    case 0x51: return "-";                    /* SNEGATIVESIGN */
-    case 0x5C: return "en-US";                /* SNAME / LOCALE_SNAME */
-    case 0x6F: return "en";                   /* SPARENT */
-    case 0x59: return "en";                   /* SISO639LANGNAME */
-    case 0x5A: return "US";                   /* SISO3166CTRYNAME */
-    case 0x67: return "eng";                  /* SISO639LANGNAME2 */
-    case 0x1009: return "0";                  /* IFIRSTDAYOFWEEK... */
-    case 0x100C: return "0";
-    case 0x2A: return "Monday"; case 0x2B: return "Tuesday"; case 0x2C: return "Wednesday"; case 0x2D: return "Thursday";
-    case 0x2E: return "Friday"; case 0x2F: return "Saturday"; case 0x30: return "Sunday";
-    case 0x38: return "January"; case 0x39: return "February"; case 0x3A: return "March"; case 0x3B: return "April";
-    case 0x3C: return "May"; case 0x3D: return "June"; case 0x3E: return "July"; case 0x3F: return "August";
-    case 0x40: return "September"; case 0x41: return "October"; case 0x42: return "November"; case 0x43: return "December";
-    }
-    return NULL;
-}
-static int WINAPI GetLocaleInfoEx(const wchar *loc, u32 type, wchar *out, int n)
-{
-    (void)loc;
-    if (type & 0x20000000) {                               /* LOCALE_RETURN_NUMBER */
-        const char *s = locale_info(type & ~0x20000000u);
-        if (!s) { set_err(ERROR_INVALID_FLAGS); return 0; }
-        if (n < 2 && n) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        if (n) *(u32 *)out = (u32)strtol(s, NULL, (type & 0xFF) == 1 || (type & 0xFF) == 9 ? 16 : 10);
-        return 2;
-    }
-    const char *s = locale_info(type);
-    if (!s) { set_err(ERROR_INVALID_FLAGS); return 0; }
-    return put_w(out, n, s);
-}
-static int WINAPI GetLocaleInfoW(u32 lcid, u32 type, wchar *out, int n) { (void)lcid; return GetLocaleInfoEx(NULL, type, out, n); }
-static int WINAPI GetLocaleInfoA(u32 lcid, u32 type, char *out, int n)
-{
-    (void)lcid;
-    const char *s = locale_info(type);
-    if (!s) { set_err(ERROR_INVALID_FLAGS); return 0; }
-    return put_a(out, n, s);
-}
-
-/* character types (C1_*) */
-static u16 ctype1(wchar c)
-{
-    u16 t = 0;
-    if (ucase_w(c) == c && lcase_w(c) != c) t |= 0x1 | 0x100;   /* C1_UPPER | C1_ALPHA */
-    if (lcase_w(c) == c && ucase_w(c) != c) t |= 0x2 | 0x100;   /* C1_LOWER */
-    if (c >= '0' && c <= '9') t |= 0x4;                        /* C1_DIGIT */
-    if ((c >= 9 && c <= 13) || c == ' ' || c == 0xA0 || c == 0x3000) t |= 0x8;   /* C1_SPACE */
-    if ((c > 32 && c < 127 && !(t & 0x104)) || (c >= 0xA1 && c <= 0xBF) || c == 0xD7 || c == 0xF7) t |= 0x10;   /* C1_PUNCT */
-    if (c < 32 || c == 127 || (c >= 0x80 && c < 0xA0)) t |= 0x20;   /* C1_CNTRL */
-    if (c == ' ' || c == '\t') t |= 0x40;                       /* C1_BLANK */
-    if ((c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'f')) t |= 0x80;   /* C1_XDIGIT */
-    if (c >= 0xAA && !(t & 0x13F) && c != 0xFFFD) t |= 0x100;  /* other letters */
-    if (c) t |= 0x200;                                          /* C1_DEFINED */
-    return t;
-}
-static BOOL WINAPI GetStringTypeW(u32 type, const wchar *s, int n, u16 *out)
-{
-    if (!s || !out) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (n < 0) n = (int)wcslen(s) + 1;
-    for (int i = 0; i < n; i++) {
-        wchar c = s[i];
-        if (type == 1) out[i] = ctype1(c);
-        else if (type == 2) out[i] = (c >= 0x590 && c <= 0x8FF) ? 2 : (c < 0x80 && (ctype1(c) & 0x104)) || ctype1(c) & 0x100 ? 1 : (c >= '0' && c <= '9') ? 3 : (c == ' ') ? 10 : 11;
-        else out[i] = 0;
-    }
-    return TRUE;
-}
-static BOOL WINAPI GetStringTypeExW(u32 lcid, u32 type, const wchar *s, int n, u16 *out) { (void)lcid; return GetStringTypeW(type, s, n, out); }
-static BOOL WINAPI GetStringTypeA(u32 lcid, u32 type, const char *s, int n, u16 *out)
-{
-    (void)lcid;
-    if (n < 0) n = (int)strlen(s) + 1;
-    for (int i = 0; i < n; i++) { wchar w = (u8)s[i] < 0x80 ? (u8)s[i] : byte_to_wc(1252, (u8)s[i]); GetStringTypeW(type, &w, 1, out + i); }
-    return TRUE;
-}
-static BOOL WINAPI GetStringTypeExA(u32 lcid, u32 type, const char *s, int n, u16 *out) { return GetStringTypeA(lcid, type, s, n, out); }
-
-#define LCMAP_LOWERCASE 0x100
-#define LCMAP_UPPERCASE 0x200
-#define LCMAP_SORTKEY   0x400
-#define LCMAP_BYTEREV   0x800
-#define LCMAP_LINGUISTIC_CASING 0x01000000
-#define NORM_IGNORECASE 0x1
-static int WINAPI LCMapStringEx(const wchar *loc, u32 flags, const wchar *s, int n, wchar *out, int outn, void *vi, void *r, u64 sh)
-{
-    (void)loc; (void)vi; (void)r; (void)sh;
-    if (!s || outn < 0) { set_err(ERROR_INVALID_PARAMETER); return 0; }
-    if (n < 0) n = (int)wcslen(s) + 1;
-    if (flags & LCMAP_SORTKEY) {                           /* bytes: upper-cased UTF-16 big-endian, then 0 */
-        int need = n * 2 + 1;
-        if (!outn) return need;
-        if (outn < need) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-        u8 *o = (u8 *)out;
-        int k = 0;
-        for (int i = 0; i < n && s[i]; i++) { wchar c = ucase_w(s[i]); o[k++] = (u8)(c >> 8); o[k++] = (u8)c; }
-        o[k++] = 0;
-        return k;
-    }
-    if (!outn) return n;
-    if (outn < n) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    for (int i = 0; i < n; i++) {
-        wchar c = s[i];
-        if (flags & LCMAP_LOWERCASE) c = lcase_w(c);
-        else if (flags & LCMAP_UPPERCASE) c = ucase_w(c);
-        if (flags & LCMAP_BYTEREV) c = (wchar)((c >> 8) | (c << 8));
-        out[i] = c;
-    }
-    return n;
-}
-static int WINAPI LCMapStringW(u32 lcid, u32 flags, const wchar *s, int n, wchar *out, int outn)
-{
-    (void)lcid;
-    return LCMapStringEx(NULL, flags, s, n, out, outn, NULL, NULL, 0);
-}
-static int WINAPI LCMapStringA(u32 lcid, u32 flags, const char *s, int n, char *out, int outn)
-{
-    (void)lcid;
-    if (!s) { set_err(ERROR_INVALID_PARAMETER); return 0; }
-    if (n < 0) n = (int)strlen(s) + 1;
-    if (!outn) return (flags & LCMAP_SORTKEY) ? n * 2 + 1 : n;
-    if (outn < n) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    for (int i = 0; i < n; i++) {
-        wchar c = byte_to_wc(1252, (u8)s[i]);
-        if (flags & LCMAP_LOWERCASE) c = lcase_w(c);
-        else if (flags & LCMAP_UPPERCASE) c = ucase_w(c);
-        int b = wc_to_byte(1252, c);
-        out[i] = (char)(b < 0 ? s[i] : b);
-    }
-    return n;
-}
-
-/* Linguistic-ish comparison: case-insensitive first (letters before
- * punctuation is not modelled), then lower case before upper case. */
-static int compare_w(u32 flags, const wchar *a, int na, const wchar *b, int nb)
-{
-    if (na < 0) na = (int)wcslen(a);
-    if (nb < 0) nb = (int)wcslen(b);
-    int n = na < nb ? na : nb, tie = 0;
-    for (int i = 0; i < n; i++) {
-        wchar x = a[i], y = b[i];
-        wchar ux = ucase_w(x), uy = ucase_w(y);
-        if (ux != uy) return ux < uy ? 1 : 3;
-        if (!tie && x != y && !(flags & NORM_IGNORECASE)) tie = (x == lcase_w(x)) ? 1 : 3;
-    }
-    if (na != nb) return na < nb ? 1 : 3;
-    return tie ? tie : 2;                                  /* CSTR_LESS_THAN / CSTR_EQUAL / CSTR_GREATER_THAN */
-}
-static int WINAPI CompareStringEx(const wchar *loc, u32 flags, const wchar *a, int na, const wchar *b, int nb, void *vi, void *r, u64 p)
-{
-    (void)loc; (void)vi; (void)r; (void)p;
-    if (!a || !b) { set_err(ERROR_INVALID_PARAMETER); return 0; }
-    return compare_w(flags, a, na, b, nb);
-}
-static int WINAPI CompareStringW(u32 lcid, u32 flags, const wchar *a, int na, const wchar *b, int nb)
-{
-    (void)lcid;
-    return CompareStringEx(NULL, flags, a, na, b, nb, NULL, NULL, 0);
-}
-static int WINAPI CompareStringA(u32 lcid, u32 flags, const char *a, int na, const char *b, int nb)
-{
-    (void)lcid;
-    if (!a || !b) { set_err(ERROR_INVALID_PARAMETER); return 0; }
-    if (na < 0) na = (int)strlen(a);
-    if (nb < 0) nb = (int)strlen(b);
-    wchar *wa = proc_alloc((size_t)(na + nb + 2) * 2);
-    if (!wa) return 0;
-    wchar *wb = wa + na + 1;
-    for (int i = 0; i < na; i++) wa[i] = byte_to_wc(1252, (u8)a[i]);
-    for (int i = 0; i < nb; i++) wb[i] = byte_to_wc(1252, (u8)b[i]);
-    int r = compare_w(flags, wa, na, wb, nb);
-    proc_free(wa);
-    return r;
-}
+/* (locales, GetStringType, LCMapString, CompareString: win32/nls/user/locale.c) */
 static int WINAPI CompareStringOrdinal(const wchar *a, int na, const wchar *b, int nb, BOOL ci)
 {
     if (!a || !b) { set_err(ERROR_INVALID_PARAMETER); return 0; }
@@ -1248,8 +923,8 @@ const export_t k32x_exports[] = {
     E(GetVersion), E(GetVersionExA), E(GetVersionExW), E(VerifyVersionInfoA), E(VerifyVersionInfoW),
     E(GetSystemTime), E(GetLocalTime), E(GetSystemTimeAsFileTime), E(GetSystemTimePreciseAsFileTime),
     E(FileTimeToSystemTime), E(SystemTimeToFileTime), E(FileTimeToLocalFileTime), E(LocalFileTimeToFileTime),
-    E(SystemTimeToTzSpecificLocalTime), E(TzSpecificLocalTimeToSystemTime), E(SetLocalTime),
-    E(SetSystemTime), E(SetTimeZoneInformation), E(CompareFileTime), E(GetTimeZoneInformation), E(GetDynamicTimeZoneInformation),
+    E(SetLocalTime),
+    E(SetSystemTime), E(CompareFileTime),
     E(GetSystemTimes), E(QueryThreadCycleTime), E(QueryProcessCycleTime),
     E(QueryUnbiasedInterruptTime), E(QueryInterruptTime), E(QueryInterruptTimePrecise), E(GetSystemTimeAdjustment),
     E(LocalReAlloc), E(LocalSize), E(LocalLock), E(LocalUnlock), E(LocalFlags), E(LocalHandle),
@@ -1264,13 +939,6 @@ const export_t k32x_exports[] = {
     { "QueryDepthSList", (void *)RtlQueryDepthSList }, { "InterlockedPushListSListEx", (void *)RtlInterlockedPushListSListEx },
     E(FlsAlloc), E(FlsGetValue), E(FlsSetValue), E(FlsFree),
     E(FormatMessageA), E(FormatMessageW),
-    E(GetUserDefaultLCID), { "GetSystemDefaultLCID", (void *)GetUserDefaultLCID }, { "GetThreadLocale", (void *)GetUserDefaultLCID },
-    E(GetUserDefaultLangID), { "GetSystemDefaultLangID", (void *)GetUserDefaultLangID }, E(GetUserDefaultUILanguage),
-    { "GetSystemDefaultUILanguage", (void *)GetUserDefaultUILanguage }, { "GetThreadUILanguage", (void *)GetUserDefaultUILanguage },
-    E(SetThreadLocale), E(SetThreadUILanguage), E(GetUserDefaultLocaleName), E(GetSystemDefaultLocaleName),
-    E(LocaleNameToLCID), E(LCIDToLocaleName), E(IsValidLocale), E(IsValidLocaleName), E(GetLocaleInfoEx),
-    E(GetLocaleInfoW), E(GetLocaleInfoA), E(GetStringTypeW), E(GetStringTypeExW), E(GetStringTypeA), E(GetStringTypeExA),
-    E(LCMapStringEx), E(LCMapStringW), E(LCMapStringA), E(CompareStringEx), E(CompareStringW), E(CompareStringA),
     E(CompareStringOrdinal),
     E(ExpandEnvironmentStringsA), E(ExpandEnvironmentStringsW),
     E(OutputDebugStringA), E(OutputDebugStringW), E(CheckRemoteDebuggerPresent), E(SetErrorMode), E(GetErrorMode),

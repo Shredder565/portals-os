@@ -1,0 +1,6 @@
+LIBRARY windowscodecs.dll
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
+    WICConvertBitmapSource
+    WICCreateImagingFactory_Proxy

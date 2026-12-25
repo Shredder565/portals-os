@@ -1,14 +1,15 @@
 /*
- * jpegdec.c - a baseline JPEG decoder (ITU-T T.81 sequential DCT, Huffman,
- * 8-bit; SOF0 and SOF1) for Motion JPEG video (srcreader.c) and still
+ * jpegdec.c - a JPEG decoder (ITU-T T.81 sequential and progressive DCT,
+ * Huffman, 8-bit; SOF0, SOF1 and SOF2) for Motion JPEG video (srcreader.c) and still
  * pictures: 1 (grey) or 3 (YCbCr) components, any sampling factors up to 4,
  * interleaved and non-interleaved scans, restart markers, Motion JPEG frames
  * without a DHT segment (the standard tables of Annex K, AVI1 style),
  * Adobe-style RGB (no transform). Integer IDCT (Loeffler-Ligtenberg-
  * Moschytz, 12-bit fixed point), libjpeg's "fancy" triangle upsampling for
  * 4:2:2 and 4:2:0 chroma, JFIF YCbCr -> RGB. Output: 32-bit BGRX rows.
- * Not supported: progressive and lossless JPEG, arithmetic coding, 12-bit
- * samples, CMYK (errors, never a wrong picture).
+ * Not supported: lossless JPEG, arithmetic coding, 12-bit samples, CMYK
+ * (errors, never a wrong picture). The input may come from the internet: every
+ * table, factor and length is checked.
  * tests/media/run-host.sh compares the output with Pillow's (libjpeg).
  */
 #include "codec.h"
@@ -28,6 +29,7 @@ typedef struct {
     int bw, bh;                         /* blocks across / down in the component's plane */
     u8 *plane; int stride;
     int dcpred;
+    s16 *coef;                          /* progressive: the coefficients of all blocks until the last scan */
 } jcomp_t;
 
 typedef struct {
@@ -38,7 +40,7 @@ typedef struct {
     jhuff_t dc[4], ac[4];
     jcomp_t c[4];
     int nc, width, height, hmax, vmax, mcux, mcuy, restart, adobe, transform;
-    int progressive;
+    int progressive, ss, se, ah, al, eobrun;
 } jdec_t;
 
 static const u8 zigzag[64 + 16] = {
@@ -60,6 +62,7 @@ static int build_huff(jhuff_t *h, const u8 *bits, const u8 *vals)
         h->valptr[l] = k;
         h->mincode[l] = code;
         int n = bits[l - 1];
+        if (code + n > (1 << l)) return -1;               /* more codes than this length has */
         for (int i = 0; i < n; i++, k++, code++) {
             if (l <= 9) {
                 int shift = 9 - l;
@@ -173,8 +176,9 @@ static int decode_block(jdec_t *d, jcomp_t *c, u8 *out)
     if (!dc->present || !ac->present) return -1;
     const u16 *q = d->q[c->tq];
     int t = decode_huff(d, dc);
+    if (t > 15) return -1;
     int diff = t ? extend(getbits_(d, t), t) : 0;
-    c->dcpred += diff;
+    c->dcpred = (s16)(c->dcpred + diff);
     blk[0] = c->dcpred * q[0];
     for (int k = 1; k < 64;) {
         int rs = decode_huff(d, ac), r = rs >> 4, s = rs & 15;
@@ -188,7 +192,69 @@ static int decode_block(jdec_t *d, jcomp_t *c, u8 *out)
     return 0;
 }
 
-static void reset_bits(jdec_t *d) { d->buf = 0; d->cnt = 0; d->marker = 0; }
+/* one block of a progressive scan (T.81 G.1.2): coefficients ss..se, first bits (ah = 0) or one more bit */
+static int decode_prog(jdec_t *d, jcomp_t *c, s16 *b)
+{
+    if (d->ss == 0) {                                     /* DC */
+        if (d->ah) { if (getbit_(d)) b[0] = (s16)(b[0] | (s16)(1 << d->al)); return 0; }
+        const jhuff_t *dc = &d->dc[c->td];
+        if (!dc->present) return -1;
+        int t = decode_huff(d, dc);
+        if (t > 15) return -1;
+        c->dcpred = (s16)(c->dcpred + (t ? extend(getbits_(d, t), t) : 0));
+        b[0] = (s16)(c->dcpred * (1 << d->al));
+        return 0;
+    }
+    const jhuff_t *ac = &d->ac[c->ta];
+    if (!ac->present) return -1;
+    int k = d->ss, bit = 1 << d->al;
+    if (!d->ah) {
+        if (d->eobrun) { d->eobrun--; return 0; }
+        while (k <= d->se) {
+            int rs = decode_huff(d, ac), r = rs >> 4, s = rs & 15;
+            if (!s) { if (r < 15) { d->eobrun = (1 << r) - 1 + (r ? getbits_(d, r) : 0); break; } k += 16; continue; }
+            k += r;
+            if (k > d->se) break;
+            b[zigzag[k++]] = (s16)(extend(getbits_(d, s), s) * bit);
+        }
+        return 0;
+    }
+    if (!d->eobrun) while (k <= d->se) {
+        int rs = decode_huff(d, ac), r = rs >> 4, s = rs & 15, v = 0;
+        if (s) v = getbit_(d) ? bit : -bit;
+        else if (r < 15) { d->eobrun = (1 << r) + (r ? getbits_(d, r) : 0); break; }
+        for (; k <= d->se; k++) {
+            s16 *z = &b[zigzag[k]];
+            if (*z) { if (getbit_(d) && !(*z & bit)) *z = (s16)(*z + (*z > 0 ? bit : -bit)); }
+            else if (!r--) { if (v) *z = (s16)v; k++; break; }
+        }
+    }
+    if (d->eobrun) {
+        for (; k <= d->se; k++) { s16 *z = &b[zigzag[k]]; if (*z && getbit_(d) && !(*z & bit)) *z = (s16)(*z + (*z > 0 ? bit : -bit)); }
+        d->eobrun--;
+    }
+    return 0;
+}
+static int one_block(jdec_t *d, jcomp_t *c, int bx, int by)
+{
+    if (d->progressive) return decode_prog(d, c, c->coef + ((size_t)by * (size_t)c->bw + (size_t)bx) * 64);
+    return decode_block(d, c, c->plane + (size_t)by * 8 * (size_t)c->stride + (size_t)bx * 8);
+}
+static void finish_progressive(jdec_t *d)
+{
+    for (int i = 0; i < d->nc; i++) {
+        jcomp_t *c = &d->c[i];
+        const u16 *q = d->q[c->tq];
+        for (int y = 0; y < c->bh; y++) for (int x = 0; x < c->bw; x++) {
+            const s16 *b = c->coef + ((size_t)y * (size_t)c->bw + (size_t)x) * 64;
+            int blk[64];
+            for (int k = 0; k < 64; k++) blk[zigzag[k]] = b[zigzag[k]] * q[k];
+            idct_block(blk, c->plane + (size_t)y * 8 * (size_t)c->stride + (size_t)x * 8, c->stride);
+        }
+    }
+}
+
+static void reset_bits(jdec_t *d) { d->buf = 0; d->cnt = 0; d->marker = 0; d->eobrun = 0; }
 
 /* After restart_interval MCUs: skip to the RSTn marker, reset predictions. */
 static void restart(jdec_t *d, const jcomp_t *const *sc, int n)
@@ -207,11 +273,11 @@ static int decode_scan(jdec_t *d, jcomp_t **sc, int n)
     int todo = d->restart;
     if (n == 1) {                                         /* non-interleaved: the component's own blocks */
         jcomp_t *c = sc[0];
-        int bw = (d->width * c->h / d->hmax + 7) / 8, bh = (d->height * c->v / d->vmax + 7) / 8;
+        int bw = ((d->width * c->h + d->hmax - 1) / d->hmax + 7) / 8, bh = ((d->height * c->v + d->vmax - 1) / d->vmax + 7) / 8;
         for (int y = 0; y < bh; y++)
             for (int x = 0; x < bw; x++) {
                 if (d->restart && !todo--) { restart(d, (const jcomp_t *const *)sc, n); todo = d->restart - 1; }
-                if (decode_block(d, c, c->plane + y * 8 * c->stride + x * 8)) return -1;
+                if (one_block(d, c, x, y)) return -1;
             }
         return 0;
     }
@@ -222,8 +288,7 @@ static int decode_scan(jdec_t *d, jcomp_t **sc, int n)
                 jcomp_t *c = sc[i];
                 for (int by = 0; by < c->v; by++)
                     for (int bx = 0; bx < c->h; bx++) {
-                        int x = (mx * c->h + bx) * 8, y = (my * c->v + by) * 8;
-                        if (decode_block(d, c, c->plane + y * c->stride + x)) return -1;
+                        if (one_block(d, c, mx * c->h + bx, my * c->v + by)) return -1;
                     }
             }
         }
@@ -235,8 +300,9 @@ static void upsample_row(const jdec_t *d, const jcomp_t *c, int y, u8 *out, int 
 {
     int fx = d->hmax / c->h, fy = d->vmax / c->v, w = d->width;
     int cw = (d->width * c->h + d->hmax - 1) / d->hmax, ch = (d->height * c->v + d->vmax - 1) / d->vmax;
-    if (fx == 1 && fy == 1) { memcpy(out, c->plane + y * c->stride, (size_t)w); return; }
-    if (fx == 2 && (fy == 1 || fy == 2)) {
+    int exact = c->h * fx == d->hmax && c->v * fy == d->vmax;
+    if (exact && fx == 1 && fy == 1) { memcpy(out, c->plane + y * c->stride, (size_t)w); return; }
+    if (exact && fx == 2 && (fy == 1 || fy == 2)) {
         const u8 *row = c->plane + (y / fy) * c->stride;
         if (fy == 2) {                                    /* vertical triangle first: 3 * nearer + farther */
             int cy = y / 2, ny = (y & 1) ? cy + 1 : cy - 1;
@@ -268,8 +334,8 @@ static void upsample_row(const jdec_t *d, const jcomp_t *c, int y, u8 *out, int 
         if (2 * i + 1 < w) out[2 * i + 1] = row[i];
         return;
     }
-    const u8 *row = c->plane + (y / fy) * c->stride;          /* other factors: nearest */
-    for (int x = 0; x < w; x++) out[x] = row[x / fx];
+    const u8 *row = c->plane + (y * c->v / d->vmax) * c->stride;          /* other factors: nearest */
+    for (int x = 0; x < w; x++) out[x] = row[x * c->h / d->hmax];
 }
 
 int jpeg_info(const u8 *p, int n, jpeg_info_t *info)
@@ -300,6 +366,8 @@ int jpeg_decode(const u8 *p, int n, u8 *out, int ostride, int maxw, int maxh, jp
     int err = -1, have_frame = 0, i = 2;
     u8 *planes = NULL;
     int *work = NULL;
+    s16 *coefs = NULL;
+    int scans = 0;
     if (n < 4 || p[0] != 0xFF || p[1] != 0xD8) goto done;
     while (i + 4 <= n) {
         if (p[i] != 0xFF) { i++; continue; }
@@ -314,6 +382,7 @@ int jpeg_decode(const u8 *p, int n, u8 *out, int ostride, int maxw, int maxh, jp
             while (s < e) {
                 int pq = s[0] >> 4, tq = s[0] & 3;
                 s++;
+                if (e - s < (pq ? 128 : 64)) goto done;
                 for (int k = 0; k < 64; k++) { d->q[tq][k] = pq ? (u16)(s[0] << 8 | s[1]) : s[0]; s += pq ? 2 : 1; }
             }
             break;
@@ -326,16 +395,19 @@ int jpeg_decode(const u8 *p, int n, u8 *out, int ostride, int maxw, int maxh, jp
                 s += 17 + cnt;
             }
             break;
-        case 0xDD: d->restart = s[0] << 8 | s[1]; break;     /* DRI */
+        case 0xDD: if (len < 4) goto done; d->restart = s[0] << 8 | s[1]; break;     /* DRI */
         case 0xEE:                                            /* APP14 Adobe: colour transform */
             if (len >= 14 && !memcmp(s, "Adobe", 5)) { d->adobe = 1; d->transform = s[11]; }
             break;
-        case 0xC0: case 0xC1: {                               /* SOF0 baseline, SOF1 extended (8-bit) */
+        case 0xC0: case 0xC1: case 0xC2: {                    /* SOF0 baseline, SOF1 extended (8-bit), SOF2 progressive */
+            if (have_frame || len < 8) goto done;
+            d->progressive = m == 0xC2;
             if (s[0] != 8) { err = -3; goto done; }
             d->height = s[1] << 8 | s[2];
             d->width = s[3] << 8 | s[4];
             d->nc = s[5];
             if (d->nc != 1 && d->nc != 3) { err = -3; goto done; }
+            if (len < 8 + 3 * d->nc) goto done;
             if (!d->width || !d->height || d->width > 8192 || d->height > 8192) goto done;
             for (int c = 0; c < d->nc; c++) {
                 d->c[c].id = s[6 + 3 * c];
@@ -359,17 +431,25 @@ int jpeg_decode(const u8 *p, int n, u8 *out, int ostride, int maxw, int maxh, jp
             if (!planes || !work) { err = -2; goto done; }
             total = 0;
             for (int c = 0; c < d->nc; c++) { d->c[c].plane = planes + total; total += (size_t)d->c[c].stride * (size_t)d->c[c].bh * 8; }
+            if (d->progressive) {
+                size_t blocks = 0;
+                for (int c = 0; c < d->nc; c++) blocks += (size_t)d->c[c].bw * (size_t)d->c[c].bh;
+                coefs = codec_alloc(blocks * 64 * sizeof(s16));
+                if (!coefs) { err = -2; goto done; }
+                blocks = 0;
+                for (int c = 0; c < d->nc; c++) { d->c[c].coef = coefs + blocks * 64; blocks += (size_t)d->c[c].bw * (size_t)d->c[c].bh; }
+            }
             have_frame = 1;
             break;
         }
-        case 0xC2: case 0xC3: case 0xC5: case 0xC6: case 0xC7: case 0xC9: case 0xCA: case 0xCB: case 0xCD: case 0xCE: case 0xCF:
-            err = -3;                                         /* progressive, lossless, arithmetic: not supported */
+        case 0xC3: case 0xC5: case 0xC6: case 0xC7: case 0xC9: case 0xCA: case 0xCB: case 0xCD: case 0xCE: case 0xCF:
+            err = -3;                                         /* lossless, hierarchical, arithmetic: not supported */
             goto done;
         case 0xDA: {                                          /* SOS */
             if (!have_frame) goto done;
             int ns = s[0];
             jcomp_t *sc[4];
-            if (ns < 1 || ns > 4) goto done;
+            if (ns < 1 || ns > d->nc || len < 6 + 2 * ns || ++scans > 100) goto done;
             for (int k = 0; k < ns; k++) {
                 int id = s[1 + 2 * k], c;
                 for (c = 0; c < d->nc && d->c[c].id != id; c++) {}
@@ -378,6 +458,9 @@ int jpeg_decode(const u8 *p, int n, u8 *out, int ostride, int maxw, int maxh, jp
                 sc[k]->td = s[2 + 2 * k] >> 4 & 3;
                 sc[k]->ta = s[2 + 2 * k] & 3;
             }
+            d->ss = d->progressive ? s[1 + 2 * ns] & 63 : 0; d->se = d->progressive ? s[2 + 2 * ns] & 63 : 63;
+            d->ah = d->progressive ? s[3 + 2 * ns] >> 4 : 0; d->al = d->progressive ? s[3 + 2 * ns] & 15 : 0;
+            if (d->progressive && (d->al > 13 || d->se < d->ss || (d->ss && ns != 1) || (!d->ss && d->se))) goto done;
             /* Motion JPEG without DHT: the standard tables */
             if (!d->dc[0].present) build_huff(&d->dc[0], jstd_dc_lum_bits, jstd_dc_vals);
             if (!d->dc[1].present) build_huff(&d->dc[1], jstd_dc_chr_bits, jstd_dc_vals);
@@ -397,6 +480,7 @@ int jpeg_decode(const u8 *p, int n, u8 *out, int ostride, int maxw, int maxh, jp
         i += 2 + len;
     }
     if (err || !have_frame) { if (!err) err = -1; goto done; }
+    if (d->progressive) finish_progressive(d);
     /* colour conversion into BGRX rows */
     {
         int w = d->width < maxw ? d->width : maxw, h = d->height < maxh ? d->height : maxh;
@@ -431,6 +515,7 @@ int jpeg_decode(const u8 *p, int n, u8 *out, int ostride, int maxw, int maxh, jp
 done:
     if (planes) codec_free(planes);
     if (work) codec_free(work);
+    if (coefs) codec_free(coefs);
     codec_free(d);
     return err;
 }

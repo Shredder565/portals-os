@@ -1,5 +1,6 @@
 /*
- * keyboard.c - PS/2 keyboard through the i8042 controller, US layout.
+ * keyboard.c - PS/2 keyboard through the i8042 controller. The keys are a US keyboard's; the user's
+ * layout is applied in input_push (win32/nls/kernel/kbd.c).
  *
  * QEMU and VirtualBox emulate a PS/2 keyboard, and most PCs emulate one
  * for USB keyboards ("USB legacy support") until an OS takes over USB.
@@ -89,11 +90,7 @@ static void handle_scancode(u8 sc)
         if (caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
     } else if (ext && code == 0x1C) c = '\r';
     else if (ext && code == 0x35) c = '/';
-    char typed = c;
-    if (ctrl && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) typed = (char)((c | 0x20) - 'a' + 1);
     input_key_event((u16)((ext ? 0xE000 : 0) | code), vk, (u8)c, !release, mods);
-    if (release) return;
-    if (typed && !con_screen_released()) con_input_push((u8)typed);   /* the desktop has the keyboard */
 }
 
 static void kbd_handler(int v, void *ctx) { (void)v; (void)ctx; kbd_irq(); }
@@ -147,5 +144,5 @@ void kbd_init(void)
     pm_register(&kbd_pm);
     present = 1;
     if (acpi_ioapic_base && irq_register_isa(1, kbd_handler, NULL) >= 0) kbd_use_irq = 1;
-    kprintf("[portals] keyboard: PS/2, US layout, %s\n", kbd_use_irq ? "IRQ 1 via the I/O APIC" : "polled");
+    kprintf("[portals] keyboard: PS/2, %s\n", kbd_use_irq ? "IRQ 1 via the I/O APIC" : "polled");
 }

@@ -118,7 +118,16 @@ static LONG change(int dev, const void *dm, const dm_layout *l, DWORD flags)
         if (fields & DM_DISPLAYFREQUENCY) hz = rd32(dm, O_FREQ(l));
         if (w > 0xFFFF || h > 0xFFFF || hz > 0xFFFF) return -2;
     }
-    return (LONG)(s64)SYS(NtDisplay, DSP_SET, dev, (u64)w | (u64)h << 16 | (u64)hz << 32 | f << 48, 0);
+    const LONG r = (LONG)(s64)SYS(NtDisplay, DSP_SET, dev, (u64)w | (u64)h << 16 | (u64)hz << 32 | f << 48, 0);
+    /* Windows sends WM_DISPLAYCHANGE before this function returns; the kernel posts it. This thread's windows get it now: programs
+     * tell their own changes from others' by whether it comes during the call. */
+    if (!r && !(flags & CDS_TEST)) {
+        static BOOL (WINAPI *peek)(MSG *, HWND, UINT, UINT, UINT);
+        if (!peek) peek = (BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT))find_export(find_dll("user32.dll"), "PeekMessageW");
+        MSG m;
+        for (int i = 0; i < 256 && peek && peek(&m, NULL, 0x7E, 0x7E, PM_REMOVE); i++) DispatchMessageW(&m);
+    }
+    return r;
 }
 
 LONG WINAPI ChangeDisplaySettingsExW(const wchar *dev, const void *dm, HWND hwnd, DWORD flags, void *lparam)

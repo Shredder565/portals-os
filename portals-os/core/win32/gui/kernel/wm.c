@@ -144,7 +144,7 @@ void wm_dirty(rect_t r)
     dirty[ndirty++] = r;
 }
 
-static int framed(wnd *w) { return !(w->style & WS_CHILD) && (w->ncl || w->nct); }
+static int framed(wnd *w) { return !(w->style & WS_CHILD) && (w->ncl || w->nct || (w->nc_custom && (w->style & (WS_THICKFRAME | WS_CAPTION)))); }
 
 void wm_dirty_window(wnd *w)
 {
@@ -152,7 +152,7 @@ void wm_dirty_window(wnd *w)
     int x, y;
     wnd_window_screen(w, &x, &y);
     rect_t r = mkrect(x, y, x + w->w, y + w->h);
-    if (!w->parent && framed(w)) r = mkrect(r.l - SH, r.t - SH, r.r + SH, r.b + SH + SH_DY);
+    if (!w->parent && (framed(w) || w->corner >= 2)) r = mkrect(r.l - SH, r.t - SH, r.r + SH, r.b + SH + SH_DY);
     wm_dirty(r);
 }
 
@@ -256,6 +256,25 @@ static rect_t cap_btn(wnd *w, int which)
     return mkrect(x, 1, x + bw, CAPTION_H);
 }
 
+void g_wnd_icon(surf_t *s, rect_t clip, int x, int y, int size, const wnd *w)      /* the window's own icon, else a tile with its first letter */
+{
+    if (!w->icon_px) {
+        char nm[40];
+        w2a(w->text ? w->text : (const wchar *)L"", nm, sizeof nm);
+        g_icon(s, clip, x, y, size, ICON_APP, nm);
+        return;
+    }
+    clip = r_and(clip, mkrect(0, 0, s->w, s->h));
+    for (int j = 0; j < size; j++) for (int i = 0; i < size; i++) {                      /* the mean of the pixels it covers */
+        if (x + i < clip.l || x + i >= clip.r || y + j < clip.t || y + j >= clip.b) continue;
+        const int x0 = i * 32 / size, y0 = j * 32 / size, x1 = rmax((i + 1) * 32 / size, x0 + 1), y1 = rmax((j + 1) * 32 / size, y0 + 1);
+        u32 a = 0, r = 0, g = 0, b = 0, n = 0;
+        for (int v = y0; v < y1; v++) for (int u = x0; u < x1; u++) { const u32 p = w->icon_px[v * 32 + u], k = p >> 24; a += k; r += (p >> 16 & 255) * k; g += (p >> 8 & 255) * k; b += (p & 255) * k; n++; }
+        if (!a) continue;
+        u32 *d = &s->px[(y + j) * s->stride + x + i];
+        *d = (*d & 0xFF000000u) | (g_blend(*d, (r / a) << 16 | (g / a) << 8 | b / a, (int)(a / n + 1)) & 0xFFFFFF);
+    }
+}
 void wm_paint_nc(wnd *w)
 {
     if (!w || w->destroying) return;
@@ -264,9 +283,10 @@ void wm_paint_nc(wnd *w)
     surf_t *s = &top->surf;
     if (w->parent) {                          /* a child with a border and/or scroll bars */
         if (!w->ncl && !w->ncr && !w->ncb) return;
+        for (wnd *p = w; p; p = p->parent) if (!(p->style & WS_VISIBLE)) { w->created |= 2; return; }          /* nothing of it shows: when it does */
         int x, y;
         wnd_origin_in_top(w, &x, &y);
-        rect_t clip = mkrect(0, 0, s->w, s->h);
+        rect_t clip = r_and(mkrect(0, 0, s->w, s->h), wnd_client_clip_in_top(w->parent));
         if (w->ncl) {
             u32 c = (w == g_focus && (w->exstyle & WS_EX_CLIENTEDGE)) ? g_theme_accent : TH_CTRL_BORDER;
             g_frame(s, clip, mkrect(x, y, x + w->w, y + w->h), c);
@@ -280,13 +300,11 @@ void wm_paint_nc(wnd *w)
     int active = (w == g_active);
     u32 bar = active ? TH_BAR : TH_BAR_INACTIVE, text = active ? TH_TEXT : TH_TEXT_INACTIVE;
     u32 outline = active ? TH_OUTLINE : TH_OUTLINE_INACTIVE;
-    if (w->nct >= CAPTION_H) {
+    if (w->nct >= CAPTION_H && (w->style & WS_CAPTION) == WS_CAPTION) {
         g_fill(s, clip, mkrect(0, 0, w->w, w->nct), bar);
         int tx = 12;
         if (!(w->exstyle & WS_EX_TOOLWINDOW)) {
-            char nm[40];
-            w2a(w->text ? w->text : (const wchar *)L"", nm, sizeof nm);
-            g_icon(s, clip, 12, 8, 16, ICON_APP, nm);
+            g_wnd_icon(s, clip, 12, 8, 16, w);
             tx = 38;
         }
         int right = w->w - 8;
@@ -523,6 +541,8 @@ void wm_work_area(rect_t *r)
 
 /* ---- mouse pointer and caret ------------------------------------------ */
 static void hw_cursor_load(void);
+static int cursor_fits = 1, warped;
+static int uac_on_screen(void);
 /* drag and drop: a small label that follows the pointer (DoDragDrop's drag image) */
 static wchar drag_label[64];
 static int drag_on, drag_effect;
@@ -560,15 +580,42 @@ static void cursor_dirty(void)
     wm_dirty(mkrect(r.l - 2, r.t - 2, r.r + 2, r.b + 2));
 }
 
-void wm_set_cursor(int kind)
+static int cursor_want;             /* what was asked for; cursor_kind is what is shown (ShowCursor may hide it) */
+void wm_set_cursor(int kind)        /* -2: g_cursor_hidden changed */
 {
+    if (kind != -2) cursor_want = kind;
+    kind = g_cursor_hidden && !uac_on_screen() ? CUR_NONE : cursor_want;
     if (kind == cursor_kind) return;
+    if (kind != CUR_IMAGE && !cursor_fits) { cursor_fits = 1; hw_cursor_setup(); }
     cursor_dirty();
     cursor_kind = kind;
     if (hw_cursor) hw_cursor_load();
     cursor_dirty();
 }
 
+void wm_set_cursor_image(u32 *argb, int w, int h, int hx, int hy)
+{
+    cursor_dirty();
+    g_cursor_image(argb, w, h, hx, hy);
+    cursor_kind = -1;                                      /* the picture may have changed: load it again */
+    hw_cursor_kind = -1;
+    cursor_fits = w <= 32 && h <= 32;
+    if (!cursor_fits && hw_cursor) { dpy->cursor_image(dpy, NULL, 0, 0, 0, 0); hw_cursor = 0; }       /* the display's pointer is 32 x 32 */
+    wm_set_cursor(CUR_IMAGE);
+}
+int wm_cursor_state(void) { return (g_cursor_hidden ? 0 : 1) | cursor_want << 8; }
+void wm_warp(int x, int y)
+{
+    input_event_t e;
+    memset(&e, 0, sizeof e);
+    um_cage(&x, &y);
+    x = rmax(0, rmin(x, g_scr_w - 1)); y = rmax(0, rmin(y, g_scr_h - 1));
+    if (x == g_mouse_x && y == g_mouse_y) return;
+    cursor_dirty(); g_mouse_x = x; g_mouse_y = y; cursor_dirty();
+    e.type = INPUT_MOUSE; e.buttons = (u8)g_mouse_buttons;
+    warped = 1;                                            /* the windows learn it as a mouse move */
+    input_push(&e);
+}
 static rect_t caret_screen(void)
 {
     int x, y;
@@ -733,9 +780,7 @@ static void taskbar_draw(void)
         tb_btn[i].h = hs[i]; tb_btn[i].r = r;
         int act = (w == g_active && !w->minimized);
         if (tb_hot == i || act) g_fill_round(s, clip, r, 5, act ? 0x45322A : 0x3A2A1F);
-        char nm[40];
-        w2a(w->text ? w->text : (const wchar *)L"", nm, sizeof nm);
-        g_icon(s, clip, x + 10, 12, 24, ICON_APP, nm);
+        g_wnd_icon(s, clip, x + 10, 12, 24, w);
         if (w->text) g_text(s, mkrect(r.l, r.t, r.r - 8, r.b), x + 42, 16, w->text, wstrlen(w->text), &g_font_ui, act ? TH_TEXT : 0xD8C6B2);
         int pw = act ? 18 : 8;
         g_fill_round(s, clip, mkrect(r.l + (widths[i] - pw) / 2, TASKBAR_H - 7, r.l + (widths[i] + pw) / 2, TASKBAR_H - 4), 1,
@@ -945,6 +990,8 @@ static void blit_layered(wnd *w, rect_t wr, rect_t d, int rounded, u32 outline)
     if (r_empty(&r)) return;
     const surf_t *src = &w->surf;
     int ww = wr.r - wr.l, wh = wr.b - wr.t;
+    const int pix = w->lw_flags & LWF_PIXELS, wa = pix || (w->lw_flags & LWA_ALPHA) ? w->lw_alpha : 255;
+    const rect_t cl = pix ? mkrect(0, 0, ww, wh) : w->glass ? mkrect(w->ncl, w->nct, ww - w->ncr, wh - w->ncb) : mkrect(0, 0, 0, 0);     /* where the pixels' alpha counts */
     int alpha = (w->lw_flags & LWA_ALPHA) ? w->lw_alpha * 256 / 255 : 256, keyed = w->lw_flags & LWA_COLORKEY;
     u32 key = w->lw_key;
     for (int y = r.t; y < r.b; y++) {
@@ -955,6 +1002,14 @@ static void blit_layered(wnd *w, rect_t wr, rect_t d, int rounded, u32 outline)
         for (int x = r.l; x < r.r; x++, dst++, sp++) {
             u32 p = *sp & 0xFFFFFF;
             if (keyed && p == key) continue;
+            if (sy >= cl.t && sy < cl.b && x - wr.l >= cl.l && x - wr.l < cl.r) {        /* premultiplied pixels with their own alpha */
+                const u32 pa = *sp >> 24, inv = 255 - pa * (u32)wa / 255, q = *dst;
+                if (!*sp) continue;
+                u32 o = 0;
+                for (int sh = 0; sh < 24; sh += 8) { const u32 v = ((p >> sh & 255) * (u32)wa + (q >> sh & 255) * inv + 127) / 255; o |= (v > 255 ? 255 : v) << sh; }
+                *dst = o;
+                continue;
+            }
             int a = alpha, ring = 0;
             if (cr >= 0) {
                 int sx = x - wr.l, cc = sx < R ? sx : sx >= ww - R ? ww - 1 - sx : -1;
@@ -991,6 +1046,14 @@ typedef struct { void (*compose)(surf_t *s, rect_t d); void (*input)(const input
 static const wm_secure_t *volatile secure;
 int logon_hotkey(const input_event_t *e) __attribute__((weak));     /* Ctrl+Alt+Del, Win+L: 1 = taken */
 int logon_start(void) __attribute__((weak));                        /* "desktop": who signs in? 0 = nobody (stay in the console) */
+/* The active window covers the screen without a title bar (a game, a film): the taskbar is out of the way, as in Windows. */
+static int fullscreen;                /* as wm_compose last saw it */
+static int covers_screen(void)
+{
+    const wnd *w = g_active;
+    return w && !w->parent && (w->style & WS_VISIBLE) && !w->minimized && w != shell_desktop_window() && (w->style & WS_CAPTION) != WS_CAPTION &&
+           w->x <= 0 && w->y <= 0 && w->x + w->w >= g_scr_w && w->y + w->h >= g_scr_h && !w->lw_flags && !w->rgn;
+}
 static void compose_rect(rect_t d)
 {
     int W = g_scr_w;
@@ -1004,13 +1067,20 @@ static void compose_rect(rect_t d)
     wnd *list[256];
     int n = 0;
     for (wnd *w = g_ztop; w && n < 256; w = w->znext)
-        if ((w->style & WS_VISIBLE) && !w->minimized && w->surf.px) list[n++] = w;
+        if ((w->style & WS_VISIBLE) && !w->minimized && w->surf.px && !(fullscreen && w == shell_taskman_window())) list[n++] = w;
     for (int i = n - 1; i >= 0; i--) {
         wnd *w = list[i];
         rect_t wr = mkrect(w->x, w->y, w->x + w->w, w->y + w->h);
         int round = w->corner == 1 ? 0 : (framed(w) && !w->maximized) || w->corner >= 2;
         u32 ring = (w->ring & 0x80000000u) ? (w->ring & 0xFFFFFF) : w == g_active ? TH_OUTLINE : TH_OUTLINE_INACTIVE;
-        if (w->lw_flags) { blit_layered(w, wr, d, round, ring); continue; }
+        if (w->rgn) {                                      /* SetWindowRgn: only that, without a shadow and round corners */
+            for (int k = 0; k < w->rgn->n; k++) {
+                const rect_t q = r_and(d, r_off(w->rgn->r[k], w->x, w->y));
+                if (w->lw_flags || w->glass) blit_layered(w, wr, q, 0, ring); else blit_rounded(&w->surf, wr, q, 0, ring);
+            }
+            continue;
+        }
+        if (w->lw_flags || w->glass) { blit_layered(w, wr, d, round && !(w->lw_flags & LWF_PIXELS), ring); continue; }
         if (round) shadow(wr, d, w == g_active || !framed(w) ? 256 : 150);
         surf_t ps; rect_t pc;
         if (w->share && share_compose(w, &ps, &pc)) {
@@ -1033,7 +1103,7 @@ static void compose_rect(rect_t d)
             }
         } else blit_rounded(&w->surf, wr, d, round, ring);
     }
-    if (builtin && d.b > g_scr_h - TASKBAR_H) g_blit(&back, d, 0, g_scr_h - TASKBAR_H, &taskbar, 0, 0, W, TASKBAR_H);
+    if (builtin && !fullscreen && d.b > g_scr_h - TASKBAR_H) g_blit(&back, d, 0, g_scr_h - TASKBAR_H, &taskbar, 0, 0, W, TASKBAR_H);
     if (builtin && start_open && startm.px) {
         shadow(start_r, d, 300);
         blit_rounded(&startm, start_r, d, 1, 0x5A4536);
@@ -1073,6 +1143,8 @@ static void wm_compose(void)
 {
     if (!g_gui_active || !ndirty) return;
     if (screen_off) { ndirty = 0; return; }
+    const int full = covers_screen();
+    if (full != fullscreen) { fullscreen = full; wm_dirty(mkrect(0, g_scr_h - TASKBAR_H - 4, g_scr_w, g_scr_h)); }
     u64 t0 = kg_tsc();
     int n = ndirty;
     rect_t list[MAXDIRTY];
@@ -1107,10 +1179,14 @@ void wm_stats(void)
 static wnd *window_at(int x, int y, int *ht)
 {
     for (wnd *w = g_ztop; w; w = w->znext) {
-        if (!(w->style & WS_VISIBLE) || w->minimized) continue;
+        if (!(w->style & WS_VISIBLE) || w->minimized || (fullscreen && w == shell_taskman_window())) continue;
         int h = wm_hit_test(w, x, y);
-        if (h != HTNOWHERE && (w->lw_flags & LWA_COLORKEY) && w->surf.px && x >= w->x && y >= w->y && x < w->x + w->w && y < w->y + w->h &&
-            (SPX(&w->surf, x - w->x, y - w->y) & 0xFFFFFF) == w->lw_key) continue;       /* transparent there */
+        if (h != HTNOWHERE && (w->lw_flags & (LWA_COLORKEY | LWF_PIXELS)) && w->surf.px && x >= w->x && y >= w->y && x < w->x + w->w && y < w->y + w->h) {
+            const u32 p = SPX(&w->surf, x - w->x, y - w->y);
+            if (((w->lw_flags & LWA_COLORKEY) && (p & 0xFFFFFF) == w->lw_key) || ((w->lw_flags & LWF_PIXELS) && !(p >> 24))) continue;       /* transparent there */
+        }
+        if (h != HTNOWHERE && w->rgn && !rgn_has(w->rgn, x - w->x, y - w->y)) continue;
+        if (h != HTNOWHERE && (w->exstyle & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED)) continue;       /* click-through */
         if (h != HTNOWHERE) { *ht = h; return w; }
     }
     *ht = HTNOWHERE;
@@ -1126,7 +1202,7 @@ static wnd *child_at(wnd *w, int sx, int sy)
         for (wnd *c = w->child; c; c = c->next) {
             if (!(c->style & WS_VISIBLE)) continue;
             int x = sx - cx, y = sy - cy;
-            if (x >= c->x && y >= c->y && x < c->x + c->w && y < c->y + c->h) { hit = c; break; }
+            if (x >= c->x && y >= c->y && x < c->x + c->w && y < c->y + c->h && (!c->rgn || rgn_has(c->rgn, x - c->x, y - c->y))) { hit = c; break; }
         }
         if (!hit) return w;
         if (hit->style & WS_DISABLED) return hit;
@@ -1205,6 +1281,19 @@ static void apply_drag(void)
     wnd_set_pos(w, r.l, r.t, r.r - r.l, r.b - r.t, 1, 1);
 }
 
+int wm_begin_drag(wnd *w, int ht)                          /* WM_SYSCOMMAND SC_MOVE, SC_SIZE from a program (its own title bar) */
+{
+    if (!(g_mouse_buttons & 1) || drag || (w->maximized && ht != HTCAPTION)) return 0;
+    if (ht != HTCAPTION && (ht < HTLEFT || ht > HTBOTTOMRIGHT)) return 0;
+    drag = ht == HTCAPTION ? DRAG_MOVE : DRAG_SIZE;
+    drag_ht = ht; drag_w = w; drag_mx = g_mouse_x; drag_my = g_mouse_y;
+    drag_rect = mkrect(w->x, w->y, w->x + w->w, w->y + w->h);
+    g_capture = NULL;
+    wnd_post_sent(w, WM_GETMINMAXINFO, 0, 0);
+    wnd_post_sent(w, 0x0231, 0, 0);
+    return 1;
+}
+
 static void mouse_event(const input_event_t *e)
 {
     int ox = g_mouse_x, oy = g_mouse_y, ob = g_mouse_buttons;
@@ -1215,7 +1304,9 @@ static void mouse_event(const input_event_t *e)
     if (nx >= g_scr_w) nx = g_scr_w - 1;
     if (ny >= g_scr_h) ny = g_scr_h - 1;
     int moved = nx != ox || ny != oy;
+    if (um_cage(&nx, &ny)) moved = nx != ox || ny != oy;
     if (moved) { cursor_dirty(); g_mouse_x = nx; g_mouse_y = ny; cursor_dirty(); }
+    if (warped) { warped = 0; moved = 1; }
     g_mouse_buttons = e->buttons & 7;
     g_async_keys[VK_LBUTTON] = (e->buttons & 1) ? 0x80 : 0;
     g_async_keys[VK_RBUTTON] = (e->buttons & 2) ? 0x80 : 0;
@@ -1243,7 +1334,7 @@ static void mouse_event(const input_event_t *e)
             return;
         }
         if (moved) apply_drag();
-        if (lup) drag = DRAG_NONE;
+        if (lup) { drag = DRAG_NONE; wnd_post_sent(w, 0x0232, 0, 0); }       /* WM_EXITSIZEMOVE */
         return;
     }
 
@@ -1283,7 +1374,7 @@ static void mouse_event(const input_event_t *e)
     }
 
     /* 4. the taskbar */
-    if (builtin && y >= g_scr_h - TASKBAR_H) {
+    if (builtin && !fullscreen && y >= g_scr_h - TASKBAR_H) {
         set_hover(NULL);
         int ty = y - (g_scr_h - TASKBAR_H), hot = -2;
         if (r_has(&tb_start_r, x, ty)) hot = -1;
@@ -1352,6 +1443,8 @@ static void mouse_event(const input_event_t *e)
             else return;
             drag_ht = ht; drag_w = top; drag_mx = x; drag_my = y;
             drag_rect = mkrect(top->x, top->y, top->x + top->w, top->y + top->h);
+            wnd_post_sent(top, WM_GETMINMAXINFO, 0, 0);        /* user32 asks the program for its limits now (UM_... SetMinTrack) */
+            wnd_post_sent(top, 0x0231, 0, 0);                  /* WM_ENTERSIZEMOVE */
         }
         if (rdown && ht == HTCAPTION) {}
         return;
@@ -1364,8 +1457,7 @@ static void mouse_event(const input_event_t *e)
         if (sbh) { queue_post(w->tid, w->hwnd, WM_NCLBUTTONDOWN, (WPARAM)sbh, (LPARAM)(((u32)(u16)y << 16) | (u16)x), 0); return; }
     }
     if (w->style & WS_DISABLED) { wm_set_cursor(CUR_ARROW); return; }
-    int ck = w->cls ? wm_cursor_kind_from_handle(w->cls->cursor) : CUR_ARROW;
-    if (ck >= 0) wm_set_cursor(ck);
+    /* the shape of the pointer: user32 sends WM_SETCURSOR when the program takes the message */
     if (moved) post_mouse(w, WM_MOUSEMOVE);
     if (ldown || rdown || mdown) {
         u64 now = kg_ms();
@@ -1382,8 +1474,8 @@ static void mouse_event(const input_event_t *e)
     if (e->dz) {
         /* touchpads (drivers/input/ptp.c): INPUT_MOUSE_HIRES = dz already in WHEEL_DELTA units, INPUT_MOUSE_HWHEEL = horizontal */
         int delta = (e->pressed & INPUT_MOUSE_HIRES) ? e->dz : e->dz * 120;
-        wnd *t = g_focus && wnd_top(g_focus) == top ? g_focus : w;
-        queue_post(t->tid, t->hwnd, (e->pressed & INPUT_MOUSE_HWHEEL) ? 0x020E /* WM_MOUSEHWHEEL */ : WM_MOUSEWHEEL, ((WPARAM)(u16)(short)delta << 16) | mk_flags(),
+        /* to the window under the pointer (Windows 10's "scroll inactive windows when I hover over them"); DefWindowProc passes it up */
+        queue_post(w->tid, w->hwnd, (e->pressed & INPUT_MOUSE_HWHEEL) ? 0x020E /* WM_MOUSEHWHEEL */ : WM_MOUSEWHEEL, ((WPARAM)(u16)(short)delta << 16) | mk_flags(),
                    (LPARAM)(((u32)(u16)y << 16) | (u16)x), 0);
     }
 }
@@ -1409,10 +1501,9 @@ static void key_event(const input_event_t *e)
     static int win_alone, hot_down[256];
     int win = (g_async_keys[VK_LWIN] | g_async_keys[VK_RWIN]) & 0x80;
     if (vk == VK_LWIN || vk == VK_RWIN) {
-        if (!shell_active()) { if (e->pressed) start_show(!start_open); return; }
-        /* a shell program: the key pressed and released alone opens its Start menu (WM_SYSCOMMAND SC_TASKLIST) */
+        /* pressed and released alone it opens the Start menu, a shell program's with WM_SYSCOMMAND SC_TASKLIST */
         if (e->pressed) { if (!was) win_alone = 1; }
-        else { if (win_alone && !win) shell_win_key(); win_alone = 0; }
+        else { if (win_alone && !win) { if (shell_active()) shell_win_key(); else start_show(!start_open); } win_alone = 0; }
         return;
     }
     if (e->pressed) win_alone = 0;
@@ -1435,7 +1526,7 @@ static void key_event(const input_event_t *e)
     LPARAM lp = 1 | ((LPARAM)(e->scancode & 0xFF) << 16) | ((e->scancode & 0xE000) ? 1 << 24 : 0) |
                 (alt ? 1 << 29 : 0) | (was && e->pressed ? 1 << 30 : 0) | (e->pressed ? 0 : (LPARAM)1 << 31);
     if (!e->pressed) lp |= 1 << 30;
-    queue_post(t->tid, t->hwnd, msg, gvk, lp, 0);
+    queue_post(t->tid, t->hwnd, msg, gvk == 0xE7 ? 0xE7 | (WPARAM)e->ch << 16 : gvk, lp, 0);      /* VK_PACKET: with its character */
 }
 
 /* WM_MOUSELEAVE for the window the pointer just left (controls use it for hover) */
@@ -1467,6 +1558,7 @@ static struct {
     kevent_t done;
 } uac;
 static volatile int uac_busy;
+static int uac_on_screen(void) { return uac.active || secure; }
 
 static void uac_compose(rect_t d)
 {
@@ -1500,7 +1592,7 @@ static void uac_compose(rect_t d)
             g_fill_round(&back, d, f, 4, 0xFFFFFF);
             g_frame_round(&back, d, f, 4, uac.focus == i ? TH_ACCENT : TH_CTRL_BORDER);
             char t[72];
-            if (i) { size_t n = strlen(uac.pw); if (n > 40) n = 40; memset(t, '*', n); t[n] = 0; }
+            if (i) { size_t n = 0; for (const char *q = uac.pw; *q; q++) n += (*q & 0xC0) != 0x80; if (n > 40) n = 40; memset(t, '*', n); t[n] = 0; }
             else fmt_snprintf(t, sizeof t, "%s", uac.user);
             int tw = g_text_a(&back, d, f.l + 8, f.t + 7, t, &g_font_ui, TH_CTRL_TEXT);
             (void)tw;
@@ -1517,6 +1609,7 @@ static void uac_compose(rect_t d)
     }
     if (!hw_cursor) g_cursor(&back, d, g_mouse_x, g_mouse_y, cursor_kind);
 }
+int kbd_append(char *t, size_t max, const input_event_t *e);          /* win32/nls/kernel/kbd.c: what a key types, as UTF-8 */
 static void uac_finish(int r) { uac.result = r; kevent_set(&uac.done); }
 static void uac_input(const input_event_t *e)
 {
@@ -1546,8 +1639,8 @@ static void uac_input(const input_event_t *e)
     else if (uac.focus < 2 && uac.need_cred) {
         char *t = uac.focus ? uac.pw : uac.user;
         size_t max = uac.focus ? sizeof uac.pw : sizeof uac.user, n = strlen(t);
-        if (e->vk == VK_BACK) { if (n) t[n - 1] = 0; }
-        else if (e->ch >= 32 && e->ch < 127 && n + 1 < max) { t[n] = (char)e->ch; t[n + 1] = 0; }
+        if (e->vk == VK_BACK) { while (n && (t[--n] & 0xC0) == 0x80) { } t[n] = 0; }
+        else kbd_append(t, max, e);
     } else if (!uac.need_cred && (e->vk == 'Y' || e->vk == 'N')) uac_finish(e->vk == 'Y');
     wm_dirty(uac.box);
 }
@@ -1667,6 +1760,9 @@ static void wm_kick_input(void)
     input_push(&e);
 }
 
+extern volatile u32 kbd_generation;                       /* win32/nls/kernel/kbd.c */
+u32 kbd_hkl(void);
+void shell_layout_changed(u32 hkl);                       /* shell.c */
 static void input_thread(void *arg)
 {
     (void)arg;
@@ -1689,6 +1785,7 @@ static void input_thread(void *arg)
             if (e.type == INPUT_MOUSE) mouse_event(&e);
             else if (e.type == INPUT_KEY) key_event(&e);
         } while (++n < 64 && input_poll(&e));
+        { static u32 seen; u32 g = kbd_generation; if (g != seen) { seen = g; shell_layout_changed((u32)kbd_hkl()); } }     /* another keyboard layout */
         char launch[64];
         launch[0] = 0;
         if (pending_launch[0]) { strcpy(launch, pending_launch); pending_launch[0] = 0; }
@@ -1806,6 +1903,7 @@ static void hw_cursor_load(void)
     g_cursor_rect(cursor_kind, 0, 0, &r);
     int hx = -r.l + 2, hy = -r.t + 2;                 /* hot spot inside a 32x32 image (2 px margin) */
     if (cursor_kind == CUR_WAIT) { hx = 12; hy = 12; }
+    if (cursor_kind == CUR_IMAGE || cursor_kind == CUR_NONE) { hx = -r.l; hy = -r.t; }
     surf_t sb = { blk, 32, 32, 32 }, sw = { wht, 32, 32, 32 };
     for (int i = 0; i < 32 * 32; i++) { blk[i] = 0x000000; wht[i] = 0xFFFFFF; }
     g_cursor(&sb, mkrect(0, 0, 32, 32), hx, hy, cursor_kind);
@@ -1832,7 +1930,7 @@ static void hw_cursor_load(void)
 
 static void hw_cursor_setup(void)
 {
-    int want = dpy && (dpy->caps & DCAP_CURSOR) && dpy->cursor_image && dpy->cursor_move && !g_cursor_mode;
+    int want = cursor_fits && dpy && (dpy->caps & DCAP_CURSOR) && dpy->cursor_image && dpy->cursor_move && !g_cursor_mode;
     if (want == hw_cursor && (!want || hw_cursor_kind == cursor_kind)) return;
     if (!want && hw_cursor) { dpy->cursor_image(dpy, NULL, 0, 0, 0, 0); hw_cursor = 0; hw_cursor_kind = -1; cursor_dirty(); return; }
     if (want) {

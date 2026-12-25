@@ -128,6 +128,17 @@ static BOOL WINAPI Shell_NotifyIconW(DWORD msg, const NOTIFYICONDATAW_ *d)
     proc_free(it);
     return r;
 }
+typedef struct { DWORD cbSize; HWND hWnd; UINT uID, uFlags, uCallbackMessage; HICON hIcon; char szTip[128]; DWORD dwState, dwStateMask; } NOTIFYICONDATAA_;
+static BOOL WINAPI Shell_NotifyIconA(DWORD msg, const NOTIFYICONDATAA_ *d)
+{
+    if (!d || d->cbSize < 40) return FALSE;
+    NOTIFYICONDATAW_ w; memset(&w, 0, sizeof w);
+    memcpy(&w, d, 40); w.cbSize = sizeof w;
+    const int tip = d->cbSize >= 40 + 128 ? 128 : d->cbSize >= 40 + 64 ? 64 : 0;
+    if ((d->uFlags & 4) && tip) { char t[129]; memcpy(t, d->szTip, (size_t)tip); t[tip] = 0; a2w(t, w.szTip, 128); }
+    if (d->cbSize >= 40 + 128 + 8) { w.dwState = d->dwState; w.dwStateMask = d->dwStateMask; }
+    return Shell_NotifyIconW(msg, &w);
+}
 /* private: the shell program lists the icons (index 0..; FALSE at the end) */
 static BOOL WINAPI PortalsTrayEnum(int index, tray_item *out) { return (BOOL)SYS(NtShell, SH_TRAY_ENUM, index, out); }
 
@@ -142,8 +153,8 @@ static UINT_PTR WINAPI SHAppBarMessage(DWORD msg, APPBARDATA_ *d)
     return r;
 }
 static const export_t shellapi_shell32[] = {
-    E(PortalsTrayEnum), E(SHAppBarMessage), E(Shell_NotifyIconW), { "Shell_NotifyIconA", (void *)Shell_NotifyIconW },
-    { "Shell_NotifyIcon", (void *)Shell_NotifyIconW },
+    E(PortalsTrayEnum), E(SHAppBarMessage), E(Shell_NotifyIconW), E(Shell_NotifyIconA),
+    { "Shell_NotifyIcon", (void *)Shell_NotifyIconA },
     { NULL, NULL }
 };
 USER_DLL(shell32_shellapi, "shell32.dll", shellapi_shell32);
@@ -168,9 +179,19 @@ static HRESULT_ WINAPI DwmGetWindowAttribute(HWND h, DWORD attr, void *pv, DWORD
 static HRESULT_ WINAPI DwmIsCompositionEnabled(BOOL *on) { if (on) *on = TRUE; return 0; }
 static HRESULT_ WINAPI DwmExtendFrameIntoClientArea(HWND h, const void *margins) { (void)h; (void)margins; return 0; }
 static HRESULT_ WINAPI DwmFlush(void) { return 0; }
+/* What is behind is not blurred, but the other half of the promise holds: the alpha of the client area's pixels counts from now on. */
+static HRESULT_ WINAPI DwmEnableBlurBehindWindow(HWND h, const void *bb)
+{
+    const DWORD *b = bb;                                    /* dwFlags, fEnable, hRgnBlur, fTransitionOnMaximized */
+    if (!b) return (HRESULT_)0x80070057;
+    if (!IsWindow(h)) return (HRESULT_)0x80070006;
+    if (b[0] & 1) SYS(NtShell, SH_DWM, (u64)h, 0xFFFF0001u, (u64)(b[1] != 0));
+    return 0;
+}
+static HRESULT_ WINAPI DwmGetColorizationColor(DWORD *c, BOOL *opaque) { if (!c || !opaque) return (HRESULT_)0x80070057; *c = 0xFF000000u | ((DWORD)SYS(NtShell, SH_THEME, 0, 0) & 0xFFFFFF); *opaque = TRUE; return 0; }
 static BOOL WINAPI DwmDefWindowProc(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *r) { (void)h; (void)m; (void)w; (void)l; (void)r; return FALSE; }
 static const export_t dwmapi_exports[] = {
-    E(DwmDefWindowProc), E(DwmExtendFrameIntoClientArea), E(DwmFlush), E(DwmGetWindowAttribute), E(DwmIsCompositionEnabled),
+    E(DwmEnableBlurBehindWindow), E(DwmGetColorizationColor), E(DwmDefWindowProc), E(DwmExtendFrameIntoClientArea), E(DwmFlush), E(DwmGetWindowAttribute), E(DwmIsCompositionEnabled),
     E(DwmSetWindowAttribute), { NULL, NULL }
 };
 USER_DLL(dwmapi, "dwmapi.dll", dwmapi_exports);

@@ -16,7 +16,9 @@
  *   sign-in      the wallpaper blurred and dimmed, the user's picture and
  *                name, the password box (with "show" and the Caps Lock
  *                hint), the other accounts bottom left, the power button
- *                bottom right. A wrong password makes the next attempt wait
+ *                bottom right, and beside it the keyboard layout the password
+ *                is typed with (a click or Win+Space: the next one; on the
+ *                first start all layouts can be chosen). A wrong password makes the next attempt wait
  *                (1, 2, 4 ... 30 s, se.c pw_verify): the screen counts down
  *                and takes nothing before. LogonUser is
  *                se_session_logon: the user's profile is loaded (hive
@@ -65,6 +67,10 @@ void se_session_lock(int locked);
 u32  se_session_verify(const char *pw);
 u32  se_session_change_pw(const char *oldpw, const char *newpw);
 u32  se_session_start(const char *cmdline);
+const char *kbd_name(int *count);            /* win32/nls/kernel/kbd.c: the keyboard layout in use, how many are installed */
+void kbd_next(void);
+void kbd_browse(int by);                     /* the first start: the next or previous one of all */
+int  kbd_append(char *t, size_t max, const input_event_t *e);
 u32  se_logon_delay_ms(const char *name);      /* a wrong password makes the next attempt wait (1, 2, 4 ... 30 s) */
 
 #ifndef VK_RETURN
@@ -91,7 +97,7 @@ u32  se_logon_delay_ms(const char *name);      /* a wrong password makes the nex
 #define C_HOT    0x4A3426
 
 enum { S_OFF, S_LOCK, S_SIGNIN, S_OOBE, S_SAS, S_CHPW, S_BUSY };
-enum { B_SUBMIT = 1, B_REVEAL, B_POWER, B_SHUTDOWN, B_RESTART, B_LOCK, B_SWITCH, B_SIGNOUT, B_CHPW, B_TASKMGR, B_CANCEL, B_TILE };
+enum { B_SUBMIT = 1, B_REVEAL, B_POWER, B_SHUTDOWN, B_RESTART, B_LOCK, B_SWITCH, B_SIGNOUT, B_CHPW, B_TASKMGR, B_CANCEL, B_KBD, B_KBD_PREV, B_KBD_NEXT, B_TILE };
 enum { A_NONE, A_SIGNIN, A_CREATE, A_LOCK, A_SAS, A_SIGNOUT, A_CHPW, A_TASKMGR, A_POWER, A_REQ_LOCK, A_REQ_SIGNOUT };
 #define MAXACCT 8
 #define MAXBTN 20
@@ -226,7 +232,8 @@ static void draw_field(surf_t *s, rect_t d, int i)
     g_frame_round(s, d, f->r, 6, foc ? 0xC9B29C : C_FIELDB);
     if (foc) g_fill(s, d, mkrect(f->r.l + 5, f->r.b - 2, f->r.r - 5, f->r.b), TH_ACCENT);    /* the accent line of the focused box */
     char t[72];
-    size_t n = strlen(f->text);
+    size_t n = 0;                                                          /* characters */
+    for (const char *q = f->text; *q; q++) n += (*q & 0xC0) != 0x80;
     if (!n) { if (!foc || !L.caret) g_text_a(s, d, f->r.l + 12, f->r.t + (f->r.b - f->r.t - g_font_h(&f_ui)) / 2, f->label, &f_ui, 0x9C8674); }
     if (f->secret && !L.reveal) { if (n > 40) n = 40; memset(t, '*', n); t[n] = 0; }
     else fmt_snprintf(t, sizeof t, "%s", f->text);
@@ -262,6 +269,24 @@ static void draw_power(surf_t *s, rect_t d)
             if (L.hot == id) g_fill_round(s, d, mkrect(m->r.l + 4, m->r.t + 2, m->r.r - 4, m->r.b - 2), 5, C_HOT);
             g_text_a(s, d, m->r.l + 16, m->r.t + (m->r.b - m->r.t - g_font_h(&f_ui)) / 2, m->label, &f_ui, C_TEXT);
         }
+    }
+}
+/* the layout the password is typed with: next to the power button; on the first start all of them, with arrows */
+static void draw_kbd(surf_t *s, rect_t d)
+{
+    btn_t *b = btn(B_KBD), *a[2] = { btn(B_KBD_PREV), btn(B_KBD_NEXT) };
+    if (!b) return;
+    const char *t = kbd_name(NULL);
+    int y = (b->r.t + b->r.b) / 2, w = g_text_w_a(&f_ui, t), x = a[0] ? (b->r.l + b->r.r - w - 34) / 2 : b->r.r - w - 14;
+    if (a[0] || L.hot == B_KBD) g_fill_round(s, d, a[0] ? b->r : mkrect(x - 46, b->r.t, b->r.r, b->r.b), 6, L.hot == B_KBD ? C_HOT : 0x2A1C13);
+    g_frame_round(s, d, mkrect(x - 34, y - 8, x - 8, y + 8), 2, C_TEXT);       /* a keyboard */
+    for (int r = 0; r < 2; r++) for (int i = 0; i < 5; i++) g_fill(s, d, mkrect(x - 31 + i * 4 + r, y - 5 + r * 4, x - 29 + i * 4 + r, y - 3 + r * 4), C_TEXT);
+    g_fill(s, d, mkrect(x - 27, y + 3, x - 15, y + 5), C_TEXT);
+    g_text_a(s, d, x, y - g_font_h(&f_ui) / 2, t, &f_ui, C_TEXT);
+    for (int i = 0; i < 2; i++) if (a[i]) {
+        float cx = (a[i]->r.l + a[i]->r.r) / 2.0f, k = i ? 4 : -4;
+        g_fill_round(s, d, a[i]->r, 6, L.hot == a[i]->id ? C_HOT : 0x35251A);
+        g_line_aa(s, d, cx - k, (float)y - 7, cx + k, (float)y, C_TEXT); g_line_aa(s, d, cx + k, (float)y, cx - k, (float)y + 7, C_TEXT);
     }
 }
 static void draw_button(surf_t *s, rect_t d, btn_t *b, int primary)
@@ -379,6 +404,7 @@ static void lg_compose(surf_t *s, rect_t d)
         if (L.error[0]) text_c(s, d, cx, btn(B_CANCEL)->r.b + 16, L.error, &f_ui, C_ERR);
     }
     draw_power(s, d);
+    draw_kbd(s, d);
 }
 
 /* ---- layout: where the controls of a screen are, and the line the tests read ---------------- */
@@ -457,6 +483,15 @@ static void set_state(int st)               /* w32_lock held */
         add_btn(B_RESTART, mkrect(L.pmenu.l, L.pmenu.t + 42, L.pmenu.r, L.pmenu.t + 80), "Restart");
     }
     if (st != S_OFF && n) kg_log("[logon] screen %s\n", line);
+    if (st == S_OOBE) {
+        int y = L.fld[2].r.b + 136;
+        add_btn(B_KBD, mkrect(cx - 184, y, cx + 184, y + 38), NULL);
+        add_btn(B_KBD_PREV, mkrect(cx - 230, y, cx - 192, y + 38), NULL); add_btn(B_KBD_NEXT, mkrect(cx + 192, y, cx + 230, y + 38), NULL);
+        kg_log("[logon] keyboard %s, previous=%d,%d next=%d,%d\n", kbd_name(NULL), cx - 211, y + 19, cx + 211, y + 19);
+    } else if (st == S_SIGNIN || st == S_CHPW) {
+        add_btn(B_KBD, mkrect(W - 340, H - 72, W - 90, H - 32), NULL);
+        kg_log("[logon] keyboard %s at %d,%d\n", kbd_name(NULL), W - 130, H - 52);
+    }
     wm_dirty(mkrect(0, 0, W, H));
 }
 static void set_error(const char *e)
@@ -506,6 +541,8 @@ static void press(int id)
     case B_SIGNOUT: ask(A_SIGNOUT, 0); break;
     case B_CHPW: set_state(S_CHPW); break;
     case B_TASKMGR: ask(A_TASKMGR, 0); break;
+    case B_KBD: case B_KBD_NEXT: if (L.state == S_OOBE) kbd_browse(1); else kbd_next(); kg_log("[logon] keyboard %s\n", kbd_name(NULL)); break;
+    case B_KBD_PREV: kbd_browse(-1); kg_log("[logon] keyboard %s\n", kbd_name(NULL)); break;
     case B_CANCEL: if (L.state == S_CHPW) set_state(S_SAS); else ask(A_SAS, 0); break;   /* A_SAS with a screen up: back to the desktop */
     default:
         if (id >= B_TILE && id < B_TILE + L.nacct && L.state == S_SIGNIN) { L.sel = id - B_TILE; set_state(S_SIGNIN); }
@@ -567,8 +604,9 @@ static void lg_input(const input_event_t *e)
     } else if (L.focus < L.nfld) {
         char *t = L.fld[L.focus].text;
         size_t n = strlen(t);
-        if (e->vk == VK_BACK) { if (n) t[n - 1] = 0; }
-        else if (e->ch >= 32 && e->ch < 127 && n + 1 < (L.fld[L.focus].secret ? 63 : 20)) { t[n] = (char)e->ch; t[n + 1] = 0; }
+        if (e->vk == VK_BACK) { while (n && (t[--n] & 0xC0) == 0x80) { } t[n] = 0; }
+        else if (L.fld[L.focus].secret) kbd_append(t, 63, e);
+        else if (e->ch < 127 && !e->dx) kbd_append(t, 20, e);                  /* (names become folders and are ASCII) */
         L.caret = 1;
     }
     wm_dirty(mkrect(0, 0, W, H));

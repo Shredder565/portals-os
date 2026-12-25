@@ -24,6 +24,17 @@ echo "== shapetest (host)"
 if ! python3 "$here/font/shapetest.py" > "/tmp/shapetest-$$.log" 2>&1; then cat "/tmp/shapetest-$$.log"; echo "FAIL shapetest (bidi, shaping)"; exit 1; fi
 cut -c1-200 "/tmp/shapetest-$$.log" | sed 's/^/   /'; rm -f "/tmp/shapetest-$$.log"
 
+# DirectWrite's font reader (win32/dwrite) against FreeType, and damaged fonts under the sanitizers
+echo "== dwritetest (host)"
+python3 -I "$here/font/dwritetest.py" | sed 's/^/   /' || { echo "FAIL dwritetest"; exit 1; }
+
+# The rectangle lists of clip and update regions, against bitmaps; the PNG reader of icons, against pictures made in Python. Both under the sanitizers.
+echo "== regiontest, pngtest (host)"
+x=$(mktemp -d /tmp/regiontest-XXXXXX)
+gcc -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o "$x/t" "$here/regiontest.c" && "$x/t" | sed 's/^/   /' || { echo "FAIL regiontest"; rm -rf "$x"; exit 1; }
+rm -rf "$x"
+python3 -I "$here/pngtest.py" | sed 's/^/   /' || { echo "FAIL pngtest"; exit 1; }
+
 rm -rf "$S"; mkdir -p "$S"
 cp -r "$core" "$S/core"
 rm -rf "$S/core/out"

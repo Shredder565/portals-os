@@ -35,6 +35,10 @@ static HRESULT WINAPI obj_QueryInterface(d3d_obj *o, REFIID iid, void **out)
     if (!out) return E_POINTER;
     int ok = IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_ID3D11DeviceChild) || IsEqualGUID(iid, &IID_PortalsD3D11Object);
     for (int i = 0; i < 3 && !ok; i++) if (kind_iid[o->kind][i] && IsEqualGUID(iid, kind_iid[o->kind][i])) ok = 1;
+    if (!ok && o->kind == K_TEX2D && (IsEqualGUID(iid, &IID_IDXGISurface) || IsEqualGUID(iid, &IID_IDXGISurface1) || IsEqualGUID(iid, &IID_IDXGIDeviceSubObject) || IsEqualGUID(iid, &IID_IDXGIObject))) {
+        d3d11_tex2d *t = (d3d11_tex2d *)o;           /* Direct2D draws on textures through this one */
+        if (t->nsub == 1 && !t->fi->block && !t->fi->depth) { t->surface.vtbl = dxgi_surface_vtbl; t->surface.tex = t; InterlockedIncrement(&o->ref); *out = &t->surface; return S_OK; }
+    }
     if (!ok) { *out = NULL; return E_NOINTERFACE; }
     InterlockedIncrement(&o->ref);
     *out = o;

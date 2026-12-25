@@ -133,6 +133,7 @@ int uipi_secure_blocks(const char *what)
     }
     return 1;
 }
+u32 kbd_vk_of_sc(u32 sc);                               /* win32/nls/kernel/kbd.c */
 static u64 send_input(const INPUT_ *uin, u32 n, u32 cb)
 {
     if (cb != sizeof(INPUT_) || !n || n > 64 || !UOK(uin, (size_t)n * cb, 0)) return 0;
@@ -153,6 +154,8 @@ static u64 send_input(const INPUT_ *uin, u32 n, u32 cb)
             e.type = INPUT_KEY;
             e.vk = in[i].ki.vk; e.scancode = in[i].ki.scan;
             e.pressed = !(in[i].ki.flags & 2);         /* KEYEVENTF_KEYUP */
+            if (in[i].ki.flags & 4) { e.vk = 0xE7; e.ch = in[i].ki.scan; e.scancode = 0; }        /* KEYEVENTF_UNICODE: VK_PACKET */
+            else if (in[i].ki.flags & 8) { if (in[i].ki.flags & 1) e.scancode |= 0xE000; e.vk = (u16)kbd_vk_of_sc(e.scancode); }       /* KEYEVENTF_SCANCODE */
         } else if (in[i].type == 0) {                  /* INPUT_MOUSE */
             u32 f = in[i].mi.flags;
             e.type = INPUT_MOUSE;

@@ -49,6 +49,8 @@ BOOL    WINAPI ImageList_GetIconSize(HIMAGELIST il, int *cx, int *cy);
 int     WINAPI ImageList_GetImageCount(HIMAGELIST il);
 void    cc_listview_register(void);
 void    cc_treeview_register(void);
+void    cc_bars_register(void);                     /* bars.c: toolbar, header, rebar, pager */
+void    cc_dates_register(void);                    /* dates.c: calendar, date picker, IP address, hot key, link, ComboBoxEx, animation */
 int     cc_wstr_from(const void *s, int ansi, wchar *out, int n);   /* text of an A or W structure */
 void    cc_wstr_to(const wchar *s, int ansi, void *out, int n);
 

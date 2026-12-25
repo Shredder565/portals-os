@@ -313,26 +313,28 @@ static u32 copy_file(const char *from, const char *to, int fail_if_exists)
     int e = vfs_stat(from, &si);
     if (e) return (u32)e;
     if (si.attr & VFS_ATTR_DIRECTORY) return ERROR_ACCESS_DENIED;
-    if (is_open_path(to) || image_file_busy(to)) return ERROR_SHARING_VIOLATION;
-    sg_lock(&list_lk);
-    int busy = share_conflict(from, WF_A_READ, FILE_SHARE_READ);
-    sg_unlock(&list_lk);
-    if (busy) return ERROR_SHARING_VIOLATION;
-    vfs_file *src, *dst;
-    if ((e = vfs_open(from, VFS_READ, VFS_OPEN_EXISTING, 0, &src))) return (u32)e;
-    e = vfs_open(to, VFS_READ | VFS_WRITE, fail_if_exists ? VFS_CREATE_NEW : VFS_CREATE_ALWAYS, si.attr & 0x27, &dst);
-    if (e && e != VFS_E_ALREADY_EXISTS) { vfs_close(src); return (u32)e == VFS_E_FILE_EXISTS ? VFS_E_FILE_EXISTS : (u32)e; }
+    /* opened like programs open them, so that share modes count: the target may be open elsewhere if that open
+     * shares writing (uv copies into temporary files it holds open) */
+    wf_obj *so, *to_;
+    if ((e = (int)open_obj(from, WF_A_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, VFS_OPEN_EXISTING, 0, &so))) return (u32)e;
+    e = (int)open_obj(to, WF_A_READ | WF_A_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, fail_if_exists ? VFS_CREATE_NEW : VFS_CREATE_ALWAYS, si.attr & 0x27, &to_);
+    if (!to_) { kobj_unref(&so->x.h); return (u32)e; }
+    vfs_file *src = so->f, *dst = to_->f;
     e = 0;
+    u64 dst_off = 0;
     u8 *buf = kmalloc(65536);
     if (!buf) e = ERROR_NOT_ENOUGH_MEMORY;
     while (!e) {
         u32 got, put;
         if ((e = vfs_read(src, buf, 65536, &got)) || !got) break;
+        u64 at = dst_off;
         if ((e = vfs_write(dst, buf, got, &put)) == 0 && put != got) e = VFS_E_DISK_FULL;
+        if (!e) mmsec_after_write(to, at, buf, got);
+        dst_off += got;
     }
     kfree(buf);
-    vfs_close(src);
-    vfs_close(dst);
+    kobj_unref(&so->x.h);
+    kobj_unref(&to_->x.h);
     if (e) { vfs_delete(to); return (u32)e; }
     vfs_set_times(to, 0, 0, si.mtime);                        /* CopyFile keeps the write time and attributes */
     vfs_set_attr(to, si.attr & 0x27);
@@ -1183,10 +1185,14 @@ int winfile_find_program(const char *cwd, const char *prog, char *full, u32 full
     size_t n = strlen(prog);
     if (n > 250) return 2;
     strcpy(name, prog);
-    if (n < 4 || stricmp_(name + n - 4, ".exe")) strcat(name, ".exe");
-    int has_dir = strchr(name, '\\') || strchr(name, '/') || strchr(name, ':');
+    const char *last = prog;                                  /* the file's name without its folder */
+    for (const char *q = prog; *q; q++) if (*q == '\\' || *q == '/' || *q == ':') last = q + 1;
+    const int has_dir = last != prog, exe = n >= 4 && !stricmp_(name + n - 4, ".exe"), dot = strchr(last, '.') != NULL;
     const char *dirs[3] = { cwd, "C:\\PORTALS\\APPS", "C:\\PORTALS\\SYSTEM" };     /* SYSTEM: the shell's own programs (explorer.exe) */
-    for (int i = 0; i < (has_dir ? 1 : 3); i++) {
+    /* a name with an extension is taken as it is ("setup.tmp"), one without gets ".exe"; what is not found that way is tried the other way */
+    for (int k = 0; k < (exe ? 1 : 2); k++) for (int i = 0; i < (has_dir ? 1 : 3); i++) {
+        name[n] = 0;
+        if (!exe && (k == 0) != dot) strcat(name, ".exe");
         if (vfs_full_path(dirs[i], name, cand, sizeof cand)) continue;
         vfs_info vi;
         if (vfs_stat(cand, &vi) || (vi.attr & VFS_ATTR_DIRECTORY)) continue;

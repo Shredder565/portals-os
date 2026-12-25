@@ -9,6 +9,18 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 
+# On GitHub: repeat the failures as annotations, which the run's page shows to everybody.
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    ALL=$(mktemp /tmp/portals-test-all.XXXXXX)
+    exec > >(tee "$ALL") 2>&1
+    annotate() {
+        sleep 1
+        grep -a "model name" /proc/cpuinfo | head -n 1 | sed 's/^model name[^:]*: */::notice title=processor::/'
+        echo "::notice title=checks::$(grep -ac '^ *PASS' "$ALL") passed, $(grep -acE '^ *FAIL( |:)' "$ALL") failed"
+        grep -aE '^ *FAIL( |:)' "$ALL" | head -n 9 | cut -c1-600 | sed 's/^ */::error title=failed::/'
+    }
+fi
+
 IMG=out/portals-core-test.img
 LOG=out/serial.log
 SCREEN=out/screen.png
@@ -102,15 +114,49 @@ check procs    "RESULT procs OK"                                     0
 check waits    "RESULT waits OK"                                     0
 check avx      "RESULT avx OK"                                       0
 check winapi   "RESULT winapi OK"                                    0
+check tzone    "RESULT tzone OK"                                     0
+check locales  "RESULT locales OK"                                   0
+check keys     "RESULT keys OK"                                      0
 check winclip  "RESULT winclip OK"                                    0
+check inirich  "RESULT inirich OK"                                    0
 check filelock "RESULT filelock OK"                                   0
 check sockaio  "RESULT sockaio OK"                                   0
 check commit   "RESULT commit OK"                                    0
 if [ -f out/apps/msvceh.exe ]; then check msvceh "RESULT msvceh OK" 0; else echo "SKIP msvceh (built with clang and lld-link)"; fi
-check cmd      "N=20"                                                7
+check cmd      "N=14"                                                7      # (2+3*4)
 line_check "after sub rc=5" "cmd: call :label with arguments, exit /b"
 line_check "MORE"           "cmd: a pipe into a program, > and >> redirection"
 line_check "two"            "cmd: for /l with a block and an if inside"
+cmd2_ok=1
+while IFS= read -r want; do grep -qxF -- "$want" <<<"$(sed 's/ *$//' <<<"$CLEAN")" || { cmd2_ok=0; echo "   cmdtest2: no line \"$want\""; }; done <<'LINES'
+t1=[one two]
+t2=[two] [one] [two] [ne t] [one 2] [rest two]
+t3=[cmdtest2] [.cmd] [a b.txt] ["a b.txt"] [a b.txt]
+t4=[from "a command"]
+t5=[yes]
+t6=[k1] [k2] [v2:rest,of it]
+t7=[a1b2c3] [3]
+t8=[]
+t9=[q r-s] rc=4
+t10=[nested if]
+t11=[numbers]
+t12
+t12b
+t13=[17] [16]
+t14 rc=6
+3,2,1,
+t16=[pipe failed]
+t17=[undefined ]
+t18="a & b | c > d" & | >
+t19=[cmdtest2] [.cmd]
+t20=["quoted"]
+t21b
+t22
+t23
+t24
+t25=[:where] [cmdtest2.cmd]
+LINES
+if [ $cmd2_ok = 1 ]; then echo "PASS cmd: setlocal, delayed expansion, for /f, call :label, %VAR:a=b%, npm's goto trick (26 lines)"; else echo "FAIL cmd: cmdtest2.cmd"; fail=1; fi
 
 # programs over 2 MB (they were refused until the loader mapped files on demand)
 check big      "RESULT big OK table=400000 ws=demand faults=2 moved=1" 0
@@ -276,17 +322,26 @@ if [ "${SKIP_EXTRA:-0}" != 1 ]; then
     tests/com/run.sh out || fail=1          # COM (regsvr32, CoCreateInstance, BSTR/VARIANT/SAFEARRAY), shell32 (known folders, ShellExecute)
     tests/security/run.sh out || fail=1     # users + tokens + ACLs (two boots), services (SCM, sc, auto-start, failure restart), out-of-process COM, the UAC prompt
     tests/usb/run.sh out ehci-uhci ehci uhci ohci || fail=1   # the same on EHCI (+ UHCI companions), UHCI, OHCI
+    tests/usb/host/run-host.sh || fail=1    # game controllers and USB sound on the host: descriptors, reports, fuzzing
+    tests/usb/run-pads.sh out xhci ehci-uhci uhci ohci || fail=1    # Xbox 360 / One, DualShock 4, DualSense, generic pads (usbredir): XInput, DirectInput 8, winmm, raw input, vibration, hot-plug
+    tests/usb/run-sound.sh out xhci ehci-uhci uhci ohci || fail=1   # USB sound: QEMU's card, a UAC1 headset, a UAC2 DAC with feedback; default device switching
+    tests/setup/run.sh out || fail=1        # installing Portals to a disk: tables, formatters and power cuts (host), portals-setup.exe on virtio/AHCI/NVMe (QEMU)
     tests/acpi/run.sh out || fail=1         # ACPI: AML interpreter (host, iasl), events/EC/power (host), q35 + pc with a fake battery SSDT: tray, WM_POWERBROADCAST, lid, power button, S5
     tests/input/run.sh || fail=1            # touchpads (host): DesignWare I2C model, HID over I2C, Precision Touchpad gestures
     if [ "${GUI_TESTS:-1}" = 1 ]; then tests/gui/run.sh || fail=1; fi
     if [ "${DESKTOP_TESTS:-1}" = 1 ]; then tests/desktop/run.sh out || fail=1; fi   # the Portals desktop (apps/): explorer.exe as shell and file manager, Settings, Task Manager, Notepad, the terminal, Run; two boots + the disk read back
+    if [ "${WEB_TESTS:-1}" = 1 ]; then tests/web/run.sh || fail=1; fi     # the web engine and Dimensions: page and script cases with ASan/UBSan, damaged input, the browser in QEMU against a local server
     if [ "${GPU_TESTS:-1}" = 1 ]; then tests/gpu/run.sh || fail=1; fi   # display drivers: virtio-gpu, std VGA, VMware SVGA, GOP
     if [ "${GEN9_TESTS:-1}" = 1 ]; then tests/gpu/gen9/run.sh || fail=1; fi   # 3D on Intel Gen9: shader compiler, batches and kernel submission on an interpreter (host; no real GPU)
     if [ "${REALAPPS_TESTS:-1}" = 1 ]; then tests/realapps/run.sh || fail=1; fi   # programs we did not write (Rust, Go, Haskell, MSVC, mingw; Python, Node.js, Tk), downloaded on demand; SKIP when offline
+    tests/msi/run.sh out || fail=1          # setup programs: Windows Installer packages, cabinets, NSIS, Settings > Apps
+    tests/nls/run.sh out || fail=1          # time zones, SNTP, regions, code pages, keyboard layouts
     if [ "${GL_TESTS:-1}" = 1 ]; then tests/opengl/run.sh || fail=1; fi   # OpenGL: GLSL compiler, JIT vs interpreter, conformance against Mesa (host), the demos in QEMU
     if [ "${D3D_TESTS:-1}" = 1 ]; then tests/d3d/run.sh || fail=1; fi     # Direct3D 9 / 11 + DXGI: shader translators, 13 scenes against OpenGL (host, our DLLs under Wine's loader), the demos in QEMU
+    if [ "${D2D_TESTS:-1}" = 1 ]; then tests/d2d/run.sh || fail=1; fi     # Direct2D + DirectWrite layout + WIC: geometry, line breaking and picture files (host), the interfaces (our DLLs under Wine's loader; again in QEMU), a picture through HWND, DXGI and DC targets
 fi
 
+if [ -n "${GITHUB_ACTIONS:-}" ]; then annotate; fi
 if [ $fail != 0 ]; then
     echo "== FAILED. Serial log ($LOG):"
     echo "$CLEAN" | tail -n 60

@@ -243,6 +243,8 @@ static void port_init(actrl *ctl, volatile u8 *hba, int n, int irq)
     model[40] = 0;
     for (int i = 39; i >= 0 && model[i] == ' '; i--) model[i] = 0;
     unit++;
+    memcpy(a->blk.model, model, 41);
+    for (int i = 0, k = 0; i < 20; i++) { char ch = (char)(i & 1 ? id[10 + i / 2] : id[10 + i / 2] >> 8); if (ch > ' ' && ch < 127) a->blk.serial[k++] = ch; }
     a->blk.sector_size = ss;
     a->blk.sectors = sectors;
     a->blk.read = ah_read; a->blk.write = ah_write; a->blk.flush = ah_flush;

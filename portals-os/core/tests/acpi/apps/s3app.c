@@ -108,7 +108,11 @@ int main(int argc, char **argv)
     CloseHandle(file);
     unsigned long long secs = ((((unsigned long long)t1.dwHighDateTime << 32) | t1.dwLowDateTime) - (((unsigned long long)t0.dwHighDateTime << 32) | t0.dwLowDateTime)) / 10000000;
     int ok = ret == 1 && got_suspend && got_resume > got_suspend && ticks_ok && io_ok && rounds > 0 && w && !strcmp(back, "before after\r\n");
-    printf("RESULT s3app %s ret=%ld suspend=%ld resume=%ld user=%ld clocks=%ld file=%d disk=%ld/%ld seconds=%llu\n", ok ? "OK" : "FAILED", ret, got_suspend, got_resume, got_user, ticks_ok, w, io_ok, rounds, secs);
+    char line[400];                                          /* in one piece: the kernel logs from other CPUs meanwhile */
+    int len = snprintf(line, sizeof line, "RESULT s3app %s ret=%ld suspend=%ld resume=%ld user=%ld clocks=%ld file=%d disk=%ld/%ld seconds=%llu\n", ok ? "OK" : "FAILED", ret, got_suspend, got_resume, got_user, ticks_ok, w, io_ok, rounds, secs);
+    fflush(stdout);
+    DWORD wrote;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, (DWORD)len, &wrote, NULL);
     if (h) DestroyWindow(h);
     return ok ? 0 : 1;
 }

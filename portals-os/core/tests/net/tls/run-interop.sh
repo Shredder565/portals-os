@@ -79,6 +79,40 @@ s "TLS1.2 ECDHE-ECDSA-AES256-GCM" "" "-tls1_2 -cipher ECDHE-ECDSA-AES256-GCM-SHA
 s "TLS1.2 ECDHE-RSA-CHACHA20" "" "-tls1_2 -cipher ECDHE-RSA-CHACHA20-POLY1305" leaf-rsa-chain.pem leaf-rsa.key
 s "TLS1.2 ECDHE-RSA-AES128-GCM, RSA-4096" "" "-tls1_2 -cipher ECDHE-RSA-AES128-GCM-SHA256" leaf-rsa4096-chain.pem leaf-rsa4096.key
 s "TLS1.3 ALPN" "--alpn http/1.1" "-tls1_3 -alpn h2,http/1.1" leaf-ec-chain.pem leaf-ec.key
+# sessions, client certificates and stapled OCSP answers, both ways
+c2() {  # NAME "s_server args" "client args" WORD: two connections allowed
+    port=$((port + 1)); n=$((n + 1))
+    (cd "$D" && exec timeout 30 openssl s_server -accept $port -naccept 2 -rev $2) >/tmp/interop-s.log 2>&1 &
+    spid=$!
+    out=$(timeout 60 "$T" client 127.0.0.1 $port "$D/roots.pem" --name portals-tls.example $3 2>&1 | grep RESULT); pkill_server
+    if [[ "$out" == "RESULT ok $4"* ]]; then echo "PASS interop client $1: ${out#RESULT ok }"; else echo "FAIL interop client $1: $out"; tail -3 /tmp/interop-s.log | sed 's/^/     /'; fail=1; fi
+}
+c2 "TLS1.3 resumes" "$EC -tls1_3" "--twice" resumed
+c2 "TLS1.3 resumes, AES-256" "$RSA -tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384" "--twice" resumed
+c2 "TLS1.3 resumes after HelloRetryRequest" "$EC -tls1_3 -groups P-256" "--twice" resumed
+c2 "TLS1.2 resumes with a ticket" "$EC -tls1_2" "--twice" resumed
+c2 "TLS1.2 resumes with a session id" "$RSA -tls1_2 -no_ticket" "--twice --v12" resumed
+for v in tls1_2 tls1_3; do
+    c2 "$v client certificate EC" "$EC -$v -Verify 2 -CAfile roots.pem -verify_return_error" "--cert $D/client-ec-chain.pem $D/client-ec.key" "with our certificate"
+    c2 "$v client certificate RSA" "$EC -$v -Verify 2 -CAfile roots.pem -verify_return_error" "--cert $D/client-rsa-chain.pem $D/client-rsa.key" "with our certificate"
+    c2 "$v stapled OCSP response" "$EC -$v -status_file ocsp-good.der" "--staple" stapled
+done
+s2() {  # NAME "server args" "s_client args" WORD: openssl keeps a session (-sess_out) and comes again (-sess_in)
+    port=$((port + 1)); n=$((n + 1))
+    "$T" server $port "$D/leaf-ec-chain.pem" "$D/leaf-ec.key" $2 >/tmp/interop-t.log 2>&1 & spid=$!
+    sleep 0.3
+    for k in 1 2; do
+        [ $k = 2 ] && [ "$4" != resumed ] && break
+        out=$( (echo hello-portals; sleep 1) | timeout 30 openssl s_client -connect 127.0.0.1:$port -CAfile "$D/roots.pem" -servername portals-tls.example $3 $( [ "$4" = resumed ] && { [ $k = 1 ] && echo "-sess_out /tmp/interop-sess" || echo "-sess_in /tmp/interop-sess"; } ) 2>&1)
+    done
+    wait $spid 2>/dev/null; spid=
+    if grep -q "pong hello-portals" <<<"$out" && grep -q "RESULT server $4" /tmp/interop-t.log; then echo "PASS interop server $1"
+    else echo "FAIL interop server $1"; tail -4 /tmp/interop-t.log | sed 's/^/     /'; grep -iE "error|alert|Reused" <<<"$out" | head -4 | sed 's/^/     /'; fail=1; fi
+}
+s2 "TLS1.3 resumed by openssl" "--tickets" "-tls1_3" resumed
+s2 "TLS1.2 resumed by openssl" "--tickets" "-tls1_2" resumed
+s2 "TLS1.3 asks openssl for a certificate" "--ask $D/roots.pem" "-tls1_3 -cert $D/client-ec.pem -key $D/client-ec.key -cert_chain $D/int-ec.pem" client-certificate
+s2 "TLS1.2 asks openssl for a certificate" "--ask $D/roots.pem" "-tls1_2 -cert $D/client-rsa.pem -key $D/client-rsa.key -cert_chain $D/int-ec.pem" client-certificate
 pkill_server
 echo "== interop: $n connections, $( [ $fail = 0 ] && echo "all passed" || echo "FAILURES" )"
 exit $fail

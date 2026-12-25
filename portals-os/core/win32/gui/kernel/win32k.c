@@ -252,7 +252,7 @@ static u64 k_GetClassInfo(const wchar *uname, WNDCLASSEX_ *out)
 }
 
 /* ==== message queues ===================================================== */
-typedef struct { HWND hwnd; UINT msg; WPARAM wp; LPARAM lp; DWORD time; POINT pt; int sent; } qmsg;
+typedef struct { HWND hwnd; UINT msg; WPARAM wp; LPARAM lp; DWORD time; POINT pt; int sent; u32 sender; } qmsg;      /* sender: a SendMessage that waits (sendrec), or 0 */
 #define QCAP 512
 typedef struct msgq {
     struct msgq *next;
@@ -263,10 +263,36 @@ typedef struct msgq {
     DWORD last_time;
     POINT last_pt;
     u8 keys[256];                 /* GetKeyState: the keyboard as the messages taken so far saw it */
+    u16 dead;                     /* TranslateMessage: the dead key that waits for its letter */
     kevent_t ev;                  /* set when something arrives */
 } msgq;
 static msgq *queues;
 static u32 queue_drops;
+
+/* SendMessage to a window of another thread. The message goes to its queue as a sent one with the number of a record; the
+ * sender waits (UM_WAIT) on its own queue's event, so that it can deliver messages sent to it meanwhile, as on Windows. */
+typedef struct sendrec {
+    struct sendrec *next;
+    u32 id, from, to;                      /* threads */
+    int state;                             /* 0 waiting, 1 answered, 2 the receiver is gone, 3 nobody waits any more */
+    u64 result;
+    u8 *data; u32 size;                    /* what came with it (kernel copy); then the answer */
+    void *uback; u32 back;                 /* the sender's buffer for the answer */
+} sendrec;
+static sendrec *sends;
+static u32 send_id;
+static sendrec *send_find(u32 id) { sendrec *s = sends; while (s && s->id != id) s = s->next; return id ? s : NULL; }
+static void send_free(sendrec *r) { for (sendrec **pp = &sends; *pp; pp = &(*pp)->next) if (*pp == r) { *pp = r->next; break; } kg_free(r->data); kg_free(r); }
+static msgq *q_for(u32 tid, int create);
+static void send_done(u32 id, int state, u64 result)
+{
+    sendrec *r = send_find(id);
+    if (!r || r->state == 1 || r->state == 2) return;
+    if (r->state == 3) { send_free(r); return; }
+    r->state = state; r->result = result;
+    msgq *q = q_for(r->from, 0);
+    if (q) kevent_set(&q->ev);
+}
 
 static msgq *q_for(u32 tid, int create)
 {
@@ -290,7 +316,7 @@ void queue_post(u32 tid, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, int sent)
     }
     if (q->head - q->tail >= QCAP) { if (!queue_drops++) kg_log("[gui] message queue of thread %u full: dropping messages\n", tid); return; }
     qmsg *m = &q->ring[q->head % QCAP];
-    m->hwnd = hwnd; m->msg = msg; m->wp = wp; m->lp = lp; m->sent = sent;
+    m->hwnd = hwnd; m->msg = msg; m->wp = wp; m->lp = lp; m->sent = sent; m->sender = 0;
     m->time = (DWORD)kg_ms(); m->pt.x = g_mouse_x; m->pt.y = g_mouse_y;
     q->head++;
     kevent_set(&q->ev);
@@ -373,15 +399,14 @@ static int timer_due(u32 tid, MSG *m, HWND hwnd, UINT lo, UINT hi, int remove, u
 static wnd *find_paint(wnd *w, u32 tid, HWND filter)
 {
     if (!(w->style & WS_VISIBLE)) return NULL;
-    if (w->tid == tid && w->has_upd && !w->destroying) {
+    if (w->tid == tid && (w->upd.n || w->intpaint) && !w->destroying) {
         if (!filter || filter == (HWND)-1) return w;
         wnd *f = wnd_get(filter);
         if (f && is_child_of(w, f)) return w;
     }
-    wnd *kids[256];
-    int n = 0;
-    for (wnd *c = w->child; c && n < 256; c = c->next) kids[n++] = c;
-    for (int i = n - 1; i >= 0; i--) { wnd *r = find_paint(kids[i], tid, filter); if (r) return r; }
+    /* from the top of the z-order down, as Windows does: a sibling below that has no WS_CLIPSIBLINGS paints later, over the ones above
+     * (setup programs lay a page over the parts of their window that way) */
+    for (wnd *c = w->child; c; c = c->next) { wnd *r = find_paint(c, tid, filter); if (r) return r; }
     return NULL;
 }
 
@@ -404,25 +429,58 @@ int user_paint_pending(void)
 
 static void wake_painter(wnd *w) { msgq *q = q_for(w->tid, 0); if (q) kevent_set(&q->ev); }
 
-void wnd_invalidate(wnd *w, const rect_t *r, int erase)
+/* kids: 0 the children too unless the window has WS_CLIPCHILDREN, 1 all of them (RDW_ALLCHILDREN), 2 none (RDW_NOCHILDREN) */
+static void inval(wnd *w, const rgn_t *r, int erase, int kids)
 {
     if (!w || w->destroying) return;
-    rect_t full = mkrect(0, 0, client_w(w), client_h(w));
-    rect_t a = r ? r_and(*r, full) : full;
-    if (r_empty(&a)) return;
-    w->upd = w->has_upd ? r_or(w->upd, a) : a;
-    w->has_upd = 1;
+    const rect_t full = mkrect(0, 0, client_w(w), client_h(w));
+    rgn_t a = { 0, 0, NULL };
+    if (r ? rgn_op_rect(&a, r, full, RGN_AND_) : rgn_rect(&a, full)) return;
+    if (!a.n) return;
+    if (rgn_op(&w->upd, &w->upd, &a, RGN_OR_)) rgn_rect(&w->upd, full);
     if (erase) w->erase = 1;
     wake_painter(w);
     /* the parent paints over its children (no WS_CLIPCHILDREN): they paint again after it */
-    if (w->style & WS_CLIPCHILDREN) return;
-    for (wnd *c = w->child; c; c = c->next) {
+    if (kids != 2 && (kids == 1 || !(w->style & WS_CLIPCHILDREN))) for (wnd *c = w->child; c; c = c->next) {
         if (!(c->style & WS_VISIBLE)) continue;
-        rect_t cr = r_and(a, mkrect(c->x, c->y, c->x + c->w, c->y + c->h));
-        if (r_empty(&cr)) continue;
-        cr = r_off(cr, -c->x - c->ncl, -c->y - c->nct);
-        wnd_invalidate(c, &cr, 1);
-        c->created |= 2;                     /* its border must be drawn again too */
+        rgn_t cr = { 0, 0, NULL };
+        if (!rgn_op_rect(&cr, &a, mkrect(c->x, c->y, c->x + c->w, c->y + c->h), RGN_AND_) && cr.n) {
+            rgn_offset(&cr, -c->x - c->ncl, -c->y - c->nct);
+            inval(c, &cr, 1, kids);
+            c->created |= 2;                     /* its border must be drawn again too */
+        }
+        rgn_free(&cr);
+    }
+    rgn_free(&a);
+}
+void wnd_invalidate_rgn(wnd *w, const rgn_t *r, int erase) { inval(w, r, erase, 0); }
+void wnd_invalidate(wnd *w, const rect_t *r, int erase)
+{
+    rect_t k = r ? *r : mkrect(0, 0, 0, 0);
+    const rgn_t q = { r_empty(&k) ? 0 : 1, 0, &k };
+    if (!r || q.n) inval(w, r ? &q : NULL, erase, 0);
+}
+static void validate(wnd *w, const rgn_t *r, int kids)
+{
+    if (!r) rgn_free(&w->upd); else if (w->upd.n) rgn_op(&w->upd, &w->upd, r, RGN_DIFF_);
+    if (!w->upd.n) w->erase = 0;
+    if (kids == 2 || (kids == 0 && (w->style & WS_CLIPCHILDREN))) return;
+    for (wnd *c = w->child; c; c = c->next) {
+        rgn_t cr = { 0, 0, NULL };
+        if (!r) validate(c, NULL, kids);
+        else if (!rgn_copy(&cr, r)) { rgn_offset(&cr, -c->x - c->ncl, -c->y - c->nct); validate(c, &cr, kids); }
+        rgn_free(&cr);
+    }
+}
+
+/* SW_SCROLLCHILDREN: the children that touch the rectangle move with it (their pixels were moved already) */
+void wnd_scroll_children(wnd *w, const rect_t *r, int dx, int dy)
+{
+    for (wnd *c = w->child; c; c = c->next) {
+        const rect_t cr = mkrect(c->x, c->y, c->x + c->w, c->y + c->h), k = r ? r_and(cr, *r) : cr;
+        if (r && r_empty(&k)) continue;
+        c->x += dx; c->y += dy;
+        wnd_post_sent(c, WM_MOVE, 0, ((LPARAM)(u16)(c->y + c->nct) << 16) | (u16)(c->x + c->ncl));
     }
 }
 
@@ -471,17 +529,57 @@ static u64 k_Invalidate(int op, HWND h, RECT *ur, BOOL erase)
         else if (w) wnd_invalidate(w, has_r ? &r : NULL, erase);
         else res = 0;
     } else if (op == 1) {
+        const rgn_t q = { has_r && !r_empty(&r) ? 1 : 0, 0, &r };
         if (!w) res = 0;
-        else if (!has_r || (r.l <= w->upd.l && r.t <= w->upd.t && r.r >= w->upd.r && r.b >= w->upd.b)) { w->has_upd = 0; w->erase = 0; }
+        else validate(w, has_r ? &q : NULL, 2);
     } else {
         if (!w) res = 0;
         else {
-            res = w->has_upd;
-            if (ur && UOK(ur, sizeof(RECT), 1)) { if (w->has_upd) memcpy(ur, &w->upd, sizeof(RECT)); else memset(ur, 0, sizeof(RECT)); }
+            res = w->upd.n != 0;
+            const rect_t b = rgn_box(&w->upd);
+            if (ur && UOK(ur, sizeof(RECT), 1)) memcpy(ur, &b, sizeof(RECT));
         }
     }
     W32_UNLOCK();
     return res;
+}
+
+/* NR_Region: regions of windows (lock held) */
+u64 wnd_region_op(int op, HWND h, HRGN rg, int c, int d)
+{
+    (void)d;
+    wnd *w = wnd_get(h);
+    rgn_t q = { 0, 0, NULL };
+    u64 r = 0;
+    if (!w) return 0;
+    switch (op) {
+    case RG_UPDATE: r = gdi_rgn_put(rg, &w->upd) ? 0 : (u64)rgn_type(&w->upd); break;
+    case RG_REDRAW: {
+        const int kids = c & 0x80 ? 1 : c & 0x40 ? 2 : 0;
+        if (rg && gdi_rgn_take(rg, &q)) return 0;
+        if (c & 1) { inval(w, rg ? &q : NULL, (c & 4) != 0, kids); if (c & 0x400) wm_paint_nc(w); }
+        else if (c & 8) { validate(w, rg ? &q : NULL, kids); if (c & 0x20) w->erase = 0; }
+        if (c & 2) { w->intpaint = 1; wake_painter(w); }
+        else if (c & 0x10) w->intpaint = 0;
+        r = 1;
+        break;
+    }
+    case RG_SETWINDOW: {
+        extern int uipi_allows(wnd *w, UINT msg);
+        if (!uipi_allows(w, 0xFFFFFFFFu) || (rg && gdi_rgn_take(rg, &q))) return 0;
+        rgn_t *n = rg ? kg_alloc(sizeof *n) : NULL;
+        if (rg && !n) { rgn_free(&q); return 0; }
+        if (n) *n = q;
+        if (w->rgn) { rgn_free(w->rgn); kg_free(w->rgn); }
+        w->rgn = n;
+        if (!w->parent) wm_dirty_window(w);
+        else if (c && (w->style & WS_VISIBLE)) { wnd_expose(w->parent, mkrect(w->x, w->y, w->x + w->w, w->y + w->h)); wnd_invalidate(w, NULL, 1); }
+        return 1;
+    }
+    case RG_GETWINDOW: r = w->rgn && !gdi_rgn_put(rg, w->rgn) ? (u64)rgn_type(w->rgn) : 0; break;
+    }
+    rgn_free(&q);
+    return r;
 }
 
 static u64 k_BeginPaint(HWND h, PAINTSTRUCT *ups)
@@ -490,10 +588,11 @@ static u64 k_BeginPaint(HWND h, PAINTSTRUCT *ups)
     W32_LOCK();
     wnd *w = wnd_get(h);
     if (!w) { W32_UNLOCK(); return 0; }
-    rect_t upd = w->has_upd ? w->upd : mkrect(0, 0, 0, 0);
+    const rect_t upd = rgn_box(&w->upd);
     int erase = w->erase;
-    w->has_upd = 0; w->erase = 0;
-    HDC dc = gdi_window_dc(w, 1, &upd);
+    HDC dc = gdi_window_dc(w, 1, &w->upd);
+    if (dc) w->erase = 0;
+    w->intpaint = 0;
     W32_UNLOCK();
     memset(ups, 0, sizeof *ups);
     ups->hdc = dc;
@@ -642,8 +741,11 @@ static void free_window(wnd *w)
     for (int k = 0; k < MAXTIMERS; k++) if (timers[k].used && timers[k].hwnd == w->hwnd) timers[k].used = 0;
     for (prop **pp = &props; *pp; ) { if ((*pp)->h == w->hwnd) { prop *p = *pp; *pp = p->next; kg_free(p); } else pp = &(*pp)->next; }
     kg_free(w->text);
+    kg_free(w->icon_px);
     kg_free(w->extra);
     kg_free(w->menu_items);
+    rgn_free(&w->upd);
+    if (w->rgn) { rgn_free(w->rgn); kg_free(w->rgn); }
     w->magic = 0;
     wtab[i] = NULL;
     kg_free(w);
@@ -702,7 +804,13 @@ void user_thread_exit(u32 tid, u32 pid, int last)
     clip_thread_exit(tid, pid);
     shell_thread_exit(tid);
     for (msgq **pp = &queues; *pp; ) {
-        if ((*pp)->tid == tid) { msgq *q = *pp; *pp = q->next; kg_free(q); }
+        if ((*pp)->tid == tid) {
+            msgq *q = *pp;
+            *pp = q->next;
+            for (sendrec *s = sends, *n; s; s = n) { n = s->next; if (s->from == tid) { if (s->state == 0) s->state = 3; else send_free(s); } }
+            for (sendrec *s = sends, *n; s; s = n) { n = s->next; if (s->to == tid) send_done(s->id, 2, 0); }
+            kg_free(q);
+        }
         else pp = &(*pp)->next;
     }
     if (last) {
@@ -711,6 +819,8 @@ void user_thread_exit(u32 tid, u32 pid, int last)
             else pp = &(*pp)->next;
         }
         gdi_process_exit(pid);
+        um_process_gone(pid);
+        font_process_exit(pid);
     }
     if (g_capture && g_capture->tid == tid) g_capture = NULL;
     if (!g_active) activate_next(NULL);
@@ -844,8 +954,10 @@ static u64 k_SetWindowPos(HWND h, HWND after, u64 xy, u64 cxcy, UINT flags)
     wnd *w = wnd_get(h);
     if (!w || !uipi_allows(w, UIPI_CHANGE)) { W32_UNLOCK(); return 0; }
     if (flags & SWP_FRAMECHANGED) {
-        nc_metrics(w->style, w->exstyle, w->parent != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
-        if (w->menu_h) w->nct += w->menu_h;
+        if (!w->nc_custom) {
+            nc_metrics(w->style, w->exstyle, w->parent != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
+            if (w->menu_h) w->nct += w->menu_h;
+        }
         wm_paint_nc(w); wnd_invalidate(w, NULL, 1);
     }
     wnd_set_pos(w, x, y, cx, cy, !(flags & SWP_NOMOVE), !(flags & SWP_NOSIZE));
@@ -961,14 +1073,14 @@ static HWND window_from_point(int x, int y)
 {
     for (wnd *t = g_ztop; t; t = t->znext) {
         if (!(t->style & WS_VISIBLE) || t->minimized) continue;
-        if (x >= t->x && y >= t->y && x < t->x + t->w && y < t->y + t->h) {
+        if (x >= t->x && y >= t->y && x < t->x + t->w && y < t->y + t->h && (!t->rgn || rgn_has(t->rgn, x - t->x, y - t->y))) {
             wnd *w = t;
             for (int again = 1; again; ) {
                 again = 0;
                 int cx, cy;
                 wnd_client_screen(w, &cx, &cy);
                 for (wnd *c = w->child; c; c = c->next)
-                    if ((c->style & WS_VISIBLE) && x - cx >= c->x && y - cy >= c->y && x - cx < c->x + c->w && y - cy < c->y + c->h) { w = c; again = 1; break; }
+                    if ((c->style & WS_VISIBLE) && x - cx >= c->x && y - cy >= c->y && x - cx < c->x + c->w && y - cy < c->y + c->h && (!c->rgn || rgn_has(c->rgn, x - cx - c->x, y - cy - c->y))) { w = c; again = 1; break; }
             }
             return w->hwnd;
         }
@@ -1188,8 +1300,9 @@ static u64 k_Metrics(int op, int i, void *out)
     case 5: case 6: return 1;            /* SM_CXBORDER */
     case 7: case 8: return 1;            /* SM_CXDLGFRAME */
     case 11: case 12: return 32;         /* SM_CXICON */
-    case 13: case 14: return 24;         /* SM_CXCURSOR */
-    case 15: return 0;                   /* SM_CYMENU */
+    case 13: case 14: return 32;         /* SM_CXCURSOR */
+    case 9: case 10: case 20: case 21: return 17;        /* SM_CYVTHUMB, SM_CXHTHUMB, SM_CYVSCROLL, SM_CXHSCROLL */
+    case 15: return MENUBAR_H;           /* SM_CYMENU */
     case 16: return W;                   /* SM_CXFULLSCREEN */
     case 17: return wa.b - wa.t - CAPTION_H;
     case 19: return 1;                   /* SM_MOUSEPRESENT */
@@ -1204,7 +1317,18 @@ static u64 k_Metrics(int op, int i, void *out)
     case 61: return wa.r - wa.l; case 62: return wa.b - wa.t;
     case 75: return 1;                   /* SM_MOUSEWHEELPRESENT */
     case 78: return W; case 79: return H;
-    case 80: return 1;                   /* SM_CMONITORS */
+    case 80: case 81: return 1;          /* SM_CMONITORS, SM_SAMEDISPLAYFORMAT */
+    case 38: case 39: return 75;         /* SM_CXICONSPACING */
+    case 45: case 46: return 2;          /* SM_CXEDGE */
+    case 47: case 48: return 160;        /* SM_CXMINSPACING */
+    case 51: return 22; case 52: case 53: return 22;     /* SM_CYSMCAPTION, SM_CXSMSIZE */
+    case 54: case 55: return 19;         /* SM_CXMENUSIZE */
+    case 57: return 160; case 58: return CAPTION_H;      /* SM_CXMINIMIZED */
+    case 59: return W + 12; case 60: return H + 12;      /* SM_CXMAXTRACK */
+    case 68: case 69: return 4;          /* SM_CXDRAG */
+    case 71: case 72: return 15;         /* SM_CXMENUCHECK */
+    case 83: case 84: return 1;          /* SM_CXFOCUSBORDER */
+    case 91: return 1;                   /* SM_MOUSEHORIZONTALWHEELPRESENT */
     }
     return 0;
 }
@@ -1295,9 +1419,11 @@ static u64 k_SetLong(HWND h, int i, LONG_PTR v, int size, int unicode)
     case GWL_STYLE: {
         UINT vis = w->style & WS_VISIBLE;
         w->style = ((UINT)v & ~WS_VISIBLE) | vis;
-        nc_metrics(w->style, w->exstyle, w->parent != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
         if ((w->style & WS_CAPTION) != WS_CAPTION) w->menu_h = 0;
-        if (w->menu_h) w->nct += w->menu_h;
+        if (!w->nc_custom) {
+            nc_metrics(w->style, w->exstyle, w->parent != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
+            if (w->menu_h) w->nct += w->menu_h;
+        }
         if (((UINT)v & WS_VISIBLE) && !vis) wnd_show(w, SW_SHOWNA);
         wm_paint_nc(w);
         wnd_invalidate(w, NULL, 1);
@@ -1400,13 +1526,22 @@ static u64 k_Text(int op, HWND h, wchar *ubuf, int n)
 }
 
 /* ==== the message loop ==================================================== */
-static void key_state_update(msgq *q, UINT msg, WPARAM vk)
+static void key_state_one(msgq *q, int down, UINT vk)
 {
-    vk &= 0xFF;
-    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
-        if (!(q->keys[vk] & 0x80)) q->keys[vk] ^= 1;
-        q->keys[vk] |= 0x80;
-    } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP) q->keys[vk] &= 0x7F;
+    if (down) { if (!(q->keys[vk] & 0x80)) q->keys[vk] ^= 1; q->keys[vk] |= 0x80; } else q->keys[vk] &= 0x7F;
+}
+static void key_state_update(msgq *q, UINT msg, WPARAM wp, LPARAM lp)
+{
+    const UINT vk = (UINT)wp & 0xFF;
+    const int down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    if (!down && msg != WM_KEYUP && msg != WM_SYSKEYUP) return;
+    if (vk >= VK_SHIFT && vk <= VK_MENU) {                 /* the message has the generic key, its lParam which one it was */
+        const int right = vk == VK_SHIFT ? (lp >> 16 & 0xFF) == 0x36 : (lp >> 24 & 1) != 0;
+        const UINT l = 0xA0 + (vk - VK_SHIFT) * 2;
+        key_state_one(q, down, l + (UINT)right);
+        if (!down && q->keys[l + (UINT)!right] & 0x80) return;              /* the other one is still held */
+    }
+    key_state_one(q, down, vk);
 }
 
 /* one look at the queue (lock held) */
@@ -1414,9 +1549,9 @@ static int next_message(msgq *q, MSG *m, HWND hwnd, UINT lo, UINT hi, u32 flags,
 {
     for (u32 i = q->tail; i != q->head; ) {             /* sent messages first, any window */
         qmsg *e = &q->ring[i % QCAP];
-        if (e->hwnd && !wnd_get(e->hwnd)) { q_remove_at(q, i); continue; }
+        if (e->hwnd && !wnd_get(e->hwnd)) { const u32 s = e->sender; q_remove_at(q, i); send_done(s, 2, 0); continue; }
         if (!e->sent) { i++; continue; }
-        m->hwnd = e->hwnd; m->message = e->msg; m->wParam = e->wp; m->lParam = e->lp; m->time = e->time; m->pt = e->pt;
+        m->hwnd = e->hwnd; m->message = e->msg; m->wParam = e->wp; m->lParam = e->lp; m->time = e->time; m->pt = e->pt; m->sender = e->sender;
         q_remove_at(q, i);
         return GM_SENT;
     }
@@ -1426,13 +1561,14 @@ static int next_message(msgq *q, MSG *m, HWND hwnd, UINT lo, UINT hi, u32 flags,
         return timer_due(q->tid, m, NULL, 0, 0, 0, next_due) ? GM_MSG : GM_NONE;
     }
     int remove = flags & GMF_REMOVE;
+    m->sender = 0;
     for (u32 i = q->tail; i != q->head; i++) {
         qmsg *e = &q->ring[i % QCAP];
         if (!matches(e, hwnd, lo, hi)) continue;
         m->hwnd = e->hwnd; m->message = e->msg; m->wParam = e->wp; m->lParam = e->lp; m->time = e->time; m->pt = e->pt;
         if (remove) {
             q_remove_at(q, i);
-            if (m->message >= WM_KEYDOWN && m->message <= WM_SYSKEYUP) key_state_update(q, m->message, m->wParam);
+            if (m->message >= WM_KEYDOWN && m->message <= WM_SYSKEYUP) key_state_update(q, m->message, m->wParam, m->lParam);
             if (m->message >= WM_MOUSEFIRST && m->message <= WM_MOUSELAST) {
                 q->keys[VK_LBUTTON] = (m->wParam & MK_LBUTTON) ? 0x80 : 0;
                 q->keys[VK_RBUTTON] = (m->wParam & MK_RBUTTON) ? 0x80 : 0;
@@ -1482,28 +1618,118 @@ static u64 k_GetMessage(MSG *um, HWND hwnd, UINT lo, UINT hi, u32 flags, u64 tim
     }
 }
 
-/* TranslateMessage: WM_KEYDOWN -> WM_CHAR (US layout), put in front of the queue */
-static wchar vk_char(UINT vk, int shift, int caps, int ctrl)
+u64 user_send_op(int op, u64 a, u64 b, u64 c, u64 d)
 {
-    static const char sh_digits[] = ")!@#$%^&*(";
-    if (ctrl && vk >= 'A' && vk <= 'Z') return (wchar)(vk - 'A' + 1);
-    if (ctrl && vk == 0xDB) return 27;
-    if (ctrl) return 0;
-    if (vk >= 'A' && vk <= 'Z') return (wchar)((shift ^ caps) ? vk : vk + 32);
-    if (vk >= '0' && vk <= '9') return shift ? (wchar)sh_digits[vk - '0'] : (wchar)vk;
-    if (vk >= 0x60 && vk <= 0x69) return (wchar)('0' + vk - 0x60);
-    switch (vk) {
-    case VK_SPACE: return ' '; case VK_RETURN: return '\r'; case VK_BACK: return 8; case VK_TAB: return 9;
-    case VK_ESCAPE: return 27;
-    case 0x6A: return '*'; case 0x6B: return '+'; case 0x6D: return '-'; case 0x6E: return '.'; case 0x6F: return '/';
-    case 0xBA: return shift ? ':' : ';'; case 0xBB: return shift ? '+' : '='; case 0xBC: return shift ? '<' : ',';
-    case 0xBD: return shift ? '_' : '-'; case 0xBE: return shift ? '>' : '.'; case 0xBF: return shift ? '?' : '/';
-    case 0xC0: return shift ? '~' : '`'; case 0xDB: return shift ? '{' : '['; case 0xDC: return shift ? '|' : '\\';
-    case 0xDD: return shift ? '}' : ']'; case 0xDE: return shift ? '"' : '\'';
+    if (op == UM_SEND) {
+        send_args s;
+        if (!UOK(a, sizeof s, 0)) return 0;
+        memcpy(&s, (const void *)a, sizeof s);
+        if (s.size > 16u << 20 || s.back > 16u << 20 || (s.size && !UOK(s.data, s.size, 0)) || (s.back && !UOK(s.lp, s.back, 1))) return 0;
+        sendrec *r = kg_zalloc(sizeof *r);
+        u8 *data = s.size ? kg_alloc(s.size) : NULL;
+        if (!r || (s.size && !data)) { kg_free(r); kg_free(data); return 0; }
+        if (s.size) memcpy(data, s.data, s.size);
+        W32_LOCK();
+        wnd *w = wnd_get(s.hwnd);
+        msgq *mine = q_for(current_tid(), 1), *q = w ? q_for(w->tid, 1) : NULL;
+        u64 res = 0;
+        if (w && !uipi_allows(w, s.msg)) res = ~0ull;
+        else if (w && mine && q && q->head - q->tail < QCAP) {
+            if (!mine->pid) mine->pid = current_pid();
+            if (!++send_id) send_id = 1;
+            r->id = send_id; r->from = current_tid(); r->to = w->tid; r->data = data; r->size = s.size; r->uback = (void *)s.lp; r->back = s.back;
+            r->next = sends; sends = r;
+            queue_post(w->tid, w->hwnd, s.msg, s.wp, s.lp, 1);
+            q->ring[(q->head - 1) % QCAP].sender = r->id;
+            res = r->id;
+            r = NULL; data = NULL;
+        }
+        W32_UNLOCK();
+        kg_free(r); kg_free(data);
+        return res;
     }
-    return 0;
+    if (op == UM_WAIT) {
+        if (!UOK(c, sizeof(MSG), 1)) return GM_NONE;
+        const u64 end = b ? kg_ms() + b : 0;
+        for (;;) {
+            MSG m;
+            memset(&m, 0, sizeof m);
+            W32_LOCK();
+            msgq *q = q_for(current_tid(), 0);
+            sendrec *r = send_find((u32)a);
+            if (!r || !q || r->from != current_tid()) { W32_UNLOCK(); return GM_QUIT; }
+            if (r->state) {
+                const int gone = r->state == 2;
+                m.wParam = r->result;
+                u8 *data = r->data;
+                const u32 n = r->size < r->back ? r->size : r->back;
+                void *to = r->uback;
+                r->data = NULL;
+                const int back = r->back != 0;
+                send_free(r);
+                W32_UNLOCK();
+                if (back && !gone && n && UOK(to, n, 1)) memcpy(to, data, n);
+                kg_free(data);
+                memcpy((void *)c, &m, sizeof m);
+                return gone ? GM_QUIT : GM_MSG;
+            }
+            u64 due = KWAIT_INFINITE;
+            if (next_message(q, &m, NULL, 0, 0, GMF_SENT_ONLY | GMF_REMOVE, &due) == GM_SENT) { W32_UNLOCK(); memcpy((void *)c, &m, sizeof m); return GM_SENT; }
+            if (end && kg_ms() >= end) { r->state = 3; W32_UNLOCK(); return GM_NONE; }
+            W32_UNLOCK();
+            const u64 now = kg_ms();
+            if (kevent_wait(&q->ev, end ? (end > now ? end - now : 1) : KWAIT_INFINITE) < 0) return GM_QUIT;
+        }
+    }
+    if (op == UM_REPLY) {                                  /* (number, result, data, size) */
+        u8 *data = NULL;
+        if (d) { if (d > 16u << 20 || !UOK(c, d, 0) || !(data = kg_alloc((size_t)d))) return 0; memcpy(data, (const void *)c, (size_t)d); }
+        W32_LOCK();
+        sendrec *r = send_find((u32)a);
+        if (r && r->to == current_tid()) {
+            if (data && r->back) { kg_free(r->data); r->data = data; r->size = (u32)d; data = NULL; } else if (r->back) r->size = 0;
+            send_done((u32)a, 1, b);
+        } else r = NULL;
+        W32_UNLOCK();
+        kg_free(data);
+        return r != NULL;
+    }
+    /* UM_DATA (number, buf, size) */
+    u64 n = 0;
+    u8 *t = c && c <= 16u << 20 ? kg_alloc((size_t)c) : NULL;
+    if (c && (!t || !UOK(b, c, 1))) { kg_free(t); return 0; }
+    W32_LOCK();
+    sendrec *r = send_find((u32)a);
+    if (r && r->to == current_tid()) { n = r->size; if (t && c >= n && n) memcpy(t, r->data, (size_t)n); }
+    W32_UNLOCK();
+    if (t && n && c >= n) memcpy((void *)b, t, (size_t)n);
+    kg_free(t);
+    return n;
 }
+u64 user_queue_status(void)                                /* QS_KEY 1, MOUSEMOVE 2, MOUSEBUTTON 4, POSTMESSAGE 8, TIMER 10h, PAINT 20h, SENDMESSAGE 40h */
+{
+    msgq *q = q_for(current_tid(), 0);
+    u64 r = 0, due = 0;
+    MSG m;
+    if (!q) return 0;
+    for (u32 i = q->tail; i != q->head; i++) {
+        const qmsg *e = &q->ring[i % QCAP];
+        r |= e->sent ? 0x40 : e->msg >= WM_KEYFIRST && e->msg <= WM_KEYLAST ? 1 : e->msg == WM_MOUSEMOVE ? 2 : e->msg > WM_MOUSEMOVE && e->msg <= WM_MOUSELAST ? 4 : 8;
+    }
+    if (paint_pending(q->tid, NULL)) r |= 0x20;
+    if (timer_due(q->tid, &m, NULL, 0, 0, 0, &due)) r |= 0x10;
+    if (q->quit) r |= 8;
+    return r;
+}
+void user_discard(HWND h, UINT lo, UINT hi)
+{
+    msgq *q = q_for(current_tid(), 0);
+    if (q) for (u32 i = q->tail; i != q->head; ) { const qmsg *e = &q->ring[i % QCAP]; if (!e->sent && matches(e, h, lo, hi)) q_remove_at(q, i); else i++; }
+}
+void validate_all(wnd *w) { validate(w, NULL, 1); }
 
+/* TranslateMessage: WM_KEYDOWN -> WM_CHAR or WM_DEADCHAR with the active layout (win32/nls/kernel/kbd.c), put in front of the queue */
+int kbd_translate(u32 vk, u32 sc, int shift, int caps, int ctrl, int alt, u16 *dead, u16 out[4]);
 static u64 k_Translate(const MSG *um)
 {
     MSG m;
@@ -1516,14 +1742,19 @@ static u64 k_Translate(const MSG *um)
     if (!q || !w) { W32_UNLOCK(); return 0; }
     int shift = (q->keys[VK_SHIFT] & 0x80) != 0, caps = q->keys[VK_CAPITAL] & 1;
     int ctrl = (q->keys[VK_CONTROL] & 0x80) != 0, alt = (q->keys[VK_MENU] & 0x80) != 0;
-    wchar c = vk_char((UINT)m.wParam, shift, caps, ctrl && !alt);
-    if (!c) { W32_UNLOCK(); return 0; }
-    queue_post(w->tid, m.hwnd, m.message == WM_SYSKEYDOWN ? WM_SYSCHAR : WM_CHAR, c, m.lParam, 0);
-    msgq *tq = q_for(w->tid, 0);
-    if (tq && tq->head - tq->tail > 1) {           /* WM_CHAR goes before later input */
-        qmsg last = tq->ring[(tq->head - 1) % QCAP];
-        for (u32 j = tq->head - 1; j != tq->tail; j--) tq->ring[j % QCAP] = tq->ring[(j - 1) % QCAP];
-        tq->ring[tq->tail % QCAP] = last;
+    u16 out[4];
+    int packet = (m.wParam & 0xFFFF) == 0xE7;          /* VK_PACKET: SendInput with KEYEVENTF_UNICODE; the character is in the upper half */
+    u32 sc = packet ? (u32)(m.wParam >> 16) & 0xFFFF : (m.lParam & (1 << 24)) ? 0 : (u32)(m.lParam >> 16) & 0xFF;
+    int n = kbd_translate((u32)m.wParam & 0xFFFF, sc, shift, caps, ctrl, alt, &q->dead, out), sys = m.message == WM_SYSKEYDOWN;
+    if (!n) { W32_UNLOCK(); return 0; }
+    for (int k = (n < 0 ? 1 : n) - 1; k >= 0; k--) {   /* the last one first: each goes to the front */
+        queue_post(w->tid, m.hwnd, n < 0 ? (sys ? 0x0107 : 0x0103) : sys ? WM_SYSCHAR : WM_CHAR, out[k], m.lParam, 0);
+        msgq *tq = q_for(w->tid, 0);
+        if (tq && tq->head - tq->tail > 1) {           /* WM_CHAR goes before later input */
+            qmsg last = tq->ring[(tq->head - 1) % QCAP];
+            for (u32 j = tq->head - 1; j != tq->tail; j--) tq->ring[j % QCAP] = tq->ring[(j - 1) % QCAP];
+            tq->ring[tq->tail % QCAP] = last;
+        }
     }
     W32_UNLOCK();
     return 1;
@@ -1570,7 +1801,7 @@ static u64 k_KeyState(int op, int vk, BYTE *out)
     W32_LOCK();
     msgq *q = q_for(current_tid(), 0);
     u64 r = 0;
-    if (op == 0) { u8 s = q ? q->keys[vk & 0xFF] : 0; r = (u64)(u16)(short)((s & 0x80 ? 0x8000 : 0) | (s & 1)); }
+    if (op == 0) { u8 s = q ? q->keys[vk & 0xFF] : 0; r = (u64)(u16)((s & 0x80 ? 0xFF80 : 0) | (s & 1)); }         /* 0xFF80: Windows sets these bits too, and Qt tests for 0x80 */
     else if (op == 1) r = (g_async_keys[vk & 0xFF] & 0x80) ? 0x8000 : 0;
     else if (UOK(out, 256, 1)) { if (q) memcpy(out, q->keys, 256); else memset(out, 0, 256); r = 1; }
     W32_UNLOCK();
@@ -1578,6 +1809,7 @@ static u64 k_KeyState(int op, int vk, BYTE *out)
 }
 
 static int show_cursor_count;
+int g_cursor_hidden;
 static u64 k_Cursor(int op, u64 arg, POINT *pt)
 {
     if (op == 1) {
@@ -1585,9 +1817,14 @@ static u64 k_Cursor(int op, u64 arg, POINT *pt)
         pt->x = g_mouse_x; pt->y = g_mouse_y;
         return 1;
     }
-    if (op == 2) return (u64)(s64)(arg ? ++show_cursor_count : --show_cursor_count);
     W32_LOCK();
-    int k = wm_cursor_kind_from_handle((HCURSOR)arg);
+    if (op == 2) {                                         /* ShowCursor: one count for all programs here; it starts anew when a window gets the pointer back */
+        const int n = arg ? ++show_cursor_count : --show_cursor_count;
+        if (g_cursor_hidden != (n < 0)) { g_cursor_hidden = n < 0; wm_set_cursor(-2); }
+        W32_UNLOCK();
+        return (u64)(s64)n;
+    }
+    int k = arg ? wm_cursor_kind_from_handle((HCURSOR)arg) : CUR_NONE;
     if (k >= 0) wm_set_cursor(k);
     W32_UNLOCK();
     return 1;

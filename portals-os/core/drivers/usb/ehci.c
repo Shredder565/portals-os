@@ -29,6 +29,12 @@
  * qTD through the alternate-next pointer). Waiters also look themselves
  * every 50 ms in case an interrupt got lost; at idle nothing polls.
  *
+ * Isochronous endpoints (audio) have one descriptor per frame, up to 32 frames
+ * ahead, put in front of the skeleton QHs in the frame list: iTDs with up to
+ * eight packets for high-speed devices, siTDs (split transactions) for
+ * full-speed ones behind a hub. The interrupt handler takes back the frames
+ * the controller has passed, and puts them in again further ahead.
+ *
  * Root ports: a connect (port change interrupt) is reset; if the port is
  * not enabled after the reset (or the line state says low-speed before
  * it), the device is not high-speed and the port is handed to the
@@ -38,7 +44,7 @@
  * QHs with the hub's address and port (d->tt_slot / tt_port from usb.c),
  * the C flag for control endpoints, and for interrupt endpoints an S-mask
  * of microframe 0 and a C-mask of microframes 2-4 (the usual choice). QEMU
- * has no high-speed hub, so this path is untested there.
+ * has no high-speed hub, so this path (and siTDs) is untested there.
  */
 #include "usb.h"
 
@@ -105,6 +111,24 @@ typedef struct qh {
     u32 pad[15];
 } qh_t;                             /* 128 bytes */
 
+typedef struct itd { volatile u32 link, t[8], buf[7], bufhi[7]; u32 pad[9]; } itd_t;             /* 128 bytes */
+typedef struct sitd { volatile u32 link, chr, sched, state, buf[2], back, bufhi[2]; u32 pad[23]; } sitd_t;       /* 128 bytes */
+_Static_assert(sizeof(itd_t) == 128 && sizeof(sitd_t) == 128, "iTD size");
+#define NFR 32
+#define ITD_ACTIVE (1u << 31)
+#define ITD_IOC    (1u << 15)
+
+typedef struct eiso {
+    usb_ep *uep;
+    const usb_iso_client *c;
+    itd_t *td;                      /* NFR of them (sitd_t for split) */
+    u8 *buf; u32 pages, stride, max;
+    int in, split, n, fstep, ustep, smask, cmask;     /* n: descriptors in use; one every fstep frames, with a packet every ustep microframes */
+    u16 olen[NFR][8];               /* what was sent */
+    int frame[NFR]; int tail, next;                   /* the oldest one; the frame the next one goes to */
+    struct eiso *more;
+} eiso;
+
 typedef struct eep {
     qh_t *qh;                       /* the page: QH, then the qTDs */
     qtd_t *td;
@@ -140,6 +164,7 @@ typedef struct ehc {
     u32 *frames;
     qh_t *async, *skel[NSKEL];
     eep *eps;
+    eiso *iso;
     spinlock_t lock;
     kevent_t iaa_lock, iaa_ev;
     volatile int iaa_done;
@@ -306,10 +331,85 @@ static int chain_check(eep *p)
 
 static void intr_recover(void *arg);
 
+/* ---- isochronous (e->lock held) ---- */
+static void iso_put(ehc *e, eiso *s, int k)
+{
+    itd_t *t = &s->td[k];
+    int now = (int)(r32(e, FRINDEX) >> 3) & 1023, ahead = (s->next - now) & 1023;
+    if (ahead < 2 || ahead > 512) s->next = (now + 3) & 1023;             /* too late (or the first time): start again a little ahead */
+    int f = s->next;
+    s->frame[k] = f;
+    s->next = (f + s->fstep) & 1023;
+    u8 *b = s->buf + (u32)k * s->stride * 8;
+    if (!s->split) {
+        int lastu = 0;
+        for (int u = 0; u < 8; u += s->ustep) lastu = u;
+        for (int u = 0; u < 8; u++) {
+            t->t[u] = 0;
+            if (u % s->ustep) continue;
+            u32 a = (u32)u * s->stride;
+            int len = s->in ? (int)s->max : s->c->fill(s->c->ctx, b + a, (int)s->max);
+            if (len < 0) len = 0;
+            s->olen[k][u] = (u16)len;
+            t->t[u] = ITD_ACTIVE | (u32)len << 16 | (u == lastu ? ITD_IOC : 0) | (a >> 12) << 12 | (a & 0xFFF);
+        }
+    } else {
+        sitd_t *q = (sitd_t *)t;
+        int len = s->in ? (int)s->max : s->c->fill(s->c->ctx, b, (int)s->max);
+        if (len < 0) len = 0;
+        s->olen[k][0] = (u16)len;
+        int ns = s->in ? 1 : len > 188 ? (len + 187) / 188 : 1;            /* 188 bytes per start-split */
+        q->sched = (u32)((1 << ns) - 1) | (s->in ? 0xFCu << 8 : 0);
+        q->buf[0] = phys(b); q->buf[1] = (phys(b) & ~0xFFFu) + 0x1000u;
+        if (!s->in) q->buf[1] |= (ns > 1 ? 1u << 3 : 0) | (u32)ns;
+        q->back = LP_T;
+        wmb();
+        q->state = 1u << 31 | (u32)len << 16 | TOK_ACTIVE;
+    }
+    t->link = e->frames[f];
+    wmb();
+    e->frames[f] = phys(t) | (s->split ? 4u : 0u);
+}
+static void iso_unlink(ehc *e, eiso *s, int k)
+{
+    volatile u32 *l = &e->frames[s->frame[k]];
+    for (int g = 0; g < 256; g++) {
+        u32 v = *l;
+        if ((v & LP_T) || (v & 6) == LP_QH) return;                       /* the skeleton: not in this list */
+        if ((v & ~31u) == phys(&s->td[k])) { *l = s->td[k].link; return; }
+        l = &((itd_t *)(u64)(v & ~31u))->link;
+    }
+}
+static void iso_scan(ehc *e)
+{
+    for (eiso *s = e->iso; s; s = s->more) {
+        for (int g = 0; g < NFR; g++) {
+            int k = s->tail, now = (int)(r32(e, FRINDEX) >> 3) & 1023, past = (now - s->frame[k]) & 1023;
+            if (!past || past > 512) break;                                /* still to come */
+            iso_unlink(e, s, k);
+            u8 *b = s->buf + (u32)k * s->stride * 8;
+            if (!s->split) for (int u = 0; u < 8; u += s->ustep) {
+                u32 v = s->td[k].t[u];
+                int len = (int)(v >> 16) & 0xFFF, bad = (v >> 28) != 0;
+                if (s->in) s->c->done(s->c->ctx, b + (u32)u * s->stride, bad ? -1 : len > (int)s->max ? (int)s->max : len);
+                else s->c->done(s->c->ctx, NULL, (v & ITD_ACTIVE) ? -1 : s->olen[k][u]);
+            } else {
+                u32 v = ((sitd_t *)&s->td[k])->state;
+                int left = (int)(v >> 16) & 0x3FF, bad = (v & 0xFC) != 0;
+                if (s->in) s->c->done(s->c->ctx, b, bad || left > (int)s->max ? -1 : (int)s->max - left);
+                else s->c->done(s->c->ctx, NULL, bad ? -1 : s->olen[k][0]);
+            }
+            iso_put(e, s, k);
+            s->tail = (k + 1) % s->n;
+        }
+    }
+}
+
 /* Look at every transfer in flight (interrupt handler, or a waiter that suspects a lost interrupt). */
 static void scan(ehc *e)
 {
     u64 f = spin_lock_irqsave(&e->lock);
+    if (e->iso) iso_scan(e);
     for (eep *p = e->eps; p; p = p->next) {
         if (p->busy && !p->done) {
             if (chain_check(p)) { p->done = 1; kevent_set(&p->ev); }
@@ -521,7 +621,7 @@ static int e_configure(usb_dev *ud)
     edev *d = ud->hcpriv;
     for (int i = 0; i < ud->n_eps; i++) {
         usb_ep *u = &ud->eps[i];
-        if (u->type != USB_EP_BULK && u->type != USB_EP_INTR) continue;    /* isochronous: later */
+        if (u->type != USB_EP_BULK && u->type != USB_EP_INTR) continue;    /* isochronous: e_iso_open */
         int idx = (u->addr & 15) | (u->addr & 0x80 ? 16 : 0);
         if (d->eps[idx]) continue;
         eep *p = ep_new(e, ud, u);
@@ -533,11 +633,76 @@ static int e_configure(usb_dev *ud)
     return 0;
 }
 
+static void iso_stop(ehc *e, eiso *s)                         /* out of the schedule; the memory is free a frame later */
+{
+    u64 f = spin_lock_irqsave(&e->lock);
+    for (eiso **pp = &e->iso; *pp; pp = &(*pp)->more) if (*pp == s) {
+        *pp = s->more;
+        for (int k = 0; k < s->n; k++) iso_unlink(e, s, k);
+        break;
+    }
+    spin_unlock_irqrestore(&e->lock, f);
+}
+static int e_iso_open(usb_ep *uep, int packets, const usb_iso_client *c)
+{
+    usb_dev *ud = uep->dev;
+    ehc *e = ud->hc->priv;
+    int hs = ud->speed == USB_SPEED_HIGH, b = uep->interval < 1 ? 1 : uep->interval > 6 ? 6 : uep->interval;
+    if (uep->hcpriv || (!hs && !ud->tt_slot)) return USB_EIO;
+    eiso *s = kzalloc(sizeof *s);
+    if (!s) return USB_ENOMEM;
+    s->uep = uep; s->c = c; s->in = uep->addr >> 7; s->split = !hs;
+    s->max = hs ? (u32)uep->mps * (uep->mult + 1u) : uep->mps;
+    s->stride = s->max <= 1024 ? 1024 : 4096;                  /* no packet in more than two pages; 8 x 3072 bytes would need 7 */
+    if (s->max > 3072) { kfree(s); return USB_EIO; }
+    if (hs) { s->ustep = b >= 4 ? 8 : 1 << (b - 1); s->fstep = b > 4 ? 1 << (b - 4) : 1; } else { s->ustep = 8; s->fstep = 1 << (b - 1); }
+    if (s->stride == 4096 && s->ustep < 2) s->stride = 3072;
+    s->n = packets * s->ustep / 8;                             /* packets -> frames */
+    s->n = s->n < 8 ? 8 : s->n > NFR ? NFR : s->n;
+    s->td = (itd_t *)page_alloc(1);
+    s->pages = (u32)(((u64)s->n * s->stride * 8 + PAGE_SIZE - 1) / PAGE_SIZE);
+    s->buf = (u8 *)page_alloc(s->pages);
+    if (!s->td || !s->buf) { if (s->td) page_free(phys(s->td), 1); if (s->buf) page_free(phys(s->buf), s->pages); kfree(s); return USB_ENOMEM; }
+    for (int k = 0; k < s->n; k++) {
+        u32 a = phys(s->buf) + (u32)k * s->stride * 8;
+        if (hs) {
+            for (int p = 0; p < 7; p++) s->td[k].buf[p] = (a & ~0xFFFu) + 0x1000u * (u32)p;
+            s->td[k].buf[0] |= (u32)(uep->addr & 15) << 8 | ud->hcaddr;
+            s->td[k].buf[1] |= (s->in ? 1u << 11 : 0) | uep->mps;
+            s->td[k].buf[2] |= uep->mult + 1u;
+        } else ((sitd_t *)&s->td[k])->chr = (s->in ? 1u << 31 : 0) | (u32)ud->tt_port << 24 | (u32)ud->tt_slot << 16 | (u32)(uep->addr & 15) << 8 | ud->hcaddr;
+    }
+    u64 f = spin_lock_irqsave(&e->lock);
+    int gone = ud->gone;
+    if (!gone) {
+        uep->hcpriv = s;
+        s->next = ((int)(r32(e, FRINDEX) >> 3) + 3) & 1023;
+        for (int k = 0; k < s->n; k++) iso_put(e, s, k);
+        s->more = e->iso; e->iso = s;
+    }
+    spin_unlock_irqrestore(&e->lock, f);
+    if (gone) { page_free(phys(s->td), 1); page_free(phys(s->buf), s->pages); kfree(s); return USB_EGONE; }
+    return 0;
+}
+static void e_iso_close(usb_ep *uep)
+{
+    ehc *e = uep->dev->hc->priv;
+    eiso *s = uep->hcpriv;
+    if (!s) return;
+    iso_stop(e, s);
+    uep->hcpriv = NULL;
+    sleep_ms(3);                                               /* the controller is past the frame it was in */
+    page_free(phys(s->td), 1);
+    page_free(phys(s->buf), s->pages);
+    kfree(s);
+}
+
 static int e_hub_set(usb_dev *ud, int nports, int ttt, int mtt) { (void)ud; (void)nports; (void)ttt; (void)mtt; return 0; }
 
 static void e_dev_gone(usb_dev *ud)
 {
     ehc *e = ud->hc->priv;
+    for (eiso *s = e->iso, *n; s; s = n) { n = s->more; if (s->uep->dev == ud) iso_stop(e, s); }
     u64 f = spin_lock_irqsave(&e->lock);
     ud->gone = 1;
     for (eep *p = e->eps; p; p = p->next) {
@@ -624,7 +789,7 @@ static int e_start(usb_hc *hc);
 
 static const usb_hc_ops ehci_ops = {
     e_port_status, e_port_reset, e_dev_add, e_ep0_mps, e_configure, e_hub_set,
-    e_control, e_bulk, e_intr_start, e_dev_gone, e_dev_remove, e_stop, e_start,
+    e_control, e_bulk, e_intr_start, e_dev_gone, e_dev_remove, e_iso_open, e_iso_close, e_stop, e_start,
 };
 
 /* ---- set-up --------------------------------------------------------------------- */

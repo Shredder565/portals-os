@@ -48,6 +48,19 @@ def connect(path, timeout=20):
             time.sleep(0.05)
 
 
+def settle(text, pos):
+    """The guest's log arrives character by character: once something was found, let its line end
+    (or, for a prompt, let it stay quiet for a moment) before anybody reads the rest of the line."""
+    size, quiet, end = -1, time.time(), time.time() + 2
+    while time.time() < end:
+        t = text()
+        if "\n" in t[pos:] or (len(t) == size and time.time() - quiet > 0.25):
+            return
+        if len(t) != size:
+            size, quiet = len(t), time.time()
+        time.sleep(0.02)
+
+
 class Serial:
     def __init__(self, path, log):
         self.sock = connect(path)
@@ -79,6 +92,8 @@ class Serial:
         while time.time() < end:
             m = rx.search(self.text(), start)
             if m:
+                settle(self.text, m.end())
+                m = rx.search(self.text(), start) or m
                 return m
             time.sleep(0.1)
         return None
@@ -170,6 +185,17 @@ def screendump(mon, tmp, png):
         f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
                 + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
     return w, h, pix
+
+
+def click(qmp, x, y, w=1280, h=800):
+    """a click at (x, y) of the screen with a usb-tablet"""
+    def ev(*e):
+        qmp.cmd("input-send-event", events=list(e))
+        time.sleep(0.15)
+    ev({"type": "abs", "data": {"axis": "x", "value": (x * 32767 + w // 2) // w}}, {"type": "abs", "data": {"axis": "y", "value": (y * 32767 + h // 2) // h}})
+    time.sleep(0.4)
+    ev({"type": "btn", "data": {"button": "left", "down": True}})
+    ev({"type": "btn", "data": {"button": "left", "down": False}})
 
 
 def diff_box(a, b, w, h):

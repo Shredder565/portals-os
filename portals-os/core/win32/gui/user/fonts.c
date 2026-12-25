@@ -15,7 +15,7 @@
 #include "u.h"
 
 GUI_SYSCALL(NtFont, 0x10D2);
-enum { FONT_ADD, FONT_REMOVE, FONT_ENUM, FONT_SUBST_STATE, FONT_SUBST_DEFAULT, FONT_SUBST_SET, FONT_KERN, FONT_WAIT };
+enum { FONT_ADD, FONT_REMOVE, FONT_ENUM, FONT_SUBST_STATE, FONT_SUBST_DEFAULT, FONT_SUBST_SET, FONT_KERN, FONT_WAIT, FONT_ADDMEM, FONT_REMOVEMEM, FONT_DATA, FONT_ABC, FONT_GLYPH };
 typedef struct { wchar family[32], style[32], full[64], file[64]; int weight, italic, fixed, kind, upem, asc, desc, avg, maxw, glyphs; } font_desc;
 
 typedef void *HKEY;
@@ -261,8 +261,122 @@ static DWORD WINAPI GetFontUnicodeRanges(HDC dc, void *gs)
     return size;
 }
 
+/* ==== a font in memory, tables, outlines, widths =========================== */
+static HANDLE WINAPI AddFontMemResourceEx(const void *data, DWORD size, void *res, DWORD *n)
+{
+    (void)res;
+    const u64 r = data ? SYS(NtFont, FONT_ADDMEM, data, size) : 0;
+    if (n) *n = (DWORD)(r >> 16);
+    return (HANDLE)r;
+}
+static BOOL WINAPI RemoveFontMemResourceEx(HANDLE h) { return SYS(NtFont, FONT_REMOVEMEM, h) != 0; }
+static DWORD WINAPI GetFontData(HDC dc, DWORD tab, DWORD off, void *b, DWORD n) { return (DWORD)SYS(NtFont, FONT_DATA, dc, tab, (u64)off | (u64)(b ? n : 0) << 32, n ? b : NULL); }
+static BOOL abc(HDC dc, const u16 *g, int n, int glyphs, int *o) { for (int i = 0; i < n; i += 4096) { const int k = n - i < 4096 ? n - i : 4096; if (!SYS(NtFont, FONT_ABC, dc, g + i, (u32)k | (glyphs ? 1u << 31 : 0), o + 3 * i)) return FALSE; } return TRUE; }
+static BOOL abc_range(HDC dc, UINT a, UINT b, const u16 *g, int glyphs, int *o)
+{
+    if (b < a || b - a > 0xFFFF || !o) return FALSE;
+    const int n = (int)(b - a) + 1;
+    u16 *t = NULL;
+    if (!g) { t = proc_alloc((size_t)n * 2); if (!t) return FALSE; for (int i = 0; i < n; i++) t[i] = (u16)(a + (UINT)i); g = t; }
+    BOOL r = abc(dc, g, n, glyphs, o);
+    proc_free(t);
+    return r;
+}
+static BOOL WINAPI GetCharABCWidthsW(HDC dc, UINT a, UINT b, int *o) { return abc_range(dc, a, b, NULL, 0, o); }
+static BOOL WINAPI GetCharABCWidthsI(HDC dc, UINT first, UINT n, const u16 *g, int *o) { return n ? abc_range(dc, first, first + n - 1, g, 1, o) : FALSE; }
+static BOOL WINAPI GetCharABCWidthsFloatW(HDC dc, UINT a, UINT b, float *o)
+{
+    if (!abc_range(dc, a, b, NULL, 0, (int *)o)) return FALSE;
+    for (UINT i = 0; i < 3 * (b - a + 1); i++) o[i] = (float)((int *)o)[i];
+    return TRUE;
+}
+static BOOL WINAPI GetCharWidthI(HDC dc, UINT first, UINT n, const u16 *g, int *o)
+{
+    int *t = n && n <= 65536 ? proc_alloc((size_t)n * 12) : NULL;
+    BOOL r = t && o && abc_range(dc, first, first + n - 1, g, 1, t);
+    for (UINT i = 0; r && i < n; i++) o[i] = t[3 * i] + t[3 * i + 1] + t[3 * i + 2];
+    proc_free(t);
+    return r;
+}
+typedef struct { UINT w, h; POINT org; short dx, dy; } GLYPHMETRICS_;
+static DWORD WINAPI GetGlyphOutlineW(HDC dc, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD size, void *buf, const int *mat)
+{
+    if (!gm || !mat) { TEB_LAST_ERROR(teb()) = 87; return 0xFFFFFFFF; }
+    if (mat[0] != 0x10000 || mat[1] || mat[2] || mat[3] != 0x10000) { TEB_LAST_ERROR(teb()) = 50; return 0xFFFFFFFF; }       /* MAT2: only the identity */
+    glyph_args a = { .hdc = dc, .ch = ch, .fmt = fmt, .size = buf ? size : 0, .buf = size ? buf : NULL };
+    const DWORD r = (DWORD)SYS(NtFont, FONT_GLYPH, &a);
+    if (r == 0xFFFFFFFF) return r;
+    gm->w = (UINT)a.w; gm->h = (UINT)a.h; gm->org.x = a.x; gm->org.y = a.y; gm->dx = (short)a.dx; gm->dy = (short)a.dy;
+    return r;
+}
+static int be16(const u8 *p) { return (short)(p[0] << 8 | p[1]); }
+/* OUTLINETEXTMETRICW: from OS/2, post, head and hhea */
+typedef struct {
+    UINT size; TEXTMETRICW tm; BYTE filler; BYTE panose[10]; UINT fsSelection, fsType; int slope_rise, slope_run, italic; UINT em; int asc, desc; UINT gap, cap, xh; RECT box; int mac_asc, mac_desc; UINT mac_gap, minppem;
+    POINT subsz, suboff, supsz, supoff; UINT strike_sz; int strike_pos, ul_sz, ul_pos; ULONG_PTR family, face, style, full;
+} OTM;
+static UINT otm(HDC dc, UINT cb, void *out, int ansi)
+{
+    typedef BOOL (WINAPI *tm_fn)(HDC, TEXTMETRICW *);
+    typedef int (WINAPI *tf_fn)(HDC, int, wchar *);
+    static tm_fn gtm; static tf_fn gtf;
+    if (!gtm) { gtm = (tm_fn)find_export(find_dll("gdi32.dll"), "GetTextMetricsW"); gtf = (tf_fn)find_export(find_dll("gdi32.dll"), "GetTextFaceW"); }
+    OTM m;
+    u8 os2[96], post[16], head[54], hhea[36];
+    wchar fam[32];
+    memset(&m, 0, sizeof m); memset(os2, 0, sizeof os2); memset(post, 0, sizeof post); memset(head, 0, sizeof head); memset(hhea, 0, sizeof hhea);
+    if (!gtm(dc, &m.tm) || GetFontData(dc, 0x64616568, 0, head, 54) != 54) return 0;                /* 'head' */
+    GetFontData(dc, 0x322F534F, 0, os2, 96); GetFontData(dc, 0x74736F70, 0, post, 16); GetFontData(dc, 0x61656868, 0, hhea, 36);
+    gtf(dc, 32, fam);
+    const char *style = m.tm.tmWeight >= 600 ? m.tm.tmItalic ? "Bold Italic" : "Bold" : m.tm.tmItalic ? "Italic" : "Regular";
+    const int em = be16(head + 18) > 0 ? be16(head + 18) : 1, px = m.tm.tmHeight - m.tm.tmInternalLeading, fl = wlen(fam), sl = (int)strlen(style);
+#define SC(v) (((v) * px * 2 + ((v) < 0 ? -em : em)) / (2 * em))
+    m.panose[0] = os2[32]; memcpy(m.panose, os2 + 32, 10);
+    m.fsSelection = (UINT)(m.tm.tmItalic ? 1 : 0) | (m.tm.tmWeight >= 600 ? 0x20 : 0) | (!m.tm.tmItalic && m.tm.tmWeight < 600 ? 0x40 : 0); m.fsType = (UINT)(u16)be16(os2 + 8);
+    m.slope_rise = be16(hhea + 18); m.slope_run = be16(hhea + 20); m.italic = be16(post + 4) * 10; m.em = (UINT)em;
+    m.asc = SC(be16(os2 + 68)); m.desc = SC(be16(os2 + 70)); m.gap = (UINT)SC(be16(os2 + 72)); m.xh = (UINT)SC(be16(os2 + 86)); m.cap = (UINT)SC(be16(os2 + 88));
+    m.box.left = SC(be16(head + 36)); m.box.bottom = SC(be16(head + 38)); m.box.right = SC(be16(head + 40)); m.box.top = SC(be16(head + 42));
+    m.mac_asc = SC(be16(hhea + 4)); m.mac_desc = SC(be16(hhea + 6)); m.mac_gap = (UINT)SC(be16(hhea + 8)); m.minppem = (UINT)be16(head + 46);
+    m.subsz.x = SC(be16(os2 + 10)); m.subsz.y = SC(be16(os2 + 12)); m.suboff.x = SC(be16(os2 + 14)); m.suboff.y = SC(be16(os2 + 16));
+    m.supsz.x = SC(be16(os2 + 18)); m.supsz.y = SC(be16(os2 + 20)); m.supoff.x = SC(be16(os2 + 22)); m.supoff.y = SC(be16(os2 + 24));
+    m.strike_sz = (UINT)SC(be16(os2 + 26)); m.strike_pos = SC(be16(os2 + 28)); m.ul_pos = SC(be16(post + 8)); m.ul_sz = SC(be16(post + 10));
+    if (!m.ul_sz) m.ul_sz = 1;
+#undef SC
+    const UINT cw = ansi ? 1 : 2, base = (UINT)sizeof m, full = base + (UINT)((fl + 1) * 2 + (sl + 1) + (fl + sl + 2)) * cw;
+    if (!out) return full;
+    if (cb < 4) return 0;
+    m.size = full;
+    m.family = base; m.face = m.family + (UINT)(fl + 1) * cw; m.style = m.face + (UINT)(fl + 1) * cw; m.full = m.style + (UINT)(sl + 1) * cw;
+    u8 *t = proc_alloc(full + 8);
+    if (!t) return 0;
+    memset(t, 0, full);
+    char af[64];
+    w2a(fam, af, sizeof af);
+    if (!ansi) memcpy(t, &m, sizeof m);
+    else {                                                 /* TEXTMETRICA is 4 bytes shorter; so is what follows it */
+        memcpy(t, &m, 4 + 44);
+        t[48] = 32; t[49] = 255; t[50] = '?'; t[51] = 32; memcpy(t + 52, &m.tm.tmItalic, 5);
+        memcpy(t + 60, &m.filler, 11);
+        const size_t from = __builtin_offsetof(OTM, fsSelection), n = __builtin_offsetof(OTM, family) - from;
+        memcpy(t + 72, (u8 *)&m + from, n);
+        memcpy(t + 200, &m.family, 32);        /* (aligned to the same place) */
+    }
+    for (int i = 0; i < 4; i++) {
+        char s[100];
+        const UINT at = (UINT)(i == 0 ? m.family : i == 1 ? m.face : i == 2 ? m.style : m.full);
+        if (i == 2) fmt_snprintf(s, sizeof s, "%s", style); else if (i == 3) fmt_snprintf(s, sizeof s, "%s %s", af, style); else fmt_snprintf(s, sizeof s, "%s", af);
+        if (ansi) fmt_snprintf((char *)t + at, full - at, "%s", s); else a2w(s, (wchar *)(t + at), (int)(full - at) / 2);
+    }
+    memcpy(out, t, cb < full ? cb : full);
+    proc_free(t);
+    return cb < full ? cb : full;
+}
+static UINT WINAPI GetOutlineTextMetricsW(HDC dc, UINT cb, void *o) { return otm(dc, cb, o, 0); }
+static UINT WINAPI GetOutlineTextMetricsA(HDC dc, UINT cb, void *o) { return otm(dc, cb, o, 1); }
+
 #define E(n) { #n, (void *)n }
 static const export_t gdi32_font_exports[] = {
+    E(AddFontMemResourceEx), E(RemoveFontMemResourceEx), E(GetFontData), E(GetCharABCWidthsW), E(GetCharABCWidthsI), E(GetCharABCWidthsFloatW), E(GetCharWidthI), E(GetGlyphOutlineW), E(GetOutlineTextMetricsW), E(GetOutlineTextMetricsA),
     E(AddFontResourceA), E(AddFontResourceExA), E(AddFontResourceExW), E(AddFontResourceW), E(EnumFontFamiliesA),
     E(EnumFontFamiliesExA), E(EnumFontFamiliesExW), E(EnumFontFamiliesW), E(EnumFontsA), E(EnumFontsW),
     { "GetKerningPairs", (void *)GetKerningPairsW }, { "GetKerningPairsA", (void *)GetKerningPairsW }, E(GetKerningPairsW),

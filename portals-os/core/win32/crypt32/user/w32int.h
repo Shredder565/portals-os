@@ -124,6 +124,10 @@ const x509_store *crypt32_roots(void);           /* trust anchors: certs.pem + r
 void crypt32_roots_changed(void);                /* reload on next use */
 const void *crypt32_ctx_new(const u8 *der, size_t len);   /* a PCCERT_CONTEXT (reference count 1) or NULL */
 const x509 *crypt32_ctx_x509(const void *ctx);  /* the parsed certificate behind a context */
+const void *crypt32_ctx_dup(const void *ctx);   /* one more reference */
+void crypt32_ctx_free(const void *ctx);
+tls_privkey *crypt32_ctx_key(const void *ctx);   /* its private key if this user has it, to be freed (privkey_free, proc_free); NULL */
+int  crypt32_ctx_chain(const void *ctx, x509 **out, int max);         /* it and its issuers (copies), without the root */
 void crypt32_ctx_add_extra(const void *ctx, x509 *const *chain, int n);   /* certificates sent with it (for chain building) */
 HRESULT crypt32_x509_error_hr(int x509_error);  /* X509_E_* -> CERT_E_* / TRUST_E_* */
 SECURITY_STATUS crypt32_x509_error_sec(int x509_error);   /* X509_E_* -> SEC_E_* (Schannel) */

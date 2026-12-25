@@ -33,6 +33,7 @@ GUI_SYSCALL(NtTextMetrics, 0x1093);
 GUI_SYSCALL(NtDeviceCaps, 0x1094);
 GUI_SYSCALL(NtScrollWindow, 0x1095);
 GUI_SYSCALL(NtPortalsDraw, 0x1096);
+GUI_SYSCALL(NtRegion, 0x10D5);
 _Static_assert(NR_PortalsDraw == 0x1096, "gdi32 system call numbers");
 
 /* ==== DCs ================================================================ */
@@ -51,9 +52,36 @@ static BOOL WINAPI RestoreDC(HDC dc, int n) { return (BOOL)SYS(NtSaveRestoreDC, 
 HGDIOBJ WINAPI GetStockObject(int i) { return (HGDIOBJ)SYS(NtStock, 0, i); }
 HBRUSH WINAPI GetSysColorBrush(int i) { return (HBRUSH)SYS(NtStock, 1, i); }
 static HBRUSH WINAPI CreateSolidBrush(COLORREF c) { return (HBRUSH)SYS(NtCreateObj, CO_BRUSH, 0, c); }
-static HBRUSH WINAPI CreateHatchBrush(int hatch, COLORREF c) { (void)hatch; return CreateSolidBrush(c); }
-static HBRUSH WINAPI CreateBrushIndirect(const LOGBRUSH *lb) { return lb ? (HBRUSH)SYS(NtCreateObj, CO_BRUSH, lb->lbStyle == 1, lb->lbColor) : NULL; }
-static HBRUSH WINAPI CreatePatternBrush(HBITMAP b) { (void)b; return CreateSolidBrush(0x808080); }
+static HBRUSH WINAPI CreateHatchBrush(int hatch, COLORREF c) { return (HBRUSH)SYS(NtCreateObj, CO_BRUSH, 2, c, hatch); }
+static HBRUSH WINAPI CreatePatternBrush(HBITMAP b) { return (HBRUSH)SYS(NtCreateObj, CO_BRUSH, 3, 0, b); }
+static HBITMAP WINAPI CreateCompatibleBitmap(HDC dc, int w, int h);
+static int WINAPI SetDIBits(HDC dc, HBITMAP b, UINT start, UINT lines, const void *bits, const BITMAPINFO *bi, UINT usage);
+static BOOL WINAPI DeleteObject(HGDIOBJ h);
+static HBRUSH WINAPI CreateDIBPatternBrushPt(const BITMAPINFO *bi, UINT usage)       /* a packed DIB: the pixels follow the colours */
+{
+    if (!bi) return NULL;
+    const BITMAPINFOHEADER *h = &bi->bmiHeader;
+    const int ht = h->biHeight < 0 ? -h->biHeight : h->biHeight;
+    const u8 *px = (const u8 *)bi + h->biSize + (h->biBitCount <= 8 ? (h->biClrUsed ? h->biClrUsed : 1u << h->biBitCount) * (usage ? 2 : 4) : h->biCompression == 3 && h->biSize == 40 ? 12 : 0);
+    HDC dc = GetDC(NULL);
+    HBITMAP b = CreateCompatibleBitmap(dc, h->biWidth, ht);
+    HBRUSH r = b && SetDIBits(dc, b, 0, (UINT)ht, px, bi, usage) ? CreatePatternBrush(b) : NULL;
+    ReleaseDC(NULL, dc);
+    DeleteObject(b);
+    return r;
+}
+static HBRUSH WINAPI CreateBrushIndirect(const LOGBRUSH *lb)
+{
+    if (!lb) return NULL;
+    switch (lb->lbStyle) {
+    case 0: return CreateSolidBrush(lb->lbColor);
+    case 1: return (HBRUSH)GetStockObject(5);
+    case 2: return CreateHatchBrush((int)lb->lbHatch, lb->lbColor);
+    case 3: return CreatePatternBrush((HBITMAP)lb->lbHatch);
+    case 6: return CreateDIBPatternBrushPt((const BITMAPINFO *)lb->lbHatch, lb->lbColor);       /* BS_DIBPATTERNPT */
+    }
+    return NULL;
+}
 static HPEN WINAPI CreatePen(int style, int width, COLORREF c) { return (HPEN)SYS(NtCreateObj, CO_PEN, style, width, c); }
 static HPEN WINAPI CreatePenIndirect(const LOGPEN *lp) { return lp ? CreatePen((int)lp->lopnStyle, lp->lopnWidth.x, lp->lopnColor) : NULL; }
 static HPEN WINAPI ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH *lb, DWORD n, const DWORD *st)
@@ -90,23 +118,23 @@ static HFONT WINAPI CreateFontA(int h, int w, int esc, int orient, int weight, D
     return CreateFontW(h, w, esc, orient, weight, italic, underline, strike, charset, outp, clipp, quality, pitch, f);
 }
 static HBITMAP WINAPI CreateBitmap(int w, int h, UINT planes, UINT bpp, const void *bits) { (void)planes; return (HBITMAP)SYS(NtCreateObj, CO_BITMAP, w, h, bpp, bits); }
-static HBITMAP WINAPI CreateCompatibleBitmap(HDC dc, int w, int h) { (void)dc; return (HBITMAP)SYS(NtCreateObj, CO_COMPAT_BITMAP, w, h); }
+static HBITMAP WINAPI CreateCompatibleBitmap(HDC dc, int w, int h) { return (HBITMAP)SYS(NtCreateObj, CO_COMPAT_BITMAP, w, h, dc); }
+static HBITMAP WINAPI CreateBitmapIndirect(const BITMAP *b) { return b ? CreateBitmap(b->bmWidth, b->bmHeight, b->bmPlanes, b->bmBitsPixel, b->bmBits) : NULL; }
 static HBITMAP WINAPI CreateDIBSection(HDC dc, const BITMAPINFO *bi, UINT usage, void **bits, HANDLE sec, DWORD off)
 {
-    (void)dc; (void)usage; (void)sec; (void)off;
+    (void)dc; (void)off;
     if (bits) *bits = NULL;
     if (!bi) return NULL;
     const BITMAPINFOHEADER *bh = &bi->bmiHeader;
-    if (bh->biBitCount != 32 || (bh->biCompression != 0 && bh->biCompression != 3)) {
-        gui_log("[gui] CreateDIBSection: %d bits per pixel is not supported yet (32 only)\n", bh->biBitCount);
-        return NULL;
-    }
+    const int bpp = bh->biBitCount;
+    if (sec) { gui_log("[gui] CreateDIBSection: pixels in a file mapping are not supported yet\n"); return NULL; }
+    if ((usage && bpp <= 8) || (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) || (bh->biCompression != 0 && bh->biCompression != 3)) { TEB_LAST_ERROR(teb()) = 87; return NULL; }
     int w = bh->biWidth, h = bh->biHeight < 0 ? -bh->biHeight : bh->biHeight;
-    if (w <= 0 || h <= 0 || (u64)w * h > 64ull * 1024 * 1024) return NULL;
-    u64 size = ((u64)w * h * 4 + 4095) & ~4095ull;
+    if (w <= 0 || h <= 0 || (u64)w * (u64)h > 64ull * 1024 * 1024) { TEB_LAST_ERROR(teb()) = 87; return NULL; }
+    u64 size = (((u64)w * (u64)bpp + 31) / 32 * 4 * (u64)h + 4095) & ~4095ull;
     void *mem = (void *)sys_vm_alloc(0, size, 0x3000, 0x04);           /* MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE */
-    if (!mem) return NULL;
-    HBITMAP b = (HBITMAP)SYS(NtCreateObj, CO_DIB, w, (u64)(s64)bh->biHeight, mem);
+    if (!mem) { TEB_LAST_ERROR(teb()) = 8; return NULL; }
+    HBITMAP b = (HBITMAP)SYS(NtCreateObj, CO_DIB, bi, mem);
     if (!b) { sys_vm_free((u64)mem, 0, 0x8000); return NULL; }
     if (bits) *bits = mem;
     return b;
@@ -161,13 +189,18 @@ static BOOL WINAPI OffsetViewportOrgEx(HDC dc, int x, int y, POINT *old) { retur
 static BOOL WINAPI GetCurrentPositionEx(HDC dc, POINT *p) { return (BOOL)SYS(NtDCAttr, dc, DA_GETPOS, 0, 0, p); }
 int gdi_path_add(HDC dc, int op, const POINT *p, int n);
 static BOOL WINAPI MoveToEx(HDC dc, int x, int y, POINT *old) { POINT p_ = { x, y }; gdi_path_add(dc, 0, &p_, 1); return (BOOL)SYS(NtDCAttr, dc, DA_MOVETO, (u64)(s64)x, (u64)(s64)y, old); }
-static int WINAPI SetStretchBltMode(HDC dc, int m) { (void)dc; (void)m; return 3; }
-static int WINAPI GetStretchBltMode(HDC dc) { (void)dc; return 3; }
-static int WINAPI SetMapMode(HDC dc, int m) { (void)dc; (void)m; return 1; }
-static int WINAPI GetMapMode(HDC dc) { (void)dc; return 1; }
-static int WINAPI SetGraphicsMode(HDC dc, int m) { (void)dc; (void)m; return 1; }
-static BOOL WINAPI SetBrushOrgEx(HDC dc, int x, int y, POINT *p) { (void)dc; (void)x; (void)y; if (p) p->x = p->y = 0; return TRUE; }
-static int WINAPI SetPolyFillMode(HDC dc, int m) { (void)dc; (void)m; return 1; }
+static int WINAPI SetStretchBltMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_STRETCHMODE, m); }
+static int WINAPI GetStretchBltMode(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_STRETCHMODE); }
+static int WINAPI SetMapMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_MAPMODE, (u64)(s64)m); }
+static int WINAPI GetMapMode(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_MAPMODE); }
+static int WINAPI SetGraphicsMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_GRAPHICSMODE, (u64)(s64)m); }
+static int WINAPI GetGraphicsMode(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_GRAPHICSMODE); }
+static BOOL WINAPI SetBrushOrgEx(HDC dc, int x, int y, POINT *p) { return (BOOL)SYS(NtDCAttr, dc, DA_BRUSHORG, (u64)(s64)x, (u64)(s64)y, p); }
+static BOOL WINAPI GetBrushOrgEx(HDC dc, POINT *p) { return p && (BOOL)SYS(NtDCAttr, dc, DA_GET_BRUSHORG, 0, 0, p); }
+static int WINAPI SetPolyFillMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_POLYFILL, (u64)(s64)m); }
+static int WINAPI GetPolyFillMode(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_POLYFILL); }
+static COLORREF WINAPI GetDCBrushColor(HDC dc) { return (COLORREF)SYS(NtDCAttr, dc, DA_GET_DCBRUSH); }
+static COLORREF WINAPI GetDCPenColor(HDC dc) { return (COLORREF)SYS(NtDCAttr, dc, DA_GET_DCPEN); }
 static int WINAPI GetDeviceCaps(HDC dc, int i) { return (int)SYS(NtDeviceCaps, dc, i); }
 static BOOL WINAPI GdiFlush(void) { return TRUE; }
 
@@ -205,8 +238,9 @@ static COLORREF WINAPI GetPixel(HDC dc, int x, int y) { int a[2] = { x, y }; ret
 static BOOL WINAPI PatBlt(HDC dc, int x, int y, int w, int h, DWORD rop) { int a[4] = { x, y, w, h }; return (BOOL)SYS(NtDraw, dc, DR_PATBLT, a, 4, rop); }
 BOOL WINAPI DrawIconEx(HDC dc, int x, int y, HICON icon, int cx, int cy, UINT step, HBRUSH bg, UINT flags)
 {
-    (void)step; (void)bg; (void)flags;
-    if (uicon_draw(dc, x, y, icon, cx, cy)) return TRUE;          /* an icon from a resource (image.c) */
+    (void)step; (void)bg;
+    if (!cx && !cy && (flags & 8)) cx = cy = 32;                  /* DI_DEFAULTSIZE */
+    if (uicon_draw_ex(dc, x, y, icon, cx, cy, flags)) return TRUE;          /* an icon with pixels of its own (image.c) */
     int a[3] = { x, y, cx > 0 ? cx : 32 };
     return (BOOL)SYS(NtDraw, dc, DR_ICON, a, 3, icon);
 }
@@ -214,18 +248,45 @@ BOOL WINAPI DrawIcon(HDC dc, int x, int y, HICON icon) { return DrawIconEx(dc, x
 
 static BOOL WINAPI BitBlt(HDC d, int x, int y, int w, int h, HDC s, int sx, int sy, DWORD rop)
 {
-    blt_args a = { d, x, y, w, h, s, sx, sy, w, h, rop, 0 };
+    blt_args a = { d, x, y, w, h, s, sx, sy, w, h, rop, BLT_COPY, NULL, 0, 0 };
     return (BOOL)SYS(NtBlt, &a);
 }
 static BOOL WINAPI StretchBlt(HDC d, int x, int y, int w, int h, HDC s, int sx, int sy, int sw, int sh, DWORD rop)
 {
-    blt_args a = { d, x, y, w, h, s, sx, sy, sw, sh, rop, 1 };
+    blt_args a = { d, x, y, w, h, s, sx, sy, sw, sh, rop, BLT_STRETCH, NULL, 0, 0 };
     return (BOOL)SYS(NtBlt, &a);
 }
 static BOOL WINAPI TransparentBlt(HDC d, int x, int y, int w, int h, HDC s, int sx, int sy, int sw, int sh, UINT key)
 {
-    (void)key;                                   /* colour key ignored for now */
-    return StretchBlt(d, x, y, w, h, s, sx, sy, sw, sh, 0x00CC0020);
+    blt_args a = { d, x, y, w, h, s, sx, sy, sw, sh, key, BLT_KEY, NULL, 0, 0 };
+    return (BOOL)SYS(NtBlt, &a);
+}
+static BOOL WINAPI AlphaBlend(HDC d, int x, int y, int w, int h, HDC s, int sx, int sy, int sw, int sh, DWORD bf)
+{
+    blt_args a = { d, x, y, w, h, s, sx, sy, sw, sh, bf, BLT_ALPHA, NULL, 0, 0 };
+    BOOL r = (BOOL)SYS(NtBlt, &a);
+    if (!r) TEB_LAST_ERROR(teb()) = 87;
+    return r;
+}
+static BOOL WINAPI MaskBlt(HDC d, int x, int y, int w, int h, HDC s, int sx, int sy, HBITMAP mask, int mx, int my, DWORD rop)
+{
+    blt_args a = { d, x, y, w, h, s, sx, sy, w, h, rop, BLT_MASK, mask, mx, my };
+    return (BOOL)SYS(NtBlt, &a);
+}
+/* rectangles only: GRADIENT_FILL_TRIANGLE is refused */
+typedef struct { LONG x, y; u16 r, g, b, a; } TRIVERTEX_;
+typedef u32 ULONG;
+static BOOL WINAPI GradientFill(HDC dc, const TRIVERTEX_ *v, ULONG nv, const ULONG *mesh, ULONG n, ULONG mode)
+{
+    if (!v || !mesh || mode > 1) { TEB_LAST_ERROR(teb()) = mode == 2 ? 50 : 87; return FALSE; }
+    for (ULONG i = 0; i < n; i++) {
+        if (mesh[2 * i] >= nv || mesh[2 * i + 1] >= nv) { TEB_LAST_ERROR(teb()) = 87; return FALSE; }
+        const TRIVERTEX_ *p = &v[mesh[2 * i]], *q = &v[mesh[2 * i + 1]], *t;
+        if (mode ? p->y > q->y : p->x > q->x) { t = p; p = q; q = t; }
+        int a[11] = { p->x < q->x ? p->x : q->x, p->y < q->y ? p->y : q->y, p->x < q->x ? q->x : p->x, p->y < q->y ? q->y : p->y, p->r, p->g, p->b, q->r, q->g, q->b, (int)mode };
+        if (!SYS(NtDraw, dc, DR_GRADRECT, a, 11)) return FALSE;
+    }
+    return TRUE;
 }
 static int WINAPI StretchDIBits(HDC dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh,
                                 const void *bits, const BITMAPINFO *bi, UINT usage, DWORD rop)
@@ -362,11 +423,18 @@ static int WINAPI GetTextFaceW(HDC dc, int n, wchar *out)
 }
 static BOOL WINAPI GetCharWidth32W(HDC dc, UINT first, UINT last, int *out) { return out && (BOOL)SYS(NtTextMetrics, dc, out, 2, first, last); }
 
-BOOL WINAPI ScrollWindow(HWND h, int dx, int dy, const RECT *r, const RECT *clip) { (void)r; (void)clip; return (BOOL)SYS(NtScrollWindow, h, (u64)(s64)dx, (u64)(s64)dy); }
 int WINAPI ScrollWindowEx(HWND h, int dx, int dy, const RECT *r, const RECT *clip, HRGN upd, RECT *ur, UINT fl)
 {
-    (void)upd; (void)ur; (void)fl;
-    return ScrollWindow(h, dx, dy, r, clip) ? 2 : 0;
+    scroll_args a = { h, NULL, dx, dy, r, clip, upd, ur, fl };
+    const int t = (int)SYS(NtScrollWindow, &a);
+    deliver_sent();
+    return t;
+}
+BOOL WINAPI ScrollWindow(HWND h, int dx, int dy, const RECT *r, const RECT *clip) { return ScrollWindowEx(h, dx, dy, r, clip, NULL, NULL, r ? 6 : 7) != 0; }     /* SW_INVALIDATE | SW_ERASE, and SW_SCROLLCHILDREN for a whole window */
+BOOL WINAPI ScrollDC(HDC dc, int dx, int dy, const RECT *r, const RECT *clip, HRGN upd, RECT *ur)
+{
+    scroll_args a = { NULL, dc, dx, dy, r, clip, upd, ur, 0 };
+    return dc && SYS(NtScrollWindow, &a) != 0;
 }
 
 /* ==== Portals drawing for the built-in controls =========================== */
@@ -454,7 +522,8 @@ static DWORD WINAPI GdiSurfaceStats(int which) { return (DWORD)SYS(NtSurface, SF
 static const export_t gdi32_exports[] = {
     E(ChoosePixelFormat), E(DescribePixelFormat), E(GetPixelFormat), E(SetPixelFormat), E(SwapBuffers),
     E(GdiSurfaceCreate), E(GdiSurfaceFlip), E(GdiSurfaceFree), E(GdiSurfaceStats),
-    E(BitBlt), E(CreateBitmap), E(CreateBrushIndirect), E(CreateCompatibleBitmap), E(CreateCompatibleDC), E(CreateDCA),
+    E(BitBlt), E(CreateBitmap), E(CreateBitmapIndirect), E(CreateDIBPatternBrushPt), E(MaskBlt), E(GetGraphicsMode), E(GetBrushOrgEx), E(GetPolyFillMode), E(GetDCBrushColor), E(GetDCPenColor),
+    { "GdiAlphaBlend", (void *)AlphaBlend }, { "GdiTransparentBlt", (void *)TransparentBlt }, { "GdiGradientFill", (void *)GradientFill }, E(CreateBrushIndirect), E(CreateCompatibleBitmap), E(CreateCompatibleDC), E(CreateDCA),
     E(CreateDCW), E(CreateDIBSection), E(CreateFontA), E(CreateFontIndirectA), E(CreateFontIndirectW), E(CreateFontW),
     E(CreateHatchBrush), E(CreatePatternBrush), E(CreatePen), E(CreatePenIndirect), E(CreateRectRgn),
     E(CreateRectRgnIndirect), E(CreateSolidBrush), E(DeleteDC), E(DeleteObject), E(Ellipse), E(ExcludeClipRect),
@@ -475,9 +544,9 @@ static const export_t gdi32_exports[] = {
 USER_DLL(gdi32, "gdi32.dll", gdi32_exports);
 
 /* user32.dll: WindowFromDC (the DC is a GDI object, so it lives here) */
-static const export_t user32_dc_exports[] = { E(WindowFromDC), { NULL, NULL } };
+static const export_t user32_dc_exports[] = { E(ScrollDC), E(WindowFromDC), { NULL, NULL } };
 USER_DLL(user32_dc, "user32.dll", user32_dc_exports);
 
-/* msimg32.dll: TransparentBlt (colour key not applied yet) */
-static const export_t msimg32_exports[] = { E(TransparentBlt), { NULL, NULL } };
+/* msimg32.dll */
+static const export_t msimg32_exports[] = { E(AlphaBlend), E(GradientFill), E(TransparentBlt), { NULL, NULL } };
 USER_DLL(msimg32, "msimg32.dll", msimg32_exports);

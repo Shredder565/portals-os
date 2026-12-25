@@ -36,7 +36,8 @@ jobs:
             gcc dosfstools ntfs-3g exfatprogs exfat-fuse acpica-tools openssl ca-certificates \
             fonts-liberation2 fonts-dejavu-core fonts-noto-cjk python3-fonttools python3-pil \
             python3-cryptography ffmpeg lame libegl1 libgl1-mesa-dri libegl-dev libgl-dev \
-            wine64 python3-numpy libharfbuzz-bin unicode-data fonts-hosny-amiri
+            wine64 python3-numpy libharfbuzz-bin unicode-data fonts-hosny-amiri \
+            wixl msitools nsis parted cabextract
           pip3 install --break-system-packages uharfbuzz || true   # not an Ubuntu package; its checks are skipped without it
 
       - name: Allow QEMU to use KVM (faster; test.sh falls back to emulation)

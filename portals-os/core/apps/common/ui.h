@@ -74,7 +74,7 @@ enum { IC_NONE, IC_START, IC_FOLDER, IC_FILE, IC_TEXT, IC_IMAGE, IC_APP, IC_DRIV
        IC_UP, IC_REFRESH, IC_NEWFOLDER, IC_CUT, IC_COPY, IC_PASTE, IC_DELETE, IC_RENAME, IC_HOME, IC_DESKTOP, IC_DOCUMENTS,
        IC_DOWNLOADS, IC_DISPLAY, IC_SOUND, IC_PALETTE, IC_CLOCK, IC_INFO, IC_ACCOUNTS, IC_CHEVRON, IC_CLOSE, IC_LIST, IC_GRID,
        IC_SORT, IC_RUN, IC_SLEEP, IC_RESTART, IC_SHUTDOWN, IC_PLUG, IC_CHECK, IC_PROPS, IC_SYSTEM, IC_CHART, IC_CHEVRON_UP, IC_WIFI,
-       IC_MUSIC, IC_VIDEO, IC_ARCHIVE, IC_DLL, IC_ENDTASK, IC_NOTEPAD, IC_RUNAPP, IC_SHIELD, IC_APPGRID, IC_GEAR, IC_USERADD };
+       IC_MUSIC, IC_VIDEO, IC_ARCHIVE, IC_DLL, IC_ENDTASK, IC_NOTEPAD, IC_RUNAPP, IC_SHIELD, IC_APPGRID, IC_GEAR, IC_USERADD, IC_DIMENSIONS };
 /* glyph icons take the colour col; the coloured ones (folder, file, app tiles...) ignore it.
  * label: for IC_APP, the name whose first letter and colour make the tile. */
 void  ui_icon(Canvas *c, int id, float x, float y, float size, u32 col, const WCHAR *label);

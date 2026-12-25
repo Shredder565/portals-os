@@ -144,6 +144,7 @@ static int on_disk(blockdev_t *b, blockdev_t *disk)
     if (!blk_count || !blk_get) return 0;
     for (int i = 0; i < blk_count(); i++) {
         blkdev *p = blk_get(i);
+        if (!p) break;
         if (&p->kapi != b) continue;
         while (p->parent) p = p->parent;
         return p->foreign && p->priv == disk;
@@ -158,6 +159,7 @@ int usb_msc_is(blockdev_t *b, void *ctx)
     if (b->read == msc_read) return 1;
     for (int i = 0; blk_count && blk_get && i < blk_count(); i++) {
         blkdev *p = blk_get(i);
+        if (!p) break;
         if (&p->kapi != b) continue;
         while (p->parent) p = p->parent;
         return p->foreign && ((blockdev_t *)p->priv)->read == msc_read;
@@ -169,6 +171,7 @@ static void remove_volumes(blockdev_t *disk)
 {
     for (int i = 0; blk_count && blk_get && i < blk_count(); i++) {
         blkdev *p = blk_get(i);
+        if (!p) break;
         if (p->parent && on_disk(&p->kapi, disk)) blockdev_remove(&p->kapi);
     }
     blockdev_remove(disk);

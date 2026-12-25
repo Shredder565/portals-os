@@ -77,7 +77,8 @@ Not yet tried on physical machines. Known realities and what we do about them:
   shared with the kernel would save a copy). XAudio2 is next on top of them.
 - A better resampler (windowed sinc / polyphase; linear interpolation loses 0.7% at 1 kHz from 22 kHz and aliases
   above), float mixing, more than two channels, exclusive mode.
-- USB Audio Class (needs isochronous transfers in drivers/usb), HDMI audio, AC'97 for old VMs (VirtualBox
+- **USB Audio Class 1.0 / 2.0: done** (`drivers/usb/uac*.c`): the mixer has several devices, streams move when the
+  default changes or a device goes (`audio_unregister`, `audio_stream_lost`; shell `sound use NAME`). HDMI audio, AC'97 for old VMs (VirtualBox
   offers it too), Intel SST/SOF DSPs on newer laptops (those need firmware).
 - `PlaySound(SND_RESOURCE)` (needs FindResource), the registry's sound scheme for system sounds.
 

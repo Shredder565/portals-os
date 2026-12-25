@@ -1,11 +1,10 @@
 /*
  * gdimore.c - functions of gdi32 and user32 that ordinary programs (Tk, 7-Zip...) call
  * besides the common ones: arcs and pies, paths, regions as a whole, palettes (the screen has none),
- * SetParent, GetWindowPlacement, CreateIconIndirect, DrawFrameControl, keyboard layouts and ToUnicode;
+ * SetParent, GetWindowPlacement, CreateIconIndirect, DrawFrameControl, (keyboard layouts: win32/nls/user/keys.c);
  * and small imm32, winspool, setupapi and cfgmgr32: no input method, no printer, no device lists.
  *
- * Regions are single rectangles in this GDI: CombineRgn gives the exact result where that is a
- * rectangle, otherwise the smallest rectangle around it.
+ * Regions, mapping modes and transforms are in gdix.c.
  */
 #include "u.h"
 static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
@@ -95,6 +94,22 @@ static BOOL draw_path(HDC dc, int fill, int stroke)
     proc_free(t.p);
     return TRUE;
 }
+/* PathToRegion, SelectClipPath (gdix.c): the finished path leaves the DC. The counts of the figures' points are allocated too */
+int gdi_path_take(HDC dc, POINT **pp, int **cnts, int *n)
+{
+    ulock(&pl);
+    path *p = path_of(dc, 0);
+    path t;
+    const int ok = p && !p->rec;
+    if (ok) { t = *p; memset(p, 0, sizeof *p); }
+    uunlock(&pl);
+    if (!ok) return 0;
+    int *c = proc_alloc((size_t)(t.nf + 1) * sizeof *c);
+    if (!c) { proc_free(t.p); return 0; }
+    for (int i = 0; i < t.nf; i++) c[i] = (i + 1 < t.nf ? t.fig[i + 1] : t.n) - t.fig[i];
+    *pp = t.p; *cnts = c; *n = t.nf;
+    return 1;
+}
 static BOOL WINAPI StrokePath(HDC dc) { return draw_path(dc, 0, 1); }
 static BOOL WINAPI FillPath(HDC dc) { return draw_path(dc, 1, 0); }
 static BOOL WINAPI StrokeAndFillPath(HDC dc) { return draw_path(dc, 1, 1); }
@@ -161,89 +176,6 @@ static BOOL WINAPI PolyBezier(HDC dc, const POINT *q, DWORD n)
     return TRUE;
 }
 
-/* ==== regions ===================================================================== */
-static BOOL rgn_get(HRGN h, RECT *r) { return (BOOL)SYS(NtObjInfo, 3, h, 0, r); }
-static BOOL rgn_set(HRGN h, const RECT *r) { return (BOOL)SYS(NtObjInfo, 4, h, 0, r); }
-static int empty(const RECT *r) { return r->left >= r->right || r->top >= r->bottom; }
-static int WINAPI GetRgnBox(HRGN h, RECT *r) { if (!r || !rgn_get(h, r)) return 0; if (empty(r)) { memset(r, 0, sizeof *r); return 1; } return 2; }
-static BOOL WINAPI SetRectRgn(HRGN h, int l, int t, int r, int b) { RECT rc = { l < r ? l : r, t < b ? t : b, l < r ? r : l, t < b ? b : t }; return rgn_set(h, &rc); }
-static BOOL inside(const RECT *a, const RECT *b) { return a->left >= b->left && a->top >= b->top && a->right <= b->right && a->bottom <= b->bottom; }
-static int WINAPI CombineRgn(HRGN d, HRGN a, HRGN b, int mode)
-{
-    RECT x, y = { 0, 0, 0, 0 }, r, i;
-    if (!rgn_get(a, &x) || (mode != 5 && !rgn_get(b, &y))) return 0;
-    i.left = x.left > y.left ? x.left : y.left; i.top = x.top > y.top ? x.top : y.top;
-    i.right = x.right < y.right ? x.right : y.right; i.bottom = x.bottom < y.bottom ? x.bottom : y.bottom;
-    if (empty(&i)) memset(&i, 0, sizeof i);
-    r = x;
-    int exact = 1;
-    if (mode == 1) r = i;                                  /* RGN_AND */
-    else if (mode == 2 || mode == 3) {                     /* RGN_OR, RGN_XOR */
-        if (empty(&x)) r = y;
-        else if (!empty(&y)) {
-            r.left = x.left < y.left ? x.left : y.left; r.top = x.top < y.top ? x.top : y.top;
-            r.right = x.right > y.right ? x.right : y.right; r.bottom = x.bottom > y.bottom ? x.bottom : y.bottom;
-            exact = inside(&x, &y) || inside(&y, &x) || (x.left == y.left && x.right == y.right) || (x.top == y.top && x.bottom == y.bottom);
-        }
-        if (mode == 3 && !empty(&i)) exact = 0;
-    } else if (mode == 4) {                                /* RGN_DIFF */
-        if (!empty(&i)) {
-            if (i.left == x.left && i.right == x.right) { if (i.top == x.top) r.top = i.bottom; else if (i.bottom == x.bottom) r.bottom = i.top; else exact = 0; }
-            else if (i.top == x.top && i.bottom == x.bottom) { if (i.left == x.left) r.left = i.right; else if (i.right == x.right) r.right = i.left; else exact = 0; }
-            else exact = 0;
-        }
-    }
-    if (empty(&r)) memset(&r, 0, sizeof r);
-    if (!rgn_set(d, &r)) return 0;
-    return empty(&r) ? 1 : exact ? 2 : 3;
-}
-static int WINAPI OffsetRgn(HRGN h, int x, int y) { RECT r; if (!rgn_get(h, &r)) return 0; r.left += x; r.right += x; r.top += y; r.bottom += y; rgn_set(h, &r); return empty(&r) ? 1 : 2; }
-static BOOL WINAPI RectInRegion(HRGN h, const RECT *q) { RECT r; return rgn_get(h, &r) && !empty(&r) && q->left < r.right && q->right > r.left && q->top < r.bottom && q->bottom > r.top; }
-static BOOL WINAPI PtInRegion(HRGN h, int x, int y) { RECT r; return rgn_get(h, &r) && x >= r.left && x < r.right && y >= r.top && y < r.bottom; }
-static BOOL WINAPI EqualRgn(HRGN a, HRGN b) { RECT x, y; return rgn_get(a, &x) && rgn_get(b, &y) && ((empty(&x) && empty(&y)) || !memcmp(&x, &y, sizeof x)); }
-static HRGN new_rgn(int l, int t, int r, int b) { return ((HRGN (WINAPI *)(int, int, int, int))g32("CreateRectRgn"))(l, t, r, b); }
-static HRGN WINAPI CreatePolygonRgn(const POINT *p, int n, int mode)
-{
-    (void)mode;
-    if (!p || n < 1) return NULL;
-    RECT r = { p[0].x, p[0].y, p[0].x, p[0].y };
-    for (int i = 1; i < n; i++) { if (p[i].x < r.left) r.left = p[i].x; if (p[i].x > r.right) r.right = p[i].x; if (p[i].y < r.top) r.top = p[i].y; if (p[i].y > r.bottom) r.bottom = p[i].y; }
-    return new_rgn(r.left, r.top, r.right, r.bottom);
-}
-static HRGN WINAPI CreateRoundRectRgn(int l, int t, int r, int b, int w, int h) { (void)w; (void)h; return new_rgn(l, t, r, b); }
-static HRGN WINAPI ExtCreateRegion(const void *xf, DWORD n, const RECT *d) { (void)xf; if (!d || n < 48) return NULL; return new_rgn(d[1].left, d[1].top, d[1].right, d[1].bottom); }       /* RGNDATAHEADER: rcBound at +16 */
-static DWORD WINAPI GetRegionData(HRGN h, DWORD n, int *o)
-{
-    RECT r;
-    if (!rgn_get(h, &r)) return 0;
-    if (!o) return 48;
-    if (n < 48) return 0;
-    o[0] = 32; o[1] = 1; o[2] = 1; o[3] = 16; memcpy(o + 4, &r, 16); memcpy(o + 8, &r, 16);
-    return 48;
-}
-static int WINAPI OffsetClipRgn(HDC dc, int x, int y)
-{
-    RECT r;
-    G(GetClipBox, int (WINAPI *)(HDC, RECT *)); G(SelectClipRgn, int (WINAPI *)(HDC, HRGN)); G(DeleteObject, BOOL (WINAPI *)(HGDIOBJ));
-    if (!GetClipBox_(dc, &r)) return 0;
-    HRGN h = new_rgn(r.left + x, r.top + y, r.right + x, r.bottom + y);
-    int k = SelectClipRgn_(dc, h);
-    DeleteObject_(h);
-    return k;
-}
-static int WINAPI ExtSelectClipRgn(HDC dc, HRGN h, int mode)
-{
-    RECT r;
-    G(SelectClipRgn, int (WINAPI *)(HDC, HRGN)); G(IntersectClipRect, int (WINAPI *)(HDC, int, int, int, int)); G(ExcludeClipRect, int (WINAPI *)(HDC, int, int, int, int));
-    if (mode == 5 || !h) return SelectClipRgn_(dc, h);
-    if (!rgn_get(h, &r)) return 0;
-    if (mode == 1) return IntersectClipRect_(dc, r.left, r.top, r.right, r.bottom);
-    if (mode == 4) return ExcludeClipRect_(dc, r.left, r.top, r.right, r.bottom);
-    return SelectClipRgn_(dc, h);
-}
-static BOOL WINAPI FillRgn(HDC dc, HRGN h, HBRUSH b) { RECT r; return rgn_get(h, &r) && FillRect(dc, &r, b); }
-static BOOL WINAPI PaintRgn(HDC dc, HRGN h) { G(GetCurrentObject, HGDIOBJ (WINAPI *)(HDC, UINT)); return FillRgn(dc, h, (HBRUSH)GetCurrentObject_(dc, 2)); }
-
 /* ==== palettes: every colour is there ============================================== */
 static HANDLE WINAPI CreatePalette(const void *lp) { (void)lp; return GetStockObject(15); }                       /* DEFAULT_PALETTE */
 static HANDLE WINAPI CreateHalftonePalette(HDC dc) { (void)dc; return GetStockObject(15); }
@@ -254,13 +186,6 @@ static BOOL WINAPI no(void) { set_err(50); return FALSE; }
 static COLORREF WINAPI GetNearestColor(HDC dc, COLORREF c) { (void)dc; return c & 0xFFFFFF; }
 
 /* ==== odds and ends of gdi32 ========================================================= */
-static BOOL WINAPI ext1(HDC dc, SIZE *s) { (void)dc; if (!s) return FALSE; s->cx = s->cy = 1; return TRUE; }                 /* MM_TEXT: one unit is one pixel */
-static BOOL WINAPI set_ext(HDC dc, int x, int y, SIZE *old) { (void)dc; (void)x; (void)y; if (old) old->cx = old->cy = 1; return TRUE; }
-static BOOL org(HDC dc, POINT *p, const char *fn) { if (!p) return FALSE; move_fn f = (move_fn)g32(fn); POINT o; if (!f(dc, 0, 0, &o)) return FALSE; f(dc, o.x, o.y, NULL); *p = o; return TRUE; }
-static BOOL WINAPI GetViewportOrgEx(HDC dc, POINT *p) { return org(dc, p, "SetViewportOrgEx"); }
-static BOOL WINAPI GetWindowOrgEx(HDC dc, POINT *p) { return org(dc, p, "SetWindowOrgEx"); }
-static BOOL WINAPI LPtoDP(HDC dc, POINT *p, int n) { POINT v, w; if (!GetViewportOrgEx(dc, &v) || !GetWindowOrgEx(dc, &w)) return FALSE; while (n-- > 0) { p[n].x += v.x - w.x; p[n].y += v.y - w.y; } return TRUE; }
-static BOOL WINAPI DPtoLP(HDC dc, POINT *p, int n) { POINT v, w; if (!GetViewportOrgEx(dc, &v) || !GetWindowOrgEx(dc, &w)) return FALSE; while (n-- > 0) { p[n].x -= v.x - w.x; p[n].y -= v.y - w.y; } return TRUE; }
 static int WINAPI GetTextFaceA(HDC dc, int n, char *o)
 {
     wchar w[64];
@@ -285,7 +210,6 @@ static BOOL WINAPI TranslateCharsetInfo(DWORD *src, DWORD *ci, DWORD fl)        
     set_err(87);
     return FALSE;
 }
-static DWORD WINAPI GetFontData(HDC dc, DWORD tab, DWORD off, void *b, DWORD n) { (void)dc; (void)tab; (void)off; (void)b; (void)n; return 0xFFFFFFFF; }
 static int WINAPI sp_error(void) { set_err(50); return -1; }                                                      /* no printers */
 static HBITMAP WINAPI CreateDIBitmap(HDC dc, const BITMAPINFOHEADER *bh, DWORD init, const void *bits, const BITMAPINFO *bi, UINT usage)
 {
@@ -400,31 +324,6 @@ static BOOL WINAPI DrawFrameControl(HDC dc, RECT *rc, UINT type, UINT st)
     }
     return TRUE;
 }
-static HANDLE WINAPI GetKeyboardLayout(DWORD tid) { (void)tid; return (HANDLE)0x04090409; }
-static int WINAPI GetKeyboardLayoutList(int n, HANDLE *l) { if (n && l) l[0] = (HANDLE)0x04090409; return 1; }
-static BOOL WINAPI GetKeyboardLayoutNameW(wchar *o) { const char *s = "00000409"; do *o++ = (u8)*s; while (*s++); return TRUE; }
-static int WINAPI ToUnicodeEx(UINT vk, UINT sc, const u8 *ks, wchar *o, int n, UINT fl, HANDLE lay)               /* the US layout */
-{
-    (void)sc; (void)fl; (void)lay;
-    static const char num[] = ")!@#$%^&*(", oem[] = ";:=+,<-_.>/?`~", oem2[] = "[{\\|]}'\"";
-    if (!o || n < 1) return 0;
-    int sh = ks && (ks[0x10] & 0x80), ct = ks && (ks[0x11] & 0x80), caps = ks && (ks[0x14] & 1);
-    int c = 0;
-    if (vk >= 'A' && vk <= 'Z') c = ct ? (int)vk - 64 : (sh != caps) ? (int)vk : (int)vk + 32;
-    else if (vk >= '0' && vk <= '9') c = sh ? num[vk - '0'] : (int)vk;
-    else if (vk >= 0xBA && vk <= 0xC0) c = oem[(vk - 0xBA) * 2 + (UINT)sh];
-    else if (vk >= 0xDB && vk <= 0xDE) c = oem2[(vk - 0xDB) * 2 + (UINT)sh];
-    else if (vk >= 0x60 && vk <= 0x69) c = (int)vk - 0x60 + '0';
-    else if (vk == 0x6A || vk == 0x6B || (vk >= 0x6D && vk <= 0x6F)) c = "*+,-./"[vk - 0x6A];
-    else if (vk == 0x20 || vk == 0x0D || vk == 8 || vk == 9 || vk == 0x1B) c = (int)vk;
-    if (!c) return 0;
-    o[0] = (wchar)c;
-    if (n > 1) o[1] = 0;
-    return 1;
-}
-static int WINAPI ToUnicode(UINT vk, UINT sc, const u8 *ks, wchar *o, int n, UINT fl) { return ToUnicodeEx(vk, sc, ks, o, n, fl, NULL); }
-static int WINAPI ToAsciiEx(UINT vk, UINT sc, const u8 *ks, u16 *o, UINT fl, HANDLE l) { wchar w[2]; int r = ToUnicodeEx(vk, sc, ks, w, 2, fl, l); if (r > 0) *o = w[0]; return r; }
-static int WINAPI ToAscii(UINT vk, UINT sc, const u8 *ks, u16 *o, UINT fl) { return ToAsciiEx(vk, sc, ks, o, fl, NULL); }
 static char *WINAPI CharPrevExA(u16 cp, const char *st, const char *s, DWORD f) { (void)f; if (s <= st) return (char *)st; s--; if (cp == 65001 || cp <= 1) while (s > st && ((u8)*s & 0xC0) == 0x80) s--; return (char *)s; }
 static char *WINAPI CharNextExA(u16 cp, const char *s, DWORD f) { (void)f; if (*s) { s++; if (cp == 65001 || cp <= 1) while (((u8)*s & 0xC0) == 0x80) s++; } return (char *)s; }
 static HANDLE WINAPI GetProcessWindowStation(void) { return (HANDLE)0x5C; }
@@ -450,25 +349,23 @@ static HANDLE WINAPI SetWinEventHook(DWORD a, DWORD b, HANDLE m, void *f, DWORD 
 #define S(n, f) { n, (void *)f }
 static const export_t gdimore[] = {
     E(BeginPath), E(EndPath), E(AbortPath), E(CloseFigure), E(StrokePath), E(FillPath), E(StrokeAndFillPath), E(Arc), E(Chord), E(Pie), E(PolyBezier), E(PolyBezierTo),
-    E(GetRgnBox), E(SetRectRgn), E(CombineRgn), E(OffsetRgn), E(RectInRegion), E(PtInRegion), E(EqualRgn), E(CreatePolygonRgn), E(CreateRoundRectRgn), E(ExtCreateRegion),
-    E(GetRegionData), E(OffsetClipRgn), E(ExtSelectClipRgn), E(FillRgn), E(PaintRgn),
     E(CreatePalette), E(CreateHalftonePalette), E(SelectPalette), S("RealizePalette", zero), S("ResizePalette", yes), S("SetPaletteEntries", zero), S("GetPaletteEntries", zero), S("GetNearestPaletteIndex", zero),
     S("GetSystemPaletteEntries", zero), S("UpdateColors", yes), E(GetNearestColor),
-    S("GetViewportExtEx", ext1), S("GetWindowExtEx", ext1), S("SetViewportExtEx", set_ext), S("SetWindowExtEx", set_ext), E(GetViewportOrgEx), E(GetWindowOrgEx), E(LPtoDP), E(DPtoLP),
-    E(GetTextFaceA), E(GetCharWidthA), S("GetCharWidth32A", GetCharWidthA), S("GetCharWidthW", GetCharWidthA), E(GetTextCharset), E(TranslateCharsetInfo), E(GetFontData), E(CreateDIBitmap),
+    E(GetTextFaceA), E(GetCharWidthA), S("GetCharWidth32A", GetCharWidthA), S("GetCharWidthW", GetCharWidthA), E(GetTextCharset), E(TranslateCharsetInfo), E(CreateDIBitmap),
     S("StartDocW", sp_error), S("StartDocA", sp_error), S("EndDoc", sp_error), S("StartPage", sp_error), S("EndPage", sp_error), S("AbortDoc", sp_error), S("Escape", zero),
     { NULL, NULL }
 };
 USER_DLL(gdimore, "gdi32.dll", gdimore);
 static const export_t usermore[] = {
-    E(SetParent), E(GetWindowPlacement), E(SetWindowPlacement), E(CreateIconIndirect), E(DrawFrameControl), E(GetKeyboardLayout), E(GetKeyboardLayoutList), E(GetKeyboardLayoutNameW),
-    E(ToUnicode), E(ToUnicodeEx), E(ToAscii), E(ToAsciiEx), E(CharPrevExA), E(CharNextExA), E(GetProcessWindowStation), E(GetThreadDesktop), E(GetUserObjectInformationW),
+    E(SetParent), E(GetWindowPlacement), E(SetWindowPlacement), E(CreateIconIndirect), E(DrawFrameControl),
+    E(CharPrevExA), E(CharNextExA), E(GetProcessWindowStation), E(GetThreadDesktop), E(GetUserObjectInformationW),
     E(GetLastActivePopup), E(WaitForInputIdle), E(LoadCursorFromFileW), E(LoadCursorFromFileA), E(SetWinEventHook), S("UnhookWinEvent", yes),
     { NULL, NULL }
 };
 USER_DLL(usermore, "user32.dll", usermore);
 /* imm32: there is no input method */
 static const export_t imm[] = {
+    S("ImmGetCandidateListW", zero), S("ImmGetCandidateListA", zero), S("ImmGetIMEFileNameA", zero), S("ImmGetIMEFileNameW", zero), S("ImmSetCompositionStringW", zero), S("ImmSetCompositionStringA", zero),
     S("ImmGetContext", zero), S("ImmReleaseContext", yes), S("ImmCreateContext", zero), S("ImmDestroyContext", yes), S("ImmAssociateContext", zero), S("ImmAssociateContextEx", yes),
     S("ImmGetCompositionStringW", zero), S("ImmGetCompositionStringA", zero), S("ImmSetCompositionWindow", yes), S("ImmSetCandidateWindow", yes), S("ImmSetCompositionFontW", yes),
     S("ImmNotifyIME", zero), S("ImmGetOpenStatus", zero), S("ImmSetOpenStatus", yes), S("ImmIsIME", zero), S("ImmGetVirtualKey", zero), S("ImmGetDefaultIMEWnd", zero), S("ImmDisableIME", yes), { NULL, NULL }
@@ -485,14 +382,21 @@ static HANDLE WINAPI SetupDiGetClassDevsW(const void *g, const wchar *e, HWND h,
 static BOOL WINAPI none(void) { set_err(259); return FALSE; }
 static DWORD WINAPI CM_Get_Device_ID_List_SizeW(DWORD *n, const wchar *f, DWORD fl) { (void)f; (void)fl; if (n) *n = 1; return 0; }
 static DWORD WINAPI CM_Get_Device_ID_ListW(const wchar *f, wchar *b, DWORD n, DWORD fl) { (void)f; (void)fl; if (b && n) b[0] = 0; return 0; }
-static const export_t setupapi[] = { E(SetupDiGetClassDevsW), S("SetupDiGetClassDevsA", SetupDiGetClassDevsW), S("SetupDiDestroyDeviceInfoList", yes), S("SetupDiEnumDeviceInfo", none), S("SetupDiEnumDeviceInterfaces", none),
+static DWORD WINAPI cm_none(void) { return 13; }                /* CR_NO_SUCH_DEVNODE */
+static HANDLE WINAPI no_key(void) { set_err(0xE0000204u); return (HANDLE)(LONG_PTR)-1; }          /* ERROR_KEY_DOES_NOT_EXIST */
+static const export_t setupapi[] = { S("CM_Get_Device_IDA", cm_none), S("CM_Get_Device_IDW", cm_none), S("CM_Get_Parent", cm_none), S("CM_Locate_DevNodeA", cm_none), S("CM_Locate_DevNodeW", cm_none), S("SetupDiOpenDevRegKey", no_key), S("SetupDiOpenDeviceInterfaceW", none),
+    E(SetupDiGetClassDevsW), S("SetupDiGetClassDevsA", SetupDiGetClassDevsW), S("SetupDiDestroyDeviceInfoList", yes), S("SetupDiEnumDeviceInfo", none), S("SetupDiEnumDeviceInterfaces", none),
     S("SetupDiGetDeviceInterfaceDetailW", none), S("SetupDiGetDeviceInterfaceDetailA", none), S("SetupDiGetDeviceRegistryPropertyW", none), S("SetupDiGetDeviceRegistryPropertyA", none), S("SetupDiGetDeviceInstanceIdW", none), { NULL, NULL } };
 USER_DLL(setupapi, "setupapi.dll", setupapi);
 static const export_t cfgmgr[] = { E(CM_Get_Device_ID_ListW), E(CM_Get_Device_ID_List_SizeW), { NULL, NULL } };
 USER_DLL(cfgmgr32, "cfgmgr32.dll", cfgmgr);
-static BOOL WINAPI CertGetEnhancedKeyUsage(const void *c, DWORD f, DWORD *u, DWORD *n) { (void)c; (void)f; if (!n) return FALSE; if (u && *n >= 16) { u[0] = 0; *(u64 *)(u + 2) = 0; } *n = 16; set_err(0x80092004u); return TRUE; }        /* CRYPT_E_NOT_FOUND: good for all uses */
-static const export_t crypt32x[] = { E(CertGetEnhancedKeyUsage), S("CertSetCertificateContextProperty", yes), { NULL, NULL } };
-USER_DLL(crypt32x, "crypt32.dll", crypt32x);
-static int WINAPI RoGetActivationFactory(HANDLE n, const void *iid, void **o) { (void)n; (void)iid; if (o) *o = NULL; return (int)0x80040154u; }     /* REGDB_E_CLASSNOTREG: no Windows Runtime classes */
-static const export_t winrt[] = { E(RoGetActivationFactory), { NULL, NULL } };
-USER_DLL(winrtx, "combase.dll", winrt);
+/* propsys: only what stands on its own */
+static int WINAPI VariantToString(const u16 *v, wchar *o, UINT n)
+{
+    if (!v || !o || !n) return (int)0x80070057;
+    o[0] = 0;
+    if (v[0] == 8) { const wchar *b = *(const wchar *const *)(v + 4); if (b && wlen(b) >= (int)n) return (int)0x8007007A; wcpy(o, b ? b : (const wchar *)L"", (int)n); return 0; }          /* VT_BSTR */
+    return v[0] <= 1 ? 0 : (int)0x80070057;
+}
+static const export_t propsys[] = { E(VariantToString), { NULL, NULL } };
+USER_DLL(propsys, "propsys.dll", propsys);

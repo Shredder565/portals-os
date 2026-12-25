@@ -51,6 +51,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("X-Body-CRC32", "%08x" % zlib.crc32(crc_of if crc_of is not None else body))
+        self.send_header("X-Conn", str(self.client_address[1]))      # the same number: the same connection
         self.send_header("X-Body-Length", str(len(crc_of if crc_of is not None else body)))
         if encoding:
             self.send_header("Content-Encoding", encoding)
@@ -111,13 +112,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             k = int(p[9:])
             to = "/hello" if k <= 1 else "redirect%d" % (k - 1)       # relative Location
             return self.send_body(b"moved\n", status=301 if k % 2 else 307, ctype="text/plain", extra=(("Location", to),))
+        if p == "/close":                                             # answers, and ends the connection without a word
+            self.close_connection = True
+            return self.send_body(HELLO, ctype="text/plain")
+        if p == "/hangup":                                            # the connection ends as soon as the next request comes
+            self.server.hang.add(self.client_address)
+            return self.send_body(HELLO, ctype="text/plain")
+        if p.startswith("/crl/") or p.startswith("/ocsp/"):
+            self.server.asked.append(p)
+            f = os.path.join(CERTDIR, os.path.basename(p) + "." + p.split("/")[1])
+            return self.send_body(open(f, "rb").read()) if os.path.exists(f) and self.command == ("POST" if p[1] == "o" else "GET") else self.send_body(b"", status=404)
+        if p == "/asked":
+            return self.send_body("\n".join(self.server.asked).encode())
         if p == "/headers":
             return self.send_body(str(self.headers).encode(), ctype="text/plain")
         if p.startswith("/status/"):
             return self.send_body(b"status page\n", status=int(p[8:]), ctype="text/plain")
         self.send_body(b"not found\n", status=404, ctype="text/plain")
 
+    def parse_request(self):
+        if self.client_address in self.server.hang:
+            self.close_connection = True
+            return False
+        return super().parse_request()
+
     def do_POST(self):
+        if self.path.startswith("/ocsp/"):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            return self.do_GET()
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
         self.send_body(body, ctype="application/octet-stream", extra=(("X-Method", self.command),))
@@ -128,6 +150,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(self, *a):
+        self.hang, self.asked = set(), []
+        super().__init__(*a)
 
 
 def dns_server(port, ip):
@@ -174,6 +201,8 @@ def main():
     ap.add_argument("--dns-ip", default="127.0.0.1")
     ap.add_argument("--ready", default="")
     a = ap.parse_args()
+    global CERTDIR
+    CERTDIR = a.certdir
     if a.https:
         serve_https(a.https, a.certdir, a.cert)
     for e in a.extra_https:

@@ -27,7 +27,7 @@ typedef short          ATOM_;
 typedef struct { LONG left, top, right, bottom; } RECT;
 typedef struct { LONG x, y; } POINT;
 typedef struct { LONG cx, cy; } SIZE;
-typedef struct { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; } MSG;
+typedef struct { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; DWORD sender; } MSG;     /* sender: lPrivate on Windows; here the number of a SendMessage that waits (UM_REPLY) */
 typedef LRESULT (WINAPI *WNDPROC)(HWND, UINT, WPARAM, LPARAM);
 typedef void (WINAPI *TIMERPROC)(HWND, UINT, UINT_PTR, DWORD);
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT;
@@ -296,7 +296,8 @@ enum { MB_SET,                  /* (items "File\0Edit\0\0" or NULL to remove) */
 /* icon kinds (PortalsDraw PD_ICON) and pointer shapes */
 enum { ICON_APP = 0, ICON_INFO, ICON_WARN, ICON_ERROR, ICON_QUESTION, ICON_PORTALS };
 enum { CUR_ARROW = 0, CUR_IBEAM, CUR_WAIT, CUR_CROSS, CUR_SIZENWSE, CUR_SIZENESW, CUR_SIZEWE,
-       CUR_SIZENS, CUR_SIZEALL, CUR_NO, CUR_HAND, CUR_UPARROW, CUR_COUNT };
+       CUR_SIZENS, CUR_SIZEALL, CUR_NO, CUR_HAND, CUR_UPARROW, CUR_COUNT,
+       CUR_NONE = 100, CUR_IMAGE };          /* SetCursor(NULL); a picture (UM_CURSORIMAGE) */
 /* standard cursors and icons are handles that carry their resource id */
 #define CURSOR_TAG 0x00C70000
 #define ICON_TAG   0x00C80000
@@ -354,7 +355,7 @@ enum {
     NR_DeleteObject,            /* (h) */
     NR_SelectObject,            /* (hdc, h) */
     NR_GetObject,               /* (h, size, void *out, ansi) */
-    NR_ObjInfo,                 /* (op 0 type 1 current 2 window of a DC 3 get 4 set the rectangle of a region, h, kind, RECT *) */
+    NR_ObjInfo,                 /* (op 0 type 1 current 2 window of a DC, h, kind) */
     NR_DCAttr,                  /* (hdc, op DA_*, a, b, void *out) */
     NR_Clip,                    /* (hdc, op, a, b, RECT *) */
     NR_Draw,                    /* (hdc, op DR_*, const int *args, n, u64 extra) */
@@ -365,7 +366,7 @@ enum {
     NR_TextExtent,              /* (hdc, const wchar *s, n, SIZE *, maxw | fit_out) */
     NR_TextMetrics,             /* (hdc, TEXTMETRICW *, op 0 metrics 1 face 2 widths, ...) */
     NR_DeviceCaps,              /* (hdc, index) */
-    NR_ScrollWindow,            /* (hwnd, dx, dy) */
+    NR_ScrollWindow,            /* (const scroll_args *) -> the type of the update region */
     NR_PortalsDraw,             /* (hdc, op PD_*, const int *args, const wchar *text, n) */
     NR_GDI_LAST
 };
@@ -420,6 +421,30 @@ enum { UI_FILTER,               /* (hwnd, message, 1 allow / 2 disallow / 0 rese
        UI_SENDINPUT,            /* (INPUT *, count, sizeof(INPUT)) -> events inserted; 0 when the foreground window is of a higher level */
        UI_WINDOW_IL,            /* (hwnd) -> the integrity level (RID) of the window's process */
        UI_CLIP_IL };            /* () -> the integrity level of the process that last wrote the clipboard */
+/* windows, input and messages, what does not fit elsewhere (kernel/usermisc.c, user/winmore.c). (op UM_*, a, b, c, d, e) */
+#define NR_UserMisc 0x1025
+enum { UM_SEND,                 /* (send_args *): SendMessage to a window of another thread: queues it -> its number, 0 no such window, ~0 UIPI */
+       UM_WAIT,                 /* (number, timeout ms or 0, MSG *) -> GM_NONE timeout, GM_MSG answered (MSG.wParam = the result), GM_SENT a message to
+                                   deliver meanwhile, GM_QUIT the receiver is gone */
+       UM_REPLY,                /* (number, result, copy back: data, size) the receiver has handled it */
+       UM_DATA,                 /* (number, buf, size) -> size: the data that came with it (WM_COPYDATA, WM_SETTEXT) */
+       UM_ULW,                  /* (ulw_args *): UpdateLayeredWindow */
+       UM_SETCURSORPOS,         /* (x, y) */
+       UM_CLIPCURSOR,           /* (0 set | 1 get, RECT * or NULL) */
+       UM_CURSORINFO,           /* (POINT *) -> 1 showing | the cursor kind << 8 */
+       UM_CURSORIMAGE,          /* (const u32 *premultiplied argb, w, h, hot x | hot y << 16): the pointer is this picture */
+       UM_NCINSETS,             /* (hwnd, set, int[4] left, top, right, bottom): what WM_NCCALCSIZE gave */
+       UM_NCPAINT,              /* (hwnd): the standard frame */
+       UM_MOVESIZE,             /* (hwnd, HT*): WM_SYSCOMMAND SC_MOVE, SC_SIZE: the mouse moves or sizes the window until the button goes up */
+       UM_PLACEMENT,            /* (hwnd, set, wndpl *) */
+       UM_TRACKLEAVE,           /* (hwnd, flags TME_*, hover ms) */
+       UM_FLASH,                /* (hwnd, on): the taskbar button asks for attention */
+       UM_PARENTS,              /* (hwnd, HWND *out, max) -> number: the window and its parents */
+       UM_QSTATUS,              /* () -> QS_* of what is queued | what is new << 16 */
+       UM_DISCARD };            /* (hwnd, lo, hi): throw away posted messages (WM_QUIT is not one) */
+typedef struct { HWND hwnd; UINT msg; WPARAM wp; LPARAM lp; const void *data; u32 size, back; } send_args;     /* back: room for an answer that is copied back (WM_GETTEXT) */
+typedef struct { HWND hwnd; HDC src; const POINT *dst, *srcpt; const SIZE *size; COLORREF key; u32 blend, flags; const RECT *dirty; } ulw_args;
+typedef struct { u32 flags, show; POINT min, max; RECT normal; } wndpl;
 #define NR_Shell 0x1024         /* (op SH_*, a, b, c, d) */
 enum { SH_HOOK,                 /* (hwnd, add, message id) -> 1 */
        SH_TASKMAN,              /* (set, hwnd) -> the taskman window (the taskbar; set 1 = SetTaskmanWindow) */
@@ -434,10 +459,11 @@ enum { SH_HOOK,                 /* (hwnd, add, message id) -> 1 */
        SH_POWER,                /* (1 shut down, 2 restart, 3 back to the text console) */
        SH_INFO,                 /* (what SHI_*) */
        SH_SWITCH,               /* (hwnd): restore if minimised and bring to the front (SwitchToThisWindow) */
-       SH_TIMEZONE,             /* (bias in minutes, const wchar *standard name): SetTimeZoneInformation (HKLM ...\TimeZoneInformation, KUSER_SHARED_DATA) */
+       SH_TIMEZONE,             /* (no longer used: the time zone is win32/nls's) */
        SH_LID,                  /* (action 0 do nothing, 1 display off; ~0 = only ask) -> the action: what closing the lid does */
-       SH_THEME };              /* (set, accent 0x00RRGGBB | dark << 24) -> the same: the user's accent colour and dark mode (Settings >
+       SH_THEME,                /* (set, accent 0x00RRGGBB | dark << 24) -> the same: the user's accent colour and dark mode (Settings >
                                    Personalisation through the shell program): menu bars, popup menus, focus and drag marks follow */
+       SH_WNDICON };            /* (hwnd, set, u32 px[32 * 32] straight ARGB or NULL) -> 1: a top-level window's icon (WM_SETICON, its class); only its own program sets it */
 enum { SHI_BUILTIN,             /* 1 while the kernel's built-in taskbar is the shell */
        SHI_LASTINPUT,           /* tick (ms) of the last keyboard or mouse event */
        SHI_TRAYGEN };           /* changes whenever the tray icons change */
@@ -488,6 +514,8 @@ typedef struct { u32 width, height, refresh, bpp, flags; } dsp_mode;            
 #define NR_DragDrop  0x10D1     /* (op DD_*, a, b, c, d) */
 #define NR_Font      0x10D2     /* (op FONT_*, a, b, c, d): see kernel/font.c */
 
+typedef struct { HDC hdc; u32 ch, fmt, size; void *buf; int x, y, w, h, dx, dy; } glyph_args;       /* FONT_GLYPH: GetGlyphOutline; x..dy: GLYPHMETRICS */
+
 /* Shared window surfaces (kernel/share.c; gdi32's GdiSurfaceCreate / GdiSurfaceFlip / GdiSurfaceFree, used by
  * opengl32.dll, d3d9.dll and dxgi.dll): present buffers of a window that the process renders into and the
  * compositor reads - SwapBuffers / Present without a copy. */
@@ -500,6 +528,29 @@ enum { TL_CARETS,               /* (hdc, s, n, TL_RTL; int out[3][n]: left edge,
        TL_GADV,                 /* (hdc, s: glyph ids, n; int out[n]: their advances) -> n + 1 */
        TL_GIDX,                 /* (hdc, s, n, 1: 0xFFFF for missing ones; u16 out[n]) -> n + 1 */
        TL_GLYPHOUT };           /* (hdc, x, y, opts ETO_*, rc, s: glyph ids, n, adv or NULL, off (x, y) pairs or NULL) -> BOOL */
+/* regions (kernel/region.c, gdi.c, win32k.c). RECT * and HRGN; the region types are 1 empty, 2 a rectangle, 3 more, 0 error */
+#define NR_Region 0x10D5
+enum { RG_COMBINE,              /* (dst, a, b, RGN_*) -> type */
+       RG_OFFSET,               /* (h, dx, dy) -> type */
+       RG_BOX,                  /* (h, RECT *out) -> type */
+       RG_SETRECT,              /* (h, const RECT *) -> 1 */
+       RG_DATA,                 /* (h, RECT *out or NULL, max) -> number of rectangles + 1 */
+       RG_FROMRECTS,            /* (const RECT *, n) -> a new region: their union */
+       RG_EQUAL,                /* (a, b) */
+       RG_PTIN,                 /* (h, x, y) */
+       RG_RECTIN,               /* (h, const RECT *) */
+       RG_GETCLIP,              /* (hdc, h, 1 the clip region | 4 the visible region on the screen) -> 1, 0 there is none, -1 */
+       RG_EXTSELECT,            /* (hdc, h, RGN_*) -> type */
+       RG_OFFSETCLIP,           /* (hdc, dx, dy) -> type */
+       RG_FILL,                 /* (hdc, h, brush) */
+       RG_INVERT,               /* (hdc, h) */
+       RG_PTVISIBLE,            /* (hdc, x, y) */
+       RG_RECTVISIBLE,          /* (hdc, const RECT *) */
+       RG_WINDOWS,              /* from here on: windows */
+       RG_UPDATE = RG_WINDOWS,  /* (hwnd, h) -> type: GetUpdateRgn */
+       RG_REDRAW,               /* (hwnd, h or 0 = the client area, RDW_* flags): RedrawWindow without RDW_UPDATENOW */
+       RG_SETWINDOW,            /* (hwnd, h or 0, redraw): SetWindowRgn */
+       RG_GETWINDOW };          /* (hwnd, h) -> type */
 #define TL_RTL 1                /* a right-to-left paragraph (TL_SHAPE: run) */
 #define TL_AUTO 2               /* the paragraph direction from the text */
 #define TL_LOGICAL 4            /* glyphs in logical order */
@@ -602,17 +653,30 @@ typedef struct { DWORD ex; const wchar *cls, *title; DWORD style; int x, y, cx, 
 typedef struct { WNDPROC proc; int unicode; u32 tid, pid; u32 style, exstyle; ULONG_PTR id; HWND parent, owner; int cx, cy, client_cx, client_cy; } wnd_info;
 
 /* NR_CreateObj kinds */
+/* CO_BRUSH: (BS_SOLID 0 | BS_NULL 1 | BS_HATCHED 2 | BS_PATTERN 3, colour, hatch or bitmap); CO_DIB: (const BITMAPINFO *, bits) */
 enum { CO_BRUSH, CO_PEN, CO_FONT, CO_BITMAP, CO_COMPAT_BITMAP, CO_DIB, CO_RGN };
 /* NR_DCAttr ops */
 enum { DA_TEXTCOLOR, DA_BKCOLOR, DA_BKMODE, DA_TEXTALIGN, DA_DCBRUSH, DA_DCPEN, DA_ROP2, DA_GET_TEXTCOLOR,
        DA_GET_BKCOLOR, DA_GET_BKMODE, DA_GET_TEXTALIGN, DA_GET_ROP2, DA_VIEWPORT, DA_WINDOWORG, DA_OFFSETVIEWPORT,
-       DA_GETPOS, DA_MOVETO };
+       DA_GETPOS, DA_MOVETO,
+       DA_STRETCHMODE, DA_POLYFILL, DA_GRAPHICSMODE, DA_GET_STRETCHMODE, DA_GET_POLYFILL, DA_GET_GRAPHICSMODE, DA_GET_DCBRUSH, DA_GET_DCPEN,
+       DA_BRUSHORG, DA_GET_BRUSHORG,
+       DA_MAPMODE, DA_GET_MAPMODE, DA_WINDOWEXT, DA_VIEWPORTEXT,       /* (cx, cy) -> SIZE: the old one */
+       DA_GET_ORGEXT,           /* -> int[8]: window origin, window extent, viewport origin, viewport extent */
+       DA_WORLD,                /* (const float[6], MWT_IDENTITY 1, MWT_LEFTMULTIPLY 2, MWT_RIGHTMULTIPLY 3, 4 set) */
+       DA_GET_WORLD,            /* -> float[6] */
+       DA_GET_XFORM };          /* -> float[6]: logical to device coordinates, all of it */
 /* NR_Draw ops (args are ints) */
 enum { DR_FILLRECT, DR_FRAMERECT, DR_INVERTRECT, DR_FOCUSRECT, DR_EDGE, DR_LINETO, DR_POLYLINE, DR_POLYLINETO,
-       DR_POLYGON, DR_RECTANGLE, DR_ROUNDRECT, DR_ELLIPSE, DR_SETPIXEL, DR_GETPIXEL, DR_PATBLT, DR_ICON };
+       DR_POLYGON, DR_RECTANGLE, DR_ROUNDRECT, DR_ELLIPSE, DR_SETPIXEL, DR_GETPIXEL, DR_PATBLT, DR_ICON,
+       DR_POLYPOLYGON,          /* (counts, then points; extra = number of polygons) */
+       DR_GRADRECT };           /* (l, t, r, b, 3 colours 0..0xFFFF of the first end, 3 of the other, vertical) */
 /* NR_PortalsDraw ops: the built-in controls' Windows 11 look (coordinates are logical; *16 = fixed point) */
 enum { PD_FILL, PD_FILL_ROUND, PD_FRAME_ROUND, PD_FRAME, PD_CIRCLE16, PD_LINE16, PD_ICON, PD_TEXT, PD_WIDTHS, PD_BLEND };
-typedef struct { HDC dst; int x, y, w, h; HDC src; int sx, sy, sw, sh; DWORD rop; int stretch; } blt_args;
+typedef struct { HDC dst; int x, y, w, h; HDC src; int sx, sy, sw, sh; DWORD rop; int stretch;           /* BLT_* */
+                 HBITMAP mask; int mx, my; } blt_args;
+enum { BLT_COPY, BLT_STRETCH, BLT_ALPHA /* rop = BLENDFUNCTION */, BLT_MASK /* rop = the ROP4 */, BLT_KEY /* rop = the colour */ };
+typedef struct { HWND hwnd; HDC hdc; int dx, dy; const RECT *scroll, *clip; HRGN upd; RECT *box; UINT flags; } scroll_args;      /* hdc: ScrollDC, else SW_* flags */
 typedef struct { HDC hdc; int x, y, w, h, sx, sy, sw, sh; const void *bits; const BITMAPINFO *bi; UINT usage; DWORD rop;
                  UINT start, lines; HBITMAP bmp; void *out; } dib_args;
 enum { DIB_STRETCH, DIB_TODEVICE, DIB_GETBITS, DIB_SETBITS };

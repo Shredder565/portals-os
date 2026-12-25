@@ -2,6 +2,10 @@
 # tools/qemu-test.py types more commands over the serial port and the PS/2
 # keyboard, and finally "shutdown".
 ver
+# what the kernel makes once, at the first use (the registry's Time Zones key, the network's buffers), is not a leak: have it before the first look
+tzone
+sockaio
+ntapi
 mem
 dir
 hello
@@ -51,13 +55,18 @@ procs
 waits
 avx
 winapi
+tzone
+locales
+keys
 filelock
 sockaio
 msvceh
 commit
 cmd /c C:\PORTALS\APPS\cmdtest.cmd one "two words"
+cmd /c C:\PORTALS\APPS\cmdtest2.cmd "a b.txt" q
 big
 bigcut
 bignull
 mem
 winclip
+inirich

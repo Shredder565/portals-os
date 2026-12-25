@@ -184,21 +184,43 @@ typedef struct audio_dev {
      * "gpio MASK" ...; prints with out(ctx, line). Thread context. */
     void (*describe)(struct audio_dev *d, const char *what, void (*out)(void *ctx, const char *line), void *ctx);
     void *priv;
+    char key[40];                   /* the same device has the same key when it comes back ("" = the built-in card) */
+    int  form[2];                   /* what it is, out and in: AUDIO_FORM_* (0 = speakers / microphone) */
     /* the mixer's */
+    u32  id;                        /* never reused */
     int  running[2];
     u64  irqs;
+    u64  mixed, played, start_frame, last_ms;       /* output position (device frames since it started) */
+    u32  last_hw; u64 last_irqs, cap_last_irqs;
+    u64  cap_total, cap_rd, cap_last_ms;            /* capture position */
+    u32  cap_last_hw;
+    u64  idle_ms, retry_ms[2], poll_ms;
+    int  hw_muted;
+    int  leaving, users;
+#ifndef AUDIO_HOST
+    kevent_t left;
+#endif
 } audio_dev_t;
+/* Windows' EndpointFormFactor numbers */
+#define AUDIO_FORM_SPEAKERS   1
+#define AUDIO_FORM_LINE       2
+#define AUDIO_FORM_HEADPHONES 3
+#define AUDIO_FORM_MIC        4
+#define AUDIO_FORM_HEADSET    5
 #define AUDIO_RATE_44100 1
 #define AUDIO_RATE_48000 2
 
-int  audio_register(audio_dev_t *d);                /* a sound card is ready */
+int  audio_register(audio_dev_t *d);                /* a sound card is ready; one that comes while Portals runs becomes the default, like on Windows */
+void audio_unregister(audio_dev_t *d);              /* it is gone (unplugged): its streams move to the default device; returns when nobody uses d */
 void audio_dev_irq(audio_dev_t *d);                 /* from the interrupt handler: a period is done */
 
 typedef struct audio_stream audio_stream_t;
 #define AUDIO_OUT 0
 #define AUDIO_IN  1
 /* Open a stream (thread context). buf_ms: kernel buffer length (0 = 250 ms). */
-audio_stream_t *audio_stream_open(int dir, const audio_fmt_t *f, u32 buf_ms);
+audio_stream_t *audio_stream_open(int dir, const audio_fmt_t *f, u32 buf_ms);        /* on the default device, and follows it when it changes */
+audio_stream_t *audio_stream_open_on(u32 dev, int dir, const audio_fmt_t *f, u32 buf_ms);   /* on one device (0 = the default) */
+int   audio_stream_lost(audio_stream_t *s);         /* 1: it was opened on a device that is gone (the default one plays it now) */
 void  audio_stream_close(audio_stream_t *s);
 /* Copy bytes into an output stream (kernel memory). Waits up to timeout_ms
  * for room; returns the bytes taken (a whole number of frames). */
@@ -242,4 +264,9 @@ typedef struct audio_info {
     char desc[48];
 } audio_info_t;
 void  audio_get_info(audio_info_t *i);
+/* The devices, for the endpoint lists. index 0..; returns 0, or -1 when there are no more. */
+typedef struct audio_devinfo { u32 id; int dirs, deflt; u32 rate; int form[2]; char key[40], desc[48]; } audio_devinfo_t;   /* bit 0 out, bit 1 in */
+int   audio_dev_info(int index, audio_devinfo_t *i);
+int   audio_set_default(int dir, u32 id);           /* 0 ok */
+u32   audio_generation(u32 seen, u64 timeout_ms);   /* changes when a device came, went or the default changed; waits while it is `seen` */
 #endif

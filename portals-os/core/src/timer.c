@@ -181,7 +181,17 @@ void timer_resume(void)
 void timer_tick(void)
 {
     if (this_cpu()->id != 0) return;          /* the clock counts on the boot CPU */
-    g_ticks++;
+    /* Timer interrupts that could not be taken in time (interrupts off for over 1 ms, a busy host under a virtual
+     * machine) are lost, not queued: the time-stamp counter says how many milliseconds really passed. Without this
+     * GetTickCount runs slow then, and every Sleep takes too long. Seconds at once are a suspended machine: not counted. */
+    static u64 at;                            /* the counter's value g_ticks stands for */
+    u64 now = rdtsc_(), per = g_tsc_hz / 1000, n = 1;
+    if (!per || !at || now < at - per || now > at + 2000 * per) at = now;
+    else {
+        n = now > at ? (now - at + per / 2) / per : 0;
+        at += n * per;
+    }
+    g_ticks += n;
     kuser_tick();
     serial_poll();
     if (!kbd_use_irq) kbd_poll();

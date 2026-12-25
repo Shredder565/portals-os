@@ -19,6 +19,9 @@ int der_peek(const der_t *d);                                  /* tag of the nex
 int der_oid_eq(const der_t *oid, const u8 *bytes, size_t n);
 #define OID_EQ(d, lit) der_oid_eq((d), (const u8 *)(lit), sizeof(lit) - 1)
 
+int x509_parse_time(u8 tag, der_t v, s64 *out);                /* UTCTime / GeneralizedTime */
+int x509_parse_sig_alg(der_t alg, int *sa, int *sh, int *salt);        /* contents of an AlgorithmIdentifier */
+
 /* ---- certificates ------------------------------------------------------------ */
 enum { KEY_NONE, KEY_RSA, KEY_EC };
 enum { SIGALG_NONE, SIGALG_RSA_PKCS1, SIGALG_RSA_PSS, SIGALG_ECDSA };
@@ -72,6 +75,17 @@ int  x509_name_attr(const der_t *name, const u8 *oid, size_t oidlen, char *out, 
 int  x509_get_rsa(const x509 *c, rsa_key *k);              /* public key */
 int  x509_time_string(s64 t, char *out);                    /* "2026-12-21 10:00:00 UTC" */
 
+/* ---- revocation (revoke.c) -------------------------------------------------------- */
+enum { REV_GOOD, REV_REVOKED, REV_UNKNOWN,      /* what the issuer says */
+       REV_BAD = -1 };                          /* not a valid, current answer about this certificate */
+typedef struct { s64 this_update, next_update, when; int reason; } rev_info;       /* next_update 0: not given; when, reason: of a revocation */
+int  x509_ext(const x509 *c, const u8 *oid, size_t n, der_t *value);              /* an extension's contents, 0 found */
+int  x509_ocsp_url(const x509 *c, char *out, size_t max);                         /* http://... of the certificate, 0 found */
+int  x509_crl_url(const x509 *c, char *out, size_t max);
+int  ocsp_request(const x509 *c, const x509 *issuer, u8 *out, size_t max);        /* the question (DER), its length or -1 */
+int  ocsp_check(const u8 *der, size_t len, const x509 *c, const x509 *issuer, s64 now, rev_info *i);     /* REV_* */
+int  crl_check(const u8 *der, size_t len, const x509 *c, const x509 *issuer, s64 now, rev_info *i);
+
 /* ---- PEM and base64 ------------------------------------------------------------ */
 int  base64_decode(const char *in, size_t len, u8 *out, size_t max);   /* length or -1 (whitespace ignored) */
 int  base64_encode(const u8 *in, size_t len, char *out, size_t max, int line);   /* line: break every 64 */
@@ -99,6 +113,7 @@ const x509 *x509_store_find_der(const x509_store *s, const u8 *der, size_t len);
 
 /* CERT_TRUST_* values of wincrypt.h, so crypt32 can pass them on unchanged */
 #define X509_TRUST_NOT_TIME_VALID        0x00000001
+#define X509_TRUST_REVOKED               0x00000004
 #define X509_TRUST_NOT_SIGNATURE_VALID   0x00000008
 #define X509_TRUST_NOT_VALID_FOR_USAGE   0x00000010
 #define X509_TRUST_UNTRUSTED_ROOT        0x00000020
@@ -110,7 +125,7 @@ const x509 *x509_store_find_der(const x509_store *s, const u8 *der, size_t len);
 #define X509_TRUST_PARTIAL_CHAIN         0x00010000
 
 enum { X509_OK, X509_E_PARSE, X509_E_UNTRUSTED, X509_E_PARTIAL, X509_E_EXPIRED, X509_E_SIGNATURE,
-       X509_E_BASIC_CONSTRAINTS, X509_E_USAGE, X509_E_NAME_CONSTRAINTS, X509_E_HOSTNAME, X509_E_EXTENSION };
+       X509_E_BASIC_CONSTRAINTS, X509_E_USAGE, X509_E_NAME_CONSTRAINTS, X509_E_HOSTNAME, X509_E_EXTENSION, X509_E_REVOKED };
 extern const char *x509_error_names[];
 
 #define X509_MAX_CHAIN 10

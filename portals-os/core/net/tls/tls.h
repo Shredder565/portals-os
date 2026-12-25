@@ -10,8 +10,9 @@
  *   TLS 1.2: ECDHE-ECDSA / ECDHE-RSA with AES-128-GCM, AES-256-GCM,
  *            CHACHA20-POLY1305; RSA PKCS #1 v1.5 and PSS, ECDSA.
  *   SNI, ALPN, certificate path validation (x509.h) with host name checks.
- *   No session resumption (tickets are accepted and ignored), no 0-RTT,
- *   no client certificates (an empty Certificate is sent when asked).
+ *   Session resumption with tickets and session ids (tls_session), client
+ *   certificates on both sides, OCSP stapling (the client asks and keeps the
+ *   answer: revoke.c checks it). No 0-RTT.
  *
  * The engine does no I/O. Bytes from the peer go in with tls_feed (handshake)
  * or tls_open (one record, decrypted in place: what Schannel's DecryptMessage
@@ -44,6 +45,21 @@ const char *tls_error_name(int e);
 #define TLS_VERIFY_NONE  0   /* accept anything (the caller checks, e.g. Schannel manual validation) */
 #define TLS_VERIFY_CHAIN 1   /* path to a root of cfg->roots, validity, usage, constraints and the host name */
 
+/* what a client keeps to get in again without certificates and signatures. Used once in TLS 1.3 (RFC 8446 C.4). */
+typedef struct tls_session {
+    u16 version, suite;
+    int ems;
+    u8 secret[48]; int slen;                /* TLS 1.3: the PSK; TLS 1.2: the master secret */
+    u8 *ticket; size_t tlen;
+    u8 sid[32]; int sidlen;
+    u32 lifetime, age_add;                  /* seconds */
+    s64 born;                               /* tls_time() */
+    char name[256], alpn[32];
+    int ncerts; struct { u8 *p; size_t n; } cert[X509_MAX_CHAIN];      /* the server's, so that they can be checked again */
+} tls_session;
+void tls_session_free(tls_session *s);
+int  tls_session_usable(const tls_session *s);
+
 typedef struct tls_config {
     int server;
     u16 min_version, max_version;           /* 0: TLS 1.2 .. TLS 1.3 */
@@ -56,7 +72,14 @@ typedef struct tls_config {
     int groups_off;                         /* bit 0 x25519, 1 secp256r1, 2 secp384r1 */
     /* server: our certificate chain (leaf first) and its private key */
     x509 *const *certs; int ncerts;
-    const tls_privkey *key;
+    const tls_privkey *key;                 /* (a client with a certificate, for servers that ask: the same two) */
+    const u8 *ticket_key;                   /* server: 32 secret bytes that seal its tickets; NULL: no resumption */
+    int client_cert;                        /* server: 1 ask the client for a certificate, 2 insist on one */
+    /* client */
+    const tls_session *resume;              /* must outlive the handshake; not used if it does not fit */
+    void (*new_session)(void *ctx, tls_session *s);        /* a session to keep; it belongs to the callee now. NULL: tickets are ignored */
+    void *cb_ctx;
+    int want_ocsp;                          /* ask for a stapled OCSP response (tls_stapled_ocsp) */
 } tls_config;
 
 typedef struct tls_conn tls_conn;
@@ -87,11 +110,14 @@ typedef struct {
     int hash;                               /* HASH_* of the PRF */
     int ems;                                /* TLS 1.2 extended master secret */
     int hrr;                                /* a HelloRetryRequest happened */
+    int resumed;
+    int cert_requested;                     /* client: the server asked for a certificate; 2: it got one */
     char alpn[32];
     char sni[256];                          /* server: what the client asked for */
 } tls_info;
 void tls_get_info(const tls_conn *c, tls_info *info);
 int  tls_peer_certs(const tls_conn *c, x509 *const **certs);         /* the peer's chain as sent */
+int  tls_stapled_ocsp(const tls_conn *c, const u8 **der, size_t *len);   /* 0: there is one (not checked yet) */
 const x509_chain *tls_verify_result(const tls_conn *c);              /* after TLS_VERIFY_CHAIN */
 int  tls_last_alert(const tls_conn *c, int *sent);                   /* last alert description (sent or received) */
 

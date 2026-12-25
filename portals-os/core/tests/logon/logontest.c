@@ -22,6 +22,21 @@
 #include <shlobj.h>
 #include <userenv.h>
 
+/* Every line goes out in one write: printf writes in parts, and what other programs and the kernel say at that moment came
+ * between them ("sid=S-1-5-21-...-303[gui] clipboard: ..."), so that run.sh and logon-test.py did not find the line. */
+static int say(const char *fmt, ...)
+{
+    char b[2000]; DWORD w; va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (n >= (int)sizeof b) n = sizeof b - 1;
+    fflush(stdout);
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), b, (DWORD)n, &w, NULL);
+    return n;
+}
+#define printf say
+
 static int checks, failed;
 static void check(const char *name, int ok, const char *fmt, ...)
 {
@@ -768,7 +783,7 @@ static int role_shell(void)
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
-    setvbuf(stdout, NULL, _IONBF, 0);
+    /* stdout stays as it is: Portals writes it line by line, so other output cannot land inside a line */
     if (!strcmp(mode, "setup")) return setup();
     if (!strcmp(mode, "hold")) return hold();
     if (!strcmp(mode, "user")) return role_user();

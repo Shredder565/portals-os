@@ -117,6 +117,7 @@ static int recv_app(tls_conn *c, pipe_t *q, u8 *out, size_t *n)
     }
 }
 
+static void keep_session(void *ctx, tls_session *s) { tls_session **k = ctx; tls_session_free(*k); *k = s; }
 static int selftest(const char *dir)
 {
     char path[512];
@@ -202,6 +203,75 @@ static int selftest(const char *dir)
         tls_conn_free(cl); tls_conn_free(sv);
         free(c2s.p); free(s2c.p);
     }
+    /* sessions: again without certificates; client certificates; a session whose ticket is not ours any more */
+    x509 *cc_chain[2][2];
+    tls_privkey cc_key[2];
+    int ccn[2];
+    static const char *cids[] = { "client-ec", "client-rsa" };
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/%s.pem", dir, cids[i]); ccn[i] = load_chain(path, cc_chain[i], 1);
+        snprintf(path, sizeof path, "%s/int-ec.pem", dir); ccn[i] += load_chain(path, cc_chain[i] + 1, 1);
+        snprintf(path, sizeof path, "%s/%s.key", dir, cids[i]);
+        CHECK(ccn[i] == 2 && !load_key(path, &cc_key[i]), "load %s", cids[i]);
+    }
+    for (int t = 0; t < 28; t++) {
+        int v12 = t & 1, what = t / 2;            /* 0-2: resume with suite class; 3 HRR; 4 other key; 5 other name; 6 damaged binder/ticket; 7-9 EC, RSA, none but wanted; 10 required and none; 11 server wants, resumption stays off; 12 ALPN changed; 13 expired */
+        static const char *const names[] = { "resume", "resume, AES-256", "resume, ChaCha20", "resume after HelloRetryRequest", "the server's ticket key changed", "another name", "a damaged ticket", "client certificate EC", "client certificate RSA", "client certificate wanted, none", "client certificate required, none", "client certificate and tickets", "resume, ALPN gone", "an old session" };
+        char lab[100];
+        snprintf(lab, sizeof lab, "%s %s", v12 ? "1.2" : "1.3", names[what]);
+        u8 key[32], key2[32];
+        memset(key, 7, 32); memset(key2, 8, 32);
+        tls_config cc = { 0 }, sc = { 0 };
+        tls_session *kept = NULL;
+        cc.server_name = "portals-tls.example"; cc.verify = TLS_VERIFY_CHAIN; cc.roots = &roots; cc.alpn = "h2,http/1.1"; cc.new_session = keep_session; cc.cb_ctx = &kept; cc.want_ocsp = 1;
+        cc.min_version = cc.max_version = v12 ? TLS_V12 : TLS_V13;
+        if (what == 1 || what == 2) cc.suites_off = ~(what == 1 ? 0x92u : 0x124u);
+        sc.server = 1; sc.certs = chains[1]; sc.ncerts = nchain[1]; sc.key = &keys[1]; sc.alpn = "h2"; sc.ticket_key = key;
+        int cert = what == 7 || what == 11 ? 0 : what == 8 ? 1 : -1;
+        if (what >= 7 && what <= 11) { sc.client_cert = what == 10 ? 2 : 1; sc.verify = TLS_VERIFY_CHAIN; sc.roots = &roots; }
+        if (cert >= 0) { cc.certs = cc_chain[cert]; cc.ncerts = 2; cc.key = &cc_key[cert]; }
+        if (what == 3) sc.groups_off = 1;
+        for (int turn = 0; turn < 3; turn++) {
+            tls_session *use = kept;
+            kept = NULL;
+            cc.resume = use;
+            if (turn == 1 && what == 4) sc.ticket_key = key2;
+            if (turn == 1 && what == 5) cc.server_name = "127.0.0.1";
+            if (turn == 1 && what == 6 && use) use->ticket[use->tlen / 2] ^= 1;
+            if (turn == 1 && what == 12) sc.alpn = NULL;
+            if (turn == 1 && what == 13 && use) use->born -= 100000;
+            tls_conn *cl = tls_new(&cc), *sv = tls_new(&sc);
+            pipe_t a = { 0 }, b = { 0 };
+            u8 got[100];
+            size_t n;
+            tls_start(cl);
+            int r = pump(cl, sv, &a, &b);
+            tls_info ci, si;
+            if (what == 10) {
+                if (!r) { tls_seal(cl, "x", 1); flush(cl, &a); r = recv_app(cl, &b, got, &n); }      /* 1.3: the client learns it with the first data */
+                CHECK(r < 0, "%s: refused (%s)", lab, tls_error_name(r));
+            } else {
+                tls_get_info(cl, &ci); tls_get_info(sv, &si);
+                int want = turn && (what < 4 || what == 12 || (what == 13 && turn == 2) || ((what == 4 || what == 5 || what == 6) && turn == 2));
+                if (what == 12 && turn == 1) want = 0;
+                CHECK(r == 0 && ci.resumed == want && si.resumed == want, "%s, %d: %s, resumed %d/%d, expected %d", lab, turn, tls_error_name(r), ci.resumed, si.resumed, want);
+                x509 *const *pc;
+                CHECK(tls_peer_certs(cl, &pc) > 0 && x509_match_host(pc[0], cc.server_name), "%s: the server's certificate is known", lab);
+                CHECK(tls_peer_certs(sv, &pc) == (cert >= 0 ? 2 : 0) && ci.cert_requested == (sc.client_cert ? cert >= 0 ? 2 : 1 : 0), "%s: client certificate", lab);
+                for (int k = 0; k < 2 && !r; k++) {
+                    tls_seal(cl, "ping", 4); flush(cl, &a); tls_seal(sv, "pong", 4); flush(sv, &b);
+                    CHECK(!recv_app(sv, &a, got, &n) && n == 4 && !memcmp(got, "ping", 4) && !recv_app(cl, &b, got, &n) && n == 4 && !memcmp(got, "pong", 4), "%s: data", lab);
+                }
+                u8 e1[32], e2[32];
+                CHECK(!tls_export_keying(cl, "EXPORTER-test", NULL, 0, e1, 32) && !tls_export_keying(sv, "EXPORTER-test", NULL, 0, e2, 32) && !memcmp(e1, e2, 32), "%s: exporter", lab);
+            }
+            tls_session_free(use);
+            tls_conn_free(cl); tls_conn_free(sv); free(a.p); free(b.p);
+        }
+        tls_session_free(kept);
+        printf("   ok %s\n", lab);
+    }
+    for (int i = 0; i < 2; i++) { x509_delete(cc_chain[i][0]); x509_delete(cc_chain[i][1]); privkey_free(&cc_key[i]); }
     /* failures: wrong name, untrusted root, tampered record */
     {
         tls_config cc = { 0 }, sc = { 0 };
@@ -295,6 +365,9 @@ static u32 suite_bit(int hex)
 static int client(int argc, char **argv)
 {
     const char *host = argv[2], *port = argv[3], *rootsf = argv[4], *name = host, *expect = NULL, *alpn = NULL;
+    int twice = 0;
+    static x509 *mine[4];
+    static tls_privkey mykey;
     tls_config cc = { 0 };
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--name")) name = argv[++i];
@@ -304,7 +377,12 @@ static int client(int argc, char **argv)
         else if (!strcmp(argv[i], "--group")) { const char *g = argv[++i]; cc.groups_off = !strcmp(g, "x25519") ? 6 : !strcmp(g, "p256") ? 5 : 3; }
         else if (!strcmp(argv[i], "--alpn")) alpn = argv[++i];
         else if (!strcmp(argv[i], "--expect")) expect = argv[++i];
+        else if (!strcmp(argv[i], "--twice")) twice = 1;                                   /* the second connection must resume the first's session */
+        else if (!strcmp(argv[i], "--cert")) { cc.ncerts = load_chain(argv[++i], mine, 4); cc.certs = mine; if (load_key(argv[++i], &mykey)) return 1; cc.key = &mykey; }
+        else if (!strcmp(argv[i], "--staple")) cc.want_ocsp = 1;
     }
+    tls_session *kept = NULL;
+    if (twice) { cc.new_session = keep_session; cc.cb_ctx = &kept; }
     x509_store roots;
     x509_store_init(&roots);
     size_t len;
@@ -312,6 +390,7 @@ static int client(int argc, char **argv)
     x509_store_add_pem(&roots, pem, len);
     free(pem);
     cc.server_name = name; cc.verify = TLS_VERIFY_CHAIN; cc.roots = &roots; cc.alpn = alpn;
+again:;
     struct addrinfo hints = { 0 }, *ai;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, port, &hints, &ai)) { printf("RESULT fail resolve\n"); return 1; }
@@ -326,6 +405,7 @@ static int client(int argc, char **argv)
     if (fd < 0) { printf("RESULT fail connect\n"); return 1; }
     tls_conn *c = tls_new(&cc);
     static rxbuf rx;
+    rx.n = 0;
     tls_start(c);
     int r = handshake(fd, c, &rx);
     if (r != TLS_DONE) {
@@ -348,7 +428,22 @@ static int client(int argc, char **argv)
     close(fd);
     if (n <= 0) { printf("RESULT fail no reply (%d)\n", n); return 1; }
     buf[n] = 0;
-    printf("RESULT ok %s %s %s sig %04x alpn %s reply %.20s\n", inf.version == TLS_V13 ? "TLSv1.3" : "TLSv1.2", inf.suite_name,
+    const u8 *st;
+    size_t stn;
+    if (cc.want_ocsp) {
+        x509 *const *pc;
+        rev_info ri;
+        int np = tls_peer_certs(c, &pc), have = !tls_stapled_ocsp(c, &st, &stn), good = have && np > 1 ? ocsp_check(st, stn, pc[0], pc[1], tls_time(), &ri) : -9;
+        if (good) { printf("RESULT fail staple %d %d\n", have, good); return 1; }
+    }
+    if (twice == 1) {
+        tls_conn_free(c);
+        if (inf.resumed || !kept) { printf("RESULT fail no session to keep\n"); return 1; }
+        cc.resume = kept; twice = 2; kept = NULL;
+        goto again;
+    }
+    if (twice && !inf.resumed) { printf("RESULT fail not resumed\n"); return 1; }
+    printf("RESULT ok %s%s %s %s sig %04x alpn %s reply %.20s\n", twice ? "resumed " : cc.ncerts && inf.cert_requested == 2 ? "with our certificate " : cc.want_ocsp ? "stapled " : "",inf.version == TLS_V13 ? "TLSv1.3" : "TLSv1.2", inf.suite_name,
            inf.group_name, inf.sigscheme, inf.alpn[0] ? inf.alpn : "-", (char *)buf);
     tls_conn_free(c);
     x509_store_free(&roots);
@@ -363,12 +458,17 @@ static int server(int argc, char **argv)
     int n = load_chain(argv[3], chain, 4);
     if (!n || load_key(argv[4], &key)) { printf("server: bad certificate or key\n"); return 1; }
     tls_config sc = { 0 };
+    int times = 1;
+    x509_store croots;
+    x509_store_init(&croots);
     sc.server = 1; sc.certs = chain; sc.ncerts = n; sc.key = &key;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--v12")) sc.max_version = TLS_V12;
         else if (!strcmp(argv[i], "--v13")) sc.min_version = TLS_V13;
         else if (!strcmp(argv[i], "--alpn")) sc.alpn = argv[++i];
         else if (!strcmp(argv[i], "--groups-off")) sc.groups_off = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--tickets")) { sc.ticket_key = (const u8 *)"0123456789abcdef0123456789abcdef"; times = 2; }
+        else if (!strcmp(argv[i], "--ask")) { size_t l; char *pem = slurp(argv[++i], &l); x509_store_add_pem(&croots, pem, l); free(pem); sc.client_cert = 2; sc.verify = TLS_VERIFY_CHAIN; sc.roots = &croots; }
     }
     int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -377,9 +477,11 @@ static int server(int argc, char **argv)
     if (bind(ls, (void *)&a, sizeof a) || listen(ls, 1)) { perror("bind"); return 1; }
     printf("server: listening on %d\n", port);
     fflush(stdout);
+next:;
     int fd = accept(ls, NULL, NULL);
     tls_conn *c = tls_new(&sc);
     static rxbuf rx;
+    rx.n = 0;
     int r = handshake(fd, c, &rx);
     if (r != TLS_DONE) { printf("server: handshake %s\n", tls_error_name(r)); close(fd); return 1; }
     tls_info inf;
@@ -395,10 +497,15 @@ static int server(int argc, char **argv)
     send_all(fd, c);
     printf("RESULT server ok %s %s %s sni %s alpn %s got %s%s\n", inf.version == TLS_V13 ? "TLSv1.3" : "TLSv1.2", inf.suite_name,
            inf.group_name, inf.sni[0] ? inf.sni : "-", inf.alpn[0] ? inf.alpn : "-", (char *)buf, inf.hrr ? " (HRR)" : "");
+    if (inf.resumed) printf("RESULT server resumed\n");
+    x509 *const *pc;
+    if (sc.client_cert && tls_peer_certs(c, &pc)) printf("RESULT server client-certificate\n");
     shutdown(fd, SHUT_WR);
     usleep(200000);
-    close(fd); close(ls);
+    close(fd);
     tls_conn_free(c);
+    if (--times) goto next;
+    close(ls);
     return 0;
 }
 

@@ -222,9 +222,11 @@ static void resize(const char *path, u64 size)
     did(vfs_truncate(f, size)); snap();
     vfs_close(f);
 }
-/* mkdir, delete, rename, attributes: the VFS syncs after each (if it was done) */
-static void changed(int e) { int r = did(e); snap(); if (!r) synced(); }
-static void sync_all(void) { changed(vfs_sync()); }
+/* mkdir, delete, rename, attributes: a sync after each, as the VFS did itself until it left that to its flusher; every
+ * fourth goes without one, so that several operations share a commit and only an older state is certain */
+static u32 n_changed;
+static void changed(int e) { int r = did(e), now = ++n_changed % 4 != 0; if (!r && now) r = did(vfs_sync()); snap(); if (!r && now) synced(); }
+static void sync_all(void) { int r = did(vfs_sync()); snap(); if (!r) synced(); }
 static void mkd(const char *p) { changed(vfs_mkdir(p)); }
 static void del(const char *p) { changed(vfs_delete(p)); }
 static void mv(const char *a, const char *b) { changed(vfs_rename(a, b, 1)); }

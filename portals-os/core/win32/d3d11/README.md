@@ -17,7 +17,7 @@ and `d3d9.dll` render with (`../opengl/src`: shader IR, the driver interface
 | `d3d11_ctx.c` | the immediate context: pipeline state, draws, clears, Map / Unmap / UpdateSubresource, copies, GenerateMips |
 | `d3d11_fmt.c` | DXGI formats and their conversion to / from the driver's BGRA8 and D24S8 |
 | `dxbc_ir.c`, `dxbc_ir.h` | DXBC containers (SHDR: shader model 4, SHEX: 5) -> shader IR |
-| `../dxgi/dxgi_impl.c` | `IDXGIFactory1`, `IDXGIAdapter1`, `IDXGIOutput`, `IDXGISwapChain`, the `IDXGIDevice1` face of a device (built into d3d11.dll: a swap chain's back buffer is a texture of the device) |
+| `../dxgi/dxgi_impl.c` | `IDXGIFactory2`, `IDXGIAdapter1`, `IDXGIOutput`, `IDXGISwapChain1`, the `IDXGIDevice1` face of a device and the `IDXGISurface1` face of a 2D texture (what Direct2D draws on: `../d2d1`) (built into d3d11.dll: a swap chain's back buffer is a texture of the device) |
 | `../dxgi/dxgi_dll.c` | `dxgi.dll`: `CreateDXGIFactory`, `CreateDXGIFactory1`, `CreateDXGIFactory2` forward to d3d11.dll |
 
 `build.sh` builds `out/system/d3d11.dll` (about 525 KB: its own copy of the
@@ -114,7 +114,8 @@ pipeline) and `dxgi.dll` (13 KB) with mingw-w64 into `C:\PORTALS\SYSTEM`.
   absent (a program that imports them does not load); a reflection-only
   `d3dcompiler_47.dll` over the signature parser of `dxbc_ir.c` is the
   obvious next small step. Direct3D 10 (`d3d10.dll`) and `d3d11_1` interfaces
-  (`ID3D11Device1`, `IDXGIFactory2` flip-model swap chains) are not there.
+  (`ID3D11Device1`) are not there. `IDXGIFactory2` makes swap chains for windows
+  only: none for composition or core windows, no stereo, no occlusion events.
 
 ## Conventions on the driver
 

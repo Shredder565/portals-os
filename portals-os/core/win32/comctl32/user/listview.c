@@ -774,4 +774,5 @@ static LRESULT WINAPI ListViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-void cc_listview_register(void) { cc_register((const wchar *)L"SysListView32", ListViewProc, CS_DBLCLKS, 32512); }
+PAINTABLE(ListViewProc)
+void cc_listview_register(void) { cc_register((const wchar *)L"SysListView32", ListViewProc_, CS_DBLCLKS, 32512); }

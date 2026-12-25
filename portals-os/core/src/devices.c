@@ -119,7 +119,7 @@ void drivers_init(void)
 }
 
 /* ---- block devices and file systems --------------------------------------------------- */
-#define MAX_BLOCKDEV 16
+#define MAX_BLOCKDEV 64
 #define MAX_FS 8
 static blockdev_t *bdevs[MAX_BLOCKDEV];
 static int n_bdevs;
@@ -171,9 +171,22 @@ u8  storage_boot_guid[16];      /* filled by boot.c; read by drivers/storage */
 int storage_boot_guid_valid;
 int blk_is_boot(blockdev_t *bd) __attribute__((weak));   /* drivers/storage */
 
-void fs_automount(void)
+int storage_root_wanted;        /* an installed Portals (boot.c, CORE.CFG): C: is that partition and nothing else */
+
+static int one_apps(const fs_dirent_t *e, void *ctx) { (void)e; *(int *)ctx = 1; return 1; }
+/* C: is where Portals writes its registry and the users' files, so it must be a Portals volume. The partition we were
+ * started from is one; if the firmware did not say which that is (started from a CD, or from an MBR stick), one
+ * with \PORTALS\APPS. Never "the first disk there is": that may be somebody's Windows. */
+static int may_be_c(const filesystem_t *fs, void *vol, int boot_dev)
 {
-    automount_done = 1;
+    if (boot_dev) return 1;
+    if (storage_root_wanted || storage_boot_guid_valid) return 0;
+    int any = 0;
+    return fs->readdir && fs->readdir(vol, "PORTALS\\APPS", one_apps, &any) == 0 && any;
+}
+
+static void mount_all(void)
+{
     /* pass 0: the partition we booted from (C:), pass 1: everything else */
     for (int pass = 0; pass < 2; pass++)
     for (int b = 0; b < n_bdevs; b++) {
@@ -183,9 +196,9 @@ void fs_automount(void)
         for (int f = 0; f < n_fses; f++) {
             void *vol = NULL;
             if (!fses[f]->mount || fses[f]->mount(bdevs[b], 0, &vol) != 0) continue;
-            int letter = 2;                                  /* C: */
+            int letter = volumes[2].fs || may_be_c(fses[f], vol, boot_dev) ? 2 : 3;      /* C: */
             while (letter < 26 && volumes[letter].fs) letter++;
-            if (letter >= 26) return;
+            if (letter >= 26) break;
             volumes[letter].letter = (char)('A' + letter);
             volumes[letter].fs = fses[f];
             volumes[letter].vol = vol;
@@ -195,6 +208,18 @@ void fs_automount(void)
             break;
         }
     }
+}
+/* One at a time (the USB thread, setup, start-up). A mount can register partitions (a USB disk's), which calls this again. */
+void fs_automount(void)
+{
+    static volatile u32 busy, owner, again;
+    automount_done = 1;
+    if (busy && owner == current_tid()) { again = 1; return; }
+    while (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) sleep_ms(1);
+    owner = current_tid();
+    do { again = 0; mount_all(); } while (again);
+    owner = 0;
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
 }
 
 volume_t *fs_volume(char letter)
@@ -212,10 +237,31 @@ static kevent_t ev_ready;
 static int ev_init;
 
 void (*volatile input_activity_hook)(void);      /* drivers/acpi/power_sys.c: user activity ends standby */
+void (*volatile input_tap_hook)(const input_event_t *e);     /* drivers/input/gamepad_sys.c: raw input */
 
+/* win32/nls/kernel/kbd.c: puts in the virtual key and the character of the active keyboard layout; 1 = a left Ctrl key goes before this key (AltGr) */
+int (*volatile input_layout_hook)(input_event_t *e);
+static void push_event(const input_event_t *ev);
 void input_push(const input_event_t *ev)
 {
+    if (ev->type != INPUT_KEY || (ev->mods & KMOD_INJECTED)) { push_event(ev); return; }
+    input_event_t e = *ev;
+    if (input_layout_hook && input_layout_hook(&e)) { input_event_t c = e; c.vk = 0xA2; c.scancode = 0x1D; c.ch = 0; push_event(&c); }
+    push_event(&e);
+    if (!e.pressed || con_screen_released()) return;           /* the text console types too, unless the desktop has the keyboard */
+    if ((e.mods & KMOD_CTRL) && !(e.mods & KMOD_ALT) && e.vk >= 'A' && e.vk <= 'Z') { con_input_push((u8)(e.vk - 'A' + 1)); return; }
+    u32 two[2] = { e.ch, (u32)e.dx };
+    for (int i = 0; i < 2; i++) {
+        u32 c = two[i];
+        if (c && c < 0x80) con_input_push((u8)c);
+        else if (c && c < 0x800) { con_input_push((u8)(0xC0 | c >> 6)); con_input_push((u8)(0x80 | (c & 63))); }
+        else if (c && c < 0x10000) { con_input_push((u8)(0xE0 | c >> 12)); con_input_push((u8)(0x80 | (c >> 6 & 63))); con_input_push((u8)(0x80 | (c & 63))); }
+    }
+}
+static void push_event(const input_event_t *ev)
+{
     if (input_activity_hook) input_activity_hook();
+    if (input_tap_hook) input_tap_hook(ev);
     if (!ev_init) { kevent_init(&ev_ready, 0, 0); ev_init = 1; }
     u64 f = spin_lock_irqsave(&ev_lock);
     if (ev_head - ev_tail >= INQ) ev_tail++;                /* full: drop the oldest */

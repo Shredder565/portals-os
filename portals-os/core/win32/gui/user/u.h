@@ -73,6 +73,7 @@ u64 NtTextExtent(u64, u64, u64, u64, u64, u64);
 u64 NtTextMetrics(u64, u64, u64, u64, u64, u64);
 u64 NtDeviceCaps(u64, u64, u64, u64, u64, u64);
 u64 NtScrollWindow(u64, u64, u64, u64, u64, u64);
+u64 NtRegion(u64, u64, u64, u64, u64, u64);
 u64 NtPortalsDraw(u64, u64, u64, u64, u64, u64);
 u64 NtMenuBar(u64, u64, u64, u64, u64, u64);
 u64 NtScrollBar(u64, u64, u64, u64, u64, u64);
@@ -143,17 +144,36 @@ void    WINAPI PostQuitMessage(int code);
 BOOL    WINAPI PostMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 int     pd_unit_widths(HDC dc, const wchar *t, int n, int *out);   /* gdi32.c: advance of each UTF-16 unit */
 
+/* WM_PAINT with a DC in wParam and WM_PRINTCLIENT draw a control into the caller's DC (programs paint controls into a picture
+ * first, or call the class's procedure from their own WM_PAINT). While the procedure runs BeginPaint(h) gives that DC. */
+void    ctl_fill(HWND h, HDC dc, UINT msg, int l, int t, int r, int b);      /* controls.c: with the parent's WM_CTLCOLOR... brush */
+LRESULT ctl_paint_into(WNDPROC p, HWND h, HDC dc);               /* user32.c */
+#define PAINTABLE(P) static LRESULT WINAPI P##_(HWND h, UINT m, WPARAM w, LPARAM l) { return (m == 0x000F && w) || m == 0x0318 ? ctl_paint_into(P, h, (HDC)w) : P(h, m, w, l); }
+
+/* ---- winmore.c: hooks, what GetMessage does with a mouse message ---- */
+u64     NtUserMisc(u64, u64, u64, u64, u64, u64);
+void    hook_send(HWND h, UINT msg, WPARAM wp, LPARAM lp);       /* WH_CALLWNDPROC */
+LRESULT hook_cbt(int code, WPARAM wp, LPARAM lp);                /* WH_CBT; not 0: refused */
+int     hook_msgfilter(int code, MSG *m);                        /* WH_MSGFILTER (dialogs, menus): 1 = handled */
+int     msg_taken(MSG *m, int remove);                           /* 0: the message was eaten */
+void    nc_calc(HWND h, BOOL full);
+HMENU   menu_bar_handle(HWND h);
+ULONG_PTR menu_class_name(const wchar *cls);                     /* lpszMenuName as registered (a wide string or a number) */
+int     menu_has_bar(HWND h);                                    /* menu.c */
+u32    *uicon_cursor(HICON h, int *w, int *hh, int *hx, int *hy);      /* image.c: premultiplied pixels, proc_alloc'd */
 /* ---- shellapi.c ---- */
 u64     NtShell(u64, u64, u64, u64, u64, u64);
 int     spi_set_work_area(const void *rc);
 
 /* ---- menu.c, image.c (resources) ---- */
+int     menu_key(HWND h, wchar c);
 void    menu_nc_click(HWND h, LPARAM lp);                 /* DefWindowProc: WM_NCLBUTTONDOWN(HTMENU) */
 void    menu_class_registered(const void *wcx, int unicode);   /* RegisterClass*: remember lpszMenuName */
 void    menu_window_created(HWND h, HMENU menu, const wchar *cls);
 void    menu_window_destroyed(HWND h);
 int     uicon_is(HICON h);                                /* an icon/cursor object of image.c */
 int     uicon_draw(HDC dc, int x, int y, HICON h, int cx, int cy);   /* 0 if h is not one */
+int     uicon_draw_ex(HDC dc, int x, int y, HICON h, int cx, int cy, UINT fl);
 int     uicon_size(HICON h, int *w, int *hh);
 const u32 *uicon_pixels(HICON h, int *w, int *hh);           /* straight ARGB pixels of an icon, NULL if not one */
 

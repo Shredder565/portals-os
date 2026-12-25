@@ -51,6 +51,8 @@
 #define TVHT_ONITEMINDENT 8
 #define TVHT_ONITEMBUTTON 0x10
 #define TVHT_ONITEMRIGHT 0x20
+#define TVHT_ONITEMSTATEICON 0x40
+#define TVS_CHECKBOXES 0x100
 #define TVSIL_NORMAL 0
 #define TVSIL_STATE 2
 enum { TVM_INSERTITEMA = 0x1100, TVM_DELETEITEM, TVM_EXPAND, TVM_GETITEMRECT = 0x1104, TVM_GETCOUNT, TVM_GETINDENT, TVM_SETINDENT,
@@ -233,6 +235,7 @@ static ti *tv_insert(HWND h, tv_t *v, wnd_info *wi, const TVINSERT_ *ins, int an
     t->simage = (it->mask & TVIF_SELECTEDIMAGE) ? it->iSelectedImage : t->image;
     if (it->mask & TVIF_PARAM) t->lp = it->lParam;
     if (it->mask & TVIF_STATE) t->state = it->state & it->stateMask & ~TVIS_SELECTED;
+    { wnd_info si; if (!(t->state & 0xF000) && cc_info(h, &si) && (si.style & TVS_CHECKBOXES)) t->state |= 0x1000; }      /* a new item has an empty box */
     if (it->mask & TVIF_CHILDREN) t->children = it->cChildren;
     /* where */
     ti *after = ins->hInsertAfter;
@@ -290,6 +293,15 @@ static void tv_delete(HWND h, tv_t *v, wnd_info *wi, ti *t)
     cc_inval(h);
 }
 
+/* the picture of an item's state (bits 12-15: the number of a picture in the state list; with TVS_CHECKBOXES alone our own box) */
+static int tv_state_w(tv_t *v, const wnd_info *wi, const ti *t)
+{
+    int w = 16;
+    if (!(t->state >> 12 & 15)) return 0;
+    if (v->il_state) ImageList_GetIconSize(v->il_state, &w, NULL); else if (!(wi->style & TVS_CHECKBOXES)) return 0;
+    return w + 4;
+}
+static void tv_toggle(HWND h, ti *t) { t->state = (t->state & ~0xF000u) | ((t->state >> 12 & 15) == 2 ? 0x1000 : 0x2000); cc_inval(h); }
 static void tv_paint(HWND h, tv_t *v, wnd_info *wi)
 {
     PAINTSTRUCT ps;
@@ -304,7 +316,8 @@ static void tv_paint(HWND h, tv_t *v, wnd_info *wi)
     int i = 0, y = 0;
     for (ti *t = tv_first(v); t && y < H; t = tv_next_vis(t), i++) {
         if (i < v->top) continue;
-        int d = tv_depth(t) + root_btn, x = 6 + d * v->indent;
+        const int swd = tv_state_w(v, wi, t);
+        int d = tv_depth(t) + root_btn, x = 6 + d * v->indent + swd;
         int sel = t == v->sel && (v->focused || (wi->style & TVS_SHOWSELALWAYS));
         wchar b[260];
         const wchar *txt = tv_text(h, t, b, 260);
@@ -315,15 +328,22 @@ static void tv_paint(HWND h, tv_t *v, wnd_info *wi)
         else if (t == v->hot) pd_round(dc, PD_FILL_ROUND, r0, y + 1, r1, y + v->rowh - 1, 4, 0xF5F0EB);
         if (sel && v->focused) pd_round(dc, PD_FILL_ROUND, r0, y + 6, r0 + 3, y + v->rowh - 6, 1, TH_ACCENT);
         if ((wi->style & TVS_HASLINES) && d > 0) {                  /* dotted connector to the parent */
-            int px = x - v->indent / 2 - 2, cy = y + v->rowh / 2;
-            for (int k = px; k < x - 2; k += 2) pd_fill(dc, k, cy, k + 1, cy + 1, 0xC8BCB0);
+            int px = x - swd - v->indent / 2 - 2, cy = y + v->rowh / 2;
+            for (int k = px; k < x - swd - 2; k += 2) pd_fill(dc, k, cy, k + 1, cy + 1, 0xC8BCB0);
             for (int k = y; k < (t->next ? y + v->rowh : cy); k += 2) pd_fill(dc, px, k, px + 1, k + 1, 0xC8BCB0);
         }
         if (((wi->style & TVS_HASBUTTONS) && (d > 0 || root_btn)) && tv_has_children(t)) {   /* the chevron */
-            float cx = x - v->indent / 2.0f - 2, cy = y + v->rowh / 2.0f;
+            float cx = x - swd - v->indent / 2.0f - 2, cy = y + v->rowh / 2.0f;
             u32 c = 0x6B5D52;
             if (t->state & TVIS_EXPANDED) { pd_line(dc, cx - 4, cy - 2, cx, cy + 2, c); pd_line(dc, cx, cy + 2, cx + 4, cy - 2, c); }
             else { pd_line(dc, cx - 2, cy - 4, cx + 2, cy, c); pd_line(dc, cx + 2, cy, cx - 2, cy + 4, c); }
+        }
+        if (swd && v->il_state) { int sh = 16; ImageList_GetIconSize(v->il_state, NULL, &sh); ImageList_Draw(v->il_state, (int)(t->state >> 12 & 15), dc, x - swd, y + (v->rowh - sh) / 2, 1); }
+        else if (swd) {
+            const int by = y + (v->rowh - 14) / 2, bx = x - swd, on = (t->state >> 12 & 15) == 2;
+            pd_round(dc, PD_FILL_ROUND, bx, by, bx + 14, by + 14, 3, on ? TH_ACCENT : 0x9A8E84);
+            if (!on) pd_round(dc, PD_FILL_ROUND, bx + 1, by + 1, bx + 13, by + 13, 2, 0xFFFFFF);
+            else { pd_line(dc, bx + 3, by + 7, bx + 6, by + 10, 0xFFFFFF); pd_line(dc, bx + 6, by + 10, bx + 11, by + 4, 0xFFFFFF); }
         }
         if (v->il) ImageList_Draw(v->il, sel ? t->simage : t->image, dc, x, y + (v->rowh - isz) / 2, 1);
         pd_text(dc, lx, y + (v->rowh - fh) / 2, tc, txt, wlen(txt));
@@ -343,7 +363,8 @@ static ti *tv_hit(tv_t *v, wnd_info *wi, int x, int y, UINT *flags)
     int d = tv_depth(t) + root_btn, ix = 6 + d * v->indent;
     if (x < ix - v->indent + 2) *flags = TVHT_ONITEMINDENT;
     else if (x < ix) *flags = tv_has_children(t) ? TVHT_ONITEMBUTTON : TVHT_ONITEMINDENT;
-    else if (v->il && x < ix + 22) *flags = TVHT_ONITEMICON;
+    else if (x < ix + tv_state_w(v, wi, t)) *flags = TVHT_ONITEMSTATEICON;
+    else if (v->il && x < ix + tv_state_w(v, wi, t) + 22) *flags = TVHT_ONITEMICON;
     else *flags = TVHT_ONITEMLABEL;
     return t;
 }
@@ -382,6 +403,7 @@ static LRESULT WINAPI TreeViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (msg == WM_RBUTTONDOWN) { cc_notify(h, NM_RCLICK, &nm); return 0; }
         if (!t) return 0;
         if (fl == TVHT_ONITEMBUTTON) { tv_expand(h, v, &wi, t, TVE_TOGGLE); return 0; }
+        if (fl == TVHT_ONITEMSTATEICON) { if (!cc_notify(h, NM_CLICK, &nm) && (wi.style & TVS_CHECKBOXES)) tv_toggle(h, t); return 0; }
         if (msg == WM_LBUTTONDBLCLK) {
             if (!cc_notify(h, NM_DBLCLK, &nm) && tv_has_children(t)) tv_expand(h, v, &wi, t, TVE_TOGGLE);
             return 0;
@@ -408,6 +430,7 @@ static LRESULT WINAPI TreeViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int idx = tv_index(v, s), vis = tv_vis(v, &wi);
         ti *n = NULL;
         switch (wp) {
+        case 0x20: if ((wi.style & TVS_CHECKBOXES) && (s->state & 0xF000)) tv_toggle(h, s); return 0;
         case VK_UP: n = idx > 0 ? tv_at(v, idx - 1) : NULL; break;
         case VK_DOWN: n = tv_next_vis(s); break;
         case VK_PRIOR: n = tv_at(v, idx - vis + 1 > 0 ? idx - vis + 1 : 0); break;
@@ -520,7 +543,7 @@ static LRESULT WINAPI TreeViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             HDC dc = GetDC(h);
             wchar b[260];
             const wchar *txt = tv_text(h, t, b, 260);
-            r->left = 6 + (tv_depth(t) + root_btn) * v->indent + (v->il ? 22 : 0);
+            r->left = 6 + (tv_depth(t) + root_btn) * v->indent + tv_state_w(v, &wi, t) + (v->il ? 22 : 0);
             r->right = r->left + cc_text_w(dc, txt, wlen(txt));
             ReleaseDC(h, dc);
         } else { r->left = 0; r->right = wi.client_cx; }
@@ -565,4 +588,5 @@ static LRESULT WINAPI TreeViewProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-void cc_treeview_register(void) { cc_register((const wchar *)L"SysTreeView32", TreeViewProc, CS_DBLCLKS, 32512); }
+PAINTABLE(TreeViewProc)
+void cc_treeview_register(void) { cc_register((const wchar *)L"SysTreeView32", TreeViewProc_, CS_DBLCLKS, 32512); }

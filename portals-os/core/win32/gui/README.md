@@ -17,7 +17,9 @@ unchanged. A PS/2 mouse driver lives in `core/drivers/input/`.
 | `kernel/gfx.c` | Software drawing on 32-bit surfaces: fills, anti-aliased rounded rectangles/circles/lines, ellipses, blits, stretching, text (TrueType through font.c; the 8x16 bitmap font in 1x-4x, 2x/4x smoothed with EPX, as the fallback), icons, mouse pointers | kernel |
 | `kernel/wm.c` | Window manager and compositor: z-order, frames, title bar buttons, move/resize, focus, taskbar, Start menu, toasts, caret, pointer; the `gui-input` and `gui-compose` threads | kernel |
 | `kernel/win32k.c` | Window objects, classes, per-thread message queues, timers, painting (update regions), focus/activation, the user32 system calls | kernel |
-| `kernel/gdi.c` | DCs, pens, brushes, fonts, bitmaps, DIB sections, regions (rectangles), all drawing, the gdi32 system calls | kernel |
+| `kernel/region.c`, `kernel/region.h` | Regions as lists of rectangles: combining, moving, hit tests; clip and update regions, window regions (tests: `tests/gui/regiontest.c` on the host) | kernel (+ host) |
+| `kernel/usermisc.c` | Layered windows with their own pixels, the pointer (position, clipping, pictures), window placement, WM_NCCALCSIZE frames, moving and sizing begun by a program | kernel |
+| `kernel/gdi.c` | DCs, pens, brushes, fonts, bitmaps, DIB sections, regions, all drawing, the gdi32 system calls | kernel |
 | `font/ttf.c`, `font/ttf.h` | Our own TrueType reader and anti-aliased rasteriser (freestanding; also built on the host by `tests/gui/font/ttftest.c`) | kernel (+ host) |
 | `font/bidi.c`, `font/uctab.h`, `font/mkuctab.py` | The Unicode Bidirectional Algorithm (UAX #9) and the character properties it, joining and composition need (Unicode 15.1, generated from Debian's `unicode-data`) | kernel (+ host) |
 | `font/shape.c`, `font/shape.h` | Our own OpenType shaping (GSUB, GPOS, GDEF) for Arabic, Hebrew and combining marks | kernel (+ host) |
@@ -32,6 +34,8 @@ unchanged. A PS/2 mouse driver lives in `core/drivers/input/`.
 | `user/controls.c` | Built-in classes BUTTON, STATIC (also SS_ICON / SS_BITMAP from resources), EDIT; MessageBox | ring 3 |
 | `user/controls2.c` | Built-in classes ListBox, ComboBox (+ ComboLBox), ScrollBar; the standard scroll bars' API and tracking loop | ring 3 |
 | `user/image.c` | Icons, cursors and bitmaps from resources and files (LoadIcon/Cursor/Bitmap/Image, CreateIconFromResourceEx, DrawIconEx of them) | ring 3 |
+| `user/png.c`, `user/png.h` | The PNG reader for icons (`tests/gui/pngtest.py`) | ring 3 (+ host) |
+| `user/gdix.c`, `user/gdimore.c`, `user/winmore.c`, `user/display.c` | Paths, transforms, more bitmap calls; imm32 and other small DLLs; the less used user32 functions; monitors, display modes, DPI | ring 3 |
 | `user/menu.c` | Menus: objects, menu bars (drawn by wm.c, NR_MenuBar), popup menus and the menu loop, TrackPopupMenu, LoadMenu (MENU/MENUEX), accelerators | ring 3 |
 | `user/dialog.c` | Dialog boxes from DLGTEMPLATE(EX): DialogBoxParam, CreateDialogParam, EndDialog, DefDlgProc, dialog units | ring 3 |
 | `../../drivers/input/ps2mouse.c` | PS/2 mouse (i8042 aux port, IRQ 12, IntelliMouse wheel + 5 buttons) | kernel |
@@ -490,16 +494,18 @@ already builds `drivers/*`, `win32/*/kernel` and `win32/*/user`).
    `if [ "${GUI_TESTS:-0}" = 1 ]; then tests/gui/run.sh || fail=1; fi` before the summary.
    run.sh works before and after the integration (hookup.py skips changes that are already there).
 
+## Painting order
+
+A thread's windows get WM_PAINT parents first, then the children from the top of the z-order down. A child without
+`WS_CLIPSIBLINGS` that lies below another therefore paints over it, as on Windows: setup programs lay a page over
+the parts of their window that way, group boxes come after the controls in them.
+
 ## Next
 
-USB HID (xHCI) mouse/keyboard and tablet (absolute pointer), the rest of
-comctl32 (toolbar, rebar, date picker; the list view, tree view, status bar,
-progress bar... and the open/save, colour and font dialogs are in
-`../comctl32` and `../comdlg32`), cross-thread SendMessage with replies, sharing window
+MDI (`MDICLIENT`), formatting in the rich edit control, the system image list, sharing window
 surfaces with user mode to cut system calls, a GPU path (virtio-gpu, then real
 drivers) for composition. For text: the scripts that need
 reordering (Indic, Khmer, Myanmar), `GetCharacterPlacement`, keyboard layouts and an input method
 for typing non-ASCII text, ClearType-like subpixel rendering (with the
-display's subpixel order) and light vertical hinting for crisper small text,
-CFF/OpenType outlines (the whole Noto CJK instead of a subset), and
-DirectWrite (dwrite.dll) on the same rasteriser and glyph cache.
+display's subpixel order) and light vertical hinting for crisper small text, and
+CFF/OpenType outlines (the whole Noto CJK instead of a subset).

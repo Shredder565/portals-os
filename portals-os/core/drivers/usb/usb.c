@@ -108,6 +108,14 @@ int usb_intr_start(usb_ep *ep, u16 len, usb_intr_cb cb, void *ctx)
     return ep->dev->hc->ops->intr_start(ep, len, cb, ctx);
 }
 
+int usb_iso_open(usb_ep *ep, int packets, const usb_iso_client *c)
+{
+    if (ep->dev->gone || !ep->dev->hc->ops->iso_open) return USB_EGONE;
+    if (!ep->mps || ep->type != USB_EP_ISOC) return USB_EIO;
+    return ep->dev->hc->ops->iso_open(ep, packets, c);
+}
+void usb_iso_close(usb_ep *ep) { if (ep->hcpriv) ep->dev->hc->ops->iso_close(ep); }
+
 int usb_set_address(usb_dev *d)
 {
     usb_hc *hc = d->hc;
@@ -207,7 +215,7 @@ static void read_string(usb_dev *d, u8 index, char *out, int size)
     out[n] = 0;
 }
 
-static const usb_class *const classes[] = { &usb_hid_class, &usb_msc_class };
+static const usb_class *const classes[] = { &usb_hid_class, &usb_msc_class, &usb_xpad_class, &usb_uac_class };
 static int hub_init(usb_dev *d);
 
 static usb_dev *attach(usb_hc *hc, usb_dev *parent, int port, int speed)

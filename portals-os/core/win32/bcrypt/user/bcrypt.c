@@ -580,3 +580,4 @@ USER_DLL(bcrypt, "bcrypt.dll", bcrypt_exports);
 static BOOL WINAPI ProcessPrng(u8 *out, size_t n) { tls_random(out, n); return TRUE; }
 static const export_t prim_exports[] = { E(ProcessPrng), { NULL, NULL } };
 USER_DLL(bcryptprimitives, "bcryptprimitives.dll", prim_exports);
+USER_DLL(ncrypt_bcrypt, "ncrypt.dll", bcrypt_exports);          /* Windows' ncrypt.dll has these, too, and MinGW's import library takes them from there */

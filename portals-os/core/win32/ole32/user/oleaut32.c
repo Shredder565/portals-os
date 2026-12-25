@@ -416,6 +416,28 @@ static HRESULT WINAPI VarI4FromStr(const wchar *s, u32 lcid, u32 f, int *out) { 
 static HRESULT WINAPI VarR8FromStr(const wchar *s, u32 lcid, u32 f, double *out) { (void)lcid; (void)f; VARIANT v = { VT_BSTR, 0, 0, 0, { 0 }, 0 }, r; v.v.s = (BSTR)s; HRESULT h = var_to(&v, VT_R8, &r); if (SUCCEEDED(h)) *out = r.v.d; return h; }
 static HRESULT WINAPI VarBstrFromI4(int i, u32 lcid, u32 f, BSTR *out) { (void)lcid; (void)f; char a[16]; fmt_snprintf(a, sizeof a, "%d", i); *out = bstr_a(a); return *out ? S_OK : E_OUTOFMEMORY; }
 static HRESULT WINAPI VarBstrFromR8(double d, u32 lcid, u32 f, BSTR *out) { (void)lcid; (void)f; *out = bstr_from_double(d); return *out ? S_OK : E_OUTOFMEMORY; }
+static HRESULT WINAPI VarBstrFromCy(s64 c, u32 lcid, u32 f, BSTR *out)          /* 10000ths, without trailing zeros */
+{
+    (void)lcid; (void)f;
+    char a[48];
+    const u64 v = c < 0 ? 0 - (u64)c : (u64)c;
+    int n = fmt_snprintf(a, sizeof a, "%s%llu.%04llu", c < 0 ? "-" : "", (unsigned long long)(v / 10000), (unsigned long long)(v % 10000));
+    while (n > 0 && a[n - 1] == '0') n--;
+    if (n > 0 && a[n - 1] == '.') n--;
+    a[n] = 0;
+    *out = bstr_a(a);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+static HRESULT WINAPI VarCyFromR8(double d, s64 *out)
+{
+    if (!out) return E_INVALIDARG;
+    if (!(d > -922337203685477.0 && d < 922337203685477.0)) return DISP_E_OVERFLOW;
+    double v = d * 10000.0; s64 i = (s64)v; const double r = v - (double)i;        /* to the nearest, halves to even */
+    if (r > 0.5 || (r == 0.5 && (i & 1))) i++; else if (r < -0.5 || (r == -0.5 && (i & 1))) i--;
+    *out = i;
+    return S_OK;
+}
+static HRESULT WINAPI GetActiveObject(const void *clsid, void *res, IUnknown **out) { (void)clsid; (void)res; if (!out) return E_INVALIDARG; *out = NULL; return (HRESULT)0x800401E3; }      /* MK_E_UNAVAILABLE: the running object table has no classes */
 static HRESULT WINAPI VarBstrFromBool(s16 b, u32 lcid, u32 f, BSTR *out) { (void)lcid; (void)f; *out = SysAllocString(b ? (const wchar *)L"True" : (const wchar *)L"False"); return S_OK; }
 static HRESULT WINAPI VarBstrFromDate(double d, u32 lcid, u32 f, BSTR *out) { (void)lcid; (void)f; *out = bstr_from_date(d); return *out ? S_OK : DISP_E_OVERFLOW; }
 static HRESULT WINAPI VarDateFromStr(const wchar *s, u32 lcid, u32 f, double *out) { (void)lcid; (void)f; VARIANT v = { VT_BSTR, 0, 0, 0, { 0 }, 0 }, r; v.v.s = (BSTR)s; HRESULT h = var_to(&v, VT_DATE, &r); if (SUCCEEDED(h)) *out = r.v.d; return h; }
@@ -699,7 +721,7 @@ static const struct { u16 ord; const char *name; } oa_ordinals[] = {
     { 15, "SafeArrayCreate" }, { 16, "SafeArrayDestroy" }, { 17, "SafeArrayGetDim" }, { 18, "SafeArrayGetElemsize" },
     { 19, "SafeArrayGetUBound" }, { 20, "SafeArrayGetLBound" }, { 21, "SafeArrayLock" }, { 22, "SafeArrayUnlock" },
     { 23, "SafeArrayAccessData" }, { 24, "SafeArrayUnaccessData" }, { 25, "SafeArrayGetElement" }, { 26, "SafeArrayPutElement" },
-    { 27, "SafeArrayCopy" }, { 28, "DispGetParam" }, { 36, "SafeArrayAllocDescriptor" }, { 37, "SafeArrayAllocData" },
+    { 27, "SafeArrayCopy" }, { 28, "DispGetParam" }, { 35, "GetActiveObject" }, { 102, "VarCyFromR8" }, { 113, "VarBstrFromCy" }, { 36, "SafeArrayAllocDescriptor" }, { 37, "SafeArrayAllocData" },
     { 38, "SafeArrayDestroyDescriptor" }, { 39, "SafeArrayDestroyData" }, { 40, "SafeArrayRedim" }, { 41, "SafeArrayAllocDescriptorEx" },
     { 77, "SafeArrayGetVartype" }, { 147, "VariantChangeTypeEx" }, { 148, "SafeArrayPtrOfIndex" }, { 149, "SysStringByteLen" },
     { 150, "SysAllocStringByteLen" }, { 161, "LoadTypeLib" }, { 162, "LoadRegTypeLib" }, { 163, "RegisterTypeLib" },
@@ -708,9 +730,23 @@ static const struct { u16 ord; const char *name; } oa_ordinals[] = {
     { 313, "VarBstrCat" }, { 314, "VarBstrCmp" }, { 411, "SafeArrayCreateVector" }, { 414, "SafeArrayCreateEx" },
 };
 const char *builtin_ordinal_name(const char *dll, u16 ord);
+const char *uxtheme_ordinal_name(u16 o) __attribute__((weak));                   /* win32/uxtheme */
+const char *absent_ordinal_name(const char *dll, u16 o) __attribute__((weak));   /* win32/absent */
+/* documented by number, or exported by both name and number */
+static const struct { u16 ord; const char *name; } cc_ordinals[] = {
+    { 2, "MenuHelp" }, { 3, "ShowHideMenuCtl" }, { 4, "GetEffectiveClientRect" }, { 5, "DrawStatusTextA" }, { 6, "CreateStatusWindowA" }, { 7, "CreateToolbar" }, { 13, "MakeDragList" }, { 14, "LBItemFromPt" }, { 15, "DrawInsert" },
+    { 16, "CreateUpDownControl" }, { 17, "InitCommonControls" }, { 410, "SetWindowSubclass" }, { 411, "GetWindowSubclass" }, { 412, "RemoveWindowSubclass" }, { 413, "DefSubclassProc" },
+}, sh_ordinals[] = {
+    { 6, "ExtractIconExW" }, { 16, "ILFindLastID" }, { 17, "ILRemoveLastID" }, { 18, "ILClone" }, { 21, "ILIsEqual" }, { 25, "ILCombine" }, { 28, "SHILCreateFromPath" }, { 89, "SHCloneSpecialIDList" }, { 92, "SHGetRealIDL" }, { 102, "SHCoCreateInstance" }, { 147, "SHCLSIDFromString" }, { 152, "ILGetSize" }, { 155, "ILFree" }, { 157, "ILCreateFromPathW" }, { 162, "SHSimpleIDListFromPath" }, { 165, "SHCreateDirectory" }, { 175, "SHGetSpecialFolderPathW" }, { 195, "SHFree" }, { 196, "SHAlloc" },
+    { 680, "IsUserAnAdmin" }, { 727, "SHGetImageList" },
+};
 const char *media_ordinal_name(const char *dll, u16 ord) __attribute__((weak));   /* win32/dsound: dsound.dll's ordinals */
 const char *builtin_ordinal_name(const char *dll, u16 ord)
 {
+    if (!stricmp_(dll, "uxtheme.dll")) return uxtheme_ordinal_name ? uxtheme_ordinal_name(ord) : NULL;
+    if (!stricmp_(dll, "comctl32.dll")) { for (size_t i = 0; i < sizeof cc_ordinals / sizeof cc_ordinals[0]; i++) if (cc_ordinals[i].ord == ord) return cc_ordinals[i].name; return NULL; }
+    if (!stricmp_(dll, "shell32.dll")) { for (size_t i = 0; i < sizeof sh_ordinals / sizeof sh_ordinals[0]; i++) if (sh_ordinals[i].ord == ord) return sh_ordinals[i].name; return NULL; }
+    if (absent_ordinal_name && absent_ordinal_name(dll, ord)) return absent_ordinal_name(dll, ord);
     if (stricmp_(dll, "oleaut32.dll")) return media_ordinal_name ? media_ordinal_name(dll, ord) : NULL;
     for (size_t i = 0; i < sizeof oa_ordinals / sizeof oa_ordinals[0]; i++) if (oa_ordinals[i].ord == ord) return oa_ordinals[i].name;
     return NULL;
@@ -726,7 +762,7 @@ static const export_t oleaut32_exports[] = {
     E(SafeArrayGetVartype), E(SafeArrayLock), E(SafeArrayPtrOfIndex), E(SafeArrayPutElement), E(SafeArrayRedim),
     E(SafeArrayUnaccessData), E(SafeArrayUnlock), { "SetErrorInfo", (void *)SetErrorInfo_ }, E(SysAllocString), E(SysAllocStringByteLen),
     E(SysAllocStringLen), E(SysFreeString), E(SysReAllocString), E(SysReAllocStringLen), E(SysStringByteLen), E(SysStringLen),
-    E(SystemTimeToVariantTime), E(UnRegisterTypeLib), E(VarBstrCat), E(VarBstrCmp), E(VarBstrFromBool), E(VarBstrFromDate),
+    E(SystemTimeToVariantTime), E(UnRegisterTypeLib), E(VarBstrCat), E(VarBstrCmp), E(VarBstrFromBool), E(VarBstrFromCy), E(VarCyFromR8), E(GetActiveObject), E(VarBstrFromDate),
     E(VarBstrFromI4), E(VarBstrFromR8), E(VarDateFromStr), E(VarI4FromStr), E(VarR8FromStr), E(VariantChangeType),
     E(VariantChangeTypeEx), E(VariantClear), E(VariantCopy), E(VariantCopyInd), E(VariantInit), E(VariantTimeToDosDateTime),
     E(VariantTimeToSystemTime),

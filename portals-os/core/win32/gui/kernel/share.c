@@ -74,7 +74,7 @@ static void bake(wnd *w)
     st_copies++;
 }
 
-static int can_overlay(const wnd *w) { return !w->parent && !w->child && !w->lw_flags && !w->minimized; }
+static int can_overlay(const wnd *w) { return !w->parent && !w->child && !w->lw_flags && !w->glass && !w->minimized; }
 
 /* wm.c compose_rect: the surface the compositor reads for w's client area, or 0. Called with the lock held. */
 int share_compose(wnd *w, surf_t *src, rect_t *client)

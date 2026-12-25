@@ -88,6 +88,7 @@ static const RENT *dir_find(const u8 *root, const RDIR *d, const wchar *name)
     return NULL;
 }
 
+u16 nls_ui_lang(void);                                     /* win32/nls/user/locale.c */
 static const RDATA *find_entry(void *module, const wchar *type, const wchar *name, u16 lang, u32 *err)
 {
     u8 *base; u32 size;
@@ -106,7 +107,10 @@ static const RDATA *find_entry(void *module, const wchar *type, const wchar *nam
     u32 cnt = (u32)ld->n_named + ld->n_id;
     if (lang) { for (u32 i = 0; i < cnt; i++) if (le[i].name == lang) pick = &le[i]; }
     else {
-        static const u16 pref[] = { 0, 0x409, 0x400, 0x800, 9 };
+        /* the user's language, that language from anywhere, neutral, English */
+        u16 ui = nls_ui_lang(), pref[] = { ui, (u16)(ui & 0x3FF), 0, 0x409, 0x400, 0x800, 9 };
+        for (u32 i = 0; i < cnt && !pick; i++) if (le[i].name == ui) pick = &le[i];
+        for (u32 i = 0; i < cnt && !pick; i++) if (!(le[i].name & 0x80000000u) && (le[i].name & 0x3FF) == (ui & 0x3FFu)) pick = &le[i];
         for (unsigned p = 0; p < sizeof pref / sizeof pref[0] && !pick; p++)
             for (u32 i = 0; i < cnt; i++) if (le[i].name == pref[p]) { pick = &le[i]; break; }
         if (!pick && cnt) pick = &le[0];

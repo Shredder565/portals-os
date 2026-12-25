@@ -1,0 +1,10 @@
+# Direct2D test run (tests/d2d/run.sh): d2dtest checks d2d1.dll, dwrite.dll, windowscodecs.dll and DXGI surfaces through
+# their interfaces; the demo then draws one picture through each kind of target, prints "D2DTEST demo-..." lines and holds
+# it for the screenshot. tests/d2d/d2d-test.py watches the serial log.
+ver
+mode cursor sw
+d2dtest
+d2ddemo hwnd 6 7
+d2ddemo dxgi 6 7
+d2ddemo dc 6 7
+shutdown

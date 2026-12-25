@@ -460,6 +460,19 @@ static void WINAPI CoFreeLibrary(void *h) { DLLFN(fl, "kernel32.dll", "FreeLibra
 typedef struct { const void *vtbl; u32 refs; IUnknown *obj; } ptrstream;
 static HRESULT WINAPI CoMarshalInterThreadInterfaceInStream(const IID *iid, IUnknown *u, void **out);
 static HRESULT WINAPI CoGetInterfaceAndReleaseStream(void *stm, const IID *iid, void **out);
+static HRESULT WINAPI OleRun(IUnknown *u)                       /* a local object is always running unless it says otherwise */
+{
+    static const GUID iid = { 0x00000126, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };                /* IRunnableObject */
+    struct ro { HRESULT (WINAPI **v)(void *, void *); } *o = NULL;
+    if (!u) return E_INVALIDARG;
+    if (FAILED(u->lpVtbl->QueryInterface(u, &iid, (void **)&o)) || !o) return S_OK;
+    const HRESULT r = o->v[4](o, NULL);                       /* Run(NULL) */
+    ((IUnknown *)o)->lpVtbl->Release((IUnknown *)o);
+    return r;
+}
+static BOOL WINAPI OleIsRunning(IUnknown *u) { (void)u; return TRUE; }
+static HRESULT WINAPI OleLockRunning(IUnknown *u, BOOL lock, BOOL last) { (void)lock; (void)last; return u ? S_OK : E_INVALIDARG; }
+static HRESULT WINAPI OleSetContainedObject(IUnknown *u, BOOL c) { (void)c; return u ? S_OK : E_INVALIDARG; }
 static HRESULT WINAPI CoLockObjectExternal(IUnknown *u, BOOL lock, BOOL last) { (void)u; (void)lock; (void)last; return S_OK; }
 static HRESULT WINAPI CoDisconnectObject(IUnknown *u, u32 r) { (void)u; (void)r; return S_OK; }
 static BOOL WINAPI CoIsHandlerConnected(IUnknown *u) { (void)u; return TRUE; }
@@ -713,7 +726,7 @@ static const export_t ole32_exports[] = {
     E(CoTaskMemAlloc), E(CoTaskMemFree), E(CoTaskMemRealloc), E(CoUninitialize), E(CoUnmarshalInterface),
     E(CoWaitForMultipleHandles), E(CreateBindCtx), E(CreateStreamOnHGlobal), E(GetErrorInfo),
     E(GetHGlobalFromStream), E(IIDFromString), E(IsEqualGUID), E(MkParseDisplayName), 
-    E(OleInitialize), E(OleUninitialize),
+    E(OleInitialize), E(OleRun), E(OleIsRunning), E(OleLockRunning), E(OleSetContainedObject), E(OleUninitialize),
     E(ProgIDFromCLSID), E(PropVariantClear), E(PropVariantCopy), 
     E(SetErrorInfo), E(StgCreateDocfile), E(StgOpenStorage), E(StringFromCLSID), E(StringFromGUID2),
     { "StringFromIID", (void *)StringFromCLSID }, { "CLSIDFromStringWrap", (void *)CLSIDFromStringWrap },

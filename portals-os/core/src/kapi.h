@@ -324,8 +324,9 @@ void con_release_screen(int release);
 
 /* Input events. Keyboard and mouse drivers push events (also from
  * interrupt handlers); the GUI pulls them. The queue holds 256 events;
- * when it is full the oldest are dropped. The PS/2 keyboard driver pushes
- * key events and also feeds the text console. */
+ * when it is full the oldest are dropped. Keyboard drivers push the keys of
+ * a US keyboard; input_push applies the user's layout (win32/nls/kernel/
+ * kbd.c) and also feeds the text console. */
 #define INPUT_KEY   1
 #define INPUT_MOUSE 2
 #define KMOD_SHIFT 1
@@ -341,7 +342,7 @@ typedef struct input_event {
     u16 vk;                         /* key: Windows virtual-key code (VK_RETURN = 0x0D, 'A' = 0x41 ...) */
     u16 scancode;                   /* key: set 1 make code, 0xE0xx for extended keys */
     u32 ch;                         /* key: Unicode character it types, 0 if none */
-    s32 dx, dy, dz;                 /* mouse: movement (dy > 0 = down), wheel (> 0 = away from the user) */
+    s32 dx, dy, dz;                 /* key: dx = a second character (an accent and a letter it does not fit), or 0; mouse: movement (dy > 0 = down), wheel (> 0 = away from the user) */
     u64 time_ms;                    /* tick_ms() when it happened */
 } input_event_t;
 /* KAPI v1.1: absolute pointers (USB tablet, VM integration): a mouse event
@@ -358,8 +359,8 @@ typedef struct input_event {
 #define INPUT_MOUSE_HWHEEL 4
 void input_push(const input_event_t *ev);
 /* KAPI v1.1 (keyboard drivers other than PS/2, e.g. USB): a typed character
- * for the text console (also from interrupt handlers; 3 = Ctrl+C), and
- * whether a GUI owns the screen (then keys go only to input_push). */
+ * for the text console (also from interrupt handlers; 3 = Ctrl+C; input_push
+ * does it for keys), and whether a GUI owns the screen (then keys go only to input_push). */
 void con_input_push(u8 c);
 int  con_screen_released(void);
 int  input_poll(input_event_t *ev);                   /* 1 if an event was taken, 0 if none */
@@ -471,7 +472,9 @@ int        display_listen(void (*fn)(display_t *d, int ev));            /* up to
  * (drivers/acpi/power_sys.c: battery and AC status, standby), 0x1E00..0x1E0F
  * the console host, 0x1E10 network adapters (iphlpapi), 0x1E40 3D on the
  * graphics card (win32/gpu3d/gpu3d_abi.h: GPU3D_SYS (op, a, b, c) - info, open,
- * close, buffers, submit, wait; kernel half drivers/gpu/intel/intel_gt.c), 0x1840 sockets as
+ * close, buffers, submit, wait; kernel half drivers/gpu/intel/intel_gt.c), 0x1E60 game
+ * controllers and raw input (win32/xinput/gamepad_abi.h; drivers/input/gamepad_sys.c),
+ * 0x1E70 setup (drivers/setup/setup_abi.h), 0x1840 sockets as
  * handles (net/sockobj.h), 0x1F00..0x1F1F asynchronous I/O, pipes, jobs and
  * CreateProcess (src/kio_abi.h). The
  * handler gets up to 6 arguments (the user stub uses the Windows convention:
@@ -483,6 +486,7 @@ int        display_listen(void (*fn)(display_t *d, int ev));            /* up to
 typedef u64 (*ksyscall_fn)(u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6);
 int ksyscall_register(u32 nr, ksyscall_fn fn);        /* 0 ok, -1 taken or out of range */
 int user_ok(const void *uaddr, size_t len, int write);    /* 1 if the current process may access it */
+int kapi_caller_is_elevated(void);                    /* se.c: 1 = an administrator with the full token (or the kernel) */
 int copy_from_user(void *dst, const void *usrc, size_t n);  /* 0 ok, -1 bad address */
 int copy_to_user(void *udst, const void *src, size_t n);
 u32 current_pid(void);

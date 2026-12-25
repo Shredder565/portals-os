@@ -27,6 +27,7 @@ typedef struct {
     u32    fb_width, fb_height, fb_stride;     /* stride in pixels */
     u32    fb_rshift, fb_gshift, fb_bshift;    /* bit positions of red/green/blue */
     u64    rsdp;                       /* ACPI root pointer; 0 if not found */
+    int    from_usb;                   /* started from a USB disk: C: comes when USB has found it */
     EFI_RUNTIME_SERVICES *rt;          /* still usable after ExitBootServices */
     char   fw_vendor[64];
     u32    fw_revision;
@@ -505,5 +506,11 @@ void print_banner(void);
 /* the GPT partition we booted from (boot.c fills it; storage makes it C:) */
 extern u8  storage_boot_guid[16];
 extern int storage_boot_guid_valid;
+extern int storage_root_wanted;              /* installed: \EFI\PortalsCore\CORE.CFG named the partition */
+
+/* ---- efirt.c: UEFI variables ---- */
+int  efirt_ready(void);                      /* 1: the firmware's runtime services can be called */
+u64  efi_var_get(const char *name, const u8 guid[16], void *buf, u32 *size, u32 *attr);   /* EFI status, 0 = ok */
+u64  efi_var_set(const char *name, const u8 guid[16], const void *buf, u32 size, u32 attr);
 
 #endif

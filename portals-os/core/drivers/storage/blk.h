@@ -22,12 +22,16 @@ struct blkdev {
     int (*write)(blkdev *d, u64 lba, u32 count, const void *buf);
     int (*flush)(blkdev *d);
     void *priv;                    /* driver data */
+    volatile int unflushed;        /* written since the last device flush (blk.c) */
     /* Partitions only. */
     blkdev *parent;
     u64  start;                    /* first sector on the parent */
     int  part_no;                  /* 1, 2, ... (0 = whole disk) */
     u8   mbr_type;                 /* MBR partition type, 0xEE-free GPT: 0 */
     u8   type_guid[16], uniq_guid[16];   /* GPT only */
+    int  held;                     /* blk_hold has it */
+    sg_lock_t lk;                  /* whole disks: one request at a time (the drivers have one bounce buffer) */
+    char model[48], serial[24];    /* whole disks: what the drive calls itself ("" = it did not say) */
 #ifndef KG_HOST
     blockdev_t kapi;               /* how the rest of the kernel sees it (blockdev_register) */
     int  foreign;                  /* wraps a blockdev_t another driver registered */
@@ -35,8 +39,10 @@ struct blkdev {
 };
 
 int     blk_register(blkdev *d);   /* also scans partitions of whole disks */
+void    blk_unregister(blkdev *d); /* a partition that is no longer one: its cached blocks are written, its drive letter goes; d stays allocated */
 int     blk_count(void);
 blkdev *blk_get(int i);
+void    blk_hold(int on);          /* S3: no request on any disk until it is let go (same thread) */
 int     blk_read(blkdev *d, u64 lba, u32 count, void *buf);    /* bounds-checked */
 int     blk_write(blkdev *d, u64 lba, u32 count, const void *buf);
 int     blk_flush(blkdev *d);
@@ -59,7 +65,8 @@ void bc_hold(int on);              /* S3: lock everybody out / let them in again
 extern u64 bc_hits, bc_misses, bc_writes_out, bc_direct;
 
 /* part.c */
-int  part_scan(blkdev *disk);      /* number of partitions registered */
+int  part_scan(blkdev *disk);      /* (again: after setup gave a disk's old partitions back) */
+blkdev *part_add(blkdev *disk, int no, u64 start, u64 count);   /* a partition's blkdev, not registered yet */      /* number of partitions registered */
 u32  blk_crc32(const void *p, u64 n, u32 crc);
 
 #ifndef KG_HOST

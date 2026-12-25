@@ -52,6 +52,16 @@ void shell_notify(int code, HWND h)
     }
 }
 
+/* wm.c: the keyboard layout is another one now: the window with the keyboard and the taskbar are told */
+int  wm_secure_active(void);
+void shell_layout_changed(u32 hkl)
+{
+    wnd *t = g_focus && wnd_get(g_focus->hwnd) ? g_focus : g_active;
+    if (t) queue_post(t->tid, t->hwnd, 0x0051 /* WM_INPUTLANGCHANGE */, 0, (LPARAM)(LONG)hkl, 0);
+    if (wm_secure_active()) wm_dirty(mkrect(0, 0, g_scr_w, g_scr_h));     /* the logon screens show it (win32/logon) */
+    shell_notify(8 /* HSHELL_LANGUAGE */, (HWND)(LONG_PTR)(LONG)hkl);
+}
+
 /* ---- the work area ------------------------------------------------------- */
 int shell_work_area(rect_t *r, int W, int H)
 {
@@ -264,16 +274,35 @@ static u64 k_Shell(int op, u64 a, u64 b, u64 c, u64 d)
                 w->lw_key = (u32)c & 0xFFFFFF; w->lw_alpha = (u8)d; w->lw_flags = (u8)((d >> 8) & 3);
                 wm_dirty_window(w);
                 r = 1;
-            } else r = (u64)w->lw_key | (u64)w->lw_alpha << 32 | (u64)w->lw_flags << 40 | 1ull << 48;
+            } else r = (u64)w->lw_key | (u64)w->lw_alpha << 32 | (u64)(w->lw_flags & 3) << 40 | 1ull << 48;
         }
         W32_UNLOCK();
+        break;
+    }
+    case SH_WNDICON: {
+        u32 *px = kg_alloc(32 * 32 * 4);
+        if (!px) return 0;
+        const int set = b != 0, have = c != 0;
+        if (have && !UOK(c, 32 * 32 * 4, !set)) { kg_free(px); return 0; }
+        if (set && have) memcpy(px, (void *)c, 32 * 32 * 4);
+        W32_LOCK();
+        wnd *w = wnd_get((HWND)a);
+        if (set && w && !w->parent && w->pid == current_pid()) {
+            u32 *old = w->icon_px;
+            w->icon_px = have ? px : NULL; px = have ? old : px; if (!have && old) kg_free(old);
+            wm_window_changed(w); shell_window_update(w, 1); r = 1;
+        } else if (!set && w && w->icon_px && have) { memcpy(px, w->icon_px, 32 * 32 * 4); r = 1; }
+        W32_UNLOCK();
+        if (!set && r) memcpy((void *)c, px, 32 * 32 * 4);
+        kg_free(px);
         break;
     }
     case SH_DWM: {
         W32_LOCK();
         wnd *w = wnd_get((HWND)a);
         if (w && !w->parent) {
-            if (b == DWMWA_WINDOW_CORNER_PREFERENCE) { w->corner = (u8)c; wm_dirty_window(w); r = 1; }
+            if (b == 0xFFFF0001u) { w->glass = c != 0; wm_dirty_window(w); r = 1; }                    /* DwmEnableBlurBehindWindow */
+            else if (b == DWMWA_WINDOW_CORNER_PREFERENCE) { wm_dirty_window(w); w->corner = (u8)c; wm_dirty_window(w); r = 1; }
             else if (b == DWMWA_BORDER_COLOR) { w->ring = (u32)c | 0x80000000u; wm_dirty_window(w); r = 1; }
         }
         W32_UNLOCK();
@@ -418,37 +447,18 @@ static u64 k_Shell(int op, u64 a, u64 b, u64 c, u64 d)
     return r;
 }
 
-/* ---- settings kept in the registry: the time zone ------------------------------------ */
+/* ---- settings ------------------------------------ */
 int  cm_kget(const char *path, const char *value, u32 *type, void *buf, u32 *size);
 int  cm_kset(const char *path, const char *value, u32 type, const void *data, u32 size);
-void kuser_set_timezone_bias(s64 bias_100ns);
 void power_set_lid_action(int action) __attribute__((weak));     /* drivers/acpi/power.c */
-#define TZ_KEY "MACHINE\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation"
 static int lid_action = 1;
 
-/* called when the desktop starts (no lock held): the saved time zone */
-void shell_load_settings(void)
-{
-    s32 bias = 0;
-    u32 sz = 4, type = 0;
-    if (!cm_kget(TZ_KEY, "Bias", &type, &bias, &sz) && type == 4 && bias > -24 * 60 && bias < 24 * 60) kuser_set_timezone_bias((s64)bias * 600000000ll);
-}
+/* (the time zone: win32/nls/kernel/time_sys.c loads it at boot) */
+void shell_load_settings(void) { }
 
 static u64 shell_settings_call(int op, u64 a, u64 b)
 {
-    if (op == SH_TIMEZONE) {
-        s32 bias = (s32)a;
-        wchar name[64];
-        if (bias <= -24 * 60 || bias >= 24 * 60) return 0;
-        if (ucopy_w(name, (const wchar *)b, 64) < 0) name[0] = 0;
-        cm_kset(TZ_KEY, "Bias", 4, &bias, 4);
-        cm_kset(TZ_KEY, "ActiveTimeBias", 4, &bias, 4);
-        cm_kset(TZ_KEY, "StandardName", 1, name, (u32)(wstrlen(name) + 1) * 2);
-        cm_kset(TZ_KEY, "TimeZoneKeyName", 1, name, (u32)(wstrlen(name) + 1) * 2);
-        kuser_set_timezone_bias((s64)bias * 600000000ll);
-        kg_log("[gui] time zone: UTC%s%d:%02d\n", bias <= 0 ? "+" : "-", (bias < 0 ? -bias : bias) / 60, (bias < 0 ? -bias : bias) % 60);
-        return 1;
-    }
+    (void)b;
     if (op == SH_LID) {
         if (a <= 1) { lid_action = (int)a; if (power_set_lid_action) power_set_lid_action(lid_action); kg_log("[gui] lid close: %s\n", a ? "turn the display off" : "do nothing"); }
         return (u64)lid_action;

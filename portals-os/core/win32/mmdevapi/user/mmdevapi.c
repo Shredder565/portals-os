@@ -4,9 +4,16 @@
  * off it, on the kernel mixer streams that winmm uses (system calls
  * 0x1C00.., ../../winmm/wave_abi.h).
  *
- *   IMMDeviceEnumerator  one render endpoint ("Speakers (<card>)") and, if the
- *                        card can record, one capture endpoint; no card (the
- *                        null output) = no endpoints (E_NOTFOUND), as Windows.
+ *   IMMDeviceEnumerator  the kernel's sound devices (SNDSYS_DEVS): a render endpoint
+ *                        ("Speakers (<card>)", "Headphones (...)") for each that
+ *                        plays, a capture endpoint for each that records; no card
+ *                        (the null output) = no endpoints (E_NOTFOUND), as Windows.
+ *                        IMMNotificationClient is called (from a thread of ours)
+ *                        when USB devices come and go and the default changes.
+ *                        A client of the default endpoint follows the default to
+ *                        another device by itself (Windows leaves that to the
+ *                        program); one activated on a named endpoint gets
+ *                        AUDCLNT_E_DEVICE_INVALIDATED when that is unplugged.
  *   IMMDevice            Activate (IAudioClient/2/3, IAudioEndpointVolume),
  *                        OpenPropertyStore (PKEY_Device_FriendlyName, ...),
  *                        GetId, GetState; IMMEndpoint
@@ -37,18 +44,22 @@
 #include "../media.h"
 #include "../../winmm/wave_abi.h"
 
-USER_SYSCALL(MmSndOpen, 0x1C00);
 USER_SYSCALL(MmSndWrite, 0x1C01);
 USER_SYSCALL(MmSndRead, 0x1C02);
 USER_SYSCALL(MmSndPos, 0x1C03);
 USER_SYSCALL(MmSndCtl, 0x1C05);
 USER_SYSCALL(MmSndInfo, 0x1C06);
 USER_SYSCALL(MmSndMaster, 0x1C08);
+USER_SYSCALL(MmSndDevs, 0x1C09);
+USER_SYSCALL(MmSndSetDef, 0x1C0A);
+USER_SYSCALL(MmSndGen, 0x1C0B);
+USER_SYSCALL(MmSndOpenOn, 0x1C0C);
 
 #define E_NOTFOUND_ ((HRESULT)0x80070490)
 #define AUDCLNT_E_NOT_INITIALIZED ((HRESULT)0x88890001)
 #define AUDCLNT_E_ALREADY_INITIALIZED ((HRESULT)0x88890002)
 #define AUDCLNT_E_WRONG_ENDPOINT_TYPE ((HRESULT)0x88890003)
+#define AUDCLNT_E_DEVICE_INVALIDATED ((HRESULT)0x88890004)
 #define AUDCLNT_E_NOT_STOPPED ((HRESULT)0x88890005)
 #define AUDCLNT_E_BUFFER_TOO_LARGE ((HRESULT)0x88890006)
 #define AUDCLNT_E_OUT_OF_ORDER ((HRESULT)0x88890007)
@@ -69,6 +80,7 @@ USER_SYSCALL(MmSndMaster, 0x1C08);
 #define AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY 1
 #define AUDCLNT_BUFFERFLAGS_SILENT 2
 #define DEVICE_STATE_ACTIVE 1
+#define DEVICE_STATE_NOTPRESENT 4
 #define eRender 0
 #define eCapture 1
 #define eAll 2
@@ -96,20 +108,47 @@ DEFINE_GUID_(PKEY_AudioEngine_DeviceFormat_Guid_, 0xF19F064D, 0x082C, 0x4E27, 0x
 DEFINE_GUID_(PKEY_AudioEndpoint_Guid_, 0x1DA5D803, 0xD492, 0x4EDD, 0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E);   /* pid 0 FormFactor, 3 PhysicalSpeakers */
 
 /* ==== the endpoints ======================================================================== */
-static snd_info info;
-static int info_ok;
-static void get_info(void) { if (!info_ok) { memset(&info, 0, sizeof info); MmSndInfo((u64)&info, 0, 0, 0, 0, 0); info_ok = 1; } }
+static snd_info info;                                /* the default device, for the mix format */
+static u32 info_gen;
+static void get_info(void)
+{
+    u32 g = (u32)MmSndGen(0ull, 0ull);
+    if (g == info_gen) return;
+    memset(&info, 0, sizeof info);
+    MmSndInfo((u64)&info, 0, 0, 0, 0, 0);
+    info_gen = g;
+}
 static u32 mix_rate(void) { get_info(); return info.rate ? info.rate : 48000; }
-#define DEV_PERIOD_FRAMES 1024u                     /* the mixer's period (drivers/audio/hda.c) */
+#define DEV_PERIOD_FRAMES 1024u                     /* the mixer's period (drivers/audio/hda.c, drivers/usb/uac.c) */
 static REFERENCE_TIME dev_period_hns(void) { return (REFERENCE_TIME)DEV_PERIOD_FRAMES * 10000000 / mix_rate(); }
 
-typedef struct mmdev { const void *vtbl; const void *ep_vtbl; int flow; } mmdev;
-static mmdev devs[2];
-static const char *const dev_ids[2] = {
-    "{0.0.0.00000000}.{8f2a5c31-6d4e-4b7a-9c10-5a0b7e3d2f41}",
-    "{0.0.1.00000000}.{8f2a5c31-6d4e-4b7a-9c10-5a0b7e3d2f42}",
-};
-static int dev_present(int flow) { get_info(); return info.present && (flow == eRender || info.capture); }
+/* An endpoint: one direction of one device, or (dflt) "the default device" as GetDefaultAudioEndpoint gives it. These
+ * objects stay for the life of the process, so a pointer a program forgot about is never wild. */
+typedef struct mmdev { const void *vtbl; const void *ep_vtbl; int flow, dflt; snd_dev d; struct mmdev *next; } mmdev;
+static mmdev *all_devs;
+static ulock_t dev_lk;
+
+static int dev_find(int flow, u32 id, int dflt, snd_dev *out)      /* the device now: 1 if it is there */
+{
+    snd_dev d;
+    for (u64 i = 0; MmSndDevs(i, &d) == 0; i++)
+        if (((d.dirs >> flow) & 1) && (dflt ? (d.deflt >> flow) & 1 : d.id == id)) { *out = d; return 1; }
+    return 0;
+}
+/* "{0.0.0.00000000}.{guid}": the built-in card's is fixed, a pluggable one's is made from its key (the same when it comes back) */
+static void dev_id(int flow, const snd_dev *d, char *o, int n)
+{
+    if (!d->key[0]) { fmt_snprintf(o, (size_t)n, "{0.0.%d.00000000}.{8f2a5c31-6d4e-4b7a-9c10-5a0b7e3d2f4%d}", flow, 1 + flow); return; }
+    u64 h = 0xCBF29CE484222325ull;
+    for (const char *k = d->key; *k; k++) h = (h ^ (u8)*k) * 0x100000001B3ull;
+    fmt_snprintf(o, (size_t)n, "{0.0.%d.00000000}.{%08x-%04x-4%03x-9%03x-5a0b7e3d2f4%d}", flow, (u32)(h >> 32), (u32)(h >> 16) & 0xFFFF, (u32)(h >> 4) & 0xFFF, (u32)(h ^ h >> 44) & 0xFFF, 1 + flow);
+}
+static const char *form_name(int flow, const snd_dev *d)
+{
+    int f = d->form[flow];
+    if (flow == eCapture) return f == 5 ? "Headset Microphone" : f == 2 ? "Line In" : "Microphone";
+    return f == 3 ? "Headphones" : f == 5 ? "Headset Earphone" : f == 2 ? "Line Out" : "Speakers";
+}
 
 static void mix_wfx(WAVEFORMATEXTENSIBLE_ *x)
 {
@@ -127,7 +166,7 @@ static void mix_wfx(WAVEFORMATEXTENSIBLE_ *x)
 }
 
 /* ---- IPropertyStore of a device ---- */
-typedef struct { const void *vtbl; volatile u32 refs; int flow; } pstore;
+typedef struct { const void *vtbl; volatile u32 refs; int flow; snd_dev d; } pstore;
 static HRESULT WINAPI ps_qi(pstore *p, const IID *iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -151,25 +190,25 @@ static HRESULT WINAPI ps_getvalue(pstore *p, const PROPERTYKEY_ *k, PROPVARIANT_
 {
     if (!k || !v) return E_POINTER;
     memset(v, 0, sizeof *v);
-    get_info();
     char b[96];
-    const char *card = info.desc[0] ? info.desc : "High Definition Audio";
+    const char *card = p->d.desc[0] ? p->d.desc : "High Definition Audio", *what = form_name(p->flow, &p->d);
     if (guid_eq(&k->fmtid, &PKEY_Device_Guid_) && k->pid == 14) {             /* FriendlyName */
-        fmt_snprintf(b, sizeof b, "%s (%s)", p->flow == eRender ? "Speakers" : "Microphone", card);
+        fmt_snprintf(b, sizeof b, "%s (%s)", what, card);
         v->vt = VT_LPWSTR_; v->v.pwsz = m_wdup(b);
     } else if (guid_eq(&k->fmtid, &PKEY_Device_Guid_) && k->pid == 2) {       /* DeviceDesc */
-        v->vt = VT_LPWSTR_; v->v.pwsz = m_wdup(p->flow == eRender ? "Speakers" : "Microphone");
+        v->vt = VT_LPWSTR_; v->v.pwsz = m_wdup(what);
     } else if (guid_eq(&k->fmtid, &PKEY_DeviceInterface_Guid_) && k->pid == 2) {
         v->vt = VT_LPWSTR_; v->v.pwsz = m_wdup(card);
     } else if (guid_eq(&k->fmtid, &PKEY_AudioEngine_DeviceFormat_Guid_) && k->pid == 0) {
         WAVEFORMATEXTENSIBLE_ *x = CoTaskMemAlloc(sizeof *x);
         if (!x) return E_OUTOFMEMORY;
         mix_wfx(x);
+        if (p->d.rate) x->Format.nSamplesPerSec = p->d.rate;
         x->Format.wBitsPerSample = 16; x->Format.nBlockAlign = 4; x->Format.nAvgBytesPerSec = x->Format.nSamplesPerSec * 4;
         x->wValidBitsPerSample = 16; x->SubFormat = KSDATAFORMAT_SUBTYPE_PCM_;
         v->vt = VT_BLOB_; v->v.blob.cb = sizeof *x; v->v.blob.data = (u8 *)x;
     } else if (guid_eq(&k->fmtid, &PKEY_AudioEndpoint_Guid_) && k->pid == 0) {
-        v->vt = VT_UI4_; v->v.ul = p->flow == eRender ? 1 : 4;                  /* Speakers / Microphone */
+        v->vt = VT_UI4_; v->v.ul = (u32)(p->d.form[p->flow] ? p->d.form[p->flow] : p->flow == eRender ? 1 : 4);        /* EndpointFormFactor */
     } else if (guid_eq(&k->fmtid, &PKEY_AudioEndpoint_Guid_) && k->pid == 3) {
         v->vt = VT_UI4_; v->v.ul = 3;
     }
@@ -255,6 +294,7 @@ typedef struct aclient {
     const void *ses_vtbl;               /* IAudioSessionControl */
     volatile u32 refs;
     int flow, inited, started, event_mode;
+    u32 dev;                            /* the device it was activated on; 0 = the default one, wherever that goes */
     u32 flags;
     mfmt_t f;
     WAVEFORMATEXTENSIBLE_ wfx;
@@ -272,6 +312,12 @@ typedef struct aclient {
 } aclient;
 #define AC_FROM(p, field) ((aclient *)((u8 *)(p) - __builtin_offsetof(aclient, field)))
 
+static int ac_lost(aclient *a)                                       /* its device was unplugged */
+{
+    u32 v = 0;
+    if (a->dev && a->h) MmSndCtl(a->h, SNDCTL_LOST, 0, (u64)&v, 0, 0);
+    return v != 0;
+}
 static void ac_apply_volume(aclient *a)
 {
     if (!a->h) return;
@@ -340,7 +386,9 @@ static HRESULT ac_init(aclient *a, u32 mode, u32 flags, REFERENCE_TIME dur, cons
     snd_fmt sf = { f.rate, f.channels, f.bits, f.is_float, f.block };
     u32 ms = (u32)(frames * 1000 / f.rate) + 2;
     u64 h = 0;
-    u64 e = MmSndOpen(a->flow == eCapture ? 1 : 0, (u64)&sf, ms, (u64)&h, 0, 0);
+    snd_dev now;
+    if (a->dev && !dev_find(a->flow, a->dev, 0, &now)) return AUDCLNT_E_DEVICE_INVALIDATED;
+    u64 e = MmSndOpenOn((u64)(a->flow == eCapture ? 1 : 0), (u64)&sf, (u64)ms, (u64)&h, (u64)a->dev, 0ull);
     if (e || !h) { m_log("[wasapi] stream open failed (%u)\n", (u32)e); return AUDCLNT_E_ENDPOINT_CREATE_FAILED; }
     a->h = h;
     if (a->flow == eRender) MmSndCtl(h, SNDCTL_PAUSE, 0, 0, 0, 0);       /* nothing plays before Start */
@@ -391,6 +439,7 @@ static HRESULT WINAPI ac_padding(aclient *a, u32 *n)
 {
     if (!n) return E_POINTER;
     if (!a->inited) return AUDCLNT_E_NOT_INITIALIZED;
+    if (ac_lost(a)) return AUDCLNT_E_DEVICE_INVALIDATED;
     u64 q = queued_bytes(a, NULL) / a->f.block;
     if (a->flow == eCapture) { *n = q > a->buffer_frames ? a->buffer_frames : (u32)q; return S_OK; }   /* all captured frames waiting */
     *n = q > a->buffer_frames ? a->buffer_frames : (u32)q;
@@ -438,6 +487,7 @@ static HRESULT WINAPI ac_start(aclient *a)
     HRESULT r = S_OK;
     if (!a->inited) r = AUDCLNT_E_NOT_INITIALIZED;
     else if (a->started) r = AUDCLNT_E_NOT_STOPPED;
+    else if (ac_lost(a)) r = AUDCLNT_E_DEVICE_INVALIDATED;
     else if (a->event_mode && !a->event) r = AUDCLNT_E_EVENTHANDLE_NOT_SET;
     else {
         MmSndCtl(a->h, a->flow == eRender ? SNDCTL_RESUME : SNDCTL_START, 0, 0, 0, 0);
@@ -557,6 +607,7 @@ static HRESULT WINAPI rc_getbuffer(void *p, u32 n, u8 **data)
     if (!data) return E_POINTER;
     *data = NULL;
     if (a->pending_out) return AUDCLNT_E_OUT_OF_ORDER;
+    if (ac_lost(a)) return AUDCLNT_E_DEVICE_INVALIDATED;
     if (n > a->buffer_frames) return AUDCLNT_E_BUFFER_TOO_LARGE;
     if (n) {
         u64 q = queued_bytes(a, NULL) / a->f.block;
@@ -708,7 +759,7 @@ static const void *const ses_vtbl[] = {
     ses_notify, ses_notify,
 };
 
-static aclient *ac_new(int flow)
+static aclient *ac_new(int flow, u32 dev)
 {
     aclient *a = proc_alloc(sizeof *a);
     if (!a) return NULL;
@@ -717,6 +768,7 @@ static aclient *ac_new(int flow)
     a->sv_vtbl = sv_vtbl; a->stv_vtbl = stv_vtbl; a->ses_vtbl = ses_vtbl;
     a->refs = 1;
     a->flow = flow;
+    a->dev = dev;
     a->vol = 1.0f;
     for (int i = 0; i < 8; i++) a->ch[i] = 1.0f;
     return a;
@@ -731,14 +783,14 @@ static HRESULT WINAPI dev_qi(mmdev *d, const IID *iid, void **out)
     if (guid_eq(iid, &IID_IMMEndpoint_)) { *out = &d->ep_vtbl; return S_OK; }
     *out = NULL; return E_NOINTERFACE;
 }
-static u32 WINAPI dev_addref(mmdev *d) { (void)d; return 2; }      /* the two endpoints live as long as the process */
+static u32 WINAPI dev_addref(mmdev *d) { (void)d; return 2; }      /* endpoints live as long as the process */
 static HRESULT WINAPI dev_activate(mmdev *d, const IID *iid, u32 ctx, void *params, void **out)
 {
     (void)ctx; (void)params;
     if (!iid || !out) return E_POINTER;
     *out = NULL;
     if (guid_eq(iid, &IID_IAudioClient_) || guid_eq(iid, &IID_IAudioClient2_) || guid_eq(iid, &IID_IAudioClient3_)) {
-        aclient *a = ac_new(d->flow);
+        aclient *a = ac_new(d->flow, d->dflt ? 0 : d->d.id);
         if (!a) return E_OUTOFMEMORY;
         *out = a;
         return S_OK;
@@ -761,28 +813,35 @@ static HRESULT WINAPI dev_props(mmdev *d, u32 access, void **out)
     if (!out) return E_POINTER;
     pstore *p = proc_alloc(sizeof *p);
     if (!p) return E_OUTOFMEMORY;
-    p->vtbl = pstore_vtbl; p->refs = 1; p->flow = d->flow;
+    p->vtbl = pstore_vtbl; p->refs = 1; p->flow = d->flow; p->d = d->d;
     *out = p;
     return S_OK;
 }
-static HRESULT WINAPI dev_getid(mmdev *d, wchar **id) { if (!id) return E_POINTER; *id = m_wdup(dev_ids[d->flow]); return *id ? S_OK : E_OUTOFMEMORY; }
-static HRESULT WINAPI dev_state(mmdev *d, u32 *s) { (void)d; if (!s) return E_POINTER; *s = DEVICE_STATE_ACTIVE; return S_OK; }
+static HRESULT WINAPI dev_getid(mmdev *d, wchar **id) { if (!id) return E_POINTER; char t[80]; dev_id(d->flow, &d->d, t, sizeof t); *id = m_wdup(t); return *id ? S_OK : E_OUTOFMEMORY; }
+static HRESULT WINAPI dev_state(mmdev *d, u32 *s) { snd_dev n; if (!s) return E_POINTER; *s = dev_find(d->flow, d->d.id, 0, &n) ? DEVICE_STATE_ACTIVE : DEVICE_STATE_NOTPRESENT; return S_OK; }
 static const void *const dev_vtbl[] = { dev_qi, dev_addref, dev_addref, dev_activate, dev_props, dev_getid, dev_state };
 static HRESULT WINAPI ep_qi(void *p, const IID *iid, void **out) { return dev_qi(DEV_FROM_EP(p), iid, out); }
 static u32 WINAPI ep_addref(void *p) { (void)p; return 2; }
 static HRESULT WINAPI ep_flow(void *p, int *f) { if (!f) return E_POINTER; *f = DEV_FROM_EP(p)->flow; return S_OK; }
 static const void *const ep_vtbl[] = { ep_qi, ep_addref, ep_addref, ep_flow };
 
-static mmdev *get_dev(int flow)
+static mmdev *get_dev(int flow, const snd_dev *sd, int dflt)          /* the object for this endpoint */
 {
-    if (!dev_present(flow)) return NULL;
-    mmdev *d = &devs[flow];
-    d->vtbl = dev_vtbl; d->ep_vtbl = ep_vtbl; d->flow = flow;
+    ulock(&dev_lk);
+    mmdev *d = all_devs;
+    while (d && !(d->flow == flow && d->dflt == dflt && d->d.id == sd->id)) d = d->next;
+    if (!d && (d = proc_alloc(sizeof *d))) {
+        memset(d, 0, sizeof *d);
+        d->vtbl = dev_vtbl; d->ep_vtbl = ep_vtbl; d->flow = flow; d->dflt = dflt; d->d = *sd;
+        d->next = all_devs;
+        all_devs = d;
+    }
+    uunlock(&dev_lk);
     return d;
 }
 
 /* ==== IMMDeviceCollection ===================================================================== */
-typedef struct { const void *vtbl; volatile u32 refs; int n; mmdev *d[2]; } devcoll;
+typedef struct { const void *vtbl; volatile u32 refs; int n; mmdev *d[32]; } devcoll;
 static HRESULT WINAPI col_qi(devcoll *c, const IID *iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -803,6 +862,95 @@ static const void *const col_vtbl[] = { col_qi, col_addref, col_release, col_cou
 
 /* ==== IMMDeviceEnumerator ======================================================================= */
 typedef struct { const void *vtbl; volatile u32 refs; void *notify[8]; } devenum;
+static void *note[32];                               /* every registered IMMNotificationClient of the process */
+static ulock_t note_lk;
+static volatile int note_thread;
+typedef struct {
+    void *qi, *addref, *release;
+    HRESULT (WINAPI *state)(void *, const wchar *, u32);
+    HRESULT (WINAPI *added)(void *, const wchar *);
+    HRESULT (WINAPI *removed)(void *, const wchar *);
+    HRESULT (WINAPI *dflt)(void *, int flow, int role, const wchar *);
+    HRESULT (WINAPI *prop)(void *, const wchar *, const PROPERTYKEY_);
+} note_vtbl;
+#define NOTE(c) (*(const note_vtbl *const *)(c))
+/* tell everybody: kind 0 state active, 1 state not present, 2 default (id NULL: there is none) */
+static void tell(int kind, int flow, const snd_dev *d)
+{
+    void *cb[32];
+    int n = 0;
+    char t[80]; wchar id[80];
+    if (d) { dev_id(flow, d, t, sizeof t); a2w_(t, id, 80); }
+    ulock(&note_lk);
+    for (int i = 0; i < 32; i++) if (note[i]) { ((IUnknown *)note[i])->lpVtbl->AddRef(note[i]); cb[n++] = note[i]; }
+    uunlock(&note_lk);
+    for (int i = 0; i < n; i++) {
+        if (kind < 2) NOTE(cb[i])->state(cb[i], id, kind ? DEVICE_STATE_NOTPRESENT : DEVICE_STATE_ACTIVE);
+        else for (int role = 0; role < 3; role++) NOTE(cb[i])->dflt(cb[i], flow, role, d ? id : NULL);
+        COM_RELEASE(cb[i]);
+    }
+}
+static int dev_list(snd_dev *l, int max) { int n = 0; while (n < max && MmSndDevs((u64)n, &l[n]) == 0) n++; return n; }
+static u32 WINAPI note_main(void *arg)
+{
+    (void)arg;
+    snd_dev *was = proc_alloc(32 * sizeof *was);
+    if (!was) { note_thread = 0; return 0; }
+    snd_dev *now = was + 16;
+    int nw = dev_list(was, 16);
+    u32 seen = (u32)MmSndGen(0ull, 0ull);
+    nw = dev_list(was, 16);
+    note_thread = 2;
+    for (;;) {
+        u32 g = (u32)MmSndGen((u64)seen, 2000ull);
+        int any = 0;
+        ulock(&note_lk);
+        for (int i = 0; i < 32; i++) if (note[i]) any = 1;
+        if (!any) note_thread = 0;
+        uunlock(&note_lk);
+        if (!any) break;
+        if (g == seen) continue;
+        seen = g;
+        int nn = dev_list(now, 16);
+        for (int flow = 0; flow < 2; flow++) {
+            const snd_dev *d0 = NULL, *d1 = NULL;
+            for (int i = 0; i < nw; i++) {
+                int still = 0;
+                for (int k = 0; k < nn; k++) if (now[k].id == was[i].id) still = 1;
+                if (!still && ((was[i].dirs >> flow) & 1)) tell(1, flow, &was[i]);
+                if ((was[i].deflt >> flow) & 1) d0 = &was[i];
+            }
+            for (int k = 0; k < nn; k++) {
+                int old = 0;
+                for (int i = 0; i < nw; i++) if (now[k].id == was[i].id) old = 1;
+                if (!old && ((now[k].dirs >> flow) & 1)) tell(0, flow, &now[k]);
+                if ((now[k].deflt >> flow) & 1) d1 = &now[k];
+            }
+            if ((d0 ? d0->id : 0) != (d1 ? d1->id : 0)) tell(2, flow, d1);
+        }
+        memcpy(was, now, (size_t)nn * sizeof *was);
+        nw = nn;
+    }
+    proc_free(was);
+    return 0;
+}
+static int note_add(void *cb)
+{
+    int r = 0, go = 0;
+    ulock(&note_lk);
+    for (int i = 0; i < 32 && !r; i++) if (!note[i]) { note[i] = cb; r = 1; }
+    if (r && !note_thread) { note_thread = 1; go = 1; }
+    uunlock(&note_lk);
+    if (go) { HANDLE t = m_thread(note_main, NULL, 0); if (t) { m_close(t); for (int i = 0; i < 200 && note_thread == 1; i++) m_sleep(1); } else note_thread = 0; }
+    return r;
+}
+static void note_del(void *cb)
+{
+    ulock(&note_lk);
+    for (int i = 0; i < 32; i++) if (note[i] == cb) { note[i] = NULL; break; }
+    uunlock(&note_lk);
+}
+
 static HRESULT WINAPI en_qi(devenum *e, const IID *iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -813,7 +961,7 @@ static u32 WINAPI en_addref(devenum *e) { return m_inc(&e->refs); }
 static u32 WINAPI en_release(devenum *e)
 {
     u32 r = m_dec(&e->refs);
-    if (!r) { for (int i = 0; i < 8; i++) COM_RELEASE(e->notify[i]); proc_free(e); }
+    if (!r) { for (int i = 0; i < 8; i++) if (e->notify[i]) { note_del(e->notify[i]); COM_RELEASE(e->notify[i]); } proc_free(e); }
     return r;
 }
 static HRESULT WINAPI en_enum(devenum *e, int flow, u32 mask, devcoll **out)
@@ -826,9 +974,13 @@ static HRESULT WINAPI en_enum(devenum *e, int flow, u32 mask, devcoll **out)
     if (!c) return E_OUTOFMEMORY;
     memset(c, 0, sizeof *c);
     c->vtbl = col_vtbl; c->refs = 1;
+    snd_dev sd;
     if (mask & DEVICE_STATE_ACTIVE)
         for (int f = eRender; f <= eCapture; f++)
-            if ((flow == eAll || flow == f) && get_dev(f)) c->d[c->n++] = get_dev(f);
+            for (u64 i = 0; (flow == eAll || flow == f) && MmSndDevs(i, &sd) == 0; i++) {
+                mmdev *d = ((sd.dirs >> f) & 1) && c->n < 32 ? get_dev(f, &sd, 0) : NULL;
+                if (d) c->d[c->n++] = d;
+            }
     *out = c;
     return S_OK;
 }
@@ -838,8 +990,10 @@ static HRESULT WINAPI en_default(devenum *e, int flow, int role, mmdev **out)
     if (!out) return E_POINTER;
     *out = NULL;
     if ((flow != eRender && flow != eCapture) || role < 0 || role > 2) return E_INVALIDARG;
-    mmdev *d = get_dev(flow);
-    if (!d) return E_NOTFOUND_;
+    snd_dev sd;
+    if (!dev_find(flow, 0, 1, &sd)) return E_NOTFOUND_;
+    mmdev *d = get_dev(flow, &sd, 1);
+    if (!d) return E_OUTOFMEMORY;
     *out = d;
     return S_OK;
 }
@@ -849,19 +1003,26 @@ static HRESULT WINAPI en_getdevice(devenum *e, const wchar *id, mmdev **out)
     if (!id || !out) return E_POINTER;
     *out = NULL;
     char a[80]; w2a_(id, a, sizeof a);
-    for (int f = 0; f < 2; f++) if (!stricmp_(a, dev_ids[f]) && get_dev(f)) { *out = get_dev(f); return S_OK; }
+    snd_dev sd;
+    for (int f = 0; f < 2; f++)
+        for (u64 i = 0; MmSndDevs(i, &sd) == 0; i++) {
+            char t[80];
+            if (!((sd.dirs >> f) & 1)) continue;
+            dev_id(f, &sd, t, sizeof t);
+            if (!stricmp_(a, t)) { *out = get_dev(f, &sd, 0); return *out ? S_OK : E_OUTOFMEMORY; }
+        }
     return E_NOTFOUND_;
 }
 static HRESULT WINAPI en_register(devenum *e, void *cb)
 {
     if (!cb) return E_POINTER;
-    for (int i = 0; i < 8; i++) if (!e->notify[i]) { e->notify[i] = cb; ((IUnknown *)cb)->lpVtbl->AddRef(cb); return S_OK; }
+    for (int i = 0; i < 8; i++) if (!e->notify[i]) { e->notify[i] = cb; ((IUnknown *)cb)->lpVtbl->AddRef(cb); note_add(cb); return S_OK; }
     return E_OUTOFMEMORY;
 }
 static HRESULT WINAPI en_unregister(devenum *e, void *cb)
 {
     if (!cb) return E_POINTER;
-    for (int i = 0; i < 8; i++) if (e->notify[i] == cb) { e->notify[i] = NULL; ((IUnknown *)cb)->lpVtbl->Release(cb); return S_OK; }
+    for (int i = 0; i < 8; i++) if (e->notify[i] == cb) { e->notify[i] = NULL; note_del(cb); ((IUnknown *)cb)->lpVtbl->Release(cb); return S_OK; }
     return E_NOTFOUND_;
 }
 static const void *const en_vtbl[] = { en_qi, en_addref, en_release, en_enum, en_default, en_getdevice, en_register, en_unregister };
@@ -908,8 +1069,12 @@ static HRESULT WINAPI ActivateAudioInterfaceAsync(const wchar *path, const IID *
     m_log("[mmdevapi] ActivateAudioInterfaceAsync: not supported yet\n");
     return E_NOTIMPL;
 }
+/* for Settings > Sound: the devices as the kernel lists them, and choosing the default one */
+static int WINAPI PortalsSoundDevice(int index, snd_dev *d) { return index >= 0 && d && MmSndDevs((u64)index, d) == 0; }
+static int WINAPI PortalsSetDefaultSound(int dir, u32 id) { return MmSndSetDef((u64)(dir != 0), (u64)id) == 0; }
+
 #define E(n) { #n, (void *)n }
-static const export_t mmdevapi_exports[] = { E(ActivateAudioInterfaceAsync), E(DllCanUnloadNow), E(DllGetClassObject), { NULL, NULL } };
+static const export_t mmdevapi_exports[] = { E(PortalsSetDefaultSound), E(PortalsSoundDevice), E(ActivateAudioInterfaceAsync), E(DllCanUnloadNow), E(DllGetClassObject), { NULL, NULL } };
 USER_DLL(mmdevapi, "mmdevapi.dll", mmdevapi_exports);
 
 /* avrt.dll: MMCSS. A task gets the time-critical priority (Windows' "Pro Audio"/"Games" classes boost too). */

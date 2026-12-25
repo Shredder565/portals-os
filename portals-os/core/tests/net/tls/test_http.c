@@ -22,7 +22,7 @@ static result fetch(const char *method, const char *url, const void *body, size_
     result res = { 0 };
     http_req *r = http_req_new(method, url);
     if (!r) { res.err = HTTP_E_URL; return res; }
-    http_opts o = { 10, decompress, ignore, 0, 0, 0, "Portals-Test/1.0", 0, 0, NULL };
+    http_opts o = { .max_redirects = 10, .decompress = decompress, .cert_ignore = ignore, .user_agent = "Portals-Test/1.0" };
     res.err = http_execute(r, body, blen, &o);
     if (!res.err) {
         res.status = http_status(r);

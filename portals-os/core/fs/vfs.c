@@ -144,6 +144,37 @@ static void share_node(vfs_file *src, const fs_node *old)
 
 static int writable(mount_t *m) { return m->fs->write != NULL && (!m->fs->can_write || m->fs->can_write(m->vol)); }
 
+/* Changes of names, times and attributes are not forced to the disk one by one (Windows does not do that either; programs
+ * that unpack thousands of small files would wait for the disk most of the time): the cache keeps the order that makes
+ * each state on the disk a sound one, and the flusher writes everything within two seconds. */
+
+/* ---- when folders changed ----------------------------------------------------------------
+ * FAT and exFAT do not note a change of a folder's contents in its time (Windows does not either), and FAT's times have two
+ * seconds. Programs look at the time to see whether a listing they keep is still good (Python's import system and pip do),
+ * so the last changes are remembered here, exact, as long as the machine runs. */
+#define DIR_TIMES 512
+static struct { mount_t *m; u64 id[3], t; } dir_times[DIR_TIMES];
+static u32 dir_times_next;
+static void dir_changed(mount_t *m, const fs_node *d)
+{
+    int at = -1;
+    for (int i = 0; i < DIR_TIMES; i++) if (dir_times[i].m == m && dir_times[i].id[0] == d->id[1] && dir_times[i].id[1] == d->id[2] && dir_times[i].id[2] == d->id[3]) { at = i; break; }
+    if (at < 0) { at = (int)(dir_times_next++ % DIR_TIMES); dir_times[at].t = 0; }
+    dir_times[at].m = m; dir_times[at].id[0] = d->id[1]; dir_times[at].id[1] = d->id[2]; dir_times[at].id[2] = d->id[3];
+    u64 now = sg_now_filetime();
+    dir_times[at].t = now > dir_times[at].t ? now : dir_times[at].t + 1;
+}
+static void dir_forget(mount_t *m, const fs_node *d)         /* it is gone: its place on the disk may become something else */
+{
+    for (int i = 0; i < DIR_TIMES; i++) if (dir_times[i].m == m && dir_times[i].id[0] == d->id[1] && dir_times[i].id[1] == d->id[2] && dir_times[i].id[2] == d->id[3]) dir_times[i].m = NULL;
+}
+static void dir_time(mount_t *m, const fs_node *d, vfs_info *info)
+{
+    if (!info || !(info->attr & VFS_ATTR_DIRECTORY)) return;
+    for (int i = 0; i < DIR_TIMES; i++)
+        if (dir_times[i].m == m && dir_times[i].id[0] == d->id[1] && dir_times[i].id[1] == d->id[2] && dir_times[i].id[2] == d->id[3]) { if (dir_times[i].t > info->mtime) info->mtime = dir_times[i].t; return; }
+}
+
 /* ---- change notices ------------------------------------------------------------- */
 static vfs_notify_fn notify_fn;
 void vfs_set_notify(vfs_notify_fn fn) { notify_fn = fn; }
@@ -209,6 +240,7 @@ static int open_path(const char *path, path_t *pp, int access, int disp, u32 att
         if (disp == VFS_OPEN_EXISTING || disp == VFS_TRUNCATE_EXISTING) return VFS_E_FILE_NOT_FOUND;
         if (!writable(m)) return VFS_E_WRITE_PROTECT;
         if ((e = m->fs->create(m->vol, &parent, pp->comp[pp->n - 1], (attr & 0x27) | VFS_ATTR_ARCHIVE, &node))) return e;
+        dir_changed(m, &parent);
         notify_path(pp, m, VFS_ACT_ADDED, VFS_CH_FILE_NAME);
     }
     vfs_file *f = sg_malloc(sizeof *f);
@@ -290,6 +322,7 @@ static int vfs_fstat_nl(vfs_file *f, vfs_info *out)
 {
     if (!f) return VFS_E_INVALID_HANDLE;
     node_info(&f->node, f->name, out);
+    dir_time(f->m, &f->node, out);
     return 0;
 }
 
@@ -307,7 +340,9 @@ static int vfs_close_nl(vfs_file *f)
 static int vfs_stat_nl(const char *path, vfs_info *out)
 {
     path_t p; mount_t *m; fs_node parent, node;
-    return resolve(path, &p, &m, &parent, &node, out);
+    int e = resolve(path, &p, &m, &parent, &node, out);
+    if (!e) dir_time(m, &node, out);
+    return e;
 }
 
 static int change(const char *path, u32 attr, int set_attr, u64 c, u64 a, u64 mt)
@@ -325,7 +360,7 @@ static int change(const char *path, u32 attr, int set_attr, u64 c, u64 a, u64 mt
     for (vfs_file *f = open_files; f; f = f->next)
         if (f->m == m && same_node(&f->node, &node)) { f->node.attr = node.attr; f->node.ctime = node.ctime; f->node.atime = node.atime; f->node.mtime = node.mtime; }
     notify_path(&p, m, VFS_ACT_MODIFIED, set_attr ? VFS_CH_ATTRIBUTES : (c ? VFS_CH_CREATION : 0) | (a ? VFS_CH_LAST_ACCESS : 0) | (mt ? VFS_CH_LAST_WRITE : 0));
-    return m->fs->sync(m->vol);
+    return 0;
 }
 
 static int vfs_set_attr_nl(const char *path, u32 attr) { return change(path, attr, 1, 0, 0, 0); }
@@ -339,8 +374,9 @@ static int vfs_mkdir_nl(const char *path)
     if (e != VFS_E_FILE_NOT_FOUND) return e;
     if (!writable(m)) return VFS_E_WRITE_PROTECT;
     if ((e = m->fs->create(m->vol, &parent, p.comp[p.n - 1], VFS_ATTR_DIRECTORY, &node))) return e;
+    dir_changed(m, &parent);
     notify_path(&p, m, VFS_ACT_ADDED, VFS_CH_DIR_NAME);
-    return m->fs->sync(m->vol);
+    return 0;
 }
 
 static int remove_node(const char *path, int dir)
@@ -359,8 +395,10 @@ static int remove_node(const char *path, int dir)
             return e ? e : VFS_E_DIR_NOT_EMPTY;
     }
     if ((e = m->fs->remove(m->vol, &node))) return e;
+    if (dir) dir_forget(m, &node);
+    dir_changed(m, &parent);
     notify_path(&p, m, VFS_ACT_REMOVED, dir ? VFS_CH_DIR_NAME : VFS_CH_FILE_NAME);
-    return m->fs->sync(m->vol);
+    return 0;
 }
 
 static int vfs_delete_nl(const char *path) { return remove_node(path, 0); }
@@ -394,6 +432,9 @@ static int vfs_rename_nl(const char *from, const char *to, int replace)
     } else if (e && e != VFS_E_FILE_NOT_FOUND) return e;
     fs_node old = snode;
     if ((e = m->fs->rename(m->vol, &snode, &dparent, pd.comp[pd.n - 1]))) return e;
+    if (snode.attr & VFS_ATTR_DIRECTORY) dir_forget(m, &old);
+    dir_changed(m, &sparent);
+    if (!same_node(&sparent, &dparent)) dir_changed(m, &dparent);
     for (vfs_file *f = open_files; f; f = f->next)
         if (f->m == m && same_node(&f->node, &old)) {
             f->node = snode; strcpy(f->name, pd.comp[pd.n - 1]);
@@ -407,7 +448,8 @@ static int vfs_rename_nl(const char *from, const char *to, int replace)
         if (dd) notify_fn(dd, pd.comp[pd.n - 1], same ? VFS_ACT_NEW_NAME : VFS_ACT_ADDED, what);
         sg_free(sd); sg_free(dd);
     }
-    return m->fs->sync(m->vol);
+    /* FAT and exFAT: the old name is gone from the disk already, so the new one goes there now. NTFS does both at once. */
+    return m->fs == &ntfs_fs ? 0 : m->fs->sync(m->vol);
 }
 
 /* ---- directories ---------------------------------------------------------------- */
@@ -433,7 +475,9 @@ static int vfs_opendir_nl(const char *path, vfs_dir **out)
 static int vfs_readdir_nl(vfs_dir *d, vfs_info *out)
 {
     fs_node n;
-    return d->m->fs->readdir(d->m->vol, &d->dir, &d->pos, out, &n);
+    int e = d->m->fs->readdir(d->m->vol, &d->dir, &d->pos, out, &n);
+    if (!e) dir_time(d->m, &n, out);
+    return e;
 }
 
 static void vfs_closedir_nl(vfs_dir *d) { sg_free(d); }
@@ -750,6 +794,25 @@ int vfs_open_on(int (*is_it)(blockdev_t *b, void *ctx), void *ctx)
         if (!v || v->fs != &portals_fs || !is_it(v->bd, ctx)) continue;
         if (l == 2) n = -1;
         else for (vfs_file *f = open_files; f; f = f->next) if (f->m == v->vol) n++;
+    }
+    sg_unlock(&vfs_lk);
+    return n;
+}
+
+int vfs_detach(int (*is_it)(blockdev_t *b, void *ctx), void (*take)(void *ctx), void *ctx)
+{
+    int n = 0;
+    sg_lock(&vfs_lk);
+    for (int l = 0; l < 26 && n >= 0; l++) {
+        volume_t *v = fs_volume((char)('A' + l));
+        if (!v || !is_it(v->bd, ctx)) continue;
+        if (l == 2) n = -1;
+        else if (v->fs != &portals_fs) n++;                   /* another file system driver: we cannot tell */
+        else for (vfs_file *f = open_files; f; f = f->next) if (f->m == v->vol) n++;
+    }
+    if (!n) {
+        if (vfs_sync_nl()) n = 1;
+        else take(ctx);
     }
     sg_unlock(&vfs_lk);
     return n;

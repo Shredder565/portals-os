@@ -50,6 +50,8 @@ typedef struct mitem {
     struct umenu *sub;
     wchar *text;
     ULONG_PTR data;
+    HBITMAP bmp, chk, unchk;          /* hbmpItem, hbmpChecked, hbmpUnchecked */
+    int mw, mh;                       /* MF_OWNERDRAW, HBMMENU_CALLBACK: what WM_MEASUREITEM said */
 } mitem;
 typedef struct umenu {
     u32 magic;
@@ -58,6 +60,7 @@ typedef struct umenu {
     int n, cap;
     HWND bar_of;                      /* the window whose menu bar it is */
     ULONG_PTR menu_data;
+    UINT style;                       /* MNS_* */
     struct umenu *next;
 } umenu;
 #define MENU_MAGIC 0x554E454Du        /* "MENU" */
@@ -150,6 +153,7 @@ static void set_from_flags(mitem *it, UINT flags, UINT_PTR id, const wchar *s)
     it->sub = (flags & MF_POPUP) ? (umenu *)id : NULL;
     it->id = (flags & MF_POPUP) ? 0 : id;
     if (flags & MF_OWNERDRAW) it->data = (ULONG_PTR)s;
+    else if (flags & MF_BITMAP) it->bmp = (HBITMAP)s;
     else if (!(flags & (MF_SEPARATOR | MF_BITMAP)) && s) it->text = wdup_(s);
 }
 
@@ -346,6 +350,9 @@ static void apply_mii(mitem *it, const MII *mi, int ansi)
     if (mi->fMask & MIIM_ID) it->id = mi->wID;
     if (mi->fMask & MIIM_SUBMENU) it->sub = M(mi->hSubMenu);
     if (mi->fMask & MIIM_DATA) it->data = mi->dwItemData;
+    if (mi->fMask & 8) { it->chk = mi->hbmpChecked; it->unchk = mi->hbmpUnchecked; }                 /* MIIM_CHECKMARKS */
+    if (mi->fMask & 0x80 && mi->cbSize >= sizeof *mi) it->bmp = mi->hbmpItem;                        /* MIIM_BITMAP */
+    if (mi->fMask & MIIM_TYPE && mi->fType & MF_BITMAP) it->bmp = (HBITMAP)mi->dwTypeData;
     if ((mi->fMask & MIIM_STRING) || ((mi->fMask & MIIM_TYPE) && !(mi->fType & (MF_SEPARATOR | MF_BITMAP | MF_OWNERDRAW)))) {
         proc_free(it->text);
         it->text = !mi->dwTypeData ? NULL : ansi ? a2w_dup((const char *)mi->dwTypeData) : wdup_((const wchar *)mi->dwTypeData);
@@ -386,6 +393,8 @@ static BOOL get_info(HMENU h, UINT item, BOOL bypos, MII *mi, int ansi)
     if (mi->fMask & MIIM_ID) mi->wID = (UINT)it->id;
     if (mi->fMask & MIIM_SUBMENU) mi->hSubMenu = (HMENU)it->sub;
     if (mi->fMask & MIIM_DATA) mi->dwItemData = it->data;
+    if (mi->fMask & 8) { mi->hbmpChecked = it->chk; mi->hbmpUnchecked = it->unchk; }
+    if (mi->fMask & 0x80 && mi->cbSize >= sizeof *mi) mi->hbmpItem = it->bmp;
     if (mi->fMask & (MIIM_STRING | MIIM_TYPE)) {
         const wchar *t = it->text ? it->text : (const wchar *)L"";
         if (ansi) {
@@ -404,8 +413,34 @@ static BOOL get_info(HMENU h, UINT item, BOOL bypos, MII *mi, int ansi)
 }
 static BOOL WINAPI GetMenuItemInfoW(HMENU h, UINT item, BOOL bypos, MII *mi) { return get_info(h, item, bypos, mi, 0); }
 static BOOL WINAPI GetMenuItemInfoA(HMENU h, UINT item, BOOL bypos, MII *mi) { return get_info(h, item, bypos, mi, 1); }
-static BOOL WINAPI SetMenuInfo(HMENU h, const void *mi) { (void)mi; return M(h) != NULL; }
-static BOOL WINAPI GetMenuInfo(HMENU h, void *mi) { if (mi) memset((u8 *)mi + 4, 0, 36); return M(h) != NULL; }
+typedef struct { DWORD size, mask, style; UINT maxh; HBRUSH back; DWORD help; ULONG_PTR data; } MENUINFO_;
+static BOOL WINAPI SetMenuInfo(HMENU h, const MENUINFO_ *mi)
+{
+    umenu *m = M(h);
+    if (!m || !mi || mi->size < sizeof *mi) { set_err(87); return FALSE; }
+    if (mi->mask & 8) m->menu_data = mi->data;
+    if (mi->mask & 0x10) m->style = mi->style;
+    if (mi->mask & 0x80000000u) for (int i = 0; i < m->n; i++) if (m->it[i].sub) SetMenuInfo((HMENU)m->it[i].sub, mi);
+    return TRUE;
+}
+static BOOL WINAPI GetMenuInfo(HMENU h, MENUINFO_ *mi)
+{
+    const umenu *m = M(h);
+    if (!m || !mi || mi->size < sizeof *mi) { set_err(87); return FALSE; }
+    if (mi->mask & 1) mi->maxh = 0;
+    if (mi->mask & 2) mi->back = NULL;
+    if (mi->mask & 4) mi->help = 0;
+    if (mi->mask & 8) mi->data = m->menu_data;
+    if (mi->mask & 0x10) mi->style = m->style;
+    return TRUE;
+}
+static BOOL WINAPI SetMenuItemBitmaps_(HMENU h, UINT item, UINT flags, HBITMAP un, HBITMAP ch)
+{
+    mitem *it = find(M(h), item, flags & MF_BYPOSITION, NULL, NULL);
+    if (!it) return FALSE;
+    it->chk = ch; it->unchk = un;
+    return TRUE;
+}
 static LONG WINAPI GetMenuCheckMarkDimensions(void) { return (16 << 16) | 16; }
 
 /* ---- menu resources ------------------------------------------------------------------- */
@@ -527,7 +562,28 @@ static BOOL WINAPI SetMenu(HWND h, HMENU hm)
 }
 static HMENU WINAPI GetMenu(HWND h) { return (HMENU)bar_of(h); }
 static BOOL WINAPI DrawMenuBar(HWND h) { bar_send(h, bar_of(h)); return TRUE; }
-static HMENU WINAPI GetSystemMenu(HWND h, BOOL revert) { (void)h; (void)revert; return NULL; }
+HMENU menu_bar_handle(HWND h) { return (HMENU)bar_of(h); }
+/* The window menu: a copy for the program to change, made the first time it asks (as in Windows). Alt+Space and a right
+ * click on the title bar are the window manager's own; what the program changes here is remembered for the program alone. */
+#define MAXSYS 64
+static struct { HWND h; umenu *m; } sysm[MAXSYS];
+static HMENU WINAPI GetSystemMenu(HWND h, BOOL revert)
+{
+    int slot = -1;
+    if (!IsWindow(h) || !(SYS(NtGetLong, h, (u64)(s64)-16, 4) & WS_SYSMENU)) return NULL;
+    for (int i = 0; i < MAXSYS; i++) {
+        if (sysm[i].h && sysm[i].h != h && !IsWindow(sysm[i].h)) { DestroyMenu((HMENU)sysm[i].m); sysm[i].h = NULL; }
+        if (sysm[i].h == h) { if (!revert) return (HMENU)sysm[i].m; DestroyMenu((HMENU)sysm[i].m); sysm[i].h = NULL; return NULL; }
+        if (!sysm[i].h && slot < 0) slot = i;
+    }
+    if (revert || slot < 0) return NULL;
+    static const struct { UINT id; const wchar *t; } it[] = { { SC_RESTORE, (const wchar *)L"&Restore" }, { SC_MOVE, (const wchar *)L"&Move" }, { SC_SIZE, (const wchar *)L"&Size" }, { SC_MINIMIZE, (const wchar *)L"Mi&nimize" },
+        { SC_MAXIMIZE, (const wchar *)L"Ma&ximize" }, { 0, NULL }, { SC_CLOSE, (const wchar *)L"&Close\tAlt+F4" } };
+    HMENU m = CreatePopupMenu();
+    for (unsigned i = 0; m && i < sizeof it / sizeof *it; i++) AppendMenuW(m, it[i].id ? 0 : 0x800, it[i].id, it[i].t);
+    if (m) { sysm[slot].h = h; sysm[slot].m = (umenu *)m; }
+    return m;
+}
 static BOOL WINAPI GetMenuItemRect(HWND h, HMENU hm, UINT pos, RECT *r)
 {
     if (!r) return FALSE;
@@ -554,6 +610,8 @@ void menu_class_registered(const void *wcx, int unicode)
     for (int i = 0; i < MAXCLS; i++)
         if (!clsmenu[i].name[0] || !wicmp(clsmenu[i].name, name)) { wcpy(clsmenu[i].name, name, 64); clsmenu[i].inst = wc->hInstance; clsmenu[i].menu = menu; return; }
 }
+ULONG_PTR menu_class_name(const wchar *cls) { if (cls && !IS_INTRES(cls)) for (int i = 0; i < MAXCLS; i++) if (clsmenu[i].name[0] && !wicmp(clsmenu[i].name, cls)) return clsmenu[i].menu; return 0; }
+int menu_has_bar(HWND h) { RECT r; return SYS(NtMenuBar, h, MB_ITEMRECT, 0, 0, &r) != 0; }
 void menu_window_created(HWND h, HMENU menu, const wchar *cls)
 {
     if (!menu && cls && !IS_INTRES(cls))
@@ -572,7 +630,7 @@ typedef struct {
     HWND w;
     umenu *m;
     int hot, x, y, cw, ch;
-    int tops[128], text_w, key_w;
+    int tops[128], tx;                /* tx: where the texts begin */
 } plevel;
 static struct {
     int active;
@@ -588,7 +646,33 @@ static struct {
 
 static void UpdateWindow_(HWND h) { if (SYS(NtInvalidate, 2, h, NULL)) send_msg(h, WM_PAINT, 0, 0); }
 static void ClientToScreen_(HWND h, POINT *p) { SYS(NtMapPoints, h, 0, p, 1); }
-static int item_h(const mitem *it) { return (it->type & MF_SEPARATOR) ? SEP_H : ITEM_H; }
+static int item_h(const mitem *it) { return it->type & MF_OWNERDRAW && it->mh > 0 ? it->mh : (it->type & MF_SEPARATOR) ? SEP_H : it->mh + 4 > ITEM_H ? it->mh + 4 : ITEM_H; }
+#define CALLBACK_BMP(it) ((it)->bmp == (HBITMAP)(LONG_PTR)-1)            /* HBMMENU_CALLBACK: the owner draws the picture */
+/* WM_MEASUREITEM for what the owner draws; the size of a picture */
+static void measure(HWND owner, mitem *it)
+{
+    it->mw = it->mh = 0;
+    if (it->type & MF_OWNERDRAW || CALLBACK_BMP(it)) {
+        struct { UINT type, ctl, id, w, h; ULONG_PTR data; } mi = { 1, 0, (UINT)it->id, 0, it->type & MF_SEPARATOR ? SEP_H : 16, it->data };         /* ODT_MENU */
+        send_msg(owner, 0x2C, 0, (LPARAM)&mi);
+        it->mw = (int)mi.w; it->mh = (int)mi.h;
+    } else if ((ULONG_PTR)it->bmp > 32) { BITMAP b; if (GetObjectW(it->bmp, sizeof b, &b)) { it->mw = b.bmWidth; it->mh = b.bmHeight < 0 ? -b.bmHeight : b.bmHeight; } }
+}
+static void draw_item(HWND owner, HDC dc, const umenu *m, const mitem *it, int hot, RECT r)      /* WM_DRAWITEM */
+{
+    struct { UINT type, ctl, id, action, state; HWND w; HDC dc; RECT r; ULONG_PTR data; } di = { 1, 0, (UINT)it->id, 1, (hot ? 1u : 0) | (it->state & MF_GRAYED ? 2u : 0) | (it->state & MF_DISABLED ? 4u : 0) | (it->state & MF_CHECKED ? 8u : 0) | (it->state & MF_DEFAULT ? 0x20u : 0), (HWND)m, dc, r, it->data };
+    send_msg(owner, 0x2B, 0, (LPARAM)&di);
+}
+static void draw_bmp(HDC dc, HBITMAP bm, int x, int y, int w, int h)         /* with its alpha, if it has any */
+{
+    static HDC (WINAPI *cc)(HDC); static BOOL (WINAPI *del)(HDC), (WINAPI *ab)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD), (WINAPI *blt)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    if (!cc) { const void *g = find_dll("gdi32.dll"); ab = (void *)find_export(g, "GdiAlphaBlend"); blt = (void *)find_export(g, "BitBlt"); del = (void *)find_export(g, "DeleteDC"); cc = (void *)find_export(g, "CreateCompatibleDC"); }
+    BITMAP b;
+    HDC mem = cc(dc);
+    HGDIOBJ old = SelectObject(mem, bm);
+    if (GetObjectW(bm, sizeof b, &b) && b.bmBitsPixel == 32) ab(dc, x, y, w, h, mem, 0, 0, w, h, 0x01FF0000); else blt(dc, x, y, w, h, mem, 0, 0, 0x00CC0020);
+    SelectObject(mem, old); del(mem);
+}
 static void split_text(const wchar *t, wchar *left, wchar *right)
 {
     int i = 0, k = 0;
@@ -622,6 +706,7 @@ static LRESULT WINAPI PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         for (int i = 0; i < L->m->n; i++) {
             mitem *it = &L->m->it[i];
             int y = L->tops[i], ih = item_h(it);
+            if (it->type & MF_OWNERDRAW) { const RECT q = { 1, y, L->cw - 1, y + ih }; const int sv = (int)SYS(NtSaveRestoreDC, dc, 0); draw_item(T.owner, dc, L->m, it, i == L->hot, q); SYS(NtSaveRestoreDC, dc, 1, (u64)(s64)sv); continue; }
             if (it->type & MF_SEPARATOR) { pd_fill(dc, 12, y + 4, L->cw - 12, y + 5, dark ? 0x4A382B : 0xE2D8CE); continue; }
             int grayed = (it->state & (MF_GRAYED | MF_DISABLED)) != 0;
             if (i == L->hot && !grayed) pd_round(dc, PD_FILL_ROUND, 4, y + 2, L->cw - 4, y + ih - 2, 4, dark ? 0x45322A : 0xEDE2D7);
@@ -630,10 +715,13 @@ static LRESULT WINAPI PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 if (it->type & MFT_RADIOCHECK) pd_circle(dc, 16, y + ih / 2.0f, 3.5f, fg);
                 else { pd_line(dc, 11, y + 14, 15, y + 18, fg); pd_line(dc, 15, y + 18, 22, y + 10, fg); }
             }
+            if (CALLBACK_BMP(it)) { const RECT q = { it->state & MF_CHECKED ? 26 : 8, y, 8 + (it->mw > 20 ? it->mw : 20), y + ih }; draw_item(T.owner, dc, L->m, it, i == L->hot, q); }
+            else if ((ULONG_PTR)it->bmp > 32 && !(it->state & MF_CHECKED && it->mw <= 20)) draw_bmp(dc, it->bmp, it->mw <= 20 ? 7 + (20 - it->mw) / 2 : 8, y + (ih - it->mh) / 2, it->mw, it->mh);
+            else if (!(it->state & MF_CHECKED) && it->unchk) draw_bmp(dc, it->unchk, 9, y + (ih - 16) / 2, 16, 16);
             wchar left[256], right[64];
             split_text(it->text, left, right);
             SetTextColor(dc, px2cref(fg));
-            RECT r = { 32, y, L->cw - 28, y + ih };
+            RECT r = { L->tx, y, L->cw - 28, y + ih };
             DrawTextW(dc, left, -1, &r, 0x20 | 4);                 /* DT_SINGLELINE | DT_VCENTER */
             if (right[0]) DrawTextW(dc, right, -1, &r, 0x20 | 4 | 2);
             if (it->sub) {
@@ -698,10 +786,13 @@ static void open_level(int level, umenu *m, int x, int y, const RECT *avoid, int
     memset(L, 0, sizeof *L);
     L->m = m; L->hot = -1;
     HDC sdc = GetDC(NULL);
-    int y0 = 4, tw = 0, kw = 0;
+    int y0 = 4, tw = 0, kw = 0, own = 0;
+    L->tx = 32;
+    for (int i = 0; i < m->n && i < 128; i++) { measure(T.owner, &m->it[i]); if (!(m->it[i].type & MF_OWNERDRAW) && m->it[i].mw > 20 && m->it[i].mw + 16 > L->tx) L->tx = m->it[i].mw + 16; }
     for (int i = 0; i < m->n && i < 128; i++) {
         L->tops[i] = y0;
         y0 += item_h(&m->it[i]);
+        if (m->it[i].type & MF_OWNERDRAW) { if (m->it[i].mw + 24 > own) own = m->it[i].mw + 24; continue; }         /* (a check mark's width more, as in Windows) */
         if (m->it[i].type & MF_SEPARATOR) continue;
         wchar left[256], right[64];
         split_text(m->it[i].text, left, right);
@@ -710,8 +801,9 @@ static void open_level(int level, umenu *m, int x, int y, const RECT *avoid, int
         if (b > kw) kw = b;
     }
     ReleaseDC(NULL, sdc);
-    L->cw = 32 + tw + (kw ? kw + 32 : 0) + 36;
-    if (L->cw < 140) L->cw = 140;
+    L->cw = L->tx + tw + (kw ? kw + 32 : 0) + 36;
+    if (own && !tw) L->cw = own; else if (own > L->cw) L->cw = own;
+    if (L->cw < 140 && !(own && !tw)) L->cw = 140;
     L->ch = y0 + 4;
     RECT wa;
     SYS(NtMetrics, 1, 0, &wa);
@@ -829,6 +921,31 @@ static void key(UINT vk)
     }
 }
 
+/* a letter: the item of the innermost menu that has it after '&', else the first that begins with it, else the owner is asked (WM_MENUCHAR) */
+static int has_mnem(const mitem *it, wchar c)
+{
+    for (int x = 0; it->text && it->text[x] && it->text[x] != '\t'; x++) if (it->text[x] == '&') { if (it->text[x + 1] == '&') { x++; continue; } const wchar q = it->text[x + 1]; return (q >= 'a' && q <= 'z' ? q - 32 : q) == c; }
+    return 0;
+}
+static int find_mnem(const umenu *m, wchar c)
+{
+    if (c >= 'a' && c <= 'z') c = (wchar)(c - 32);
+    for (int i = 0; i < m->n; i++) if (!(m->it[i].type & MF_SEPARATOR) && has_mnem(&m->it[i], c)) return i;
+    for (int i = 0; i < m->n; i++) { const wchar *t = m->it[i].text; if (!(m->it[i].type & MF_SEPARATOR) && t && t[0] != '&' && (t[0] >= 'a' && t[0] <= 'z' ? t[0] - 32 : t[0]) == c) { int amp = 0; for (int x = 0; t[x]; x++) if (t[x] == '&') amp = 1; if (!amp) return i; } }
+    return -1;
+}
+static void letter(wchar c)
+{
+    if (T.nlv < 1 || c < ' ') return;
+    const int lvl = T.nlv - 1;
+    umenu *m = T.lv[lvl].m;
+    int i = find_mnem(m, c);
+    if (i >= 0) { set_hot(lvl, i); choose(lvl, i); return; }
+    const LRESULT r = send_msg(T.owner, 0x120, (WPARAM)c | (WPARAM)MF_POPUP << 16, (LPARAM)m);
+    i = (int)(r & 0xFFFF);
+    if (r >> 16 == 1) T.done = 1; else if (r >> 16 == 2 && i < m->n) choose(lvl, i); else if (r >> 16 == 3 && i < m->n) set_hot(lvl, i);          /* MNC_CLOSE, EXECUTE, SELECT */
+}
+
 /* the menu loop: returns the chosen command id, 0 if none */
 static UINT_PTR track(HWND owner, umenu *bar, int bar_index, umenu *popup, int x, int y, UINT flags)
 {
@@ -872,8 +989,15 @@ static UINT_PTR track(HWND owner, umenu *bar, int bar_index, umenu *popup, int x
             }
             continue;
         }
-        if (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN) { key((UINT)m.wParam); continue; }
-        if (m.message == WM_CHAR || m.message == WM_SYSCHAR || m.message == WM_KEYUP || m.message == WM_SYSKEYUP) continue;
+        if (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN) {
+            const UINT v = (UINT)m.wParam;
+            if (v == VK_MENU || v == 0x79) { if (!(m.lParam & 1 << 30)) T.done = 1; }          /* Alt or F10 again (not held down) */
+            else if (v == VK_ESCAPE || v == VK_RETURN || v == VK_LEFT || v == VK_RIGHT || v == VK_UP || v == VK_DOWN) key(v);
+            else TranslateMessage(&m);                            /* a letter: WM_CHAR follows */
+            continue;
+        }
+        if (m.message == WM_CHAR || m.message == WM_SYSCHAR) { letter((wchar)m.wParam); continue; }
+        if (m.message == WM_KEYUP || m.message == WM_SYSKEYUP) continue;
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
@@ -889,6 +1013,12 @@ static UINT_PTR track(HWND owner, umenu *bar, int bar_index, umenu *popup, int x
     return r;
 }
 
+static void command(HWND h, umenu *top, UINT_PTR id)            /* MNS_NOTIFYBYPOS: WM_MENUCOMMAND with the place instead */
+{
+    umenu *o; int pos;
+    if (top->style & 0x08000000 && find(top, (UINT)id, 0, &o, &pos)) SYS(NtPostMessage, h, 0x126, (u64)pos, o, 0); else SYS(NtPostMessage, h, WM_COMMAND, (u64)(u16)id, 0, 0);
+}
+static void bar_run(HWND h, umenu *m, int idx);
 /* DefWindowProc: a click on the menu bar */
 void menu_nc_click(HWND h, LPARAM lp)
 {
@@ -899,7 +1029,21 @@ void menu_nc_click(HWND h, LPARAM lp)
     if (vis < 0) return;
     int k = 0, idx = -1;
     for (int i = 0; i < m->n; i++) { if (m->it[i].type & MF_SEPARATOR) continue; if (k++ == vis) { idx = i; break; } }
-    if (idx < 0) return;
+    if (idx >= 0) bar_run(h, m, idx);
+}
+/* DefWindowProc: WM_SYSCOMMAND SC_KEYMENU. c: the letter pressed with Alt, 0 for F10 or Alt alone. 0: there is no such menu */
+int menu_key(HWND h, wchar c)
+{
+    umenu *m = bar_of(h);
+    if (!m || T.active) return 0;
+    int i = c ? find_mnem(m, c) : 0;
+    if (!c) while (i < m->n && m->it[i].type & MF_SEPARATOR) i++;
+    if (i < 0 || i >= m->n) return 0;
+    bar_run(h, m, i);
+    return 1;
+}
+static void bar_run(HWND h, umenu *m, int idx)
+{
     mitem *it = &m->it[idx];
     if (it->state & (MF_GRAYED | MF_DISABLED)) return;
     if (!it->sub) {                                               /* a command right on the bar */
@@ -908,7 +1052,7 @@ void menu_nc_click(HWND h, LPARAM lp)
         return;
     }
     UINT_PTR id = track(h, m, idx, NULL, 0, 0, 0);
-    if (id) SYS(NtPostMessage, h, WM_COMMAND, (u64)(u16)id, 0, 0);
+    if (id) command(h, m, id);
 }
 
 static BOOL WINAPI TrackPopupMenuEx(HMENU hm, UINT flags, int x, int y, HWND owner, void *params)
@@ -938,7 +1082,7 @@ static BOOL WINAPI TrackPopupMenuEx(HMENU hm, UINT flags, int x, int y, HWND own
     }
     id = track(owner, NULL, -1, m, x, y, flags);
     if (flags & TPM_RETURNCMD) return (BOOL)id;
-    if (id && !(flags & TPM_NONOTIFY)) SYS(NtPostMessage, owner, WM_COMMAND, (u64)(u16)id, 0, 0);
+    if (id && !(flags & TPM_NONOTIFY)) command(owner, m, id);
     return TRUE;
 }
 static BOOL WINAPI TrackPopupMenu(HMENU hm, UINT flags, int x, int y, int res, HWND owner, const RECT *r)
@@ -1033,7 +1177,7 @@ static const export_t menu_exports[] = {
     { "CreateAcceleratorTableA", (void *)CreateAcceleratorTableW }, E(CreateMenu), E(CreatePopupMenu), E(DeleteMenu),
     E(DestroyAcceleratorTable), E(DestroyMenu), E(DrawMenuBar), E(EnableMenuItem), E(EndMenu), E(GetMenu),
     E(GetMenuCheckMarkDimensions), E(GetMenuDefaultItem), E(GetMenuInfo), E(GetMenuItemCount), E(GetMenuItemID),
-    E(GetMenuItemInfoA), E(GetMenuItemInfoW), E(GetMenuItemRect), E(GetMenuState), E(GetMenuStringA), E(GetMenuStringW),
+    { "SetMenuItemBitmaps", (void *)SetMenuItemBitmaps_ }, E(GetMenuItemInfoA), E(GetMenuItemInfoW), E(GetMenuItemRect), E(GetMenuState), E(GetMenuStringA), E(GetMenuStringW),
     E(GetSubMenu), E(GetSystemMenu), E(HiliteMenuItem), E(InsertMenuA), E(InsertMenuItemA), E(InsertMenuItemW),
     E(InsertMenuW), E(IsMenu), E(LoadAcceleratorsA), E(LoadAcceleratorsW), E(LoadMenuA), { "LoadMenuIndirectA", (void *)LoadMenuIndirectW },
     E(LoadMenuIndirectW), E(LoadMenuW), E(ModifyMenuA), E(ModifyMenuW), E(RemoveMenu), E(SetMenu), E(SetMenuDefaultItem),

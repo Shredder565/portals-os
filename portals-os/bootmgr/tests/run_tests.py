@@ -63,7 +63,19 @@ class Disk:
         sh("mdel", "-i", self.part, "::" + dos_path.replace("\\", "/"))
 
 
+def tree_mib(top, cluster=4096):
+    """MiB a FAT volume needs for the files under top: whole clusters, folders, the FATs and a quarter to spare."""
+    need = 0
+    for dirpath, dirs, names in os.walk(top):
+        need += cluster * (1 + len(dirs) + (len(names) * 96) // cluster)
+        for name in names:
+            need += -(-os.path.getsize(os.path.join(dirpath, name)) // cluster) * cluster
+    return need * 5 // 4 // (1024 * 1024) + 8
+
+
 def make_fat_disk(work, esp, name, size_mib=64):
+    """size_mib: at least this; more when the files need it."""
+    size_mib = max(size_mib, tree_mib(esp))
     fat = os.path.join(work, f"{name}.fat")
     with open(fat, "wb") as f:
         f.truncate(size_mib * 1024 * 1024)
@@ -178,6 +190,18 @@ def t_default(s):
     st = s.state()
     assert st and st["tries"] == "1" and st["last"] == "portals-6.12.2-portals", st
     return f"cmdline=[{cmdline_of(e)}]"
+
+
+def t_core_alone(s):
+    """entries.conf of Portals Core's own setup program: no Linux entry, the app is the default and starts at once."""
+    s.disk.write("\\EFI\\Portals\\entries.conf", "default portals-core\nmenu-timeout 5\nentry portals-core\n  title Portals\n"
+                 "  kind app\n  path \\EFI\\PortalsCore\\BOOTX64.EFI\n")
+    s.vm.start()
+    s.vm.wait_for("FAKEKERNEL entry=portals-core", TIMEOUT)
+    s.vm.wait_exit(30)
+    assert "Choose an option" not in s.vm.text, "the menu was shown"
+    assert s.state() is None, "an app was counted as a start-up to confirm"
+    return "the only system starts without a menu"
 
 
 def t_space_held(s):
@@ -388,10 +412,12 @@ def build_real_core(work):
     os.makedirs(os.path.join(core, "apps"))
     os.makedirs(os.path.join(core, "system"))
     shutil.copy(os.path.join(CORE_OUT, "BOOTX64.EFI"), core)
-    for sub in ("apps", "system"):
+    # what the portals-core package (core/build-core.yml) installs: programs and command files, the system folder with certs.pem, the fonts
+    for sub, kinds in (("apps", (".exe", ".dll", ".cmd")), ("system", (".exe", ".dll", ".pem")), ("fonts", None)):
         src = os.path.join(CORE_OUT, sub)
+        os.makedirs(os.path.join(core, sub), exist_ok=True)
         for name in sorted(os.listdir(src)) if os.path.isdir(src) else []:
-            if name.lower().endswith((".exe", ".dll")):
+            if kinds is None or name.lower().endswith(kinds):
                 shutil.copy(os.path.join(src, name), os.path.join(core, sub))
     shutil.copy(os.path.join(TOP, "core", "tests", "STARTUP.TXT"), os.path.join(core, "STARTUP.TXT"))
     fs = FakeSystem(os.path.join(work, "corefake"))
@@ -472,7 +498,7 @@ def t_real_kernel(s):
 
 SCENARIOS = [t_default, t_space_held, t_f8_previous, t_shift_held, t_oneshot_snapshot, t_snapshot_own_kernel,
              t_failed_once, t_failed_twice, t_failed_no_good, t_missing_kernel, t_kernel_returns,
-             t_no_conf, t_firmware, t_core, t_real_core, t_real_kernel]
+             t_no_conf, t_firmware, t_core, t_core_alone, t_real_core, t_real_kernel]
 
 
 def main():

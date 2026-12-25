@@ -1,8 +1,9 @@
 /*
- * dxgi_impl.c - the DXGI objects of Portals: IDXGIFactory1, one
+ * dxgi_impl.c - the DXGI objects of Portals: IDXGIFactory2, one
  * IDXGIAdapter1 (the pipeline behind win32/opengl/src/drv.h: today the
  * software rasteriser), one IDXGIOutput (the display Portals Core runs
- * on), IDXGISwapChain, and the IDXGIDevice1 face of a Direct3D 11 device.
+ * on), IDXGISwapChain1, the IDXGIDevice1 face of a Direct3D 11 device and
+ * the IDXGISurface1 face of its textures (what Direct2D draws on).
  *
  * Built into d3d11.dll (the swap chain's back buffer is a texture of the
  * device and uses its driver); dxgi.dll's CreateDXGIFactory* forward here
@@ -22,6 +23,7 @@
 
 typedef struct dxgi_obj { void *const *vtbl; LONG ref; IUnknown *parent; } dxgi_obj;      /* factory, adapter, output */
 static void *const factory_vtbl[], *const adapter_vtbl[], *const output_vtbl[], *const swapchain_vtbl[];
+static void sc_note_desc1(IDXGISwapChain1 *sc, const DXGI_SWAP_CHAIN_DESC1 *d);
 
 /* ==== IDXGIObject of factory / adapter / output ========================== */
 static ULONG WINAPI o_AddRef(dxgi_obj *o) { return (ULONG)InterlockedIncrement(&o->ref); }
@@ -35,7 +37,7 @@ static HRESULT WINAPI o_QueryInterface(dxgi_obj *o, REFIID iid, void **out)
 {
     if (!out) return E_POINTER;
     int ok = IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDXGIObject);
-    if (o->vtbl == factory_vtbl) ok |= IsEqualGUID(iid, &IID_IDXGIFactory) || IsEqualGUID(iid, &IID_IDXGIFactory1);
+    if (o->vtbl == factory_vtbl) ok |= IsEqualGUID(iid, &IID_IDXGIFactory) || IsEqualGUID(iid, &IID_IDXGIFactory1) || IsEqualGUID(iid, &IID_IDXGIFactory2);
     else if (o->vtbl == adapter_vtbl) ok |= IsEqualGUID(iid, &IID_IDXGIAdapter) || IsEqualGUID(iid, &IID_IDXGIAdapter1);
     else ok |= IsEqualGUID(iid, &IID_IDXGIOutput);
     if (!ok) { *out = NULL; return E_NOINTERFACE; }
@@ -177,8 +179,29 @@ static HRESULT WINAPI fa_CreateSwapChain(dxgi_obj *f, IUnknown *device, DXGI_SWA
 }
 static HRESULT WINAPI fa_CreateSoftwareAdapter(dxgi_obj *f, HMODULE m, IDXGIAdapter **out) { (void)f; (void)m; if (out) *out = NULL; return E_NOTIMPL; }
 static WINBOOL WINAPI fa_IsCurrent(dxgi_obj *f) { (void)f; return TRUE; }
+/* IDXGIFactory2: a swap chain for a window, as Direct2D 1.1 programs make it; no stereo, no composition surfaces */
+static WINBOOL WINAPI fa_IsWindowedStereoEnabled(dxgi_obj *f) { (void)f; return FALSE; }
+static HRESULT WINAPI fa_CreateSwapChainForHwnd(dxgi_obj *f, IUnknown *device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *d, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs, IDXGIOutput *restrict_to, IDXGISwapChain1 **out)
+{
+    (void)restrict_to;
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if (!d || !hwnd || !IsWindow(hwnd) || d->Stereo) return DXGI_ERROR_INVALID_CALL;
+    DXGI_SWAP_CHAIN_DESC o;
+    memset(&o, 0, sizeof o);
+    o.BufferDesc.Width = d->Width; o.BufferDesc.Height = d->Height; o.BufferDesc.Format = d->Format; o.SampleDesc = d->SampleDesc; o.BufferUsage = d->BufferUsage; o.BufferCount = d->BufferCount;
+    o.OutputWindow = hwnd; o.Windowed = fs ? fs->Windowed : TRUE; o.SwapEffect = d->SwapEffect; o.Flags = d->Flags;
+    if (fs) o.BufferDesc.RefreshRate = fs->RefreshRate;
+    HRESULT hr = fa_CreateSwapChain(f, device, &o, (IDXGISwapChain **)out);
+    if (SUCCEEDED(hr)) sc_note_desc1(*out, d);
+    return hr;
+}
+static HRESULT WINAPI fa_no_registration(void) { return E_NOTIMPL; }
+static void WINAPI fa_unregister(dxgi_obj *f, DWORD c) { (void)f; (void)c; }
 static void *const factory_vtbl[] = { O_METHODS, (void *)fa_EnumAdapters, (void *)fa_MakeWindowAssociation, (void *)fa_GetWindowAssociation, (void *)fa_CreateSwapChain,
-    (void *)fa_CreateSoftwareAdapter, (void *)fa_EnumAdapters /* EnumAdapters1 */, (void *)fa_IsCurrent };
+    (void *)fa_CreateSoftwareAdapter, (void *)fa_EnumAdapters /* EnumAdapters1 */, (void *)fa_IsCurrent,
+    (void *)fa_IsWindowedStereoEnabled, (void *)fa_CreateSwapChainForHwnd, (void *)fa_no_registration /* ForCoreWindow */, (void *)fa_no_registration /* GetSharedResourceAdapterLuid */,
+    (void *)fa_no_registration, (void *)fa_no_registration, (void *)fa_unregister, (void *)fa_no_registration, (void *)fa_no_registration, (void *)fa_unregister, (void *)fa_no_registration /* ForComposition */ };
 
 HRESULT dxgi_factory_create(REFIID iid, void **out)
 {
@@ -216,6 +239,43 @@ void *const dxgi_device_vtbl[] = { (void *)dd_QueryInterface, (void *)dd_AddRef,
     (void *)dd_GetParent, (void *)dd_GetAdapter, (void *)dd_CreateSurface, (void *)dd_QueryResourceResidency, (void *)dd_SetGPUThreadPriority, (void *)dd_GetGPUThreadPriority,
     (void *)dd_SetMaximumFrameLatency, (void *)dd_GetMaximumFrameLatency };
 
+/* ==== IDXGISurface1 of a texture ==========================================
+ * Map gives the pixels of any texture, not only of a staging one (Windows would refuse): it is how d2d1.dll draws on a
+ * back buffer. In the pipeline's own format it is the image itself, otherwise a converted copy (ID3D11DeviceContext::Map). */
+typedef struct { void *const *vtbl; d3d11_tex2d *tex; int mapped; } dxgi_surface;
+static HRESULT WINAPI sf_QueryInterface(dxgi_surface *s, REFIID iid, void **out) { return ((HRESULT (WINAPI *)(void *, REFIID, void **))s->tex->o.vtbl[0])(s->tex, iid, out); }
+static ULONG WINAPI sf_AddRef(dxgi_surface *s) { return ((ULONG (WINAPI *)(void *))s->tex->o.vtbl[1])(s->tex); }
+static ULONG WINAPI sf_Release(dxgi_surface *s) { return ((ULONG (WINAPI *)(void *))s->tex->o.vtbl[2])(s->tex); }
+static HRESULT WINAPI sf_GetDevice(dxgi_surface *s, REFIID iid, void **out) { return ID3D11Device_QueryInterface((ID3D11Device *)s->tex->o.dev, iid, out); }
+static HRESULT WINAPI sf_GetDesc(dxgi_surface *s, DXGI_SURFACE_DESC *d) { if (!d) return E_INVALIDARG; d->Width = s->tex->desc.Width; d->Height = s->tex->desc.Height; d->Format = s->tex->desc.Format; d->SampleDesc = s->tex->desc.SampleDesc; return S_OK; }
+static HRESULT WINAPI sf_Map(dxgi_surface *s, DXGI_MAPPED_RECT *m, UINT flags)
+{
+    d3d11_device *dev = s->tex->o.dev;
+    if (!m) return E_INVALIDARG;
+    if (s->mapped) return DXGI_ERROR_INVALID_CALL;
+    if (dev->drv->image_map && (s->tex->fi->kind == FK_BGRA || s->tex->fi->kind == FK_BGRX)) {
+        LOCK(dev);
+        m->pBits = (BYTE *)dev->drv->image_map(dev->drv, s->tex->img[0]);
+        UNLOCK(dev);
+        m->Pitch = (INT)(s->tex->desc.Width * 4);
+        if (m->pBits) { s->mapped = 1; return S_OK; }
+    }
+    D3D11_MAPPED_SUBRESOURCE r;
+    ID3D11DeviceContext *ctx = (ID3D11DeviceContext *)&dev->ctx;
+    HRESULT hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)s->tex, 0, !(flags & DXGI_MAP_WRITE) ? D3D11_MAP_READ : D3D11_MAP_READ_WRITE, 0, &r);
+    if (SUCCEEDED(hr)) { m->pBits = r.pData; m->Pitch = (INT)r.RowPitch; s->mapped = 2; }
+    return hr;
+}
+static HRESULT WINAPI sf_Unmap(dxgi_surface *s)
+{
+    if (!s->mapped) return DXGI_ERROR_INVALID_CALL;
+    if (s->mapped == 2) ID3D11DeviceContext_Unmap((ID3D11DeviceContext *)&s->tex->o.dev->ctx, (ID3D11Resource *)s->tex, 0);
+    s->mapped = 0;
+    return S_OK;
+}
+void *const dxgi_surface_vtbl[] = { (void *)sf_QueryInterface, (void *)sf_AddRef, (void *)sf_Release, (void *)o_SetPrivateData, (void *)o_SetPrivateDataInterface, (void *)o_GetPrivateData,
+    (void *)sf_GetDevice /* GetParent */, (void *)sf_GetDevice, (void *)sf_GetDesc, (void *)sf_Map, (void *)sf_Unmap, (void *)stub_notimpl /* GetDC */, (void *)stub_notimpl /* ReleaseDC */ };
+
 /* ==== the swap chain ===================================================== */
 typedef struct dxgi_swapchain {
     void *const *vtbl;
@@ -227,6 +287,7 @@ typedef struct dxgi_swapchain {
     d3d11_tex2d *back;
     u64 last_present_us; UINT presents;
     int fullscreen, mode_changed; LONG saved_style; RECT saved_rect;
+    DXGI_SCALING scaling; DXGI_ALPHA_MODE alpha; DXGI_RGBA background;
 } dxgi_swapchain;
 
 static void sc_drop_buffers(dxgi_swapchain *sc)
@@ -292,7 +353,7 @@ static void sc_set_fullscreen(dxgi_swapchain *sc, int on)
 static HRESULT WINAPI sc_QueryInterface(dxgi_swapchain *sc, REFIID iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDXGIObject) || IsEqualGUID(iid, &IID_IDXGIDeviceSubObject) || IsEqualGUID(iid, &IID_IDXGISwapChain)) { InterlockedIncrement(&sc->ref); *out = sc; return S_OK; }
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDXGIObject) || IsEqualGUID(iid, &IID_IDXGIDeviceSubObject) || IsEqualGUID(iid, &IID_IDXGISwapChain) || IsEqualGUID(iid, &IID_IDXGISwapChain1)) { InterlockedIncrement(&sc->ref); *out = sc; return S_OK; }
     *out = NULL;
     return E_NOINTERFACE;
 }
@@ -387,9 +448,31 @@ static HRESULT WINAPI sc_GetContainingOutput(dxgi_swapchain *sc, IDXGIOutput **o
 }
 static HRESULT WINAPI sc_GetFrameStatistics(dxgi_swapchain *sc, DXGI_FRAME_STATISTICS *s) { if (!s) return E_INVALIDARG; memset(s, 0, sizeof *s); s->PresentCount = sc->presents; s->PresentRefreshCount = sc->presents; return S_OK; }
 static HRESULT WINAPI sc_GetLastPresentCount(dxgi_swapchain *sc, UINT *n) { if (!n) return E_INVALIDARG; *n = sc->presents; return S_OK; }
+/* IDXGISwapChain1 */
+static void sc_note_desc1(IDXGISwapChain1 *i, const DXGI_SWAP_CHAIN_DESC1 *d) { dxgi_swapchain *sc = (dxgi_swapchain *)i; sc->scaling = d->Scaling; sc->alpha = d->AlphaMode; }
+static HRESULT WINAPI sc_GetDesc1(dxgi_swapchain *sc, DXGI_SWAP_CHAIN_DESC1 *d)
+{
+    if (!d) return E_INVALIDARG;
+    memset(d, 0, sizeof *d);
+    d->Width = sc->desc.BufferDesc.Width; d->Height = sc->desc.BufferDesc.Height; d->Format = sc->desc.BufferDesc.Format; d->SampleDesc = sc->desc.SampleDesc; d->BufferUsage = sc->desc.BufferUsage;
+    d->BufferCount = sc->desc.BufferCount; d->SwapEffect = sc->desc.SwapEffect; d->Flags = sc->desc.Flags; d->Scaling = sc->scaling; d->AlphaMode = sc->alpha;
+    return S_OK;
+}
+static HRESULT WINAPI sc_GetFullscreenDesc(dxgi_swapchain *sc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC *d) { if (!d) return E_INVALIDARG; memset(d, 0, sizeof *d); d->RefreshRate = sc->desc.BufferDesc.RefreshRate; d->Windowed = sc->desc.Windowed; return S_OK; }
+static HRESULT WINAPI sc_GetHwnd(dxgi_swapchain *sc, HWND *w) { if (!w) return E_INVALIDARG; *w = sc->desc.OutputWindow; return S_OK; }
+static HRESULT WINAPI sc_GetCoreWindow(dxgi_swapchain *sc, REFIID iid, void **out) { (void)sc; (void)iid; if (out) *out = NULL; return DXGI_ERROR_INVALID_CALL; }
+static HRESULT WINAPI sc_Present1(dxgi_swapchain *sc, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS *p) { (void)p; return sc_Present(sc, interval, flags); }      /* dirty rectangles are a hint: everything is shown */
+static WINBOOL WINAPI sc_IsTemporaryMonoSupported(dxgi_swapchain *sc) { (void)sc; return FALSE; }
+static HRESULT WINAPI sc_GetRestrictToOutput(dxgi_swapchain *sc, IDXGIOutput **out) { (void)sc; if (!out) return E_INVALIDARG; *out = NULL; return S_OK; }
+static HRESULT WINAPI sc_SetBackgroundColor(dxgi_swapchain *sc, const DXGI_RGBA *c) { if (!c) return E_INVALIDARG; sc->background = *c; return S_OK; }
+static HRESULT WINAPI sc_GetBackgroundColor(dxgi_swapchain *sc, DXGI_RGBA *c) { if (!c) return E_INVALIDARG; *c = sc->background; return S_OK; }
+static HRESULT WINAPI sc_SetRotation(dxgi_swapchain *sc, DXGI_MODE_ROTATION r) { (void)sc; return r == DXGI_MODE_ROTATION_IDENTITY || r == DXGI_MODE_ROTATION_UNSPECIFIED ? S_OK : DXGI_ERROR_INVALID_CALL; }
+static HRESULT WINAPI sc_GetRotation(dxgi_swapchain *sc, DXGI_MODE_ROTATION *r) { (void)sc; if (!r) return E_INVALIDARG; *r = DXGI_MODE_ROTATION_IDENTITY; return S_OK; }
 static void *const swapchain_vtbl[] = { (void *)sc_QueryInterface, (void *)sc_AddRef, (void *)sc_Release, (void *)o_SetPrivateData, (void *)o_SetPrivateDataInterface, (void *)o_GetPrivateData,
     (void *)sc_GetParent, (void *)sc_GetDevice, (void *)sc_Present, (void *)sc_GetBuffer, (void *)sc_SetFullscreenState, (void *)sc_GetFullscreenState, (void *)sc_GetDesc,
-    (void *)sc_ResizeBuffers, (void *)sc_ResizeTarget, (void *)sc_GetContainingOutput, (void *)sc_GetFrameStatistics, (void *)sc_GetLastPresentCount };
+    (void *)sc_ResizeBuffers, (void *)sc_ResizeTarget, (void *)sc_GetContainingOutput, (void *)sc_GetFrameStatistics, (void *)sc_GetLastPresentCount,
+    (void *)sc_GetDesc1, (void *)sc_GetFullscreenDesc, (void *)sc_GetHwnd, (void *)sc_GetCoreWindow, (void *)sc_Present1, (void *)sc_IsTemporaryMonoSupported, (void *)sc_GetRestrictToOutput,
+    (void *)sc_SetBackgroundColor, (void *)sc_GetBackgroundColor, (void *)sc_SetRotation, (void *)sc_GetRotation };
 
 HRESULT dxgi_swapchain_create(IUnknown *factory, d3d11_device *dev, DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **out)
 {

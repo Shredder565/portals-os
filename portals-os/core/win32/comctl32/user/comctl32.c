@@ -50,8 +50,11 @@ int cc_font_h(HWND h) { HDC dc = GetDC(h); int f = pd_widths(dc)[95]; ReleaseDC(
 int cc_text_w(HDC dc, const wchar *t, int n)
 {
     const int *w = pd_widths(dc);
-    int x = 0;
-    for (int i = 0; i < n && t[i]; i++) x += w[(t[i] >= 32 && t[i] < 127) ? t[i] - 32 : '?' - 32];
+    int x = 0, i = 0;
+    for (; i < n && t[i] && t[i] >= 32 && t[i] < 127; i++) x += w[t[i] - 32];
+    if (i >= n || !t[i]) return x;                          /* plain text: from the table */
+    int u[256];
+    for (x = 0, i = 0; i < n && t[i]; ) { int k = 0; while (k < 256 && i + k < n && t[i + k]) k++; pd_unit_widths(dc, t + i, k, u); for (int j = 0; j < k; j++) x += u[j]; i += k; }
     return x;
 }
 int cc_text_clip(HDC dc, int x, int y, int maxw, u32 c, const wchar *t)
@@ -94,7 +97,7 @@ static BOOL WINAPI _TrackMouseEvent(void *t) { (void)t; return TRUE; }
 
 /* ==== window subclassing (SetWindowSubclass) ================================== */
 typedef LRESULT (WINAPI *SUBCLASSPROC)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR_);
-#define MAXSUB 64
+#define MAXSUB 512
 static struct sub { HWND h; WNDPROC orig; int n; struct { SUBCLASSPROC fn; UINT_PTR id; ULONG_PTR ref; } s[8]; int depth; } subs[MAXSUB];
 static struct sub *sub_of(HWND h) { for (int i = 0; i < MAXSUB; i++) if (subs[i].h == h && h) return &subs[i]; return NULL; }
 static LRESULT WINAPI SubclassThunk(HWND h, UINT msg, WPARAM wp, LPARAM lp);
@@ -369,9 +372,9 @@ static BOOL il_draw(HIMAGELIST il, int i, HDC dc, int x, int y, int cx, int cy, 
             if (style & ILD_MASK) { *d = a ? 0 : 0xFFFFFF; continue; }
             if (a == 255) *d = s & 0xFFFFFF;
             else if (a) {
-                u32 rb = (((s & 0xFF00FF) * a + (*d & 0xFF00FF) * (255 - a)) / 255) & 0xFF00FF;
-                u32 g = (((s & 0xFF00) * a + (*d & 0xFF00) * (255 - a)) / 255) & 0xFF00;
-                *d = rb | g;
+                u32 o = 0;                                   /* the pictures are kept with straight alpha */
+                for (int sh = 0; sh < 24; sh += 8) o |= (((s >> sh & 255) * a + (*d >> sh & 255) * (255 - a) + 127) / 255) << sh;
+                *d = o;
             }
             if ((style & (ILD_SELECTED | ILD_FOCUS)) && a) *d = ((((*d & 0xFF00FF) + (TH_ACCENT & 0xFF00FF)) >> 1) & 0xFF00FF) | ((((*d & 0xFF00) + (TH_ACCENT & 0xFF00)) >> 1) & 0xFF00);
         }
@@ -418,11 +421,93 @@ static HIMAGELIST WINAPI ImageList_LoadImageA(HINSTANCE inst, const char *name, 
     a2w(name, w, 260);
     return ImageList_LoadImageW(inst, w, cx, grow, mask, type, flags);
 }
-static HICON WINAPI ImageList_GetIcon(HIMAGELIST il, int i, UINT flags) { (void)il; (void)i; (void)flags; return NULL; }
+static HICON WINAPI ImageList_GetIcon(HIMAGELIST il, int i, UINT flags)
+{
+    (void)flags;
+    if (!il_ok(il) || i < 0 || i >= il->n) return NULL;
+    static cds_fn cds; static delobj_fn del; static HICON (WINAPI *mk)(void *); static HBITMAP (WINAPI *cb)(int, int, UINT, UINT, const void *);
+    if (!cds) { del = (delobj_fn)gdi_fn("DeleteObject"); mk = (HICON (WINAPI *)(void *))user_fn("CreateIconIndirect"); cb = (HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *))gdi_fn("CreateBitmap"); cds = (cds_fn)gdi_fn("CreateDIBSection"); }
+    if (!cds || !del || !mk || !cb) return NULL;
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = 40; bi.bmiHeader.biWidth = il->cx; bi.bmiHeader.biHeight = -il->cy; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    u32 *px = NULL;
+    struct { BOOL icon; DWORD x, y; HBITMAP mask, color; } ii = { TRUE, 0, 0, cb(il->cx, il->cy, 1, 1, NULL), cds(NULL, &bi, 0, (void **)&px, NULL, 0) };
+    HICON r = NULL;
+    if (ii.mask && ii.color && px) { memcpy(px, il->px + (size_t)i * il->cx * il->cy, (size_t)il->cx * il->cy * 4); r = mk(&ii); }
+    if (ii.mask) del(ii.mask);
+    if (ii.color) del(ii.color);
+    return r;
+}
+static BOOL WINAPI ImageList_Copy(HIMAGELIST dst, int to, HIMAGELIST src, int from, UINT flags)     /* ILCF_MOVE 0, ILCF_SWAP 1 */
+{
+    if (!il_ok(dst) || dst != src || to < 0 || from < 0 || to >= dst->n || from >= dst->n) return FALSE;       /* as in Windows: within one list */
+    const int n = dst->cx * dst->cy;
+    u32 *a = dst->px + (size_t)to * n, *b = dst->px + (size_t)from * n;
+    for (int k = 0; k < n; k++) { const u32 t = a[k]; a[k] = b[k]; if (flags & 1) b[k] = t; }
+    return TRUE;
+}
+/* The drag image: a small layered window that lets the mouse through and follows ImageList_DragMove. */
+static struct { HIMAGELIST il; int hx, hy, x, y; HWND w, over; BOOL shown; } il_drag;
+static void drag_place(void)
+{
+    static BOOL (WINAPI *swp)(HWND, HWND, int, int, int, int, UINT); static BOOL (WINAPI *gwr)(HWND, RECT *);
+    if (!swp) { gwr = (BOOL (WINAPI *)(HWND, RECT *))user_fn("GetWindowRect"); swp = (BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT))user_fn("SetWindowPos"); }
+    RECT r = { 0, 0, 0, 0 };
+    if (il_drag.over) gwr(il_drag.over, &r);                /* the coordinates count from the window's corner, not its client area's */
+    if (il_drag.w) swp(il_drag.w, (HWND)(LONG_PTR)-1, r.left + il_drag.x - il_drag.hx, r.top + il_drag.y - il_drag.hy, 0, 0, 1 | 0x10 | (il_drag.shown ? 0x40 : 0x80));
+}
+static void WINAPI ImageList_EndDrag(void)
+{
+    if (il_drag.w) DestroyWindow(il_drag.w);
+    if (il_drag.il) ImageList_Destroy(il_drag.il);
+    memset(&il_drag, 0, sizeof il_drag);
+}
+static int drag_picture(void)
+{
+    static cds_fn cds; static ccdc_fn ccdc; static deldc_fn deldc; static delobj_fn delobj; static BOOL (WINAPI *ulw)(HWND, HDC, POINT *, SIZE *, HDC, POINT *, COLORREF, void *, DWORD);
+    if (!cds) { ccdc = (ccdc_fn)gdi_fn("CreateCompatibleDC"); deldc = (deldc_fn)gdi_fn("DeleteDC"); delobj = (delobj_fn)gdi_fn("DeleteObject"); ulw = (BOOL (WINAPI *)(HWND, HDC, POINT *, SIZE *, HDC, POINT *, COLORREF, void *, DWORD))user_fn("UpdateLayeredWindow"); cds = (cds_fn)gdi_fn("CreateDIBSection"); }
+    HIMAGELIST il = il_drag.il;
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = 40; bi.bmiHeader.biWidth = il->cx; bi.bmiHeader.biHeight = -il->cy; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    u32 *px = NULL;
+    HBITMAP bm = cds(NULL, &bi, 0, (void **)&px, NULL, 0);
+    if (!bm || !px) return 0;
+    for (int k = 0; k < il->cx * il->cy; k++) { const u32 s = il->px[k], a = s >> 24; px[k] = a << 24 | (s >> 16 & 255) * a / 255 << 16 | (s >> 8 & 255) * a / 255 << 8 | (s & 255) * a / 255; }
+    HDC dc = ccdc(NULL);
+    HGDIOBJ old = SelectObject(dc, bm);
+    SIZE sz = { il->cx, il->cy };
+    POINT z = { 0, 0 };
+    DWORD blend = 0x01B40000;                                /* AC_SRC_ALPHA, 180 of 255 */
+    const BOOL ok = ulw(il_drag.w, NULL, NULL, &sz, dc, &z, 0, &blend, 2);
+    SelectObject(dc, old); deldc(dc); delobj(bm);
+    return ok;
+}
+static BOOL WINAPI ImageList_BeginDrag(HIMAGELIST il, int i, int hx, int hy)
+{
+    if (!il_ok(il) || i < 0 || i >= il->n) return FALSE;
+    ImageList_EndDrag();
+    HIMAGELIST d = ImageList_Create(il->cx, il->cy, 0x20, 1, 1);
+    if (!d || !il_reserve(d, 1)) return FALSE;
+    memcpy(d->px, il->px + (size_t)i * il->cx * il->cy, (size_t)il->cx * il->cy * 4); d->n = 1;
+    il_drag.il = d; il_drag.hx = hx; il_drag.hy = hy;
+    il_drag.w = CreateWindowExW(0x80000 | 0x20 | 0x80 | 0x08000000 | 8, (const wchar *)L"Static", NULL, 0x80000000u, 0, 0, il->cx, il->cy, NULL, NULL, NULL, NULL);
+    if (il_drag.w && drag_picture()) return TRUE;
+    ImageList_EndDrag();
+    return FALSE;
+}
+static BOOL WINAPI ImageList_DragMove(int x, int y) { if (!il_drag.il) return FALSE; il_drag.x = x; il_drag.y = y; drag_place(); return TRUE; }
+static BOOL WINAPI ImageList_DragShowNolock(BOOL on) { if (!il_drag.il) return FALSE; il_drag.shown = on; drag_place(); return TRUE; }
+static BOOL WINAPI ImageList_DragEnter(HWND h, int x, int y) { if (!il_drag.il) return FALSE; il_drag.over = h; il_drag.shown = TRUE; il_drag.x = x; il_drag.y = y; drag_place(); return TRUE; }
+static BOOL WINAPI ImageList_DragLeave(HWND h) { (void)h; return ImageList_DragShowNolock(FALSE); }
+static BOOL WINAPI ImageList_SetDragCursorImage(HIMAGELIST il, int i, int hx, int hy)               /* the pointer's own picture is drawn by the system */
+{ (void)hx; (void)hy; return il_drag.il && il_ok(il) && i >= 0 && i < il->n; }
+static HIMAGELIST WINAPI ImageList_GetDragImage(POINT *at, POINT *hot) { if (at) { at->x = il_drag.x; at->y = il_drag.y; } if (hot) { hot->x = il_drag.hx; hot->y = il_drag.hy; } return il_drag.il; }
 static BOOL WINAPI ImageList_GetImageInfo(HIMAGELIST il, int i, void *info)
 {
     if (!il_ok(il) || i < 0 || i >= il->n || !info) return FALSE;
-    struct { HBITMAP a, b; RECT r; } *p = info;
+    struct { HBITMAP a, b; int u1, u2; RECT r; } *p = info;             /* IMAGEINFO; the pictures are not kept as bitmaps */
     p->a = p->b = NULL; p->r.left = 0; p->r.top = 0; p->r.right = il->cx; p->r.bottom = il->cy;
     return TRUE;
 }
@@ -522,7 +607,7 @@ static void tb_paint(HWND h, tb_t *t, wnd_info *wi)
     HDC dc = BeginPaint(h, &ps);
     if (!dc) return;
     int W = wi->client_cx, H = wi->client_cy, vert = (wi->style & TBS_VERT) != 0, en = !(wi->style & WS_DISABLED);
-    pd_fill(dc, 0, 0, W, H, TH_FACE);
+    ctl_fill(h, dc, 0x0138, 0, 0, W, H);                     /* WM_CTLCOLORSTATIC */
     int c = vert ? W / 2 : H / 2, at = tb_at(t, wi), len = tb_len(wi);
     u32 acc = en ? TH_ACCENT : 0xC8BCB0;
     if (!vert) {
@@ -962,9 +1047,9 @@ enum { TTM_ACTIVATE = 0x401, TTM_SETDELAYTIME = 0x403, TTM_ADDTOOLA = 0x404, TTM
 #define TTN_POP (-522)
 typedef struct { UINT cbSize, uFlags; HWND hwnd; UINT_PTR uId; RECT rect; HINSTANCE hinst; void *lpszText; LPARAM lParam; void *lpReserved; } TOOLINFOW_;
 typedef struct { NMHDR hdr; void *lpszText; wchar szText[80]; HINSTANCE hinst; UINT uFlags; LPARAM lParam; } NMTTDISPINFOW_;
-#define TT_MAX 64
+#define TT_MAX 256
 typedef struct { struct { UINT flags; HWND hwnd; UINT_PTR id; RECT rect; wchar *text; int callback; HINSTANCE inst; LPARAM lp; } t[TT_MAX];
-                 int n, active, shown, cur, over, track, maxw; u64 since; POINT last; HWND owner; } tt_t;
+                 int n, active, shown, done, cur, over, track, maxw; u64 since; POINT last; HWND owner; } tt_t;
 static int tt_find(tt_t *s, HWND hw, UINT_PTR id) { for (int i = 0; i < s->n; i++) if (s->t[i].hwnd == hw && s->t[i].id == id) return i; return -1; }
 static void tt_settext(tt_t *s, int i, const void *txt, int ansi, HINSTANCE inst)
 {
@@ -1059,10 +1144,10 @@ static LRESULT WINAPI TooltipProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int i = tt_hit(s, p);
         if (i != s->over || p.x != s->last.x || p.y != s->last.y) {
             if (i != s->over) { tt_hide(h, s); s->over = i; }
-            s->since = tick_ms(); s->last = p;
+            s->since = tick_ms(); s->last = p; s->done = 0;
             if (s->shown && i != s->cur) tt_hide(h, s);
-        } else if (i >= 0 && !s->shown && tick_ms() - s->since >= 500) tt_show(h, s, i, p);
-        else if (s->shown && tick_ms() - s->since > 6000) tt_hide(h, s);
+        } else if (i >= 0 && !s->shown && !s->done && tick_ms() - s->since >= 500) tt_show(h, s, i, p);
+        else if (s->shown && tick_ms() - s->since > 6000) { tt_hide(h, s); s->done = 1; }        /* not again until the pointer moves */
         return 0;
     }
     case TTM_ADDTOOLW: case TTM_ADDTOOLA: {
@@ -1161,7 +1246,7 @@ static void tab_paint(HWND h, tab_t *t, wnd_info *wi)
     HDC dc = BeginPaint(h, &ps);
     if (!dc) return;
     int W = wi->client_cx, H = wi->client_cy, fh = pd_widths(dc)[95];
-    pd_fill(dc, 0, 0, W, H, TH_FACE);
+    ctl_fill(h, dc, 0x0138, 0, 0, W, H);
     pd_round(dc, PD_FILL_ROUND, 0, TAB_H - 1, W, H, 6, TH_CTRL_BORDER);
     pd_round(dc, PD_FILL_ROUND, 1, TAB_H, W - 1, H - 1, 5, 0xFFFFFF);
     for (int i = 0; i < t->n; i++) {
@@ -1305,16 +1390,24 @@ static LRESULT WINAPI TabProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 /* ==== registration and exports ============================================================== */
+PAINTABLE(TooltipProc)
+PAINTABLE(StatusProc)
+PAINTABLE(ProgressProc)
+PAINTABLE(TrackbarProc)
+PAINTABLE(TabProc)
+PAINTABLE(UpDownProc)
 void comctl32_register_classes(void)
 {
-    cc_register((const wchar *)L"msctls_progress32", ProgressProc, 0, 32512);
-    cc_register((const wchar *)L"msctls_trackbar32", TrackbarProc, 0, 32512);
-    cc_register((const wchar *)L"msctls_updown32", UpDownProc, 0, 32512);
-    cc_register((const wchar *)L"msctls_statusbar32", StatusProc, CS_DBLCLKS, 32512);
-    cc_register((const wchar *)L"tooltips_class32", TooltipProc, 0, 32512);
-    cc_register((const wchar *)L"SysTabControl32", TabProc, CS_DBLCLKS, 32512);
+    cc_register((const wchar *)L"msctls_progress32", ProgressProc_, 0, 32512);
+    cc_register((const wchar *)L"msctls_trackbar32", TrackbarProc_, 0, 32512);
+    cc_register((const wchar *)L"msctls_updown32", UpDownProc_, 0, 32512);
+    cc_register((const wchar *)L"msctls_statusbar32", StatusProc_, CS_DBLCLKS, 32512);
+    cc_register((const wchar *)L"tooltips_class32", TooltipProc_, 0, 32512);
+    cc_register((const wchar *)L"SysTabControl32", TabProc_, CS_DBLCLKS, 32512);
     cc_listview_register();
     cc_treeview_register();
+    cc_bars_register();
+    cc_dates_register();
 }
 
 static int WINAPI LoadIconMetric(HINSTANCE inst, const wchar *name, int metric, HICON *out)
@@ -1337,6 +1430,7 @@ extern int WINAPI TaskDialog(HWND owner, HINSTANCE inst, const wchar *title, con
 static const export_t comctl32_exports[] = {
     E(CreateStatusWindowA), E(CreateStatusWindowW), E(CreateUpDownControl), E(DefSubclassProc), E(DllGetVersion),
     E(DrawStatusTextW), { "DrawStatusText", (void *)DrawStatusTextW }, E(GetEffectiveClientRect), E(GetWindowSubclass),
+    E(ImageList_Copy), E(ImageList_BeginDrag), E(ImageList_EndDrag), E(ImageList_DragMove), E(ImageList_DragEnter), E(ImageList_DragLeave), E(ImageList_DragShowNolock), E(ImageList_SetDragCursorImage), E(ImageList_GetDragImage),
     E(ImageList_Add), E(ImageList_AddMasked), E(ImageList_Create), E(ImageList_Destroy), E(ImageList_Draw), E(ImageList_DrawEx),
     E(ImageList_DrawIndirect), E(ImageList_Duplicate), E(ImageList_GetBkColor), E(ImageList_GetIcon), E(ImageList_GetIconSize),
     E(ImageList_GetImageCount), E(ImageList_GetImageInfo), E(ImageList_LoadImageA), E(ImageList_LoadImageW),

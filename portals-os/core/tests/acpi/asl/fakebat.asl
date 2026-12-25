@@ -58,17 +58,19 @@ DefinitionBlock ("", "SSDT", 2, "PORTAL", "FAKEBAT", 0x00000001)
             Local0 = Zero
             If (FIFO == Zero)
             {
-                UIIR = 0x07         /* write: FIFO control - enable and clear the 16-byte FIFOs */
+                UIIR = 0xC7         /* write: FIFO control - enable and clear the 16-byte FIFOs */
                 FIFO = One
             }
             While (Local0 < 64)
             {
                 /* The host hands the next bytes over a moment after we took the
-                 * last one: once something arrived, wait up to 20 ms for more. */
+                 * last one: once something arrived, wait up to 0.4 s for more
+                 * (QEMU fetches them in its main loop, which sleeps when nothing else
+                 * happens; after the last byte this only costs the wait). */
                 Local2 = Zero
-                While (((ULSR & One) == Zero) && (Local0 != Zero) && (Local2 < 10))
+                While (((ULSR & One) == Zero) && (Local0 != Zero) && (Local2 < 20))
                 {
-                    Sleep (0x02)
+                    Sleep (0x14)
                     Local2++
                 }
                 If ((ULSR & One) == Zero) { Break }

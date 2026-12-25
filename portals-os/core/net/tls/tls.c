@@ -33,16 +33,16 @@ static const u8 DOWNGRADE12[8] = { 0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x0
 
 enum { HT_CLIENT_HELLO = 1, HT_SERVER_HELLO = 2, HT_NEW_SESSION_TICKET = 4, HT_END_OF_EARLY_DATA = 5,
        HT_ENCRYPTED_EXTENSIONS = 8, HT_CERTIFICATE = 11, HT_SERVER_KEY_EXCHANGE = 12, HT_CERTIFICATE_REQUEST = 13,
-       HT_SERVER_HELLO_DONE = 14, HT_CERTIFICATE_VERIFY = 15, HT_CLIENT_KEY_EXCHANGE = 16, HT_FINISHED = 20,
+       HT_SERVER_HELLO_DONE = 14, HT_CERTIFICATE_VERIFY = 15, HT_CLIENT_KEY_EXCHANGE = 16, HT_FINISHED = 20, HT_CERTIFICATE_STATUS = 22,
        HT_KEY_UPDATE = 24, HT_MESSAGE_HASH = 254 };
 enum { CT_CCS = 20, CT_ALERT = 21, CT_HANDSHAKE = 22, CT_APP = 23 };
 enum { A_CLOSE_NOTIFY = 0, A_UNEXPECTED = 10, A_BAD_MAC = 20, A_OVERFLOW = 22, A_HANDSHAKE_FAILURE = 40, A_BAD_CERT = 42,
        A_CERT_EXPIRED = 45, A_CERT_UNKNOWN = 46, A_ILLEGAL = 47, A_UNKNOWN_CA = 48, A_DECODE = 50, A_DECRYPT = 51,
-       A_PROTOCOL_VERSION = 70, A_INTERNAL = 80, A_MISSING_EXT = 109, A_UNSUPPORTED_EXT = 110, A_NO_ALPN = 120 };
+       A_PROTOCOL_VERSION = 70, A_INTERNAL = 80, A_MISSING_EXT = 109, A_UNSUPPORTED_EXT = 110, A_CERT_REQUIRED = 116, A_NO_ALPN = 120 };
 
 enum { ST_START, ST_C_WAIT_SH, ST_C13_WAIT_EE, ST_C13_WAIT_CERT_CR, ST_C13_WAIT_CERT, ST_C13_WAIT_CV, ST_C13_WAIT_FIN,
        ST_C12_WAIT_CERT, ST_C12_WAIT_SKE, ST_C12_WAIT_SHD, ST_C12_WAIT_CCS, ST_C12_WAIT_FIN,
-       ST_S_WAIT_CH, ST_S13_WAIT_FIN, ST_S12_WAIT_CKE, ST_S12_WAIT_CCS, ST_S12_WAIT_FIN,
+       ST_S_WAIT_CH, ST_S13_WAIT_CERT, ST_S13_WAIT_CV, ST_S13_WAIT_FIN, ST_S12_WAIT_CERT, ST_S12_WAIT_CKE, ST_S12_WAIT_CV, ST_S12_WAIT_CCS, ST_S12_WAIT_FIN,
        ST_DONE, ST_ERROR };
 
 /* ---- byte writer / reader ------------------------------------------------------------------- */
@@ -138,6 +138,13 @@ struct tls_conn {
     u16 sig_choice;
     char c_alpn_pick[32];
     u8 ch1_seen;
+    /* resumption */
+    int resumed, psk_on, psk_offered, want_ticket, ocsp_ok;
+    u8 psk[HASH_MAX]; int psk_len;                /* used or offered */
+    u8 res_master[HASH_MAX];
+    u8 *nst; size_t nst_len; u32 nst_life;        /* TLS 1.2: the ticket that came */
+    int client_auth;                              /* server: the client showed a certificate */
+    u8 *staple; size_t staple_len;
 };
 
 const char *tls_error_name(int e)
@@ -341,7 +348,8 @@ static void schedule13_handshake(tls_conn *c)
     const hash_desc *H = c->H;
     size_t hl = H->size;
     u8 zeros[HASH_MAX] = { 0 }, early[HASH_MAX], derived[HASH_MAX], empty[HASH_MAX], th[HASH_MAX];
-    hkdf_extract(H, NULL, 0, zeros, hl, early);
+    if (c->psk_on) hkdf_extract(H, NULL, 0, c->psk, (size_t)c->psk_len, early);
+    else hkdf_extract(H, NULL, 0, zeros, hl, early);
     hash_once(H, "", 0, empty);
     derive13(c, early, "derived", empty, derived);
     hkdf_extract(H, derived, hl, c->shared, (size_t)c->shared_len, c->hs_secret);
@@ -351,6 +359,21 @@ static void schedule13_handshake(tls_conn *c)
     derive13(c, c->hs_secret, "derived", empty, derived);
     hkdf_extract(H, derived, hl, zeros, hl, c->master);
     tls_wipe(c->shared, sizeof c->shared);
+}
+
+/* the proof that we know the PSK: over the ClientHello up to its list of binders (and what was before it: HelloRetryRequest) */
+static void psk_binder(tls_conn *c, const hash_desc *H, const u8 *psk, int len, const u8 *part, size_t plen, u8 *out)
+{
+    u8 early[HASH_MAX], bk[HASH_MAX], fk[HASH_MAX], empty[HASH_MAX], th[HASH_MAX];
+    hash_ctx t = H->id == HASH_SHA384 ? c->th384 : c->th256;
+    hash_update(&t, part, plen);
+    hash_final(&t, th);
+    hkdf_extract(H, NULL, 0, psk, (size_t)len, early);
+    hash_once(H, "", 0, empty);
+    hkdf_expand_label(H, early, "res binder", empty, H->size, bk, H->size);
+    hkdf_expand_label(H, bk, "finished", NULL, 0, fk, H->size);
+    hmac(H, fk, H->size, th, H->size, out);
+    tls_wipe(early, sizeof early); tls_wipe(bk, sizeof bk); tls_wipe(fk, sizeof fk);
 }
 
 static void finished13(tls_conn *c, const u8 *base, u8 *out)    /* HMAC(finished_key, transcript) */
@@ -372,11 +395,12 @@ static void schedule13_app(tls_conn *c, u8 *c_ap, u8 *s_ap)
     derive13(c, c->master, "exp master", th, c->exporter);
 }
 
-static void keys12(tls_conn *c)
+static void keys12(tls_conn *c)                  /* a resumed session has its master secret already */
 {
     u8 seed[64], kb[2 * 32 + 2 * 12];
     int kl = c->si->keylen, ivl = c->si->aead == AEAD_GCM ? 4 : 12;
-    if (c->ems) {
+    if (c->resumed) { }
+    else if (c->ems) {
         u8 sh[HASH_MAX];
         th_get(c, sh);
         tls12_prf(c->H, c->shared, (size_t)c->shared_len, "extended master secret", sh, c->H->size, c->master, 48);
@@ -465,13 +489,11 @@ static int verify_sig(tls_conn *c, u16 s, const u8 *data, size_t len, const u8 *
     return x509_verify_data(leaf, alg, hash, -1, data, len, sig, slen);
 }
 
-static int sign_data(tls_conn *c, u16 s, const u8 *data, size_t len, u8 *sig, size_t *slen)
+static int sign_digest(tls_conn *c, u16 s, const u8 *d, u8 *sig, size_t *slen)
 {
     int alg, hash, curve;
     const tls_privkey *k = c->cfg->key;
-    u8 d[HASH_MAX];
     if (!k || scheme_info(s, &alg, &hash, &curve)) return -1;
-    hash_once(hash_get(hash), data, len, d);
     if (alg == SIGALG_ECDSA) {
         u8 r[EC_MAX_BYTES], ss[EC_MAX_BYTES];
         if (k->type != KEY_EC || ecdsa_sign(k->curve, k->ec_priv, d, hash_get(hash)->size, hash, r, ss)) return -1;
@@ -482,10 +504,122 @@ static int sign_data(tls_conn *c, u16 s, const u8 *data, size_t len, u8 *sig, si
     *slen = (size_t)k->rsa->bytes;
     return alg == SIGALG_RSA_PSS ? rsa_pss_sign(k->rsa, hash, d, sig) : rsa_pkcs1_sign(k->rsa, hash, d, sig);
 }
+static int sign_data(tls_conn *c, u16 s, const u8 *data, size_t len, u8 *sig, size_t *slen)
+{
+    int alg, hash, curve;
+    u8 d[HASH_MAX];
+    if (scheme_info(s, &alg, &hash, &curve)) return -1;
+    hash_once(hash_get(hash), data, len, d);
+    return sign_digest(c, s, d, sig, slen);
+}
+
+/* ---- sessions ------------------------------------------------------------------------------------------- */
+void tls_session_free(tls_session *s)
+{
+    if (!s) return;
+    tls_free(s->ticket);
+    for (int i = 0; i < s->ncerts; i++) tls_free(s->cert[i].p);
+    tls_wipe(s, sizeof *s);
+    tls_free(s);
+}
+int tls_session_usable(const tls_session *s) { s64 t = tls_time(); return s && t >= s->born && t < s->born + (s64)s->lifetime; }
+/* the session of cfg->resume, if it fits what we offer */
+static const tls_session *resumable(const tls_conn *c)
+{
+    const tls_session *s = c->cfg->resume;
+    const suite_t *u = s ? suite_by_id(s->suite) : NULL;
+    if (!u || u->ver != s->version || s->version < vmin(c) || s->version > vmax(c) || !suite_enabled(c, suite_index(u)) || !tls_session_usable(s)) return NULL;
+    if (!c->cfg->server_name || strcmp(s->name, c->cfg->server_name)) return NULL;
+    return s;
+}
+static void new_session(tls_conn *c, const u8 *secret, int slen, const u8 *ticket, size_t tlen, u32 lifetime, u32 age_add)
+{
+    if (!c->cfg->new_session || c->server || !lifetime) return;
+    tls_session *s = tls_alloc(sizeof *s);
+    if (!s) return;
+    memset(s, 0, sizeof *s);
+    s->version = c->version; s->suite = c->si->id; s->ems = c->ems;
+    memcpy(s->secret, secret, (size_t)slen); s->slen = slen;
+    if (tlen && (s->ticket = tls_alloc(tlen)) != NULL) { memcpy(s->ticket, ticket, tlen); s->tlen = tlen; }
+    if (c->version == TLS_V12) { memcpy(s->sid, c->sid, sizeof s->sid); s->sidlen = c->sidlen; }
+    s->lifetime = lifetime > 86400 ? 86400 : lifetime; s->age_add = age_add; s->born = tls_time();       /* (a day at most) */
+    if (c->cfg->server_name && strlen(c->cfg->server_name) < sizeof s->name) strcpy(s->name, c->cfg->server_name);
+    memcpy(s->alpn, c->alpn, sizeof s->alpn);
+    for (int i = 0; i < c->npeer; i++) {
+        u8 *d = tls_alloc(c->peer[i]->len);
+        if (!d) break;
+        memcpy(d, c->peer[i]->der, c->peer[i]->len);
+        s->cert[i].p = d; s->cert[i].n = c->peer[i]->len; s->ncerts++;
+    }
+    c->cfg->new_session(c->cfg->cb_ctx, s);
+}
+static void drop_peer(tls_conn *c);
+static int resume_peer(tls_conn *c, const tls_session *s)        /* the certificates of the first time */
+{
+    drop_peer(c);
+    for (int i = 0; i < s->ncerts; i++) { x509 *x = x509_new(s->cert[i].p, s->cert[i].n); if (x) c->peer[c->npeer++] = x; }
+    return c->npeer ? 0 : -1;
+}
+/* the server's tickets: nonce, then sealed: version, suite, ems, born, the secret, ALPN and the name asked for; tag */
+#define TICKET_LIFE 7200
+static size_t ticket_make(tls_conn *c, const u8 *secret, int slen, u8 *out)      /* < 512 bytes */
+{
+    gcm_key *g = tls_alloc(sizeof *g);
+    u8 *p = out + 12;
+    size_t al = strlen(c->alpn), nl = strlen(c->sni);
+    if (!g || nl > 255) { tls_free(g); return 0; }
+    tls_random(out, 12);
+    *p++ = (u8)(c->version >> 8); *p++ = (u8)c->version; *p++ = (u8)(c->si->id >> 8); *p++ = (u8)c->si->id; *p++ = (u8)c->ems;
+    st64be(p, (u64)tls_time()); p += 8;
+    *p++ = (u8)slen; memcpy(p, secret, (size_t)slen); p += slen;
+    *p++ = (u8)al; memcpy(p, c->alpn, al); p += al;
+    *p++ = (u8)nl; memcpy(p, c->sni, nl); p += nl;
+    size_t n = (size_t)(p - out - 12);
+    gcm_setkey(g, c->cfg->ticket_key, 32);
+    gcm_seal(g, out, 12, NULL, 0, out + 12, n, out + 12, out + 12 + n, 16);
+    tls_wipe(g, sizeof *g); tls_free(g);
+    return 12 + n + 16;
+}
+/* 0: a ticket of ours for this version, name and a suite the client offers -> its secret and suite */
+static int ticket_take(tls_conn *c, const u8 *t, size_t n, const rbuf *cs, u8 *secret, int *slen, const suite_t **s, int *ems)
+{
+    u8 b[512];
+    if (!c->cfg->ticket_key || n < 12 + 16 + 16 || n > sizeof b) return -1;
+    gcm_key *g = tls_alloc(sizeof *g);
+    if (!g) return -1;
+    gcm_setkey(g, c->cfg->ticket_key, 32);
+    size_t m = n - 28;
+    int bad = gcm_open(g, t, 12, NULL, 0, t + 12, m, b, t + 12 + m, 16);
+    tls_wipe(g, sizeof *g); tls_free(g);
+    if (bad) return -1;
+    rbuf r = { b, m, 0 };
+    u16 v = (u16)r_n(&r, 2), id = (u16)r_n(&r, 2);
+    *ems = (int)r_n(&r, 1);
+    const u8 *born = r_bytes(&r, 8);
+    rbuf sec = r_vec(&r, 1), al = r_vec(&r, 1), nm = r_vec(&r, 1);
+    s64 age = born ? tls_time() - (s64)ld64be(born) : -1;
+    bad = r.err || sec.err || al.err || nm.err || v != c->version || age < 0 || age > TICKET_LIFE || !sec.n || sec.n > 48 || nm.n != strlen(c->sni) || memcmp(nm.p, c->sni, nm.n) ||
+          al.n != strlen(c->alpn) || memcmp(al.p, c->alpn, al.n);
+    *s = suite_by_id(id);
+    int offered = 0;
+    if (!bad && *s) for (size_t i = 0; i + 1 < cs->n; i += 2) if ((u16)(cs->p[i] << 8 | cs->p[i + 1]) == id) offered = 1;
+    if (!offered || (*s)->ver != v || !suite_enabled(c, suite_index(*s))) bad = 1;
+    if (!bad) { memcpy(secret, sec.p, sec.n); *slen = (int)sec.n; }
+    tls_wipe(b, sizeof b);
+    return bad ? -1 : 0;
+}
 
 /* ---- certificates ----------------------------------------------------------------------------------------- */
 static void drop_peer(tls_conn *c) { for (int i = 0; i < c->npeer; i++) x509_delete(c->peer[i]); c->npeer = 0; }
 
+static int keep_staple(tls_conn *c, const rbuf *o)
+{
+    if (!o->n || o->n > 65536) return -1;
+    tls_free(c->staple);
+    if (!(c->staple = tls_alloc(o->n))) return -1;
+    memcpy(c->staple, o->p, o->n); c->staple_len = o->n;
+    return 0;
+}
 static int parse_certificate(tls_conn *c, rbuf *r)
 {
     if (c->version == TLS_V13) { rbuf ctx = r_vec(r, 1); if (ctx.err || ctx.n) return -1; }
@@ -494,7 +628,15 @@ static int parse_certificate(tls_conn *c, rbuf *r)
     drop_peer(c);
     while (list.n) {
         rbuf cert = r_vec(&list, 3);
-        if (c->version == TLS_V13) { rbuf ext = r_vec(&list, 2); (void)ext; }
+        if (c->version == TLS_V13) {
+            rbuf ext = r_vec(&list, 2);
+            while (!ext.err && ext.n) {
+                u32 t = r_n(&ext, 2);
+                rbuf e = r_vec(&ext, 2);
+                if (t == 5 && !c->npeer && c->ocsp_ok) { if (r_n(&e, 1) != 1) return -1; rbuf o = r_vec(&e, 3); if (e.err || o.err || e.n || keep_staple(c, &o)) return -1; }
+            }
+            if (ext.err) return -1;
+        }
         if (cert.err || list.err) return -1;
         if (c->npeer < X509_MAX_CHAIN) {
             x509 *x = x509_new(cert.p, cert.n);
@@ -511,8 +653,8 @@ static int check_chain(tls_conn *c)
     const x509 *leaf = c->peer[0];
     if (leaf->key_type == KEY_NONE || (leaf->key_type == KEY_EC && !leaf->curve)) return fail(c, A_UNKNOWN_CA, TLS_E_CERT);
     if (c->cfg->verify == TLS_VERIFY_NONE) return 0;
-    x509_verify_chain(c->cfg->roots, c->peer, c->npeer, c->cfg->no_host_check ? NULL : c->cfg->server_name, tls_time(),
-                      X509_PURPOSE_SERVER, &c->chain);
+    x509_verify_chain(c->cfg->roots, c->peer, c->npeer, c->server || c->cfg->no_host_check ? NULL : c->cfg->server_name, tls_time(),
+                      c->server ? X509_PURPOSE_CLIENT : X509_PURPOSE_SERVER, &c->chain);
     c->chain_checked = 1;
     switch (c->chain.error) {
     case X509_OK: return 0;
@@ -597,6 +739,14 @@ static int send_client_hello(tls_conn *c)
     w_close(&m, sl, 2); w_close(&m, s, 2);
     if (c->cfg->alpn && *c->cfg->alpn) { w_u16(&m, 16); size_t a = w_open(&m, 2); put_alpn(&m, c->cfg->alpn); w_close(&m, a, 2); }
     if (vmin(c) <= TLS_V12) { w_u16(&m, 23); w_u16(&m, 0); }   /* extended_master_secret */
+    if (c->cfg->want_ocsp && !c->server) { w_u16(&m, 5); w_u16(&m, 5); w_u8(&m, 1); w_u16(&m, 0); w_u16(&m, 0); c->ocsp_ok = 1; }     /* status_request: OCSP */
+    const tls_session *rs = resumable(c);
+    if (rs && c->hrr && (rs->version != TLS_V13 || suite_by_id(rs->suite)->hash != c->si->hash)) rs = NULL;
+    if (vmin(c) <= TLS_V12 && c->cfg->new_session) {             /* session_ticket: empty asks for one */
+        const tls_session *t = rs && rs->version == TLS_V12 ? rs : NULL;
+        w_u16(&m, 35); w_u16(&m, t ? (u32)t->tlen : 0);
+        if (t) w_bytes(&m, t->ticket, t->tlen);
+    }
     if (vmax(c) >= TLS_V13) {
         w_u16(&m, 43);                           /* supported_versions */
         size_t v = w_open(&m, 2), vl = w_open(&m, 1);
@@ -604,7 +754,7 @@ static int send_client_hello(tls_conn *c)
         if (vmin(c) <= TLS_V12) w_u16(&m, TLS_V12);
         w_close(&m, vl, 1); w_close(&m, v, 2);
         if (c->cookie_len) { w_u16(&m, 44); w_u16(&m, c->cookie_len + 2u); w_u16(&m, c->cookie_len); w_bytes(&m, c->cookie, c->cookie_len); }
-        w_u16(&m, 45); w_u16(&m, 2); w_u8(&m, 1); w_u8(&m, 1);   /* psk_key_exchange_modes: psk_dhe_ke (tickets are ignored) */
+        w_u16(&m, 45); w_u16(&m, 2); w_u8(&m, 1); w_u8(&m, 1);   /* psk_key_exchange_modes: psk_dhe_ke */
         w_u16(&m, 51);                           /* key_share: one share */
         size_t k = w_open(&m, 2), kl = w_open(&m, 2);
         u8 share[1 + 2 * EC_MAX_BYTES];
@@ -612,6 +762,26 @@ static int send_client_hello(tls_conn *c)
         if (share_make(c, c->group, share, &len)) { w_free(&m); return fail(c, A_INTERNAL, TLS_E_INTERNAL); }
         w_u16(&m, c->group); w_u16(&m, (u32)len); w_bytes(&m, share, (size_t)len);
         w_close(&m, kl, 2); w_close(&m, k, 2);
+    }
+    c->psk_offered = 0;
+    if (rs && rs->version == TLS_V13 && rs->tlen) {              /* pre_shared_key: the last one, with a proof over all that is before it */
+        const hash_desc *H = hash_get(suite_by_id(rs->suite)->hash);
+        u32 hl = H->size;
+        w_u16(&m, 41); w_u16(&m, (u32)(2 + 2 + rs->tlen + 4 + 2 + 1 + hl));
+        w_u16(&m, (u32)(2 + rs->tlen + 4)); w_u16(&m, (u32)rs->tlen); w_bytes(&m, rs->ticket, rs->tlen);
+        u32 age = (u32)(tls_time() - rs->born) * 1000 + rs->age_add;
+        w_u16(&m, age >> 16); w_u16(&m, age & 0xFFFF);
+        size_t at = m.n;
+        u8 binder[HASH_MAX] = { 0 };
+        w_u16(&m, 1 + hl); w_u8(&m, hl); w_bytes(&m, binder, hl);
+        w_close(&m, exts, 2);
+        if (m.err) return send_hs(c, &m);
+        size_t len = m.n - 4;
+        m.p[1] = (u8)(len >> 16); m.p[2] = (u8)(len >> 8); m.p[3] = (u8)len;
+        psk_binder(c, H, rs->secret, rs->slen, m.p, at, m.p + at + 3);
+        memcpy(c->psk, rs->secret, (size_t)rs->slen); c->psk_len = rs->slen;
+        c->psk_offered = 1;
+        return send_hs(c, &m);
     }
     w_close(&m, exts, 2);
     return send_hs(c, &m);
@@ -623,6 +793,11 @@ int tls_start(tls_conn *c)
     tls_random(c->crandom, 32);
     c->sidlen = 0;
     if (vmax(c) >= TLS_V13) { c->sidlen = 32; tls_random(c->sid, 32); }   /* middlebox compatibility */
+    const tls_session *rs = resumable(c);
+    if (rs && rs->version == TLS_V12) {                          /* the server shows with this id that it resumes */
+        c->sidlen = rs->sidlen ? rs->sidlen : 32;
+        if (rs->sidlen) memcpy(c->sid, rs->sid, 32); else tls_random(c->sid, 32);
+    }
     c->group = group_enabled(c, G_X25519) ? G_X25519 : group_enabled(c, G_P256) ? G_P256 : G_P384;
     c->first_record = 1;
     int r = send_client_hello(c);
@@ -661,7 +836,7 @@ static int client_server_hello(tls_conn *c, const u8 *msg, size_t mlen)
     /* extensions */
     u16 sv = 0, ks_group = 0;
     const u8 *ks = NULL; size_t kslen = 0;
-    int ems = 0, renego = 0;
+    int ems = 0, renego = 0, psk = 0, ticket = 0, status = 0;
     const u8 *cookie = NULL; size_t cookielen = 0;
     char alpn[32] = "";
     u16 seen[32]; int nseen = 0;
@@ -686,7 +861,10 @@ static int client_server_hello(tls_conn *c, const u8 *msg, size_t mlen)
             memcpy(alpn, p.p, p.n); alpn[p.n] = 0;
             break;
         }
-        case 11: case 0: case 35: break;          /* ec_point_formats, server_name ack, session_ticket */
+        case 41: if (!c->psk_offered || is_hrr || r_n(&e, 2) != 0) return fail(c, A_ILLEGAL, TLS_E_HANDSHAKE); psk = 1; break;
+        case 35: ticket = 1; break;               /* a session ticket will come */
+        case 5: if (!c->ocsp_ok) return fail(c, A_UNSUPPORTED_EXT, TLS_E_DECODE); status = 1; break;
+        case 11: case 0: break;                   /* ec_point_formats, server_name ack */
         default: return fail(c, A_UNSUPPORTED_EXT, TLS_E_DECODE);
         }
         if (e.err) return fail(c, A_DECODE, TLS_E_DECODE);
@@ -725,6 +903,10 @@ static int client_server_hello(tls_conn *c, const u8 *msg, size_t mlen)
         if (!ks || ks_group != c->group) return fail(c, A_ILLEGAL, TLS_E_HANDSHAKE);
         th_add(c, msg, mlen);
         if (share_finish(c, ks_group, ks, kslen)) return fail(c, A_ILLEGAL, TLS_E_HANDSHAKE);
+        if (psk) {
+            if (suite_by_id(c->cfg->resume->suite)->hash != s->hash || resume_peer(c, c->cfg->resume)) return fail(c, A_ILLEGAL, TLS_E_HANDSHAKE);
+            c->psk_on = c->resumed = 1;
+        }
         schedule13_handshake(c);
         set_traffic13(c, &c->rd, c->s_hs);
         c->state = ST_C13_WAIT_EE;
@@ -742,6 +924,19 @@ static int client_server_hello(tls_conn *c, const u8 *msg, size_t mlen)
         if (check_alpn(c, c->alpn)) return fail(c, A_ILLEGAL, TLS_E_ALPN);
     }
     th_add(c, msg, mlen);
+    if (psk) return fail(c, A_ILLEGAL, TLS_E_HANDSHAKE);
+    c->ocsp_ok = status; c->want_ticket = ticket;
+    const tls_session *rs = resumable(c);
+    if (sid.n && sid.n == (size_t)c->sidlen && !memcmp(sid.p, c->sid, sid.n)) {       /* our id back: the session goes on */
+        if (!rs || rs->version != TLS_V12 || rs->suite != suite || rs->ems != ems || resume_peer(c, rs)) return fail(c, A_ILLEGAL, TLS_E_HANDSHAKE);
+        c->resumed = 1;
+        memcpy(c->master, rs->secret, 48);
+        keys12(c);
+        if (check_chain(c)) return c->error;
+        c->state = ST_C12_WAIT_CCS;
+        return TLS_OK;
+    }
+    memcpy(c->sid, sid.p, sid.n > 32 ? 32 : sid.n); c->sidlen = sid.n > 32 ? 0 : (int)sid.n;
     c->state = ST_C12_WAIT_CERT;
     return TLS_OK;
 }
@@ -763,7 +958,8 @@ static int client_encrypted_extensions(tls_conn *c, const u8 *msg, size_t mlen)
         } else if (t == 43 || t == 51 || t == 44 || t == 41 || t == 13) return fail(c, A_ILLEGAL, TLS_E_DECODE);
     }
     th_add(c, msg, mlen);
-    c->state = ST_C13_WAIT_CERT_CR;
+    if (c->resumed && check_chain(c)) return c->error;            /* (the certificate may have run out since) */
+    c->state = c->resumed ? ST_C13_WAIT_FIN : ST_C13_WAIT_CERT_CR;
     return TLS_OK;
 }
 
@@ -778,6 +974,61 @@ static int client_certificate(tls_conn *c, const u8 *msg, size_t mlen)
     c->state = c->version == TLS_V13 ? ST_C13_WAIT_CV : ST_C12_WAIT_SKE;
     return TLS_OK;
 }
+
+static int certificate_status12(tls_conn *c, const u8 *msg, size_t mlen)       /* TLS 1.2: the stapled answer has a message of its own */
+{
+    rbuf r = { msg + 4, mlen - 4, 0 };
+    u32 type = r_n(&r, 1);
+    rbuf o = r_vec(&r, 3);
+    if (r.err || r.n || type != 1 || keep_staple(c, &o)) return fail(c, A_DECODE, TLS_E_DECODE);
+    c->ocsp_ok = 0;
+    th_add(c, msg, mlen);
+    return TLS_OK;
+}
+/* the server wants a certificate of ours: which signatures it takes */
+static int client_certificate_request(tls_conn *c, const u8 *msg, size_t mlen)
+{
+    rbuf r = { msg + 4, mlen - 4, 0 }, l = { NULL, 0, 0 };
+    c->nc_sigs = 0;
+    if (c->version == TLS_V13) {
+        rbuf ctx = r_vec(&r, 1), ex = r_vec(&r, 2);
+        if (r.err || r.n || ctx.n) return fail(c, A_DECODE, TLS_E_DECODE);
+        while (ex.n) { u32 t = r_n(&ex, 2); rbuf e = r_vec(&ex, 2); if (ex.err) return fail(c, A_DECODE, TLS_E_DECODE); if (t == 13) l = r_vec(&e, 2); }
+    } else {
+        rbuf types = r_vec(&r, 1);
+        l = r_vec(&r, 2);
+        rbuf names = r_vec(&r, 2);
+        if (r.err || r.n || types.err || names.err) return fail(c, A_DECODE, TLS_E_DECODE);
+    }
+    while (l.n >= 2 && c->nc_sigs < 32) c->c_sigs[c->nc_sigs++] = (u16)r_n(&l, 2);
+    c->cert_requested = 1;
+    th_add(c, msg, mlen);
+    return TLS_OK;
+}
+static u16 pick_sig(tls_conn *c, int tls13);
+static int send_certificate_verify(tls_conn *c, u16 scheme)
+{
+    u8 content[64 + 34 + HASH_MAX], sig[1024];
+    size_t slen;
+    int bad, alg, hash, curve;
+    if (c->version == TLS_V13) {
+        memset(content, 0x20, 64);
+        memcpy(content + 64, c->server ? "TLS 1.3, server CertificateVerify" : "TLS 1.3, client CertificateVerify", 34);
+        th_get(c, content + 98);
+        bad = sign_data(c, scheme, content, 98 + c->H->size, sig, &slen);
+    } else {                                      /* over all the messages so far */
+        bad = scheme_info(scheme, &alg, &hash, &curve);
+        hash_peek(hash == HASH_SHA384 ? &c->th384 : &c->th256, content);
+        if (!bad) bad = sign_digest(c, scheme, content, sig, &slen);
+    }
+    if (bad) return fail(c, A_INTERNAL, TLS_E_INTERNAL);
+    wbuf m;
+    hs_begin(&m, HT_CERTIFICATE_VERIFY);
+    w_u16(&m, scheme); w_u16(&m, (u32)slen); w_bytes(&m, sig, slen);
+    return send_hs(c, &m) < 0 ? c->error : 0;
+}
+/* the scheme to prove our certificate with, 0: we send an empty Certificate */
+static u16 client_sig(tls_conn *c) { return c->cfg->key && c->cfg->ncerts ? pick_sig(c, c->version == TLS_V13) : 0; }
 
 static int client_certificate_verify(tls_conn *c, const u8 *msg, size_t mlen)
 {
@@ -807,13 +1058,20 @@ static int client_finished13(tls_conn *c, const u8 *msg, size_t mlen)
     u8 ccs = 1;
     send_record(c, CT_CCS, &ccs, 1);
     set_traffic13(c, &c->wr, c->c_hs);
-    if (c->cert_requested && send_certificate(c, 1) < 0) return c->error;
+    if (c->cert_requested) {
+        u16 sc = client_sig(c);
+        if (send_certificate(c, !sc) < 0 || (sc && send_certificate_verify(c, sc))) return c->error;
+        if (sc) c->cert_requested = 2;
+    }
     wbuf m;
     hs_begin(&m, HT_FINISHED);
     u8 fin[HASH_MAX];
     finished13(c, c->c_hs, fin);
     w_bytes(&m, fin, c->H->size);
     if (send_hs(c, &m) < 0) return fail(c, A_INTERNAL, TLS_E_NOMEM);
+    u8 th[HASH_MAX];
+    th_get(c, th);
+    derive13(c, c->master, "res master", th, c->res_master);
     set_traffic13(c, &c->rd, s_ap);
     set_traffic13(c, &c->wr, c_ap);
     tls_wipe(c_ap, sizeof c_ap); tls_wipe(s_ap, sizeof s_ap);
@@ -867,24 +1125,30 @@ static int client_server_key_exchange(tls_conn *c, const u8 *msg, size_t mlen)
     return TLS_OK;
 }
 
+static int send_finished12(tls_conn *c)           /* ChangeCipherSpec, Finished */
+{
+    u8 ccs = 1, fin[12];
+    wbuf m;
+    send_record(c, CT_CCS, &ccs, 1);
+    c->wr.on = 1;
+    finished12(c, !c->server, fin);
+    hs_begin(&m, HT_FINISHED);
+    w_bytes(&m, fin, 12);
+    return send_hs(c, &m) < 0 ? c->error : 0;
+}
 static int client_server_hello_done(tls_conn *c, const u8 *msg, size_t mlen)
 {
     if (mlen != 4) return fail(c, A_DECODE, TLS_E_DECODE);
     th_add(c, msg, mlen);
-    if (c->cert_requested && send_certificate(c, 1) < 0) return c->error;
+    u16 sc = c->cert_requested ? client_sig(c) : 0;
+    if (c->cert_requested && send_certificate(c, !sc) < 0) return c->error;
     wbuf m;
     hs_begin(&m, HT_CLIENT_KEY_EXCHANGE);
     w_u8(&m, (u32)c->c_share_len); w_bytes(&m, c->c_share, (size_t)c->c_share_len);
     if (send_hs(c, &m) < 0) return c->error;
     keys12(c);                                   /* the session hash covers ClientKeyExchange */
-    u8 ccs = 1;
-    send_record(c, CT_CCS, &ccs, 1);
-    c->wr.on = 1;
-    u8 fin[12];
-    finished12(c, 1, fin);
-    hs_begin(&m, HT_FINISHED);
-    w_bytes(&m, fin, 12);
-    if (send_hs(c, &m) < 0) return c->error;
+    if (sc) { if (send_certificate_verify(c, sc)) return c->error; c->cert_requested = 2; }
+    if (send_finished12(c)) return c->error;
     c->state = ST_C12_WAIT_CCS;
     return TLS_OK;
 }
@@ -896,12 +1160,29 @@ static int client_finished12(tls_conn *c, const u8 *msg, size_t mlen)
     finished12(c, 0, fin);
     if (!ct_memeq(fin, msg + 4, 12)) return fail(c, A_DECRYPT, TLS_E_HANDSHAKE);
     th_add(c, msg, mlen);
+    if (c->resumed && send_finished12(c)) return c->error;       /* (the other way round: the server was first) */
     c->state = ST_DONE;
+    if (c->nst_len || (!c->resumed && c->sidlen)) {
+        if (c->nst_len) c->sidlen = 0;
+        new_session(c, c->master, 48, c->nst, c->nst_len, c->nst_life ? c->nst_life : TICKET_LIFE, 0);
+    }
     return TLS_DONE;
+}
+static int client_ticket12(tls_conn *c, const u8 *msg, size_t mlen)
+{
+    rbuf r = { msg + 4, mlen - 4, 0 };
+    c->nst_life = r_n(&r, 4);
+    rbuf t = r_vec(&r, 2);
+    if (r.err || r.n || !c->want_ticket) return fail(c, A_UNEXPECTED, TLS_E_DECODE);
+    c->want_ticket = 0;
+    tls_free(c->nst); c->nst_len = 0;
+    if (t.n && (c->nst = tls_alloc(t.n)) != NULL) { memcpy(c->nst, t.p, t.n); c->nst_len = t.n; } else c->nst = NULL;
+    th_add(c, msg, mlen);
+    return TLS_OK;
 }
 
 /* ---- server ------------------------------------------------------------------------------------------------- */
-static u16 server_pick_sig(tls_conn *c, int tls13)
+static u16 pick_sig(tls_conn *c, int tls13)       /* for our key among what the other side takes (c_sigs) */
 {
     const tls_privkey *k = c->cfg->key;
     static const u16 rsa13[] = { 0x0804, 0x0805, 0x0806 }, rsa12[] = { 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601 };
@@ -913,13 +1194,22 @@ static u16 server_pick_sig(tls_conn *c, int tls13)
         if (!c->nc_sigs && !tls13) return 0x0403;  /* TLS 1.2 default (RFC 5246 7.4.1.4.1, SHA-256 accepted widely) */
         return 0;
     }
-    const u16 *list = tls13 ? rsa13 : rsa12;
-    int n = tls13 ? 3 : 6;
+    static const u16 rsa12c[] = { 0x0804, 0x0805, 0x0401, 0x0501 };                       /* a client in TLS 1.2 signs a hash we have running: not SHA-512 */
+    const u16 *list = tls13 ? rsa13 : c->server ? rsa12 : rsa12c;
+    int n = tls13 ? 3 : c->server ? 6 : 4;
     for (int j = 0; j < n; j++) for (int i = 0; i < c->nc_sigs; i++) if (c->c_sigs[i] == list[j]) return list[j];
     if (!c->nc_sigs && !tls13) return 0x0401;
     return 0;
 }
 
+static void put_sigschemes(wbuf *m, int ext)
+{
+    if (ext) w_u16(m, 13);
+    size_t s = ext ? w_open(m, 2) : 0, l = w_open(m, 2);
+    for (size_t i = 0; i < sizeof sigschemes / sizeof sigschemes[0]; i++) if (ext || (sigschemes[i] != 0x0806 && sigschemes[i] != 0x0601)) w_u16(m, sigschemes[i]);
+    w_close(m, l, 2);
+    if (ext) w_close(m, s, 2);
+}
 static int server_send_flight13(tls_conn *c)
 {
     wbuf m;
@@ -937,6 +1227,7 @@ static int server_send_flight13(tls_conn *c)
         return fail(c, A_ILLEGAL, TLS_E_HANDSHAKE);
     }
     w_u16(&m, 51); w_u16(&m, (u32)len + 4); w_u16(&m, c->group); w_u16(&m, (u32)len); w_bytes(&m, share, (size_t)len);
+    if (c->psk_on) { w_u16(&m, 41); w_u16(&m, 2); w_u16(&m, 0); }
     w_close(&m, e, 2);
     if (send_hs(c, &m) < 0) return c->error;
     schedule13_handshake(c);
@@ -947,17 +1238,17 @@ static int server_send_flight13(tls_conn *c)
     e = w_open(&m, 2);
     if (c->alpn[0]) { w_u16(&m, 16); size_t a = w_open(&m, 2); put_alpn(&m, c->alpn); w_close(&m, a, 2); }
     w_close(&m, e, 2);
-    if (send_hs(c, &m) < 0 || send_certificate(c, 0) < 0) return c->error;
-    /* CertificateVerify */
-    u8 content[64 + 34 + HASH_MAX], sig[1024];
-    size_t slen;
-    memset(content, 0x20, 64);
-    memcpy(content + 64, "TLS 1.3, server CertificateVerify", 34);
-    th_get(c, content + 98);
-    if (sign_data(c, c->sig_choice, content, 98 + c->H->size, sig, &slen)) return fail(c, A_INTERNAL, TLS_E_INTERNAL);
-    hs_begin(&m, HT_CERTIFICATE_VERIFY);
-    w_u16(&m, c->sig_choice); w_u16(&m, (u32)slen); w_bytes(&m, sig, slen);
     if (send_hs(c, &m) < 0) return c->error;
+    int ask = c->cfg->client_cert && !c->psk_on;
+    if (ask) {                                    /* CertificateRequest */
+        hs_begin(&m, HT_CERTIFICATE_REQUEST);
+        w_u8(&m, 0);
+        e = w_open(&m, 2);
+        put_sigschemes(&m, 1);
+        w_close(&m, e, 2);
+        if (send_hs(c, &m) < 0) return c->error;
+    }
+    if (!c->psk_on && (send_certificate(c, 0) < 0 || send_certificate_verify(c, c->sig_choice))) return c->error;
     u8 fin[HASH_MAX];
     finished13(c, c->s_hs, fin);
     hs_begin(&m, HT_FINISHED);
@@ -968,10 +1259,20 @@ static int server_send_flight13(tls_conn *c)
     memcpy(c->hs_secret, c_ap, c->H->size);      /* kept until the client's Finished */
     set_traffic13(c, &c->wr, s_ap);
     tls_wipe(s_ap, sizeof s_ap);
-    c->state = ST_S13_WAIT_FIN;
+    c->state = ask ? ST_S13_WAIT_CERT : ST_S13_WAIT_FIN;
     return TLS_OK;
 }
 
+static int server_ticket12(tls_conn *c)           /* promised in the ServerHello: a ticket, or an empty one */
+{
+    if (!c->want_ticket) return 0;
+    u8 t[600];
+    size_t tn = c->client_auth ? 0 : ticket_make(c, c->master, 48, t);
+    wbuf m;
+    hs_begin(&m, HT_NEW_SESSION_TICKET);
+    w_u16(&m, 0); w_u16(&m, TICKET_LIFE); w_u16(&m, (u32)tn); w_bytes(&m, t, tn);
+    return send_hs(c, &m) < 0 ? c->error : 0;
+}
 static int server_send_flight12(tls_conn *c)
 {
     wbuf m;
@@ -980,15 +1281,23 @@ static int server_send_flight12(tls_conn *c)
     hs_begin(&m, HT_SERVER_HELLO);
     w_u16(&m, TLS_V12);
     w_bytes(&m, c->srandom, 32);
-    w_u8(&m, 0);                                 /* no session id: no resumption */
+    if (c->resumed) { w_u8(&m, (u32)c->sidlen); w_bytes(&m, c->sid, (size_t)c->sidlen); } else w_u8(&m, 0);         /* our tickets need no ids */
     w_u16(&m, c->si->id); w_u8(&m, 0);
     size_t e = w_open(&m, 2);
     if (c->ems) { w_u16(&m, 23); w_u16(&m, 0); }
     if (c->c_renego) { w_u16(&m, 0xff01); w_u16(&m, 1); w_u8(&m, 0); }
+    if (c->want_ticket) { w_u16(&m, 35); w_u16(&m, 0); }
     w_u16(&m, 11); w_u16(&m, 2); w_u8(&m, 1); w_u8(&m, 0);
     if (c->alpn[0]) { w_u16(&m, 16); size_t a = w_open(&m, 2); put_alpn(&m, c->alpn); w_close(&m, a, 2); }
     w_close(&m, e, 2);
-    if (send_hs(c, &m) < 0 || send_certificate(c, 0) < 0) return c->error;
+    if (send_hs(c, &m) < 0) return c->error;
+    if (c->resumed) {
+        keys12(c);
+        if (server_ticket12(c) || send_finished12(c)) return c->error;
+        c->state = ST_S12_WAIT_CCS;
+        return TLS_OK;
+    }
+    if (send_certificate(c, 0) < 0) return c->error;
     /* ServerKeyExchange */
     u8 share[1 + 2 * EC_MAX_BYTES], sig[1024];
     int len;
@@ -1005,9 +1314,16 @@ static int server_send_flight12(tls_conn *c)
     w_u8(&m, 3); w_u16(&m, c->group); w_u8(&m, (u32)len); w_bytes(&m, share, (size_t)len);
     w_u16(&m, c->sig_choice); w_u16(&m, (u32)slen); w_bytes(&m, sig, slen);
     if (send_hs(c, &m) < 0) return c->error;
+    if (c->cfg->client_cert) {                    /* CertificateRequest: RSA or ECDSA, from anybody */
+        hs_begin(&m, HT_CERTIFICATE_REQUEST);
+        w_u8(&m, 2); w_u8(&m, 1); w_u8(&m, 64);
+        put_sigschemes(&m, 0);
+        w_u16(&m, 0);
+        if (send_hs(c, &m) < 0) return c->error;
+    }
     hs_begin(&m, HT_SERVER_HELLO_DONE);
     if (send_hs(c, &m) < 0) return c->error;
-    c->state = ST_S12_WAIT_CKE;
+    c->state = c->cfg->client_cert ? ST_S12_WAIT_CERT : ST_S12_WAIT_CKE;
     return TLS_OK;
 }
 
@@ -1025,7 +1341,9 @@ static int server_client_hello(tls_conn *c, const u8 *msg, size_t mlen)
     int second = c->hrr;                          /* ClientHello after our HelloRetryRequest */
     if (!second) { memcpy(c->crandom, random, 32); memcpy(c->sid, sid.p, sid.n); c->sidlen = (int)sid.n; }
     c->c_v13 = c->c_v12 = 0; c->c_share_len = 0; c->nc_groups = 0; c->nc_sigs = 0;
-    int has_sv = 0, has_ks = 0;
+    int has_sv = 0, has_ks = 0, psk_dhe = 0;
+    rbuf psk_ext = { NULL, 0, 0 }, tkt = { NULL, 0, 0 };
+    c->want_ticket = 0;
     while (exts.n) {
         u16 t = (u16)r_n(&exts, 2);
         rbuf e = r_vec(&exts, 2);
@@ -1064,6 +1382,9 @@ static int server_client_hello(tls_conn *c, const u8 *msg, size_t mlen)
         }
         case 23: c->c_ems = 1; break;
         case 0xff01: c->c_renego = 1; break;
+        case 35: tkt = e; c->want_ticket = c->cfg->ticket_key != NULL; break;
+        case 45: { rbuf l = r_vec(&e, 1); while (l.n) if (r_n(&l, 1) == 1) psk_dhe = 1; break; }
+        case 41: if (exts.n) return fail(c, A_ILLEGAL, TLS_E_DECODE); psk_ext = e; break;        /* the last one */
         case 43: {
             rbuf l = r_vec(&e, 1);
             has_sv = 1;
@@ -1109,8 +1430,34 @@ static int server_client_hello(tls_conn *c, const u8 *msg, size_t mlen)
     if (!pick || (second && pick != c->si)) return fail(c, A_HANDSHAKE_FAILURE, TLS_E_HANDSHAKE);
     c->si = pick;
     c->H = hash_get(pick->hash);
-    c->sig_choice = server_pick_sig(c, use13);
+    c->sig_choice = pick_sig(c, use13);
     if (!c->sig_choice) return fail(c, A_HANDSHAKE_FAILURE, TLS_E_HANDSHAKE);
+    c->psk_on = 0;
+    if (use13 && psk_ext.n && psk_dhe && c->cfg->ticket_key && !c->cfg->client_cert) {     /* the first ticket that is ours */
+        const u8 *end = psk_ext.p;
+        rbuf ids = r_vec(&psk_ext, 2);
+        end = psk_ext.p;                          /* where the binders begin */
+        rbuf bs = r_vec(&psk_ext, 2), id = r_vec(&ids, 2);
+        r_n(&ids, 4);
+        rbuf b = r_vec(&bs, 1);
+        if (psk_ext.err || psk_ext.n || id.err || ids.err || b.err) return fail(c, A_DECODE, TLS_E_DECODE);
+        const suite_t *ts;
+        int ems;
+        if (!ticket_take(c, id.p, id.n, &cs, c->psk, &c->psk_len, &ts, &ems) && ts->hash == pick->hash) {
+            u8 want[HASH_MAX];
+            psk_binder(c, c->H, c->psk, c->psk_len, msg, (size_t)(end - msg), want);
+            if (b.n != c->H->size || !ct_memeq(want, b.p, b.n)) return fail(c, A_DECRYPT, TLS_E_HANDSHAKE);
+            c->psk_on = c->resumed = 1;
+        }
+    } else if (use12 && tkt.n && !c->cfg->client_cert) {
+        const suite_t *ts;
+        int ems, n;
+        if (!ticket_take(c, tkt.p, tkt.n, &cs, c->master, &n, &ts, &ems) && n == 48 && ems == c->c_ems && ts->kx == pick->kx) {
+            c->si = ts; c->H = hash_get(ts->hash); c->resumed = 1;
+            if (!c->sidlen) c->resumed = 0;       /* (we could not tell the client) */
+        }
+        if (!c->resumed) { c->si = pick; c->H = hash_get(pick->hash); }
+    }
     if (use13) {
         if (!has_ks) return fail(c, A_MISSING_EXT, TLS_E_HANDSHAKE);
         if (!c->c_share_len) {
@@ -1167,7 +1514,43 @@ static int server_client_key_exchange(tls_conn *c, const u8 *msg, size_t mlen)
     if (share_finish(c, c->group, pt.p, pt.n)) return fail(c, A_ILLEGAL, TLS_E_HANDSHAKE);
     th_add(c, msg, mlen);
     keys12(c);
-    c->state = ST_S12_WAIT_CCS;
+    c->state = c->client_auth ? ST_S12_WAIT_CV : ST_S12_WAIT_CCS;
+    return TLS_OK;
+}
+
+/* the client's certificate (it may have none) and the proof of its key */
+static int server_certificate(tls_conn *c, const u8 *msg, size_t mlen)
+{
+    rbuf r = { msg + 4, mlen - 4, 0 };
+    int pr = parse_certificate(c, &r);
+    if (pr) return fail(c, pr == -2 ? A_BAD_CERT : A_DECODE, pr == -2 ? TLS_E_CERT : TLS_E_DECODE);
+    th_add(c, msg, mlen);
+    if (!c->npeer && c->cfg->client_cert > 1) return fail(c, c->version == TLS_V13 ? A_CERT_REQUIRED : A_HANDSHAKE_FAILURE, TLS_E_CERT);
+    if (c->npeer) { if (check_chain(c)) return c->error; c->client_auth = 1; }
+    c->state = c->version == TLS_V13 ? c->npeer ? ST_S13_WAIT_CV : ST_S13_WAIT_FIN : ST_S12_WAIT_CKE;
+    return TLS_OK;
+}
+static int server_certificate_verify(tls_conn *c, const u8 *msg, size_t mlen)
+{
+    rbuf r = { msg + 4, mlen - 4, 0 };
+    u16 scheme = (u16)r_n(&r, 2);
+    rbuf sig = r_vec(&r, 2);
+    if (r.err || r.n) return fail(c, A_DECODE, TLS_E_DECODE);
+    u8 content[64 + 34 + HASH_MAX];
+    int bad, alg, hash, curve;
+    if (c->version == TLS_V13) {
+        memset(content, 0x20, 64);
+        memcpy(content + 64, "TLS 1.3, client CertificateVerify", 34);
+        th_get(c, content + 98);
+        bad = verify_sig(c, scheme, content, 98 + c->H->size, sig.p, sig.n);
+    } else {
+        bad = scheme_info(scheme, &alg, &hash, &curve) || (hash != HASH_SHA256 && hash != HASH_SHA384) || (alg == SIGALG_ECDSA) != (c->peer[0]->key_type == KEY_EC);
+        if (!bad) { hash_peek(hash == HASH_SHA384 ? &c->th384 : &c->th256, content); bad = x509_verify_hash(c->peer[0], alg, hash, -1, content, sig.p, sig.n); }
+        c->peer_sigscheme = scheme;
+    }
+    if (bad) return fail(c, A_DECRYPT, TLS_E_SIGNATURE);
+    th_add(c, msg, mlen);
+    c->state = c->version == TLS_V13 ? ST_S13_WAIT_FIN : ST_S12_WAIT_CCS;
     return TLS_OK;
 }
 
@@ -1178,14 +1561,9 @@ static int server_finished12(tls_conn *c, const u8 *msg, size_t mlen)
     finished12(c, 1, fin);
     if (!ct_memeq(fin, msg + 4, 12)) return fail(c, A_DECRYPT, TLS_E_HANDSHAKE);
     th_add(c, msg, mlen);
-    u8 ccs = 1;
-    send_record(c, CT_CCS, &ccs, 1);
-    c->wr.on = 1;
-    finished12(c, 0, fin);
-    wbuf m;
-    hs_begin(&m, HT_FINISHED);
-    w_bytes(&m, fin, 12);
-    if (send_hs(c, &m) < 0) return c->error;
+    if (!c->resumed) {
+        if (server_ticket12(c) || send_finished12(c)) return c->error;
+    }
     c->state = ST_DONE;
     return TLS_DONE;
 }
@@ -1200,6 +1578,20 @@ static int server_finished13(tls_conn *c, const u8 *msg, size_t mlen)
     set_traffic13(c, &c->rd, c->hs_secret);      /* the client application secret kept there */
     tls_wipe(c->hs_secret, sizeof c->hs_secret);
     c->state = ST_DONE;
+    if (c->cfg->ticket_key && !c->client_auth) {  /* NewSessionTicket */
+        u8 th[HASH_MAX], psk[HASH_MAX], nonce = 0, t[600], add[4];
+        th_get(c, th);
+        derive13(c, c->master, "res master", th, c->res_master);
+        hkdf_expand_label(c->H, c->res_master, "resumption", &nonce, 1, psk, c->H->size);
+        size_t tn = ticket_make(c, psk, (int)c->H->size, t);
+        tls_random(add, 4);
+        wbuf m;
+        hs_begin(&m, HT_NEW_SESSION_TICKET);
+        w_u16(&m, 0); w_u16(&m, TICKET_LIFE); w_bytes(&m, add, 4); w_u8(&m, 1); w_u8(&m, nonce); w_u16(&m, (u32)tn); w_bytes(&m, t, tn); w_u16(&m, 0);
+        if (tn && send_hs(c, &m) < 0) return c->error;
+        if (!tn) w_free(&m);
+        tls_wipe(psk, sizeof psk);
+    }
     return TLS_DONE;
 }
 
@@ -1211,22 +1603,27 @@ static int handle_message(tls_conn *c, const u8 *msg, size_t mlen)
     case ST_C_WAIT_SH: if (t == HT_SERVER_HELLO) return client_server_hello(c, msg, mlen); break;
     case ST_C13_WAIT_EE: if (t == HT_ENCRYPTED_EXTENSIONS) return client_encrypted_extensions(c, msg, mlen); break;
     case ST_C13_WAIT_CERT_CR:
-        if (t == HT_CERTIFICATE_REQUEST) { c->cert_requested = 1; th_add(c, msg, mlen); c->state = ST_C13_WAIT_CERT; return TLS_OK; }
+        if (t == HT_CERTIFICATE_REQUEST) { int r = client_certificate_request(c, msg, mlen); if (!r) c->state = ST_C13_WAIT_CERT; return r; }
         /* fall through */
     case ST_C13_WAIT_CERT: if (t == HT_CERTIFICATE) return client_certificate(c, msg, mlen); break;
     case ST_C13_WAIT_CV: if (t == HT_CERTIFICATE_VERIFY) return client_certificate_verify(c, msg, mlen); break;
     case ST_C13_WAIT_FIN: if (t == HT_FINISHED) return client_finished13(c, msg, mlen); break;
     case ST_C12_WAIT_CERT: if (t == HT_CERTIFICATE) return client_certificate(c, msg, mlen); break;
-    case ST_C12_WAIT_SKE: if (t == HT_SERVER_KEY_EXCHANGE) return client_server_key_exchange(c, msg, mlen); break;
+    case ST_C12_WAIT_SKE:
+        if (t == HT_CERTIFICATE_STATUS && c->ocsp_ok) return certificate_status12(c, msg, mlen);
+        if (t == HT_SERVER_KEY_EXCHANGE) return client_server_key_exchange(c, msg, mlen);
+        break;
     case ST_C12_WAIT_SHD:
-        if (t == HT_CERTIFICATE_REQUEST && !c->cert_requested) { c->cert_requested = 1; th_add(c, msg, mlen); return TLS_OK; }
+        if (t == HT_CERTIFICATE_REQUEST && !c->cert_requested) return client_certificate_request(c, msg, mlen);
         if (t == HT_SERVER_HELLO_DONE) return client_server_hello_done(c, msg, mlen);
         break;
     case ST_C12_WAIT_CCS:
-        if (t == HT_NEW_SESSION_TICKET) { th_add(c, msg, mlen); return TLS_OK; }   /* only if offered; accept and ignore */
+        if (t == HT_NEW_SESSION_TICKET) return client_ticket12(c, msg, mlen);
         break;
     case ST_C12_WAIT_FIN: if (t == HT_FINISHED) return client_finished12(c, msg, mlen); break;
     case ST_S_WAIT_CH: if (t == HT_CLIENT_HELLO) return server_client_hello(c, msg, mlen); break;
+    case ST_S12_WAIT_CERT: case ST_S13_WAIT_CERT: if (t == HT_CERTIFICATE) return server_certificate(c, msg, mlen); break;
+    case ST_S12_WAIT_CV: case ST_S13_WAIT_CV: if (t == HT_CERTIFICATE_VERIFY) return server_certificate_verify(c, msg, mlen); break;
     case ST_S12_WAIT_CKE:
         if (t == HT_CLIENT_KEY_EXCHANGE) return server_client_key_exchange(c, msg, mlen);
         break;
@@ -1403,7 +1800,16 @@ static int post_handshake(tls_conn *c, const u8 *p, size_t n)
         if (n < 4) return fail(c, A_UNEXPECTED, TLS_E_DECODE);
         size_t ml = (size_t)p[1] << 16 | (size_t)p[2] << 8 | p[3];
         if (n < 4 + ml) return fail(c, A_UNEXPECTED, TLS_E_DECODE);
-        if (p[0] == HT_NEW_SESSION_TICKET && !c->server) { /* resumption is not supported: ignore */ }
+        if (p[0] == HT_NEW_SESSION_TICKET && !c->server) {
+            rbuf r = { p + 4, ml, 0 };
+            u32 life = r_n(&r, 4), add = r_n(&r, 4);
+            rbuf nonce = r_vec(&r, 1), t = r_vec(&r, 2), ex = r_vec(&r, 2);
+            if (r.err || r.n || ex.err || !t.n) return fail(c, A_DECODE, TLS_E_DECODE);
+            u8 psk[HASH_MAX];
+            hkdf_expand_label(c->H, c->res_master, "resumption", nonce.p, nonce.n, psk, c->H->size);
+            new_session(c, psk, (int)c->H->size, t.p, t.n, life, add);
+            tls_wipe(psk, sizeof psk);
+        }
         else if (p[0] == HT_KEY_UPDATE && ml == 1 && p[4] <= 1) {
             u8 ns[HASH_MAX];
             hkdf_expand_label(c->H, c->rd.secret, "traffic upd", NULL, 0, ns, c->H->size);
@@ -1479,6 +1885,7 @@ void tls_conn_free(tls_conn *c)
     drop_peer(c);
     tls_free(c->hs);
     tls_free(c->cookie);
+    tls_free(c->nst); tls_free(c->staple);
     w_free(&c->out);
     tls_wipe(c, sizeof *c);
     tls_free(c);
@@ -1499,11 +1906,13 @@ void tls_get_info(const tls_conn *c, tls_info *i)
     i->sigscheme = c->server ? c->sig_choice : c->peer_sigscheme;
     i->ems = c->ems;
     i->hrr = c->hrr;
+    i->resumed = c->resumed; i->cert_requested = c->cert_requested;
     memcpy(i->alpn, c->alpn, sizeof i->alpn);
     memcpy(i->sni, c->sni, sizeof i->sni);
 }
 
 int tls_peer_certs(const tls_conn *c, x509 *const **certs) { *certs = c->peer; return c->npeer; }
+int tls_stapled_ocsp(const tls_conn *c, const u8 **der, size_t *len) { if (!c->staple) return -1; *der = c->staple; *len = c->staple_len; return 0; }
 const x509_chain *tls_verify_result(const tls_conn *c) { return c->chain_checked ? &c->chain : NULL; }
 int tls_last_alert(const tls_conn *c, int *sent) { if (sent) *sent = c->alert_sent && !c->alert_recv; return c->last_alert; }
 

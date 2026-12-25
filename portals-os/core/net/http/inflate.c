@@ -16,7 +16,7 @@
 #define MAXLCODES 286
 #define MAXDCODES 30
 
-typedef struct { u16 count[MAXBITS + 1]; u16 symbol[MAXLCODES]; } huff;
+typedef struct { u16 count[MAXBITS + 1]; u16 symbol[MAXLCODES + 2]; } huff;   /* the fixed table has 288 codes */
 
 enum { S_WRAP_HDR, S_BLOCK_HDR, S_STORED, S_CODES, S_COPY, S_TRAILER, S_DONE, S_ERROR };
 
@@ -128,13 +128,13 @@ static const u8  DEXT[30]  = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7
 
 static int fixed_tables(inflater *z)
 {
-    u8 l[MAXLCODES + 2];
+    u8 l[288];                                   /* all 288 count, though 286 and 287 never occur: they push the 9-bit codes up */
     int s = 0;
     for (; s < 144; s++) l[s] = 8;
     for (; s < 256; s++) l[s] = 9;
     for (; s < 280; s++) l[s] = 7;
     for (; s < 288; s++) l[s] = 8;
-    build(&z->lit, l, 286);
+    build(&z->lit, l, 288);
     for (s = 0; s < 30; s++) l[s] = 5;
     build(&z->dist, l, 30);
     return 0;

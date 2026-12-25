@@ -1,7 +1,7 @@
 /*
  * usb.h - the Portals USB stack: what the host controller drivers (xhci.c,
  * ehci.c, uhci.c, ohci.c), the USB core (usb.c: enumeration, hubs, the USB
- * thread) and the class drivers (hid.c, msc.c) share.
+ * thread) and the class drivers (hid.c, msc.c, xpad.c, uac.c) share.
  *
  * Layers:
  *   host controller driver  --usb_hc_ops-->  usb.c  <--usb_class--  class drivers
@@ -24,8 +24,14 @@
  *     done (they also look at the event ring themselves if an interrupt
  *     seems lost, so a machine without working MSI still makes progress).
  *
- * Out of scope so far: isochronous transfers (audio, webcams), streams
- * (UAS), USB 3 hubs' SuperSpeed half, power management (suspend / LPM).
+ *   - Isochronous transfers (usb_iso_open): the controller keeps `packets`
+ *     packets queued and calls the client from interrupt context: fill() for
+ *     the next OUT packet, done() when a packet was sent or received. The
+ *     endpoint belongs to an alternate setting the class driver chooses: it makes
+ *     the usb_ep itself, opens it, then sends SET_INTERFACE.
+ *
+ * Out of scope so far: streams (UAS), USB 3 hubs' SuperSpeed half, power
+ * management (suspend / LPM).
  */
 #ifndef PORTALS_USB_H
 #define PORTALS_USB_H
@@ -125,6 +131,13 @@ typedef struct usb_dev {
 /* Interrupt-endpoint callback: runs in interrupt context (see above). len < 0 = error. */
 typedef void (*usb_intr_cb)(usb_ep *ep, void *ctx, const u8 *data, int len);
 
+/* The user of an isochronous endpoint. Both run in interrupt context with the controller locked: no usb_* calls but usb_defer. */
+typedef struct usb_iso_client {
+    int  (*fill)(void *ctx, u8 *buf, int max);              /* OUT: the next packet; returns its length (0: an empty packet) */
+    void (*done)(void *ctx, const u8 *data, int len);       /* OUT: len bytes went out (data NULL); IN: len bytes came; < 0: the packet was lost */
+    void *ctx;
+} usb_iso_client;
+
 typedef struct usb_hc_ops {
     /* Root ports (1-based). port_status: 1 if a device is connected; *changed = the
      * connection changed since the last call (change bits are cleared).
@@ -142,6 +155,10 @@ typedef struct usb_hc_ops {
     int  (*intr_start)(usb_ep *ep, u16 len, usb_intr_cb cb, void *ctx);
     void (*dev_gone)(usb_dev *d);                    /* abort all transfers, stop callbacks */
     void (*dev_remove)(usb_dev *d);                  /* free the address and controller state */
+    /* iso_open: uep->dev, addr, type, mps, mult, interval are set; reserves the bandwidth and starts (thread context). iso_close: no
+     * callback runs any more when it returns; also for a device that is gone. */
+    int  (*iso_open)(usb_ep *ep, int packets, const usb_iso_client *c);
+    void (*iso_close)(usb_ep *ep);
     void (*stop)(struct usb_hc *hc);                 /* S3: no device is left; halt, no interrupts */
     int  (*start)(struct usb_hc *hc);                /* after S3 (or a refusal): reset, program, run */
 } usb_hc_ops;
@@ -192,13 +209,15 @@ int  usb_get_descriptor(usb_dev *d, u8 type, u8 index, u16 lang, void *buf, u16 
 int  usb_set_interface(usb_dev *d, u8 iface, u8 alt);
 int  usb_bulk(usb_ep *ep, void *data, u32 len, u32 timeout_ms);   /* bytes transferred or < 0 */
 int  usb_intr_start(usb_ep *ep, u16 len, usb_intr_cb cb, void *ctx);
+int  usb_iso_open(usb_ep *ep, int packets, const usb_iso_client *c);
+void usb_iso_close(usb_ep *ep);
 int  usb_clear_halt(usb_ep *ep);
 usb_ep   *usb_find_ep(usb_iface *i, int type, int in);
 const u8 *usb_find_desc(usb_dev *d, usb_iface *i, u8 type);    /* class descriptor inside the interface */
 void usb_defer(void (*fn)(void *), void *arg);       /* run fn(arg) in the USB thread (any context) */
 void usb_defer_cancel(void *arg);
 void usb_wake(void);
-extern const usb_class usb_hid_class, usb_msc_class;
+extern const usb_class usb_hid_class, usb_msc_class, usb_xpad_class, usb_uac_class;
 
 /* small helpers */
 static inline u16 le16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }

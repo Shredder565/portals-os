@@ -79,11 +79,33 @@ memory map, `ExitBootServices`). After that the machine is ours.
   (`usb.c`: enumeration, USB 2 hubs with transaction translators, the `usb` thread and
   shell command), HID keyboards/mice/tablets (`hid.c`: same input events as PS/2;
   tablets as absolute positions) and mass storage (`msc.c`: bulk-only SCSI; sticks get
-  the next drive letter and lose it when unplugged). Not yet: EHCI/UHCI/OHCI (old PCs),
-  isochronous transfers (audio, webcams), USB 3 hubs' SuperSpeed half.
+  the next drive letter and lose it when unplugged). EHCI, UHCI and OHCI too, and isochronous
+  transfers on all four (sound). Not yet: webcams, USB 3 hubs' SuperSpeed half.
   `tests/usb/run.sh` (part of `test.sh`'s extra tests) boots QEMU without PS/2 and with
   a USB keyboard, mouse, hub, tablet and two sticks, types, moves the pointer on the
   desktop, reads/writes files and unplugs/re-plugs devices.
+
+- **Game controllers** (`drivers/input/gamepad*.c`, `drivers/usb/xpad.c`): pads that describe themselves
+  (HID, any button/axis layout), Xbox 360 and Xbox One/Series (their own USB interfaces), DualShock 4
+  and DualSense over USB; vibration, hot-plug. Programs see them through XInput (four slots, Sony and
+  generic pads included, unlike Windows), DirectInput 8 (keyboard, mouse and joystick; no force
+  feedback effects), `joyGetPosEx` and raw input with `hid.dll`'s `HidP_*`. Shell: `gamepad`; Settings >
+  System > Controllers shows buttons and axes and tests the motors. Not done: Bluetooth and wireless
+  receivers, the old `dinput.dll`, `RIDEV_NOLEGACY`, `HidD_*`. Tests: `tests/usb/host/run-host.sh`
+  (reports, fuzzing), `tests/usb/run-pads.sh` (models of the five pads over usbredir into QEMU: the
+  real USB drivers, but **no real pad yet**).
+- **USB sound** (`drivers/usb/uac*.c`): USB Audio Class 1.0 and 2.0, playback and recording, the
+  device's volume and mute, its clock (2.0), asynchronous feedback; 1 or 2 channels, 16/24/32 bits.
+  A device that is plugged in becomes the default and gives it back when it goes; running streams move along.
+  Not done: implicit feedback, more than two channels, MIDI, volume keys. `tests/usb/run-sound.sh`.
+
+### Installing to a disk (`drivers/setup`, `apps/setup`)
+
+`portals-setup.exe` ("Install Portals") puts Portals on a whole disk or into the free space next to
+Windows or Linux, repairs its start-up and removes it. The rules that protect other people's data,
+what is on the disk afterwards and the limits: `drivers/setup/README.md`. Start from a USB stick with
+`out/portals-core.img` (not the CD image: from a CD there is no C: to copy from), type `desktop`, then Start > Install
+Portals. Tests: `tests/setup/run.sh`.
 
 ### Laptops: ACPI, power, touchpads (`drivers/acpi`, `drivers/i2c`, `drivers/input`)
 
@@ -259,18 +281,28 @@ code. The kernel keeps running.
   time fields, `RtlCaptureStackBackTrace`, Rtl names of the synchronisation functions;
   `Nt*` also as `Zw*`. Portals reports **Windows 11 23H2 (10.0.22631)** everywhere
   (`RtlGetVersion`, `GetVersionEx`, `VerifyVersionInfo`/`IsWindows10OrGreater`, the PEB).
-- **kernel32** (`k32x.c`): `GetSystemInfo`, `GlobalMemoryStatusEx`, time and time zone
-  (UTC), `FormatMessageA/W` (system messages, inserts), `MultiByteToWideChar`/
+- **kernel32** (`k32x.c`): `GetSystemInfo`, `GlobalMemoryStatusEx`, time and time zones
+  (below), `FormatMessageA/W` (system messages, inserts), `MultiByteToWideChar`/
   `WideCharToMultiByte` (UTF-8 with error checks, 1252, 437, 850, Latin-1), `GetCPInfo(Ex)`,
-  `IsProcessorFeaturePresent` (CPUID), SLists, FLS with callbacks, locales (en-US:
-  `GetLocaleInfoEx`, `LCMapStringEx`, `CompareStringEx`...), `ExpandEnvironmentStrings`,
+  `IsProcessorFeaturePresent` (CPUID), SLists, FLS with callbacks, locales
+  (below), `ExpandEnvironmentStrings`,
   `OutputDebugString` (to the kernel log / serial port). The ANSI code page
   (`GetACP`) is UTF-8 (65001), like Windows 11 with the UTF-8 option, because the A
   file functions, the command line, the environment and the console are UTF-8
   (`PORTALS_ACP` in `user.h`).
+- **Time zones, languages, keyboards** (`win32/nls`):
+  - all time zones of the IANA database under Windows' names, with daylight saving, in the
+    registry and the zone functions; the hardware clock can hold UTC or local time (dual boot); an SNTP client
+    checks every reply and can be switched off in Settings;
+  - 18 regions (en-US, en-GB, de-DE, fr-FR, es-ES, it-IT, pt-BR, nl-NL, pl-PL, sv-SE, tr-TR, ru-RU, uk-UA, ja-JP,
+    ko-KR, zh-CN, ar-SA, he-IL) with dates, numbers, currency, sorting and case; normalisation; code pages
+    1250-1258, 437, 850, 932, 936, 949, 950;
+  - 28 keyboard layouts with AltGr and dead keys. Win+Space or Alt+Shift switches; the taskbar and the
+    sign-in screen show the layout, Settings and the first start choose it. Japanese, Korean and Chinese have no
+    input method: those layouts type Latin letters.
 - **KUSER_SHARED_DATA** (`src/kuser.c`, mapping in `mm.c`): the read-only page every
   process sees at `0x7FFE0000`, Windows 10/11 x64 layout. The timer updates the tick count,
-  interrupt time and system time on every tick (1 ms); it also has the time zone bias (UTC),
+  interrupt time and system time on every tick (1 ms); it also has the time zone bias,
   version 10.0 build 22631, product type, processor features, number of CPUs and of physical
   pages, safe boot mode 0, the QPC frequency. User space starts above the identity map
   (>= 4 GB, more with `-m 6G`), so `0x7FFE0000` is free in every process: each one gets a
@@ -313,6 +345,31 @@ code. The kernel keeps running.
   the `strtol` family with overflow, wide strings, `*_s` functions, time
   (`gmtime`/`localtime`/`mktime`/`strftime`, UTC), a libm on the x87 unit, `setjmp`/
   `longjmp`, introsort `qsort`.
+
+### Direct2D, DirectWrite and WIC (`win32/d2d1`, `win32/dwrite`, `win32/wincodec`)
+
+Three DLLs of our own in `C:\PORTALS\SYSTEM`, drawn by the CPU onto 32-bit pictures; no graphics card is needed
+or used. Details and the full lists: the README of each folder.
+
+What works:
+
+- **Direct2D** (`d2d1.dll`, about 350 KB): the 1.0 interfaces and the device context of 1.1. Targets: a window, a DC,
+  a WIC bitmap, a DXGI surface, a swap chain's back buffer (`IDXGIFactory2::CreateSwapChainForHwnd`). Solid, linear,
+  radial and bitmap brushes; lines, rectangles, rounded rectangles, ellipses, paths, transformed, grouped and combined
+  geometries, filled or stroked (caps, joins, dashes), antialiased; clips; layers with opacity and a geometry as mask;
+  bitmaps; text; bounds, hit tests, areas, triangles.
+- **DirectWrite** (`dwrite.dll`): besides fonts, outlines and glyph pictures now text formats and layouts (wrapping,
+  alignment, trimming, ranges of font, size, weight, underline, strikethrough and effects, inline objects, metrics, hit
+  testing, right-to-left text, other fonts for missing characters) and the text analyzer (scripts, levels, line breaks,
+  glyphs), on the same shaper as Uniscribe and GDI.
+- **WIC** (`windowscodecs.dll`): reads PNG, JPEG (baseline) and BMP, converts formats, scales, clips, turns, keeps
+  bitmaps in memory, writes PNG. `CoCreateInstance` finds it.
+
+What does not: Direct2D effects, command lists, colour profiles and printing; ClearType (text is antialiased in grey);
+cubic scaling (it is linear); vertical text; Indic and Khmer shaping; colour, variable and CFF fonts; GIF, TIFF and ICO
+pictures, metadata, writing JPEG. GDI+ is still not implemented.
+
+`tests/d2d/run.sh` checks all this (`D2D_TESTS=0 ./test.sh` leaves it out, as `D3D_TESTS=0` does for Direct3D).
 
 ### Users, security and services
 
@@ -628,10 +685,57 @@ What it does **not** do yet (honestly):
   the folder's security id), no 8.3 names for new files.
 - After an exception that a handler continues, the upper halves of the AVX registers are
   those the handler left. Sockets: pending operations are looked at about
-  every millisecond. Time zones have no daylight saving time; there is one locale (en-US) and
-  its code page is UTF-8.
+  every millisecond. The ANSI code page is UTF-8 whatever the region is. One keyboard layout is active for the whole
+  desktop, not one per window.
 - If the firmware loads Portals above 4 GB (machines with much RAM), user space starts
   above it and programs whose preferred base is lower are relocated.
+
+### The web: an engine and the browser Dimensions (`web`, `apps/dimensions`)
+
+`web/` is our own web engine: a library in plain C without a single system call (`web/web.h`). The
+program that uses it gives it a clock, text drawing and a way to fetch addresses, so that the same
+source runs in the browser and, with ASan and UBSan, in the tests on the build machine. Everything a
+page allocates belongs to the page, counts against a limit and goes with it.
+`apps/dimensions` is **Dimensions**, the browser on top of it (`dimensions.exe`, about 1 MB, in the Start menu):
+tabs, one bar for addresses and searches, back/forward/reload, find (Ctrl+F), zoom, text selection
+and copy, a private window (Ctrl+Shift+N, a process of its own). `dimensions.exe [-private] [-log] [address or file]`.
+
+What works:
+
+- **HTML**: implied and misnested tags, tables with foster parenting, templates, entities, character
+  sets (UTF-8, UTF-16, Windows-125x, ISO-8859-x; from the header, the BOM or `<meta>`).
+- **CSS**: selectors up to `:is`, `:not`, `:has`, `:nth-child`, cascade, variables, `calc`/`min`/`max`/`clamp`, `@media`,
+  `@import`, `@supports`, nesting, generated content and counters; blocks, inline text with the bidirectional algorithm, floats,
+  relative/absolute/fixed positions, tables, flexbox, the common part of grid; backgrounds, linear and radial gradients,
+  borders, radius, shadows, opacity, overflow with scrolling.
+- **Pictures**: PNG, JPEG (also progressive), GIF (moving ones too), BMP, simple SVG (paths, shapes, `<use>`; a gradient becomes one colour).
+- **JavaScript**: our own byte code interpreter with a garbage collector: classes with private fields, closures, destructuring, generators, promises, `async`/`await`,
+  regular expressions with look-behind and named groups, typed arrays, `Proxy`, `Map`/`Set`; the DOM with events, `fetch`, `XMLHttpRequest`,
+  `FormData`, `URL`, timers, `localStorage`. Module scripts run as long as they import nothing.
+- **Network** through our winhttp: HTTPS, HTTP/2, gzip and deflate, redirects, cookies and a cache in memory.
+- **Privacy**: a list of trackers is blocked ("Shields on", per tab), other sites' cookies are neither sent nor kept,
+  `Sec-GPC` and `DNT` are sent, other sites learn only the site a link was on.
+
+Safety: pages count as hostile. A turn of scripts that takes more than 4 seconds is stopped (three times: the page's scripts are off), a page
+that wants more than 256 MB is ended, the other tabs live on. `http` pages get nothing from the disk, requests to other sites follow CORS,
+new windows open only after a click, and no file is saved before somebody chooses where. An address is tried with https first; a site that has no encryption is opened only
+after a question. **A certificate that is not in order ends the visit; there is no button to go on.**
+
+What does **not** work (honestly):
+
+- No WebP, AVIF, web fonts (`@font-face`), audio, video, canvas, WebGL, WebAssembly, WebSockets, workers, iframes or file uploads. No CSS
+  transitions, animations or transforms other than moving; `position: sticky` is only approximated, no columns, no subgrid, no `::first-letter`.
+- JavaScript modules with `import`/`export`, `BigInt`, `Intl` beyond simple number formatting. `getElementsBy...` and `children` give
+  snapshots, not live lists. `MutationObserver` never reports anything; `IntersectionObserver` says that everything is visible.
+- Requests to other sites that need a CORS preflight (JSON by `POST`, own headers) are refused. `Content-Security-Policy` and `Subresource Integrity` are not
+  evaluated. `localStorage` is gone when the browser ends. No bookmarks, no saved history, no downloads list, no password manager, no printing.
+- All tabs share one process and one thread: a slow page holds up the others for up to four seconds, and there is no sandbox between a page and the browser. **Do not use it for
+  banking.** Big web applications will mostly not work; articles, documentation, lists and simple forms are what it is for.
+- It was tested with our own test pages, with documentation files and one big script bundle (a React program), **not against live sites on the internet**: the machine it was built on cannot reach them.
+
+`web/prelude.js` is the part of the browser's objects that is written in JavaScript; `web/tools/mkjs.py` turns it into `prelude.h`, `web/tools/mktables.py` makes `tables.h`.
+Tests: `tests/web/run.sh` (part of `test.sh`, `WEB_TESTS=0` leaves it out): the language, page and script cases, a fuzz loop over damaged input
+(`WEB_FUZZ` seconds), and the browser in QEMU against a local server.
 
 ### The kernel interface for drivers (`src/kapi.h`)
 
@@ -709,8 +813,16 @@ starting it: every call to one of our DLLs is written to the console with its ar
 | `src/user/` | portals.dll: `ntdll.c` (start-up, heap, SEH), `ldr.c` (DLL loader, PEB lists), `ntapi.c` (Nt*/Rtl*), `k32x.c` and `kernel32.c`, `ucrt.c` and `msvcrt.c`, `files.c` (Win32 files), `crtfile.c` (C runtime files), `advapi32.c` (registry, random numbers; ntdll Nt*Key), `security.c` (tokens, SIDs, ACLs, SDDL, object security, netapi32 accounts, event log), `svcapi.c` (services), `rsrc.c` (resources, LoadString), `version.c` (version.dll), `sys.S` |
 | `fs/` | VFS (`vfs.h`), FAT, exFAT, NTFS (read-write); `fs/win32/`: the kernel half of the Win32 file API, change notices, sections (memory-mapped files), programs from disk, shell file commands |
 | `win32/ole32/`, `win32/shell32/`, `win32/comctl32/`, `win32/comdlg32/` | COM (ole32/combase, oleaut32, regsvr32), shell32 (known folders, ShellExecute, SHFileOperation, IFileDialog), the common controls, the common dialogs: see `win32/ole32/README.md`; tests in `tests/com/` and `tests/gui/` |
-| `win32/mmdevapi/`, `win32/dsound/`, `win32/mf/` | Sound + media milestone 2: MMDevAPI/WASAPI (+ avrt), DirectSound, a Media Foundation subset with our own MP3, baseline JPEG, H.264 (Baseline/Main/High 4:2:0, progressive) and AAC-LC decoders and AVI/WAV/MP4 parsers: see `win32/mmdevapi/README.md` and `win32/mf/README.md`; tests in `tests/media/` |
-| `win32/xaudio2/`, `win32/xinput/` | XAudio2 (2_9, 2_8, 2_7 through COM) with the reverb and volume meter effects, X3DAudio; XInput (no pad driver: every slot is "not connected"): `win32/xaudio2/README.md` |
+| `win32/mmdevapi/`, `win32/dsound/`, `win32/mf/` | Sound + media milestone 2: MMDevAPI/WASAPI (+ avrt), DirectSound, a Media Foundation subset with our own MP3, JPEG (baseline and progressive), H.264 (Baseline/Main/High 4:2:0, progressive) and AAC-LC decoders and AVI/WAV/MP4 parsers: see `win32/mmdevapi/README.md` and `win32/mf/README.md`; tests in `tests/media/` |
+| `win32/xaudio2/`, `win32/xinput/` | XAudio2 (2_9, 2_8, 2_7 through COM) with the reverb and volume meter effects, X3DAudio; XInput: `win32/xaudio2/README.md` |
+| `win32/rawinput/`, `win32/dinput/`, `win32/xinput/` | raw input and hid.dll, DirectInput 8, XInput over `drivers/input/gamepad_sys.c` |
+| `drivers/setup/`, `apps/setup/`, `src/efirt.c` | installing to a disk: partition tables, probing, NTFS and FAT32 formatters, system call; the program; UEFI variables |
+| `win32/nls/` | Time zones, SNTP, regions, sorting, normalisation, code pages, keyboard layouts; `tools/` makes the data (Unicode, CLDR and IANA data: `LICENSE-UNICODE.txt`) |
+| `net/tls/`, `net/http/`, `win32/{crypt32,secur32,bcrypt,winhttp,wininet,urlmon}/` | TLS, certificates, private keys, HTTP/1.1 and HTTP/2, proxies: `net/tls/README.md` |
+| `win32/msi/`, `apps/msiexec/` | Windows Installer: compound files, tables and cabinets (`cfb.h`, `msidb.h`, `cab.h`; also built on the host for tests), the SQL views and records (`db.c`), properties, conditions, costing and sequences (`engine.c`), the standard and custom actions with their undo list (`actions.c`), what is installed and the exports (`api.c`), our window (`ui.c`). Settings > Apps lists and removes. Tests: `tests/msi/run.sh` |
+| `win32/d2d1/`, `win32/dwrite/`, `win32/wincodec/` | Direct2D in software, DirectWrite (fonts, text layout, analysis) and WIC (C++: `d2d1.dll`, `dwrite.dll`, `windowscodecs.dll`): see "Direct2D, DirectWrite and WIC" above and their READMEs; tests in `tests/d2d/` |
+| `win32/uxtheme/`, `win32/riched/`, `win32/gdiplus/`, `win32/oleacc/`, `win32/absent/` | Visual styles, the rich edit control (text only), a little GDI+, accessibility, and DLLs that only say "not here" |
+| `web/`, `apps/dimensions/` | The web engine (HTML, CSS, layout, painting, JavaScript; a library of its own) and the browser Dimensions: see "The web" above; tests in `tests/web/` |
 | `win32/usp10/` | Uniscribe on the kernel's text layout (bidirectional algorithm, OpenType shaping for Arabic, Hebrew and marks: `win32/gui/README.md`, "Complex text") |
 | `drivers/gpu/intel/intel_gt.c`, `win32/gpu3d/`, `win32/opengl/src/gen9_*.c` | 3D on Intel Gen9 graphics (Skylake .. Comet Lake): kernel submission, system call, the driver and shader compiler; `gpu3d on`, off by default, **untested on hardware** (`drivers/gpu/intel/README.md`). `tests/gpu/gen9/` |
 | `net/wifi/`, `drivers/net/wifi/`, `win32/wlanapi/` | Wi-Fi: the 802.11 station stack and supplicant; the kernel service (`wifi` command, saved networks), the virtual test adapter and the Intel driver (`iwl/`, untested on hardware); wlanapi.dll. `tests/net/wifi/` |

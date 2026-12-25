@@ -1,5 +1,8 @@
 /* netio_posix.c - net/http's sockets on the build machine (host tests). */
 #include "../../../net/http/http.h"
+#include <poll.h>
+#include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -44,3 +47,18 @@ void netio_set_timeouts(netsock s, int recv_ms, int send_ms)
     setsockopt((int)s, SOL_SOCKET, SO_SNDTIMEO, &w, sizeof w);
 }
 void netio_close(netsock s) { close((int)s); }
+int netio_pending(netsock s) { struct pollfd p = { (int)s, POLLIN, 0 }; return poll(&p, 1, 0) > 0; }
+u64 netio_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (u64)t.tv_sec * 1000 + (u64)t.tv_nsec / 1000000; }
+const char *netio_env(const char *n) { return getenv(n); }
+typedef struct { pthread_mutex_t m; pthread_cond_t c; } psync;       /* (all zero is a valid start on Linux) */
+_Static_assert(sizeof(psync) <= sizeof(hsync), "hsync");
+void sync_lock(hsync *s) { pthread_mutex_lock(&((psync *)s)->m); }
+void sync_unlock(hsync *s) { pthread_mutex_unlock(&((psync *)s)->m); }
+void sync_wake(hsync *s) { pthread_cond_broadcast(&((psync *)s)->c); }
+void sync_wait(hsync *s, int ms)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_nsec += (long)(ms % 1000) * 1000000; t.tv_sec += ms / 1000 + t.tv_nsec / 1000000000; t.tv_nsec %= 1000000000;
+    pthread_cond_timedwait(&((psync *)s)->c, &((psync *)s)->m, &t);
+}

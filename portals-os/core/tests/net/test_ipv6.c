@@ -181,7 +181,7 @@ static void dhcp_reply(netif *n, int type, u32 xid, const char *addr, u32 pref, 
 int main(void)
 {
     char t[IP6_STRLEN];
-    setvbuf(stdout, NULL, _IONBF, 0);
+    /* stdout stays as it is: Portals writes it line by line, so other output cannot land inside a line */
     host_now = 1000000;
 
     /* ---- address text, checksums, SHA-256 ------------------------------------------------- */

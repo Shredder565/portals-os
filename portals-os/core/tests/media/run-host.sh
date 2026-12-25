@@ -12,7 +12,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 core=$(cd "$here/../.." && pwd)
-B=${MB:-/tmp/media-host}
+B=${MB:-${W:-/tmp/media}-host}         # two runs at once must not share it
 rm -rf "$B"; mkdir -p "$B"
 command -v gcc >/dev/null || { echo "SKIP media host tests (no gcc)"; exit 0; }
 SRC=("$here/test_host.c")

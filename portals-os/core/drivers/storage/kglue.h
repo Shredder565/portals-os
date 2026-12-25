@@ -55,7 +55,7 @@ static inline const char *sg_strrchr(const char *s, int c)
  * (unit tests, one thread) it does nothing. */
 typedef struct {
 #ifndef KG_HOST
-    kevent_t ev;                              /* auto-reset: "the lock was released" */
+    kevent_t ev[4];                           /* auto-reset: "it is the turn of ticket n", n % 4 */
 #endif
     volatile u32 state;                       /* 0 = not set up yet, 1 = setting up, 2 = ready */
     volatile u32 owner;                       /* thread id, 0 = free */

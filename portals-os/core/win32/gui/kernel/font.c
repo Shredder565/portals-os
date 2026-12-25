@@ -58,6 +58,7 @@ typedef struct kface {
     char  file[96];
     char  family[64];              /* lower case, for matching */
     int   weight, italic, fixed, removed, kind;    /* kind: FK_* fallback role */
+    u32   priv;                                    /* AddFontMemResourceEx: only this process sees it; 0 = everybody */
 } kface;
 enum { FK_OTHER, FK_SANS, FK_MONO, FK_CJK, FK_RTL };             /* FK_RTL: made for Arabic and Hebrew */
 
@@ -219,7 +220,12 @@ static void fonts_thread(void *arg)
 {
     (void)arg;
     struct vfs_dir *d = NULL;
-    for (int tries = 0; tries < 120 && vfs_opendir(FONT_DIR, &d) != 0; tries++) { d = NULL; sleep_ms(250); }
+    for (int tries = 0; tries < 120 && vfs_opendir(FONT_DIR, &d) != 0; tries++) {
+        struct vfs_dir *c = NULL;
+        d = NULL;
+        if (vfs_opendir("C:\\", &c) == 0) { vfs_closedir(c); break; }      /* the disk is there, a folder with fonts is not: no use in waiting */
+        sleep_ms(250);
+    }
     int files = 0, nf = 0;
     if (d) {
         static char info[4096];                        /* a vfs_info (name first); generous for later fields */
@@ -263,8 +269,8 @@ void font_init(void)
     }
 }
 
-/* The fonts are read when the GUI is first wanted (the desktop command, or a
- * program's first window), not at boot: a machine that never shows the
+/* The fonts are read when the GUI is first wanted (the desktop command, a
+ * program's first window, or a program that lists the fonts), not at boot: a machine that never shows the
  * desktop does not spend the memory. May be called with w32_lock held. */
 static int fonts_started;
 void font_start(void)
@@ -290,7 +296,7 @@ static kface *best_in_family(const char *fam, int weight, int italic)
     int bs = 0x7FFFFFFF;
     for (int i = 0; i < nfaces; i++) {
         kface *k = faces[i];
-        if (k->removed || strcmp(k->family, fam)) continue;
+        if (k->removed || (k->priv && k->priv != current_pid()) || strcmp(k->family, fam)) continue;
         int s = (k->weight > weight ? k->weight - weight : weight - k->weight) + (k->italic != italic ? 300 : 0);
         if (weight >= 600 && k->weight < 600) s += 200;
         if (s < bs) { bs = s; best = k; }
@@ -301,7 +307,7 @@ static kface *best_in_family(const char *fam, int weight, int italic)
 static kface *face_of_kind(int kind, int weight, int italic)
 {
     for (int i = 0; i < nfaces; i++)
-        if (!faces[i]->removed && faces[i]->kind == kind) return best_in_family(faces[i]->family, weight, italic);
+        if (!faces[i]->removed && !faces[i]->priv && faces[i]->kind == kind) return best_in_family(faces[i]->family, weight, italic);
     return NULL;
 }
 
@@ -319,7 +325,7 @@ static kface *pick_face(const gfont *f, int weight)
     if (!k && f->fixed) k = face_of_kind(FK_MONO, weight, f->italic);
     if (!k) k = best_in_family(subst_of("segoe ui") ? subst_of("segoe ui") : "", weight, f->italic);
     if (!k) k = face_of_kind(FK_SANS, weight, f->italic);
-    if (!k) for (int i = 0; i < nfaces && !k; i++) if (!faces[i]->removed) k = faces[i];
+    if (!k) for (int i = 0; i < nfaces && !k; i++) if (!faces[i]->removed && !faces[i]->priv) k = faces[i];
     return k;
 }
 
@@ -449,7 +455,7 @@ static kface *face_for(finst *in, u32 cp, u32 *gid)
     for (int o = 0; o < 5; o++)
         for (int i = 0; i < nfaces; i++) {
             kface *f = faces[i];
-            if (f == k || f->removed || f->kind != (rtl ? order_rtl : order)[o]) continue;
+            if (f == k || f->removed || (f->priv && f->priv != current_pid()) || f->kind != (rtl ? order_rtl : order)[o]) continue;
             if ((g = ttf_glyph(&f->tt, cp)) != 0) { *gid = g; return f; }
         }
     *gid = 0;
@@ -601,8 +607,77 @@ const char *font_family(finst *in) { return in->face->tt.family; }
 int  font_has_glyph(finst *in, u32 cp) { u32 g; face_for(in, cp, &g); return g != 0; }
 
 /* ---- NR_Font: the user-mode side of gdi32 --------------------------------- */
-enum { FONT_ADD, FONT_REMOVE, FONT_ENUM, FONT_SUBST_STATE, FONT_SUBST_DEFAULT, FONT_SUBST_SET, FONT_KERN, FONT_WAIT };
+enum { FONT_ADD, FONT_REMOVE, FONT_ENUM, FONT_SUBST_STATE, FONT_SUBST_DEFAULT, FONT_SUBST_SET, FONT_KERN, FONT_WAIT, FONT_ADDMEM, FONT_REMOVEMEM, FONT_DATA, FONT_ABC, FONT_GLYPH };
 typedef struct { wchar family[32], style[32], full[64], file[64]; int weight, italic, fixed, kind, upem, asc, desc, avg, maxw, glyphs; } font_desc;
+
+/* FONT_GLYPH: GetGlyphOutline. The outline comes as straight lines (TT_PRIM_LINE) in 16.16 pixels, y up */
+typedef struct { u8 *p; u32 n, cap; u32 poly, curve; float x, y, sx, sy; int open; } gsink;
+static void gput(gsink *s, const void *v, u32 n) { if (s->p && s->n + n <= s->cap) memcpy(s->p + s->n, v, n); s->n += n; }
+static s32 fix16(float v) { return (s32)(v * 65536.0f + (v < 0 ? -0.5f : 0.5f)); }
+static void gclose(gsink *s) { if (s->open && s->p && s->n <= s->cap) *(u32 *)(s->p + s->poly) = s->n - s->poly; s->open = 0; }
+static void gline(void *ctx, float x0, float y0, float x1, float y1)
+{
+    gsink *s = ctx;
+    const float dx = x0 - s->x, dy = y0 - s->y;
+    if (!s->open || dx > 0.01f || dx < -0.01f || dy > 0.01f || dy < -0.01f) {              /* a new contour: TTPOLYGONHEADER, then one TTPOLYCURVE per line */
+        gclose(s);
+        const u32 h[2] = { 0, 24 };
+        const s32 p[2] = { fix16(x0), fix16(y0) };
+        s->poly = s->n; s->open = 1; s->sx = x0; s->sy = y0;
+        gput(s, h, 8); gput(s, p, 8);
+    }
+    const u16 c[2] = { 1, 1 };
+    const s32 q[2] = { fix16(x1), fix16(y1) };
+    gput(s, c, 4); gput(s, q, 8);
+    s->x = x1; s->y = y1;
+}
+static u64 glyph_get(const glyph_args *ua)
+{
+    glyph_args g;
+    if (!UOK(ua, sizeof g, 1)) return 0xFFFFFFFF;
+    memcpy(&g, ua, sizeof g);
+    const u32 fmt = g.fmt & 0x7F;
+    if (fmt > 6 || fmt == 3) return 0xFFFFFFFF;             /* GGO_BEZIER is not offered */
+    if (g.buf && (!g.size || g.size > 16u << 20 || !UOK(g.buf, g.size, 1))) return 0xFFFFFFFF;
+    u8 *tmp = g.buf ? kzalloc(g.size) : NULL;
+    if (g.buf && !tmp) return 0xFFFFFFFF;
+    u64 r = 0xFFFFFFFF;
+    W32_LOCK();
+    finst *in = font_resolve(gdi_font_of(gdi_dc_font(g.hdc)));
+    if (in) {
+        u32 gid = g.ch;
+        kface *k = in->face;
+        if (!(g.fmt & 0x80)) k = face_for(in, g.ch, &gid);
+        const gent *e = glyph_bitmap(in, k, gid);
+        const int adv = glyph_adv(in, k, gid);
+        if (e) {
+            g.x = e->left; g.y = e->top; g.w = e->w ? e->w : 1; g.h = e->h ? e->h : 1; g.dx = adv; g.dy = 0;
+            const u32 row = fmt == 1 ? (e->w + 31u) / 32 * 4 : (e->w + 3u) & ~3u;
+            if (fmt == 0) r = 0;
+            else if (fmt == 2) {
+                gsink s = { .p = tmp, .cap = g.size };
+                ttf_outline(&k->tt, gid, (float)in->em / (float)k->tt.upem, gline, &s);
+                gclose(&s);
+                r = tmp && s.n > g.size ? 0xFFFFFFFF : s.n;
+            } else {
+                r = row * (u32)e->h;
+                if (tmp && r > g.size) r = 0xFFFFFFFF;
+                else if (tmp) for (int y = 0; y < e->h; y++) for (int x = 0; x < e->w; x++) {
+                    const u32 v = e->cov[y * e->w + x], lv = fmt == 4 ? 4 : fmt == 5 ? 16 : 64;
+                    if (fmt == 1) { if (v >= 128) tmp[(u32)y * row + (u32)x / 8] |= (u8)(0x80 >> (x & 7)); }
+                    else tmp[(u32)y * row + (u32)x] = (u8)((v * lv + 127) / 255);
+                }
+            }
+        }
+    }
+    W32_UNLOCK();
+    if (r != 0xFFFFFFFF) { memcpy((void *)ua, &g, sizeof g); if (tmp && r) memcpy(g.buf, tmp, (size_t)r); }
+    kfree(tmp);
+    return r;
+}
+
+/* a program ended: its private fonts are not shown any more */
+void font_process_exit(u32 pid) { for (int i = 0; i < nfaces; i++) if (faces[i]->priv == pid && !faces[i]->removed) { faces[i]->removed = 1; font_gen++; } }
 
 static u64 k_Font(int op, u64 a, u64 b, u64 c, u64 d)
 {
@@ -628,7 +703,7 @@ static u64 k_Font(int op, u64 a, u64 b, u64 c, u64 d)
         W32_LOCK();
         int i = (int)a, found = 0;
         for (int k = 0; k < nfaces; k++) {
-            if (faces[k]->removed) continue;
+            if (faces[k]->removed || (faces[k]->priv && faces[k]->priv != current_pid())) continue;
             if (i-- == 0) {
                 ttf_face *t = &faces[k]->tt;
                 a2w(t->family, fd.family, 32); a2w(t->style, fd.style, 32); a2w(t->full, fd.full, 64); a2w(faces[k]->file, fd.file, 64);
@@ -698,7 +773,82 @@ static u64 k_Font(int op, u64 a, u64 b, u64 c, u64 d)
         (void)d;
         return (u64)n;
     }
-    case FONT_WAIT: if (fonts_started) font_wait_ready(a > 10000 ? 10000 : a); return (u64)fonts_done;
+    case FONT_ADDMEM: {                                 /* (data, size) -> the number of the first face + 1 | faces << 16: AddFontMemResourceEx */
+        if (b < 12 || b > 32u << 20 || !UOK(a, b, 0)) return 0;
+        u8 *data = kmalloc((size_t)b);
+        if (!data) return 0;
+        memcpy(data, (const void *)a, (size_t)b);
+        W32_LOCK();
+        const int first = nfaces, n = add_font_data(data, (u32)b, "");
+        for (int i = first; i < nfaces; i++) faces[i]->priv = current_pid();
+        W32_UNLOCK();
+        return n ? (u64)(first + 1) | (u64)n << 16 : 0;
+    }
+    case FONT_REMOVEMEM: {                              /* (what FONT_ADDMEM gave) */
+        int n = 0;
+        W32_LOCK();
+        for (int i = (int)(a & 0xFFFF) - 1, e = i + (int)(a >> 16 & 0xFFFF); i >= 0 && i < e && i < nfaces; i++) if (faces[i]->priv == current_pid() && !faces[i]->removed) { faces[i]->removed = 1; n++; }
+        if (n) font_gen++;
+        W32_UNLOCK();
+        return (u64)n;
+    }
+    case FONT_DATA: {                                   /* (hdc, table tag or 0 = the file, offset | size << 32, buf or NULL) -> bytes, ~0 error: GetFontData */
+        u64 r = 0xFFFFFFFF;
+        const u32 off = (u32)c, want = (u32)(c >> 32), tag = (u32)b;
+        u8 *tmp = d && want && want <= 32u << 20 ? kmalloc(want) : NULL;
+        if (d && (!tmp || !UOK(d, want, 1))) { kfree(tmp); return r; }
+        W32_LOCK();
+        finst *in = gdi_dc_font((HDC)a) ? font_resolve(gdi_font_of(gdi_dc_font((HDC)a))) : NULL;
+        if (in) {
+            const kface *k = in->face;
+            const u8 *p = k->data;
+            u32 at = 0, len = 0, dir = 0;
+            if (k->size >= 12 && p[0] == 't' && p[1] == 't' && p[2] == 'c') dir = (u32)p[12] << 24 | (u32)p[13] << 16 | (u32)p[14] << 8 | p[15];       /* a collection: the first font's tables */
+            if (!tag || tag == 0x66637474) len = k->size;                         /* 'ttcf' */
+            else if (dir <= k->size - 12) {
+                const u32 nt = (u32)p[dir + 4] << 8 | p[dir + 5];
+                for (u32 i = 0; i < nt && dir + 12 + 16 * (i + 1) <= k->size; i++) {
+                    const u8 *e = p + dir + 12 + 16 * i;
+                    if (memcmp(e, &tag, 4)) continue;
+                    at = (u32)e[8] << 24 | (u32)e[9] << 16 | (u32)e[10] << 8 | e[11]; len = (u32)e[12] << 24 | (u32)e[13] << 16 | (u32)e[14] << 8 | e[15];
+                    if (at > k->size || len > k->size - at) len = 0;
+                }
+            }
+            if (len && off <= len) {
+                const u32 n = d ? (want < len - off ? want : len - off) : len - off;
+                if (d) memcpy(tmp, p + at + off, n);
+                r = n;
+            }
+        }
+        W32_UNLOCK();
+        if (d && r != 0xFFFFFFFF && r) memcpy((void *)d, tmp, (size_t)r);
+        kfree(tmp);
+        return r;
+    }
+    case FONT_ABC: {                                    /* (hdc, const u16 *glyphs or characters, count | 1 << 31 glyphs, int out[3 * count]) -> 1 */
+        const int n = (int)(c & 0x7FFFFFFF);
+        if (n < 1 || n > 4096 || !UOK(b, (size_t)n * 2, 0) || !UOK(d, (size_t)n * 12, 1)) return 0;
+        u16 *g = kmalloc((size_t)n * 2 + (size_t)n * 12 + 4);
+        if (!g) return 0;
+        int *o = (int *)((uintptr_t)(g + n + 1) & ~3ull);
+        memcpy(g, (const void *)b, (size_t)n * 2);
+        W32_LOCK();
+        finst *in = font_resolve(gdi_font_of(gdi_dc_font((HDC)a)));
+        for (int i = 0; in && i < n; i++) {
+            u32 gid = g[i];
+            kface *k = in->face;
+            if (!(c >> 31 & 1)) k = face_for(in, g[i], &gid);
+            const int adv = glyph_adv(in, k, gid);
+            const gent *e = glyph_bitmap(in, k, gid);
+            o[3 * i] = e && e->w ? e->left : 0; o[3 * i + 1] = e && e->w ? e->w : adv; o[3 * i + 2] = adv - o[3 * i] - o[3 * i + 1];
+        }
+        W32_UNLOCK();
+        if (in) memcpy((void *)d, o, (size_t)n * 12);
+        kfree(g);
+        return in != NULL;
+    }
+    case FONT_GLYPH: return glyph_get((const glyph_args *)a);
+    case FONT_WAIT: font_wait_ready(a > 10000 ? 10000 : a); return (u64)fonts_done;      /* somebody asks which fonts there are: also a program without a window (DirectWrite) */
     }
     return 0;
 }

@@ -243,7 +243,7 @@ int main(int argc, char **argv)
 {
     HKEY k;
     DWORD e, n;
-    setvbuf(stdout, NULL, _IONBF, 0);
+    /* stdout stays as it is: Portals writes it line by line, so other output cannot land inside a line */
     if (argc > 1 && !strcmp(argv[1], "user1")) return user_phase(0, argc > 2 ? (DWORD)atoi(argv[2]) : 0);
     if (argc > 1 && !strcmp(argv[1], "user2")) return user_phase(1, 0);
     int phase2 = RegOpenKeyExA(HKEY_LOCAL_MACHINE, KEY_NAME, 0, KEY_READ, &k) == 0;

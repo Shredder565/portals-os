@@ -41,6 +41,8 @@
  * Shell: whoami, runas, users, eventlog.
  */
 #include "core.h"
+u32 se_set_time(u64 ft);
+void time_was_set(void) __attribute__((weak));
 #include "secutil.h"
 #include "se_abi.h"
 #include "cm_abi.h"
@@ -131,6 +133,7 @@ static void profile_create(const struct token *t);
 /* the interactive session (one at a time): who is signed in on the desktop */
 static struct { char name[64], sid[96], profile[128]; u32 logon_id; int active, locked; } sess;
 static spinlock_t sess_lk = SPINLOCK_INIT;
+void (*volatile se_session_hook)(const char *sid);               /* win32/nls/kernel/kbd.c: someone signed in, NULL signed out */
 static u32 boot_logon_id;                    /* the text shell's logon (its programs keep the system-wide TEMP) */
 
 static void tok_destroy(kobj_ext *o)
@@ -1607,6 +1610,8 @@ static u64 sys_user(u64 op, u64 a, u64 b, u64 c, u64 a5, u64 a6)
     return ERROR_INVALID_PARAMETER;
 }
 
+int kapi_caller_is_elevated(void) { token_t *c = cur_token(); return !c || (tok_elevated(c) && caller_is_admin()); }
+
 static u64 sys_info(u64 op, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 {
     (void)a4; (void)a5; (void)a6;
@@ -1997,6 +2002,7 @@ u32 se_session_logon(const char *name, const char *pw, int check_pw)
                  tok_elevated(t) ? "full" : t->admin ? "filtered" : "standard", sess.logon_id, sess.profile);
     evlog_write("Winlogon", 8, 4624, m);
     kprintf("[logon] %s\n", m);
+    if (se_session_hook) se_session_hook(sess.sid);
     return 0;
 }
 u32 se_check_credentials(const char *name, const char *pw)       /* is this the account's password? (no session yet) */
@@ -2061,6 +2067,7 @@ int se_session_logoff(void)
     sess.active = 0; sess.locked = 0;
     spin_unlock_irqrestore(&sess_lk, f);
     se_token_drop(old);
+    if (se_session_hook) se_session_hook(NULL);
     cm_shutdown();                                                /* the hives: on disk now */
     char m[128];
     fmt_snprintf(m, sizeof m, "%s signed out (%d program(s) ended)", sess.name, ended);
@@ -2243,7 +2250,8 @@ static u64 sys_priv(u64 op, u64 a, u64 b, u64 a4, u64 a5, u64 a6)
             return ERROR_PRIVILEGE_NOT_HELD;
         }
         if (a < 0x019DB1DED53E8000ull) return ERROR_INVALID_PARAMETER;     /* before 1970 */
-        boot.boot_filetime += a - filetime_now();
+        se_set_time(a);
+        if (time_was_set) time_was_set();
         fmt_snprintf(m, sizeof m, "the system time was changed by %s (process %u)", c ? c->name : "the kernel", current_pid());
         evlog_write("Security", 4, 4616, m);
         kprintf("[security] %s\n", m);
@@ -2254,6 +2262,9 @@ static u64 sys_priv(u64 op, u64 a, u64 b, u64 a4, u64 a5, u64 a6)
     }
     return ERROR_INVALID_PARAMETER;
 }
+
+/* change the clock (kernel side, no check); time_was_set: win32/nls/kernel/time_sys.c sets the board's clock */
+u32 se_set_time(u64 ft) { boot.boot_filetime += ft - filetime_now(); return 0; }
 
 /* ---- start-up ------------------------------------------------------------------------------------- */
 u32 kapi_process_start_token(const char *cmdline, token_t *tok)

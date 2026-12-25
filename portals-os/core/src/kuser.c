@@ -67,9 +67,13 @@ static void set_ksystem_time(u32 off, u64 v)
     U32(off + 4) = (u32)(v >> 32);                 /* High1Time */
 }
 
-/* The time zone (SetTimeZoneInformation; win32/gui/kernel/shell.c loads it from the registry):
- * TimeZoneBias at 0x20, in 100 ns units (UTC = local time + bias). */
-void kuser_set_timezone_bias(s64 bias_100ns) { if (kuser_page) set_ksystem_time(0x20, (u64)bias_100ns); }
+/* The time zone (win32/nls/kernel/time_sys.c): TimeZoneBias, in 100 ns units (UTC = local time + bias), daylight saving included */
+void kuser_set_timezone(s64 bias_100ns, u32 id)             /* id: 0 no daylight saving, 1 standard time, 2 daylight time */
+{
+    if (!kuser_page) return;
+    set_ksystem_time(KU_TZ_BIAS, (u64)bias_100ns);
+    U32(KU_TZ_ID) = id;
+}
 
 void kuser_tick(void)
 {
@@ -92,8 +96,8 @@ void kuser_init(void)
 {
     if (!kuser_page) return;
     U32(KU_TICK_MULT) = 1u << 24;                  /* the tick count counts milliseconds */
-    set_ksystem_time(KU_TZ_BIAS, 0);               /* the system clock is UTC (k32x.c) */
-    U32(KU_TZ_ID) = 0;                             /* TIME_ZONE_ID_UNKNOWN: no daylight saving */
+    set_ksystem_time(KU_TZ_BIAS, 0);               /* until time_sys.c knows better */
+    U32(KU_TZ_ID) = 0;
     U16(KU_IMAGE_LOW) = 0x8664;
     U16(KU_IMAGE_HIGH) = 0x8664;
     const char *root = "C:\\PORTALS";

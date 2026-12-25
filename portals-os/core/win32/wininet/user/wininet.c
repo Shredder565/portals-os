@@ -1,6 +1,6 @@
 /*
  * wininet.c - wininet.dll basics for programs (part of portals.dll), on the
- * same HTTP/1.1 + TLS client as WinHTTP (net/http):
+ * same HTTP/1.1, HTTP/2 and TLS client as WinHTTP (net/http):
  *
  *   InternetOpenA/W, InternetConnectA/W, HttpOpenRequestA/W, HttpAddRequestHeadersA/W,
  *   HttpSendRequestA/W, HttpQueryInfoA/W (status, raw headers, any header, CUSTOM with
@@ -11,12 +11,17 @@
  *   InternetGetConnectedState, InternetCheckConnectionA/W, InternetAttemptConnect,
  *   InternetSetStatusCallback (stored; synchronous use only), InternetGetLastResponseInfo.
  *
+ * Proxies as in WinHTTP (win32/winhttp/user/webopts.c): the user's settings, the
+ * environment, or the program's own, with Basic; no scripts. Revocation is
+ * checked unless the user's CertificateRevocation setting is 0. HTTP/2 with
+ * INTERNET_OPTION_ENABLE_HTTP_PROTOCOL.
+ *
  * Synchronous only (INTERNET_FLAG_ASYNC is ignored: calls complete before they
  * return). No cache, no cookies, no FTP. Certificate errors come back as
  * ERROR_INTERNET_INVALID_CA, ..._SEC_CERT_CN_INVALID, ..._SEC_CERT_DATE_INVALID.
  */
 #include "../../crypt32/user/w32int.h"
-#include "../../../net/http/http.h"
+#include "../../winhttp/user/webopts.h"
 
 #define ERROR_INTERNET_TIMEOUT 12002
 #define ERROR_INTERNET_INTERNAL_ERROR 12004
@@ -35,6 +40,8 @@
 #define ERROR_HTTP_REDIRECT_FAILED 12156
 #define ERROR_INTERNET_SECURITY_CHANNEL_ERROR 12157
 #define ERROR_INTERNET_SEC_INVALID_CERT 12169
+#define ERROR_INTERNET_SEC_CERT_REVOKED 12170
+#define ERROR_INTERNET_CLIENT_AUTH_CERT_NEEDED 12044
 #define ERROR_INTERNET_OPERATION_CANCELLED 12017
 
 #define INTERNET_FLAG_RELOAD 0x80000000
@@ -53,12 +60,13 @@ typedef struct ihandle {
     volatile int refs;
     char *agent, *host, *verb, *path, *headers;
     u16 port;
-    u32 flags, sec_flags;
+    u32 flags, sec_flags, sec_all;               /* sec_all: with the flags that are not HTTP_IGNORE_* */
     int connect_to, send_to, recv_to, decoding;
     u64 context;
     void *callback;
     http_req *req;
-    int sent;
+    int sent, http2;
+    web_cfg web;
 } ihandle;
 
 static ihandle *get(void *h, int type)
@@ -80,9 +88,10 @@ static ihandle *new_handle(int type, ihandle *parent)
         __atomic_add_fetch(&parent->refs, 1, __ATOMIC_SEQ_CST);
         w->agent = parent->agent ? str_dup(parent->agent) : NULL;
         w->host = parent->host ? str_dup(parent->host) : NULL;
-        w->port = parent->port; w->sec_flags = parent->sec_flags; w->decoding = parent->decoding;
+        w->port = parent->port; w->sec_flags = parent->sec_flags; w->sec_all = parent->sec_all; w->decoding = parent->decoding;
         w->connect_to = parent->connect_to; w->send_to = parent->send_to; w->recv_to = parent->recv_to;
-        w->callback = parent->callback;
+        w->callback = parent->callback; w->http2 = parent->http2;
+        web_cfg_copy(&w->web, &parent->web);
     }
     return w;
 }
@@ -92,6 +101,8 @@ static void release(ihandle *w)
     while (w && __atomic_sub_fetch(&w->refs, 1, __ATOMIC_SEQ_CST) == 0) {
         ihandle *p = w->parent;
         http_req_free(w->req);
+        if (w->type == I_SESSION) http_pool_trim();
+        web_cfg_free(&w->web);
         proc_free(w->agent); proc_free(w->host); proc_free(w->verb); proc_free(w->path); proc_free(w->headers);
         w->magic = 0;
         proc_free(w);
@@ -108,8 +119,8 @@ static u32 map_error(ihandle *w, int e)
     case HTTP_E_TIMEOUT: return ERROR_INTERNET_TIMEOUT;
     case HTTP_E_CERT:
         return ce == X509_E_UNTRUSTED || ce == X509_E_PARTIAL ? ERROR_INTERNET_INVALID_CA : ce == X509_E_HOSTNAME ? ERROR_INTERNET_SEC_CERT_CN_INVALID :
-               ce == X509_E_EXPIRED ? ERROR_INTERNET_SEC_CERT_DATE_INVALID : ERROR_INTERNET_SEC_INVALID_CERT;
-    case HTTP_E_TLS: return ERROR_INTERNET_SECURITY_CHANNEL_ERROR;
+               ce == X509_E_EXPIRED ? ERROR_INTERNET_SEC_CERT_DATE_INVALID : ce == X509_E_REVOKED ? ERROR_INTERNET_SEC_CERT_REVOKED : ERROR_INTERNET_SEC_INVALID_CERT;
+    case HTTP_E_TLS: return w->req && http_client_cert_wanted(w->req) ? ERROR_INTERNET_CLIENT_AUTH_CERT_NEEDED : ERROR_INTERNET_SECURITY_CHANNEL_ERROR;
     case HTTP_E_PROTOCOL: case HTTP_E_DECODE: return ERROR_HTTP_INVALID_SERVER_RESPONSE;
     case HTTP_E_REDIRECTS: return ERROR_HTTP_REDIRECT_FAILED;
     case HTTP_E_URL: return ERROR_INTERNET_INVALID_URL;
@@ -118,45 +129,50 @@ static u32 map_error(ihandle *w, int e)
     return ERROR_INTERNET_CONNECTION_ABORTED;
 }
 
-static void *open_session(char *agent, u32 flags)
+/* INTERNET_OPEN_TYPE: 0 the user's settings, 1 none, 3 this proxy, 4 the user's without a script. Takes the texts. */
+static void set_proxy(ihandle *w, u32 access, char *proxy, char *bypass)
+{
+    w->web.mode = access == 1 ? WP_NONE : access == 3 && proxy ? WP_NAMED : WP_DEFAULT;
+    web_set(&w->web.proxy, proxy); web_set(&w->web.bypass, bypass);
+}
+
+static void *open_session(char *agent, u32 flags, u32 access, char *proxy, char *bypass)
 {
     if (!http_roots) http_roots = crypt32_roots;
     ihandle *w = new_handle(I_SESSION, NULL);
-    if (!w) { proc_free(agent); return NULL; }
+    if (!w) { proc_free(agent); proc_free(proxy); proc_free(bypass); return NULL; }
+    set_proxy(w, access, proxy, bypass);
     w->agent = agent;
     w->flags = flags;
     return w;
 }
 static void *WINAPI InternetOpenW(const wchar *agent, u32 access, const wchar *proxy, const wchar *bypass, u32 flags)
 {
-    (void)access; (void)proxy; (void)bypass;
-    return open_session(agent ? w_to_utf8(agent, (size_t)-1) : NULL, flags);
+    return open_session(agent ? w_to_utf8(agent, (size_t)-1) : NULL, flags, access, proxy ? w_to_utf8(proxy, (size_t)-1) : NULL, bypass ? w_to_utf8(bypass, (size_t)-1) : NULL);
 }
 static void *WINAPI InternetOpenA(const char *agent, u32 access, const char *proxy, const char *bypass, u32 flags)
 {
-    (void)access; (void)proxy; (void)bypass;
-    return open_session(agent ? str_dup(agent) : NULL, flags);
+    return open_session(agent ? str_dup(agent) : NULL, flags, access, proxy ? str_dup(proxy) : NULL, bypass ? str_dup(bypass) : NULL);
 }
 
-static void *connect_(void *hs, char *server, u16 port, u32 service, u32 flags, u64 ctx)
+static void *connect_(void *hs, char *server, u16 port, char *user, char *pass, u32 service, u32 flags, u64 ctx)
 {
     ihandle *s = get(hs, I_SESSION);
-    if (!s || !server) { proc_free(server); return NULL; }
-    if (service != INTERNET_SERVICE_HTTP) { proc_free(server); w32_set_error(ERROR_NOT_SUPPORTED); return NULL; }
+    if (!s || !server) { proc_free(server); proc_free(user); proc_free(pass); return NULL; }
+    if (service != INTERNET_SERVICE_HTTP) { proc_free(server); proc_free(user); proc_free(pass); w32_set_error(ERROR_NOT_SUPPORTED); return NULL; }
     ihandle *c = new_handle(I_CONNECT, s);
-    if (!c) { proc_free(server); return NULL; }
+    if (!c) { proc_free(server); proc_free(user); proc_free(pass); return NULL; }
+    if (user && *user) { web_set(&c->web.user, user); web_set(&c->web.pass, pass); } else { proc_free(user); proc_free(pass); }
     c->host = server; c->port = port; c->flags = flags; c->context = ctx;
     return c;
 }
 static void *WINAPI InternetConnectW(void *hs, const wchar *server, u16 port, const wchar *user, const wchar *pass, u32 service, u32 flags, u64 ctx)
 {
-    (void)user; (void)pass;
-    return connect_(hs, server ? w_to_utf8(server, (size_t)-1) : NULL, port, service, flags, ctx);
+    return connect_(hs, server ? w_to_utf8(server, (size_t)-1) : NULL, port, user ? w_to_utf8(user, (size_t)-1) : NULL, pass ? w_to_utf8(pass, (size_t)-1) : NULL, service, flags, ctx);
 }
 static void *WINAPI InternetConnectA(void *hs, const char *server, u16 port, const char *user, const char *pass, u32 service, u32 flags, u64 ctx)
 {
-    (void)user; (void)pass;
-    return connect_(hs, server ? str_dup(server) : NULL, port, service, flags, ctx);
+    return connect_(hs, server ? str_dup(server) : NULL, port, user ? str_dup(user) : NULL, pass ? str_dup(pass) : NULL, service, flags, ctx);
 }
 
 static void append_headers(ihandle *r, const char *h, size_t n)
@@ -231,8 +247,7 @@ static BOOL send_request(ihandle *r, const void *body, u32 blen)
     memcpy(url + hl, r->path, pl + 1);
     http_req_free(r->req);
     r->req = http_req_new(r->verb, url);
-    proc_free(url);
-    if (!r->req) { w32_set_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
+    if (!r->req) { proc_free(url); w32_set_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
     if (r->headers) http_add_headers(r->req, r->headers);
     http_opts o;
     memset(&o, 0, sizeof o);
@@ -241,7 +256,14 @@ static BOOL send_request(ihandle *r, const void *body, u32 blen)
     o.cert_ignore = r->sec_flags;
     o.connect_timeout = r->connect_to; o.recv_timeout = r->recv_to; o.send_timeout = r->send_to;
     o.user_agent = r->agent;
+    o.http2 = r->http2;
+    o.check_revocation = !(r->sec_all & 0x80) && web_user_setting("CertificateRevocation", 1);         /* SECURITY_FLAG_IGNORE_REVOCATION */
+    web_req wr;
+    web_begin(&wr, &r->web, url, &o);
+    proc_free(url);
+    web_auth(r->req, &r->web);
     int e = http_execute(r->req, body, blen, &o);
+    web_end(&wr);
     if (e) {
         u32 we = map_error(r, e);
         if (e == HTTP_E_CERT) {
@@ -465,8 +487,17 @@ static BOOL WINAPI HttpQueryInfoA(void *h, u32 l, void *b, u32 *n, u32 *i) { ret
 #define INTERNET_OPTION_HTTP_DECODING 65
 #define INTERNET_OPTION_SECURITY_CERTIFICATE_STRUCT 32
 #define INTERNET_OPTION_SERVER_CERT_CHAIN_CONTEXT 105
+#define INTERNET_OPTION_USERNAME 28              /* the server's; password 29 */
+#define INTERNET_OPTION_PROXY 38                 /* INTERNET_PROXY_INFO */
+#define INTERNET_OPTION_PROXY_USERNAME 43        /* password 44 */
+#define INTERNET_OPTION_CLIENT_CERT_CONTEXT 84
+#define INTERNET_OPTION_ENABLE_HTTP_PROTOCOL 148
+#define INTERNET_OPTION_HTTP_PROTOCOL_USED 149
+#define HTTP_PROTOCOL_FLAG_HTTP2 2
+typedef struct { u32 access; const void *proxy, *bypass; } PROXY_INFO;
 
-static BOOL set_option(void *h, u32 opt, const void *buf, u32 len)
+static char *opt_text(const void *b, int wide) { return !b ? NULL : wide ? w_to_utf8(b, (size_t)-1) : str_dup(b); }
+static BOOL set_option(void *h, u32 opt, const void *buf, u32 len, int wide)
 {
     ihandle *w = h ? get(h, 0) : NULL;
     if (!h) return TRUE;                         /* global options: accepted */
@@ -476,14 +507,32 @@ static BOOL set_option(void *h, u32 opt, const void *buf, u32 len)
     case INTERNET_OPTION_CONNECT_TIMEOUT: w->connect_to = (int)v; break;
     case INTERNET_OPTION_SEND_TIMEOUT: w->send_to = (int)v; break;
     case INTERNET_OPTION_RECEIVE_TIMEOUT: w->recv_to = (int)v; break;
-    case INTERNET_OPTION_SECURITY_FLAGS: w->sec_flags = v & (HTTP_IGNORE_UNKNOWN_CA | HTTP_IGNORE_WRONG_USAGE | HTTP_IGNORE_CN_INVALID | HTTP_IGNORE_DATE_INVALID); break;
+    case INTERNET_OPTION_SECURITY_FLAGS: w->sec_all = v; w->sec_flags = v & (HTTP_IGNORE_UNKNOWN_CA | HTTP_IGNORE_WRONG_USAGE | HTTP_IGNORE_CN_INVALID | HTTP_IGNORE_DATE_INVALID); break;
     case INTERNET_OPTION_HTTP_DECODING: w->decoding = buf && len ? *(const u8 *)buf != 0 : 0; break;
+    case INTERNET_OPTION_ENABLE_HTTP_PROTOCOL: w->http2 = (v & HTTP_PROTOCOL_FLAG_HTTP2) != 0; break;
+    case INTERNET_OPTION_USERNAME: web_set(&w->web.user, opt_text(buf, wide)); break;
+    case INTERNET_OPTION_USERNAME + 1: web_set(&w->web.pass, opt_text(buf, wide)); break;
+    case INTERNET_OPTION_PROXY_USERNAME: web_set(&w->web.puser, opt_text(buf, wide)); break;
+    case INTERNET_OPTION_PROXY_USERNAME + 1: web_set(&w->web.ppass, opt_text(buf, wide)); break;
+    case INTERNET_OPTION_PROXY: {
+        const PROXY_INFO *p = buf;
+        if (!p || len < sizeof *p) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        set_proxy(w, p->access, opt_text(p->proxy, wide), opt_text(p->bypass, wide));
+        break;
+    }
+    case INTERNET_OPTION_CLIENT_CERT_CONTEXT: {
+        if (buf && !crypt32_ctx_x509(buf)) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        const void *old = w->web.cert;
+        w->web.cert = buf ? crypt32_ctx_dup(buf) : NULL;
+        if (old) crypt32_ctx_free(old);
+        break;
+    }
     case INTERNET_OPTION_CONTEXT_VALUE: w->context = buf ? *(const u64 *)buf : 0; break;
     }
     return TRUE;
 }
-static BOOL WINAPI InternetSetOptionW(void *h, u32 o, void *b, u32 l) { return set_option(h, o, b, l); }
-static BOOL WINAPI InternetSetOptionA(void *h, u32 o, void *b, u32 l) { return set_option(h, o, b, l); }
+static BOOL WINAPI InternetSetOptionW(void *h, u32 o, void *b, u32 l) { return set_option(h, o, b, l, 1); }
+static BOOL WINAPI InternetSetOptionA(void *h, u32 o, void *b, u32 l) { return set_option(h, o, b, l, 0); }
 
 static BOOL query_option(void *h, u32 opt, void *buf, u32 *len, int wide)
 {
@@ -496,6 +545,7 @@ static BOOL query_option(void *h, u32 opt, void *buf, u32 *len, int wide)
     case INTERNET_OPTION_RECEIVE_TIMEOUT: v = (u32)w->recv_to; break;
     case INTERNET_OPTION_SECURITY_FLAGS: v = w->sec_flags | (w->req && http_tls_info(w->req) ? 0x20000001u : 0); break;   /* STRENGTH_STRONG | SECURE */
     case INTERNET_OPTION_HTTP_DECODING: v = (u32)w->decoding; break;
+    case INTERNET_OPTION_HTTP_PROTOCOL_USED: v = w->req && http_is_http2(w->req) ? HTTP_PROTOCOL_FLAG_HTTP2 : 0; break;
     case INTERNET_OPTION_URL:
         if (w->req) return give_str(http_url_string(w->req), strlen(http_url_string(w->req)), buf, len, wide);
         w32_set_error(ERROR_INTERNET_INVALID_OPTION);

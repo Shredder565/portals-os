@@ -26,6 +26,9 @@
  * class driver's callback and are queued again. Waiters also look
  * themselves every 50 ms while they wait; at idle nothing polls.
  *
+ * Isochronous endpoints (audio): an ED in every frame with isochronous TDs, one
+ * packet each and its frame number in it, up to 32 frames ahead.
+ *
  * Root ports: connect changes come with the root hub status change
  * interrupt. Low-speed devices get the S bit in their EDs (the controller
  * sends PRE for those behind a full-speed hub).
@@ -48,6 +51,7 @@
 #define HcBulkHeadED 0x28
 #define HcBulkCurrentED 0x2C
 #define HcFmInterval 0x34
+#define HcFmNumber 0x3C
 #define HcPeriodicStart 0x40
 #define HcLSThreshold 0x44
 #define HcRhDescriptorA 0x48
@@ -81,6 +85,7 @@
 
 #define ED_SKIP (1u << 14)
 #define ED_LS   (1u << 13)
+#define ED_ISO  (1u << 15)
 #define ED_H    1u
 #define ED_C    2u
 #define TD_R    (1u << 18)
@@ -117,6 +122,18 @@ typedef struct oep {
     kevent_t lock;
 } oep;
 
+#define NFR 32
+typedef struct oitd { volatile u32 info, bp0, next, be; volatile u16 psw[8]; } oitd_t;                              /* 32 bytes */
+typedef struct oiso {                       /* an isochronous endpoint: a ring of n + 1 TDs, one of them the empty tail */
+    usb_ep *uep;
+    const usb_iso_client *c;
+    oed_t *ed;
+    oitd_t *td;
+    u8 *buf; u32 pages, stride;
+    int in, n, fstep, head, tail, next, len[NFR + 1];
+    struct oiso *more;
+} oiso;
+
 typedef struct odev { oep *ep0; oep *eps[32]; u8 *ctl_buf; volatile int users; } odev;
 
 typedef struct ohc {
@@ -127,6 +144,7 @@ typedef struct ohc {
     oed_t *skel[NSKEL], *ctl_head, *bulk_head;
     int nports;
     oep *eps;
+    oiso *iso;
     spinlock_t lock;
     volatile u32 port_chg;
     kevent_t list_lock;
@@ -294,9 +312,49 @@ static void intr_queue(oep *p)
     td_set(p, 0, DP_IN, 0, phys(p->ibuf), p->ilen, 1, 1);
 }
 
+/* ---- isochronous (o->lock held) ---- */
+static void iso_put(ohc *o, oiso *s)
+{
+    int k = s->tail, now = (int)(r32(o, HcFmNumber) & 0xFFFF);
+    s16 ahead = (s16)(s->next - now);
+    if (ahead < 2 || ahead > 256) s->next = (now + 3) & 0xFFFF;
+    oitd_t *t = &s->td[k], *nx = &s->td[(k + 1) % (s->n + 1)];
+    u8 *b = s->buf + (u32)k * s->stride;
+    int len = s->in ? s->uep->mps : s->c->fill(s->c->ctx, b, s->uep->mps);
+    if (len <= 0) { len = 1; b[0] = 0; }                               /* (an empty packet cannot be said here; audio never asks for one) */
+    s->len[k] = len;
+    t->bp0 = phys(b) & ~0xFFFu;
+    t->be = phys(b) + (u32)len - 1;
+    t->psw[0] = (u16)(0xE000 | (phys(b) & 0xFFF));
+    t->next = phys(nx);
+    t->info = (u32)CC_NOTACCESSED << 28 | (u32)s->next;               /* one packet, interrupt at once */
+    s->next = (s->next + s->fstep) & 0xFFFF;
+    wmb();
+    s->tail = (k + 1) % (s->n + 1);
+    s->ed->tail = phys(nx);
+}
+static void iso_scan(ohc *o)
+{
+    for (oiso *s = o->iso; s; s = s->more) {
+        for (int g = 0; g <= NFR && s->head != s->tail; g++) {
+            oitd_t *t = &s->td[s->head];
+            if (TD_CC(t->info) >= 14) break;
+            u16 w = t->psw[0];
+            int cc = w >> 12, len = w & 0x7FF;
+            if (TD_CC(t->info) == 8) cc = 8;                         /* it came too late for its frame */
+            if (s->in) s->c->done(s->c->ctx, s->buf + (u32)s->head * s->stride, cc == 0 || cc == CC_UNDERRUN ? (len > s->uep->mps ? s->uep->mps : len) : -1);
+            else s->c->done(s->c->ctx, NULL, cc == 0 ? s->len[s->head] : -1);
+            s->head = (s->head + 1) % (s->n + 1);
+            iso_put(o, s);
+        }
+        if (s->ed->head & ED_H) s->ed->head &= ~ED_H;
+    }
+}
+
 static void scan(ohc *o)
 {
     u64 f = spin_lock_irqsave(&o->lock);
+    if (o->iso) iso_scan(o);
     for (oep *p = o->eps; p; p = p->next) {
         if (p->busy && !p->done) {
             if (chain_check(p)) { p->done = 1; kevent_set(&p->ev); }
@@ -497,11 +555,72 @@ static int o_configure(usb_dev *ud)
     return 0;
 }
 
+static void iso_stop(ohc *o, oiso *s)
+{
+    u64 f = spin_lock_irqsave(&o->lock);
+    for (oiso **pp = &o->iso; *pp; pp = &(*pp)->more) if (*pp == s) {
+        *pp = s->more;
+        s->ed->info |= ED_SKIP;
+        for (oed_t *q = o->skel[0]; q && q->next; q = (oed_t *)(u64)(q->next & ~15u))
+            if ((q->next & ~15u) == phys(s->ed)) { q->next = s->ed->next; break; }
+        break;
+    }
+    spin_unlock_irqrestore(&o->lock, f);
+}
+static void iso_free(oiso *s)
+{
+    if (s->ed) page_free(phys(s->ed), 1);
+    if (s->buf) page_free(phys(s->buf), s->pages);
+    kfree(s);
+}
+static int o_iso_open(usb_ep *uep, int packets, const usb_iso_client *c)
+{
+    usb_dev *ud = uep->dev;
+    ohc *o = ud->hc->priv;
+    if (uep->hcpriv || uep->mps > 1023) return USB_EIO;
+    oiso *s = kzalloc(sizeof *s);
+    if (!s) return USB_ENOMEM;
+    int b = uep->interval < 1 ? 1 : uep->interval > 5 ? 5 : uep->interval;
+    s->uep = uep; s->c = c; s->in = uep->addr >> 7; s->fstep = 1 << (b - 1); s->stride = 1024;
+    s->n = packets < 8 ? 8 : packets > NFR ? NFR : packets;
+    s->ed = (oed_t *)page_alloc(1);
+    s->pages = (u32)((u64)(s->n + 1) * s->stride / PAGE_SIZE) + 1;
+    s->buf = (u8 *)page_alloc(s->pages);
+    if (!s->ed || !s->buf) { iso_free(s); return USB_ENOMEM; }
+    s->td = (oitd_t *)(s->ed + 1);
+    s->ed->head = s->ed->tail = phys(&s->td[0]);
+    s->ed->info = (u32)(ud->hcaddr & 0x7F) | (u32)(uep->addr & 15) << 7 | (s->in ? 2u : 1u) << 11 | ED_ISO | (u32)(uep->mps & 0x7FF) << 16;
+    u64 f = spin_lock_irqsave(&o->lock);
+    int gone = ud->gone;
+    if (!gone) {
+        uep->hcpriv = s;
+        s->next = (int)(r32(o, HcFmNumber) & 0xFFFF) + 3;
+        for (int k = 0; k < s->n; k++) iso_put(o, s);
+        s->ed->next = o->skel[0]->next;
+        wmb();
+        o->skel[0]->next = phys(s->ed);
+        s->more = o->iso; o->iso = s;
+    }
+    spin_unlock_irqrestore(&o->lock, f);
+    if (gone) { iso_free(s); return USB_EGONE; }
+    return 0;
+}
+static void o_iso_close(usb_ep *uep)
+{
+    oiso *s = uep->hcpriv;
+    if (!s) return;
+    iso_stop(uep->dev->hc->priv, s);
+    uep->hcpriv = NULL;
+    sleep_ms(3);
+    iso_free(s);
+}
+
 static int o_hub_set(usb_dev *ud, int nports, int ttt, int mtt) { (void)ud; (void)nports; (void)ttt; (void)mtt; return 0; }
 
 static void o_dev_gone(usb_dev *ud)
 {
     ohc *o = ud->hc->priv;
+    for (oiso *s = o->iso, *n; s; s = n) { n = s->more; if (s->uep->dev == ud) iso_stop(o, s); }
     u64 f = spin_lock_irqsave(&o->lock);
     ud->gone = 1;
     for (oep *p = o->eps; p; p = p->next) {
@@ -575,7 +694,7 @@ static int o_start(usb_hc *hc);
 
 static const usb_hc_ops ohci_ops = {
     o_port_status, o_port_reset, o_dev_add, o_ep0_mps, o_configure, o_hub_set,
-    o_control, o_bulk, o_intr_start, o_dev_gone, o_dev_remove, o_stop, o_start,
+    o_control, o_bulk, o_intr_start, o_dev_gone, o_dev_remove, o_iso_open, o_iso_close, o_stop, o_start,
 };
 
 /* ---- set-up ------------------------------------------------------------------------- */
@@ -612,7 +731,7 @@ static int o_reset(ohc *o)
     w32(o, HcPeriodicStart, fi * 9 / 10);
     w32(o, HcLSThreshold, 0x628);
     w32(o, HcInterruptStatus, 0xFFFFFFFFu);
-    w32(o, HcControl, 3u | CTL_PLE | CTL_CLE | CTL_BLE | CTL_OPER);   /* control:bulk 4:1, operational */
+    w32(o, HcControl, 3u | CTL_PLE | CTL_IE | CTL_CLE | CTL_BLE | CTL_OPER);   /* control:bulk 4:1, operational */
 
     u32 rha = r32(o, HcRhDescriptorA);
     o->nports = (int)(rha & 0xFF);

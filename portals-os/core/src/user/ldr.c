@@ -182,7 +182,7 @@ static const struct { const char *prefix, *host; } api_sets[] = {
     { "api-ms-win-core-rtlsupport-", "ntdll.dll" },
     { "api-ms-win-core-crt-", "ntdll.dll" },
     { "api-ms-win-core-com-", "combase.dll" },             /* COM (win32/ole32) */
-    { "api-ms-win-core-winrt-error-", "combase.dll" },
+    { "api-ms-win-core-winrt-", "combase.dll" },          /* also -string-, -error-, -registration- */
     { "api-ms-win-core-", "kernel32.dll" },
     { "api-ms-win-eventing-", "kernel32.dll" },
     { "api-ms-win-downlevel-kernel32-", "kernel32.dll" },
@@ -656,7 +656,9 @@ static ldr_mod *map_file(const char *path, int static_load, u32 *err)
 
 /* Resolve the import table of m (loads its dependencies). lenient: a missing
  * DLL or function becomes a stub that stops the program if called. */
-static int snap_imports(ldr_mod *m, int lenient)
+/* flags, hint: how m itself was looked for (LOAD_LIBRARY_SEARCH_*, LOAD_WITH_ALTERED_SEARCH_PATH) and the folder of the DLL that
+ * was asked for: both hold for everything it brings along, as on Windows. */
+static int snap_imports(ldr_mod *m, int lenient, u32 flags, const char *hint)
 {
     ddir *id = dir_of(m->base, 1);
     if (!id) return 0;
@@ -669,7 +671,7 @@ static int snap_imports(ldr_mod *m, int lenient)
         if (!d[3]) continue;
         const char *dllname = (const char *)(m->base + d[3]);
         u32 err = 0;
-        ldr_mod *dep = load_dll(dllname, m->static_load, 0, dirhint, &err);
+        ldr_mod *dep = load_dll(dllname, m->static_load, flags & (LF_SEARCH_MASK | LF_ALTERED_SEARCH), hint && *hint ? hint : dirhint, &err);
         if (dep && dep->state == ST_MAPPED) {               /* its own imports failed */
             release(dep);
             dep = NULL;
@@ -740,12 +742,13 @@ static ldr_mod *find_loaded_path(const char *path)
     return NULL;
 }
 
+#define MAX_DIRS 160                             /* (a PATH of 32767 characters is allowed, and developers' ones are long) */
 /* Try each folder of the search order; returns the module or NULL (err set). */
-static ldr_mod *search_and_map(const char *file, int static_load, u32 flags, const char *hint, u32 *err)
+static ldr_mod *search_dirs(const char *file, int static_load, u32 flags, const char *hint, u32 *err, char *path_env)      /* path_env: a copy of PATH, or NULL */
 {
-    const char *dirs[24];
+    const char *dirs[MAX_DIRS];
     int nd = 0;
-    char appdir[264], cwd[264], path_env[1024];
+    char appdir[264], cwd[264];
     strncpy(appdir, cur->path, sizeof appdir - 1); appdir[sizeof appdir - 1] = 0;
     char *bs = strrchr(appdir, '\\'); if (bs) *bs = 0;
     current_dir(cwd, sizeof cwd);
@@ -763,13 +766,9 @@ static ldr_mod *search_and_map(const char *file, int static_load, u32 flags, con
         if (dll_dir[0]) dirs[nd++] = dll_dir;
         dirs[nd++] = cwd;
         dirs[nd++] = "C:\\PORTALS\\SYSTEM";
-        const char *pe = NULL;
-        extern const char *env_get(const char *name);
-        pe = env_get("PATH");
-        if (pe) {
-            strncpy(path_env, pe, sizeof path_env - 1); path_env[sizeof path_env - 1] = 0;
+        if (path_env) {
             char *s = path_env;
-            while (*s && nd < 24) {
+            while (*s && nd < MAX_DIRS) {
                 char *p = s;
                 while (*s && *s != ';') s++;
                 if (*s) *s++ = 0;
@@ -798,6 +797,16 @@ static ldr_mod *search_and_map(const char *file, int static_load, u32 flags, con
         if (e != ERROR_FILE_NOT_FOUND && e != 3) { *err = e == 193 ? ERROR_BAD_EXE_FORMAT : e; return NULL; }
     }
     return NULL;
+}
+static ldr_mod *search_and_map(const char *file, int static_load, u32 flags, const char *hint, u32 *err)
+{
+    extern const char *env_get(const char *name);
+    const char *pe = env_get("PATH");
+    char *copy = pe ? proc_alloc(strlen(pe) + 1) : NULL;
+    if (copy) memcpy(copy, pe, strlen(pe) + 1);
+    ldr_mod *m = search_dirs(file, static_load, flags, hint, err, copy);
+    proc_free(copy);
+    return m;
 }
 
 /* Find or load a DLL (no initialisation). Adds a reference. */
@@ -850,7 +859,7 @@ static ldr_mod *load_dll(const char *name, int static_load, u32 flags, const cha
     }
     if (flags & LF_DONT_RESOLVE) { m->state = ST_READY; return m; }
     m->state = ST_SNAPPED;
-    if (snap_imports(m, static_load) < 0) { m->state = ST_MAPPED; *err = TEB_LAST_ERROR(teb()); return m; }
+    if (snap_imports(m, static_load, flags, has_path ? NULL : hint) < 0) { m->state = ST_MAPPED; *err = TEB_LAST_ERROR(teb()); return m; }
     tls_setup(m);
     return m;
 }
@@ -1015,7 +1024,7 @@ u32 ldr_process_init(u8 *image, u8 *peb)
     builtin_module(find_dll("kernel32.dll"));
     register_thread(teb());
     tls_setup(exe_mod);                                    /* the program's TLS gets index 0 */
-    if (snap_imports(exe_mod, 1) < 0) { ldr_unlock(); return 0xC0000135; }   /* STATUS_DLL_NOT_FOUND */
+    if (snap_imports(exe_mod, 1, 0, NULL) < 0) { ldr_unlock(); return 0xC0000135; }   /* STATUS_DLL_NOT_FOUND */
     ldr_mod *m;
     FOR_MODS(m) tls_block_alloc(teb(), m);
     for (int i = 0; i < exe_mod->ndeps; i++)

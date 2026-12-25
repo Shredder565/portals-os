@@ -9,9 +9,13 @@
  *   InitializeSecurityContextA/W (the handshake token loop: SEC_I_CONTINUE_NEEDED,
  *     SEC_E_INCOMPLETE_MESSAGE, SECBUFFER_EXTRA; ISC_REQ_ALLOCATE_MEMORY; after
  *     ApplyControlToken(SCHANNEL_SHUTDOWN): the close_notify),
- *   AcceptSecurityContext (server: certificate contexts made by Portals'
- *     PFX-free path: crypt32 has no private keys yet, so this returns
- *     SEC_E_NO_CREDENTIALS unless the credential carries a key - see README),
+ *   AcceptSecurityContext (the server: the credential's first certificate with
+ *     its private key from crypt32, its issuers from what came with it or the
+ *     CA stores; ASC_REQ_MUTUAL_AUTH asks the client for a certificate; ALPN;
+ *     tickets, sealed with a key that lives as long as the credential),
+ *   client certificates: the same field of the credential on the other side,
+ *   sessions are resumed within one credential handle, as in Schannel
+ *     (SCH_CRED_DISABLE_RECONNECTS: not),
  *   QueryContextAttributesA/W (STREAM_SIZES, REMOTE_CERT_CONTEXT, CONNECTION_INFO,
  *     CIPHER_INFO, APPLICATION_PROTOCOL, KEY_INFO, PACKAGE_INFO), EncryptMessage,
  *   DecryptMessage (one record in place; DATA + EXTRA buffers; tickets and key
@@ -49,6 +53,7 @@ typedef struct { u32 ulVersion, cBuffers; SECBUFFER *pBuffers; } SECBUFFERDESC;
 #define SEC_E_INTERNAL_ERROR 0x80090304
 #define SEC_E_SECPKG_NOT_FOUND 0x80090305
 #define SEC_E_INVALID_TOKEN 0x80090308
+#define SEC_E_UNKNOWN_CREDENTIALS 0x8009030D
 #define SEC_E_NO_CREDENTIALS 0x8009030E
 #define SEC_E_MESSAGE_ALTERED 0x8009030F
 #define SEC_E_INCOMPLETE_MESSAGE 0x80090318
@@ -79,7 +84,11 @@ typedef struct { u32 ulVersion, cBuffers; SECBUFFER *pBuffers; } SECBUFFERDESC;
 #define SP_PROT_TLS1_3_CLIENT 0x2000
 #define SCH_CRED_NO_SERVERNAME_CHECK 0x4
 #define SCH_CRED_MANUAL_CRED_VALIDATION 0x8
+#define SCH_CRED_DISABLE_RECONNECTS 0x80
 #define SCHANNEL_SHUTDOWN 1
+#define ASC_REQ_MUTUAL_AUTH 0x2
+#define ASC_REQ_EXTENDED_ERROR 0x8000
+#define ASC_RET_STREAM 0x10000
 
 #define CRED_MAGIC 0x43524544u
 #define CTX_MAGIC_S 0x53435458u
@@ -89,8 +98,12 @@ typedef struct {
     u32 protocols;                               /* SP_PROT_* enabled (0 = defaults) */
     u32 flags;
     char alpn[128];
-    tls_privkey *key;                            /* server */
+    tls_privkey *key;                            /* a server's, or a client certificate's */
     x509 *certs[X509_MAX_CHAIN]; int ncerts;
+    volatile int refs;                           /* the handle and its contexts (they may outlive it) */
+    u8 ticket_key[32];
+    ulock_t lock;
+    tls_session *kept[8]; int kept_at;           /* client: sessions to resume */
 } cred_t;
 
 typedef struct {
@@ -100,7 +113,8 @@ typedef struct {
     tls_config cfg;
     char *host;
     char alpn[128];
-    int shutdown_req;
+    int server, shutdown_req;
+    tls_session *resume;
     int done;
 } sctx_t;
 
@@ -114,6 +128,35 @@ static void sec_log(const char *fmt, ...)
     if (n > (int)sizeof b - 3) n = (int)sizeof b - 3;
     b[n] = '\n'; b[n + 1] = 0;
     sys_debug(b);
+}
+
+static void cred_release(cred_t *c)
+{
+    if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_SEQ_CST)) return;
+    for (int i = 0; i < c->ncerts; i++) x509_delete(c->certs[i]);
+    for (int i = 0; i < 8; i++) if (c->kept[i]) tls_session_free(c->kept[i]);
+    if (c->key) { privkey_free(c->key); proc_free(c->key); }
+    tls_wipe(c, sizeof *c);
+    proc_free(c);
+}
+static void keep_session(void *ctx, tls_session *s)
+{
+    cred_t *c = ctx;
+    ulock(&c->lock);
+    tls_session *old = c->kept[c->kept_at];
+    c->kept[c->kept_at] = s;
+    c->kept_at = (c->kept_at + 1) % 8;
+    uunlock(&c->lock);
+    if (old) tls_session_free(old);
+}
+static tls_session *take_session(cred_t *c, const char *host)
+{
+    tls_session *r = NULL;
+    ulock(&c->lock);
+    for (int i = 0; i < 8 && !r; i++) if (c->kept[i] && !strcmp(c->kept[i]->name, host)) { r = c->kept[i]; c->kept[i] = NULL; }
+    uunlock(&c->lock);
+    if (r && !tls_session_usable(r)) { tls_session_free(r); r = NULL; }
+    return r;
 }
 
 static cred_t *get_cred(const SECHANDLE *h) { cred_t *c = h ? (cred_t *)h->lower : NULL; return c && h->upper == CRED_MAGIC && c->magic == CRED_MAGIC ? c : NULL; }
@@ -150,6 +193,7 @@ static SECURITY_STATUS acquire(const char *pkg, u32 use, const void *auth, SECHA
     if (!c) return SEC_E_INSUFFICIENT_MEMORY;
     memset(c, 0, sizeof *c);
     c->magic = CRED_MAGIC;
+    c->refs = 1;
     c->inbound = (use & SECPKG_CRED_INBOUND) != 0;
     if (auth) {
         const u8 *a = auth;
@@ -182,8 +226,17 @@ static SECURITY_STATUS acquire(const char *pkg, u32 use, const void *auth, SECHA
             }
             if (disabled) c->protocols = (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT | SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER) & ~disabled;
         }
-        (void)pacred; (void)ncred;               /* client certificates / server keys: see AcceptSecurityContext */
+        if (ncred && pacred && pacred[0]) {      /* (the first one; Schannel servers can choose among several) */
+            c->ncerts = crypt32_ctx_chain(pacred[0], c->certs, X509_MAX_CHAIN);
+            c->key = crypt32_ctx_key(pacred[0]);
+            if (!c->ncerts || !c->key) {
+                sec_log("[schannel] the certificate has no private key that this user can use");
+                cred_release(c);
+                return SEC_E_UNKNOWN_CREDENTIALS;
+            }
+        }
     }
+    if (c->inbound) tls_random(c->ticket_key, sizeof c->ticket_key);
     out->lower = (u64)c; out->upper = CRED_MAGIC;
     if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFull;
     return SEC_E_OK;
@@ -210,9 +263,7 @@ static SECURITY_STATUS WINAPI FreeCredentialsHandle(SECHANDLE *h)
     cred_t *c = get_cred(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     c->magic = 0;
-    for (int i = 0; i < c->ncerts; i++) x509_delete(c->certs[i]);
-    if (c->key) { privkey_free(c->key); proc_free(c->key); }
-    proc_free(c);
+    cred_release(c);
     return SEC_E_OK;
 }
 
@@ -240,7 +291,7 @@ static SECURITY_STATUS tls_error_status(sctx_t *x, int r)
 {
     const x509_chain *ch = tls_verify_result(x->tls);
     if (r == TLS_E_CERT && ch && ch->error) {
-        sec_log("[schannel] %s: server certificate refused: %s", x->host ? x->host : "?", x509_error_names[ch->error]);
+        sec_log("[schannel] %s: %s certificate refused: %s", x->host ? x->host : "?", x->server ? "client" : "server", x509_error_names[ch->error]);
         return crypt32_x509_error_sec(ch->error);
     }
     int sent, a = tls_last_alert(x->tls, &sent);
@@ -265,6 +316,45 @@ static void set_extra(SECBUFFERDESC *in, size_t left)
         }
 }
 
+/* ALPN in an input buffer */
+static void read_alpn(sctx_t *x, const SECBUFFERDESC *in)
+{
+    for (u32 i = 0; in && i < in->cBuffers; i++)
+        if ((in->pBuffers[i].BufferType & ~SECBUFFER_ATTRMASK) == SECBUFFER_APPLICATION_PROTOCOLS && in->pBuffers[i].cbBuffer >= 7) {
+            const u8 *p = in->pBuffers[i].pvBuffer;
+            u32 total = ld32le(p), max = in->pBuffers[i].cbBuffer;
+            for (u32 off = 4; off + 6 <= max && off - 4 + 6 <= total; ) {
+                u32 ext = ld32le(p + off);
+                u32 ls = (u32)(p[off + 4] | p[off + 5] << 8);
+                if (ls > max - off - 6) break;
+                if (ext == 2) alpn_from_wire(p + off + 6, ls, x->alpn, sizeof x->alpn);
+                off += 6 + ls;
+            }
+        }
+}
+static sctx_t *new_ctx(cred_t *c)
+{
+    sctx_t *x = proc_alloc(sizeof *x);
+    if (!x) return NULL;
+    memset(x, 0, sizeof *x);
+    x->magic = CTX_MAGIC_S;
+    x->cred = c;
+    __atomic_add_fetch(&c->refs, 1, __ATOMIC_SEQ_CST);
+    memcpy(x->alpn, c->alpn, sizeof x->alpn);
+    if (c->key) { x->cfg.certs = c->certs; x->cfg.ncerts = c->ncerts; x->cfg.key = c->key; }
+    return x;
+}
+static void free_ctx(sctx_t *x)
+{
+    x->magic = 0;
+    tls_conn_free(x->tls);
+    if (x->resume) tls_session_free(x->resume);
+    proc_free(x->host);
+    cred_release(x->cred);
+    proc_free(x);
+}
+static SECURITY_STATUS step(sctx_t *x, u32 req, SECBUFFERDESC *in, SECBUFFERDESC *out);
+
 static SECURITY_STATUS isc(SECHANDLE *hcred, SECHANDLE *hctx, const char *target, u32 req, SECBUFFERDESC *in,
                            SECHANDLE *newctx, SECBUFFERDESC *out, u32 *attrs, u64 *expiry)
 {
@@ -278,24 +368,10 @@ static SECURITY_STATUS isc(SECHANDLE *hcred, SECHANDLE *hctx, const char *target
         cred_t *c = get_cred(hcred);
         if (!c) return SEC_E_INVALID_HANDLE;
         if (c->inbound) return SEC_E_NO_CREDENTIALS;
-        x = proc_alloc(sizeof *x);
+        x = new_ctx(c);
         if (!x) return SEC_E_INSUFFICIENT_MEMORY;
-        memset(x, 0, sizeof *x);
-        x->magic = CTX_MAGIC_S;
-        x->cred = c;
         x->host = target && *target ? str_dup(target) : NULL;
-        memcpy(x->alpn, c->alpn, sizeof x->alpn);
-        for (u32 i = 0; in && i < in->cBuffers; i++)          /* ALPN in an input buffer */
-            if ((in->pBuffers[i].BufferType & ~SECBUFFER_ATTRMASK) == SECBUFFER_APPLICATION_PROTOCOLS && in->pBuffers[i].cbBuffer >= 7) {
-                const u8 *p = in->pBuffers[i].pvBuffer;
-                u32 total = ld32le(p);
-                for (u32 off = 4; off + 6 <= 4 + total && off + 6 <= in->pBuffers[i].cbBuffer; ) {
-                    u32 ext = ld32le(p + off);
-                    u16 ls = (u16)(p[off + 4] | p[off + 5] << 8);
-                    if (ext == 2) alpn_from_wire(p + off + 6, ls, x->alpn, sizeof x->alpn);
-                    off += 6 + ls;
-                }
-            }
+        read_alpn(x, in);
         x->cfg.server_name = x->host;
         x->cfg.alpn = x->alpn[0] ? x->alpn : NULL;
         x->cfg.verify = c->flags & SCH_CRED_MANUAL_CRED_VALIDATION ? TLS_VERIFY_NONE : TLS_VERIFY_CHAIN;
@@ -306,14 +382,25 @@ static SECURITY_STATUS isc(SECHANDLE *hcred, SECHANDLE *hctx, const char *target
             x->cfg.min_version = p & SP_PROT_TLS1_2_CLIENT ? TLS_V12 : TLS_V13;
             x->cfg.max_version = p & SP_PROT_TLS1_3_CLIENT ? TLS_V13 : TLS_V12;
         }
+        if (x->host && !(c->flags & SCH_CRED_DISABLE_RECONNECTS)) {
+            x->resume = take_session(c, x->host);
+            x->cfg.resume = x->resume;
+            x->cfg.new_session = keep_session; x->cfg.cb_ctx = c;
+        }
         x->tls = tls_new(&x->cfg);
-        if (!x->tls) { proc_free(x->host); proc_free(x); return SEC_E_INSUFFICIENT_MEMORY; }
+        if (!x->tls) { free_ctx(x); return SEC_E_INSUFFICIENT_MEMORY; }
         tls_start(x->tls);
         if (newctx) { newctx->lower = (u64)x; newctx->upper = CTX_MAGIC_S; }
         SECURITY_STATUS r = give_token(x, req, out);
         return r ? r : SEC_I_CONTINUE_NEEDED;
     }
     if (newctx && newctx != hctx) *newctx = *hctx;
+    return step(x, req, in, out);
+}
+
+/* the handshake goes on with what the other side sent (client and server; req: with the client's flags) */
+static SECURITY_STATUS step(sctx_t *x, u32 req, SECBUFFERDESC *in, SECBUFFERDESC *out)
+{
     if (x->done) {                               /* after the handshake: only the shutdown token */
         if (x->shutdown_req) { tls_close_notify(x->tls); x->shutdown_req = 0; }
         SECURITY_STATUS r = give_token(x, req, out);
@@ -344,8 +431,8 @@ static SECURITY_STATUS isc(SECHANDLE *hcred, SECHANDLE *hctx, const char *target
         x->done = 1;
         tls_info inf;
         tls_get_info(x->tls, &inf);
-        sec_log("[schannel] %s: %s %s %s%s%s", x->host ? x->host : "?", inf.version == TLS_V13 ? "TLS 1.3" : "TLS 1.2", inf.suite_name,
-                inf.group_name, inf.alpn[0] ? " ALPN " : "", inf.alpn);
+        sec_log("[schannel] %s: %s %s %s%s%s%s", x->server ? "server" : x->host ? x->host : "?", inf.version == TLS_V13 ? "TLS 1.3" : "TLS 1.2", inf.suite_name,
+                inf.group_name, inf.alpn[0] ? " ALPN " : "", inf.alpn, inf.resumed ? ", resumed" : "");
         return SEC_E_OK;
     }
     return SEC_I_CONTINUE_NEEDED;
@@ -370,20 +457,53 @@ static SECURITY_STATUS WINAPI InitializeSecurityContextA(SECHANDLE *cred, SECHAN
 static SECURITY_STATUS WINAPI AcceptSecurityContext(SECHANDLE *cred, SECHANDLE *ctx, SECBUFFERDESC *in, u32 req, u32 rep,
                                                      SECHANDLE *newctx, SECBUFFERDESC *out, u32 *attrs, u64 *exp)
 {
-    (void)ctx; (void)in; (void)req; (void)rep; (void)newctx; (void)out; (void)attrs; (void)exp;
+    (void)rep;
+    sctx_t *x = get_ctx(ctx);
+    /* the same meaning in other bits than on the client's side */
+    u32 creq = (req & ISC_REQ_ALLOCATE_MEMORY) | (req & ASC_REQ_EXTENDED_ERROR ? ISC_REQ_EXTENDED_ERROR : 0);
+    if (attrs) *attrs = ISC_RET_REPLAY_DETECT | ISC_RET_SEQUENCE_DETECT | ISC_RET_CONFIDENTIALITY | ASC_RET_STREAM | (req & (ISC_REQ_ALLOCATE_MEMORY | ASC_REQ_EXTENDED_ERROR));
+    if (exp) *exp = 0x7FFFFFFFFFFFFFFFull;
+    if (x) {
+        if (!x->server) return SEC_E_INVALID_HANDLE;
+        if (newctx && newctx != ctx) *newctx = *ctx;
+        SECURITY_STATUS r = step(x, creq, in, out);
+        if (attrs && x->done) { x509 *const *pc; if (tls_peer_certs(x->tls, &pc)) *attrs |= ASC_REQ_MUTUAL_AUTH; }
+        return r;
+    }
+    if (ctx && ctx->lower) return SEC_E_INVALID_HANDLE;
     cred_t *c = get_cred(cred);
     if (!c) return SEC_E_INVALID_HANDLE;
-    return SEC_E_NO_CREDENTIALS;                 /* server side: no private keys in crypt32 yet */
+    if (!c->inbound || !c->key) return SEC_E_NO_CREDENTIALS;
+    if (!newctx) return SEC_E_INVALID_PARAMETER;
+    if (!(x = new_ctx(c))) return SEC_E_INSUFFICIENT_MEMORY;
+    x->server = x->cfg.server = 1;
+    read_alpn(x, in);
+    x->cfg.alpn = x->alpn[0] ? x->alpn : NULL;
+    x->cfg.client_cert = (req & ASC_REQ_MUTUAL_AUTH) != 0;       /* asked for; a client without one gets in, and the program sees that there is none */
+    x->cfg.verify = x->cfg.client_cert && !(c->flags & SCH_CRED_MANUAL_CRED_VALIDATION) ? TLS_VERIFY_CHAIN : TLS_VERIFY_NONE;
+    x->cfg.roots = x->cfg.verify ? crypt32_roots() : NULL;
+    x->cfg.ticket_key = c->flags & SCH_CRED_DISABLE_RECONNECTS ? NULL : c->ticket_key;
+    u32 p = c->protocols;
+    if (p & (SP_PROT_TLS1_2_SERVER | SP_PROT_TLS1_3_SERVER)) {
+        x->cfg.min_version = p & SP_PROT_TLS1_2_SERVER ? TLS_V12 : TLS_V13;
+        x->cfg.max_version = p & SP_PROT_TLS1_3_SERVER ? TLS_V13 : TLS_V12;
+    }
+    if (!(x->tls = tls_new(&x->cfg))) { free_ctx(x); return SEC_E_INSUFFICIENT_MEMORY; }
+    SECURITY_STATUS r = step(x, creq, in, out);
+    if (r != SEC_E_OK && r != SEC_I_CONTINUE_NEEDED) {           /* nothing to go on with (not enough bytes yet: the program calls again without a context) */
+        free_ctx(x);
+        newctx->lower = newctx->upper = 0;
+        return r;
+    }
+    newctx->lower = (u64)x; newctx->upper = CTX_MAGIC_S;
+    return r;
 }
 
 static SECURITY_STATUS WINAPI DeleteSecurityContext(SECHANDLE *h)
 {
     sctx_t *x = get_ctx(h);
     if (!x) return SEC_E_INVALID_HANDLE;
-    x->magic = 0;
-    tls_conn_free(x->tls);
-    proc_free(x->host);
-    proc_free(x);
+    free_ctx(x);
     h->lower = 0;
     return SEC_E_OK;
 }
@@ -466,7 +586,7 @@ static SECURITY_STATUS query_attr(SECHANDLE *h, u32 attr, void *buf, int wide)
         return SEC_E_OK;
     }
     case SECPKG_ATTR_CONNECTION_INFO:
-        st32le(o, inf.version == TLS_V13 ? SP_PROT_TLS1_3_CLIENT : SP_PROT_TLS1_2_CLIENT);
+        st32le(o, (inf.version == TLS_V13 ? SP_PROT_TLS1_3_CLIENT : SP_PROT_TLS1_2_CLIENT) >> x->server);
         st32le(o + 4, inf.aead == 1 ? (inf.cipher_bits == 128 ? CALG_AES_128 : CALG_AES_256) : 0);
         st32le(o + 8, (u32)inf.cipher_bits);
         st32le(o + 12, inf.hash == HASH_SHA384 ? CALG_SHA_384 : CALG_SHA_256);
@@ -487,7 +607,7 @@ static SECURITY_STATUS query_attr(SECHANDLE *h, u32 attr, void *buf, int wide)
         /* SecPkgContext_CipherInfo: dwVersion, dwProtocol, dwCipherSuite, dwBaseCipherSuite, szCipherSuite[64], szCipher[64],
            dwCipherLen, dwCipherBlockLen, szHash[64], dwHashLen, szExchange[64], dwMinExchangeLen, dwMaxExchangeLen, szCertificate[64], dwKeyType */
         memset(buf, 0, 16 + 128 * 2 + 8 + 128 + 4 + 128 + 8 + 128 + 4);
-        st32le(o, 1); st32le(o + 4, inf.version == TLS_V13 ? SP_PROT_TLS1_3_CLIENT : SP_PROT_TLS1_2_CLIENT);
+        st32le(o, 1); st32le(o + 4, (inf.version == TLS_V13 ? SP_PROT_TLS1_3_CLIENT : SP_PROT_TLS1_2_CLIENT) >> x->server);
         st32le(o + 8, inf.suite); st32le(o + 12, inf.suite);
         wchar *w = (wchar *)(o + 16);
         for (int i = 0; inf.suite_name && inf.suite_name[i] && i < 63; i++) w[i] = (u8)inf.suite_name[i];

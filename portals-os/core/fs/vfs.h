@@ -113,6 +113,9 @@ void vfs_init(void);
 int  vfs_mount(char letter, blkdev *dev);      /* tests: letter 0 = next free */
 u32  vfs_drives(void);                         /* bit 0 = A:, bit 2 = C: ... */
 int  vfs_volume_info(char letter, vfs_volinfo *out);
+#ifndef KG_HOST
+int  vfs_detach(int (*is_it)(blockdev_t *b, void *ctx), void (*take)(void *ctx), void *ctx);   /* setup: with nobody in the file system: if no file is open on those volumes, write them out and take(ctx); else how many are open (-1: Portals runs from one) */
+#endif
 int  vfs_sync(void);                           /* write back everything (shutdown) */
 const char *vfs_volume_note(char letter);      /* NTFS: why it is (not) writable; else NULL */
 

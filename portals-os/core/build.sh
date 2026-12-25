@@ -154,10 +154,10 @@ fi
 echo "== building the compatibility tests"
 for src in tests/compat/*.c; do
     name=$(basename "${src%.c}")
-    "$CC" -O2 -s -o "$OUT/apps/$name.exe" "$src" -lgdi32 -lws2_32 -lmswsock -lpsapi -lsynchronization
+    "$CC" -O2 -s -o "$OUT/apps/$name.exe" "$src" -lgdi32 -lws2_32 -lmswsock -lpsapi -lsynchronization -lnormaliz -lcomctl32 -lshell32 -lole32
     echo "   $name.exe: $(stat -c %s "$OUT/apps/$name.exe") bytes"
 done
-cp tests/compat/cmdtest.cmd "$OUT/apps/"
+cp tests/compat/cmdtest.cmd tests/compat/cmdtest2.cmd "$OUT/apps/"
 # C++ exceptions the way Microsoft's compiler does them need clang and lld-link (optional: without them the test is left out)
 rm -f "$OUT/apps/msvceh.exe"
 CLANGXX=${CLANGXX:-clang++}; LLDLINK=${LLDLINK:-lld-link}
@@ -212,6 +212,31 @@ d3d_dll() {     # NAME SOURCES... -- LIBS...
 # d3d11.dll holds the device, the context and the DXGI objects (win32/dxgi/dxgi_impl.c); dxgi.dll's entry points forward to it
 [ -f win32/d3d11/d3d11.def ] && d3d_dll d3d11 win32/d3d11/*.c win32/dxgi/dxgi_impl.c "${PGLCORE[@]}" win32/d3d11/d3d11.def -- -lgdi32 -luser32 -ldxguid -luuid
 [ -f win32/dxgi/dxgi.def ] && d3d_dll dxgi win32/dxgi/dxgi_dll.c win32/dxgi/dxgi.def -- -ldxguid -luuid
+# ---- 3d. DirectWrite, Direct2D and WIC (C++): dwrite.dll (win32/dwrite), d2d1.dll (win32/d2d1), windowscodecs.dll (win32/wincodec) in C:\PORTALS\SYSTEM ----
+CXX=${CXX:-${CC%gcc}g++}
+CXXDLL=(-std=gnu++17 -O2 -Wall -Wextra -Wno-overloaded-virtual -Wno-cast-function-type -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-lifetime-dse -shared -static-libgcc -static-libstdc++ -s)
+if [ -f win32/dwrite/dwrite.cpp ] && command -v "$CXX" >/dev/null; then
+    D2O="$OUT/obj/d2d"; mkdir -p "$D2O"
+    cxx_dll() {     # NAME WHERE SOURCES_AND_LIBS...
+        local name=$1 where=$2; shift 2
+        if "$CXX" "${CXXDLL[@]}" -o "$OUT/system/$name.dll" "$@" 2>>"$D2O/$name-errors.txt"; then :
+        elif [ "${STRICT_EXTERNAL:-0}" = 1 ]; then cat "$D2O/$name-errors.txt"; exit 1
+        else echo "   ! $where does not compile right now; left out ($(grep -m1 -o 'error: .*' "$D2O/$name-errors.txt" | cut -c1-90))"; rm -f "$OUT/system/$name.dll"; fi
+    }
+    rm -f "$D2O"/*-errors.txt "$D2O"/*.o
+    "$CC" -std=gnu11 -O2 -c -o "$D2O/shaping.o" win32/dwrite/shaping.c 2>"$D2O/dwrite-errors.txt" || true      # the shaper of win32/gui/font
+    cxx_dll dwrite win32/dwrite win32/dwrite/dwrite.cpp "$D2O/shaping.o" win32/dwrite/dwrite.def -lgdi32 -luser32
+    [ -f win32/d2d1/d2d1.def ] && cxx_dll d2d1 win32/d2d1 win32/d2d1/d2d1.cpp win32/d2d1/d2d1.def -ldwrite -lgdi32 -luser32
+    if [ -f win32/wincodec/windowscodecs.def ]; then          # with the PNG and JPEG readers of win32/gui and win32/mf
+        for f in win32/wincodec/codecs.c win32/gui/user/png.c win32/mf/user/jpegdec.c net/http/inflate.c; do "$CC" -std=gnu11 -O2 -DPORTALS_PLAIN_DLL -c -o "$D2O/wic-$(basename "$f" .c).o" "$f" 2>>"$D2O/windowscodecs-errors.txt" || true; done
+        cxx_dll windowscodecs win32/wincodec win32/wincodec/wincodec.cpp "$D2O"/wic-*.o win32/wincodec/windowscodecs.def -lgdi32 -luser32
+    fi
+else echo "   ! no C++ compiler for Windows ($CXX): dwrite.dll, d2d1.dll and windowscodecs.dll left out"; fi
+# ---- 3e. Windows Installer (win32/msi): msi.dll and msiexec.exe in C:\PORTALS\SYSTEM ----
+if [ -f win32/msi/msi.def ]; then
+    "$CC" -std=gnu11 -O2 -s -Wall -Wextra -shared -static-libgcc -o "$OUT/system/msi.dll" win32/msi/*.c win32/msi/msi.def -lshell32 -lole32 -loleaut32 -luuid -lcomctl32 -ladvapi32 -lgdi32 -luser32
+    "$CC" -O2 -s -Wall -Wextra -municode -mwindows -o "$OUT/system/msiexec.exe" apps/msiexec/msiexec.c -lmsi -lshell32 -luser32
+fi
 for f in "$OUT"/apps/*.dll "$OUT"/system/*.dll; do echo "   $(basename "$f"): $(stat -c %s "$f") bytes"; done
 # TLS trust anchors (crypt32 Root store): Mozilla's CA list -> C:\PORTALS\SYSTEM\certs.pem
 net/tls/mkroots.sh "$OUT/system/certs.pem" || true
@@ -226,16 +251,34 @@ echo "== building the desktop programs (apps/)"
 APFLAGS=(-O2 -s -Wall -Wextra -fno-math-errno -Iapps/common)
 APLIBS=(-lshell32 -lshlwapi -lole32 -luuid -lcomctl32 -lcomdlg32 -lnetapi32 -lpowrprof -liphlpapi -ladvapi32 -lgdi32 -luser32)
 rm -f "$OUT/system/explorer.exe"
-for p in explorer settings taskmgr notepad terminal run; do
+for p in explorer settings taskmgr notepad terminal run setup; do
     ls apps/$p/*.c >/dev/null 2>&1 || continue
-    dest="$OUT/apps/$p.exe"; [ "$p" = explorer ] && dest="$OUT/system/$p.exe"
+    dest="$OUT/apps/$p.exe"; [ "$p" = explorer ] && dest="$OUT/system/$p.exe"; [ "$p" = setup ] && dest="$OUT/apps/portals-setup.exe"
     "$CC" "${APFLAGS[@]}" -mwindows -o "$dest" apps/$p/*.c apps/common/*.c "${APLIBS[@]}"
     size=$(stat -c %s "$dest")
     [ "$size" -lt $((2 * 1024 * 1024)) ] || { echo "   $p.exe is $size bytes: our own desktop programs stay under 2 MB (README: Size rule)"; exit 1; }
     echo "   $p.exe: $size bytes"
 done
+# the web engine (web/: a library without any system calls of its own, out/obj/web/libweb.a) and the browser on top of it
+WEBO="$OUT/obj/web"
+rm -rf "$WEBO"; mkdir -p "$WEBO"
+python3 web/tools/mkjs.py                                  # prelude.js -> prelude.h
+WEBFLAGS=(-std=gnu11 -O2 -Wall -Wextra -Wno-trigraphs -Wno-format-truncation -D__USE_MINGW_ANSI_STDIO=1 -DWIN32_LEAN_AND_MEAN)
+for src in web/*.c; do "$CC" "${WEBFLAGS[@]}" -c "$src" -o "$WEBO/$(basename "${src%.c}").o"; done
+"$CC" "${WEBFLAGS[@]}" -DPNG_HOST_TEST -Itests/gui -c win32/gui/user/png.c -o "$WEBO/png.o"            # (PNG_HOST_TEST: with malloc, nothing of the GUI)
+"$CC" "${WEBFLAGS[@]}" -DPORTALS_WEB_BUILD -c win32/mf/user/jpegdec.c -o "$WEBO/jpegdec.o"
+"$CC" "${WEBFLAGS[@]}" -c net/http/inflate.c -o "$WEBO/inflate.o"
+"${CC%gcc}ar" rcs "$WEBO/libweb.a" "$WEBO"/*.o
+"$CC" "${APFLAGS[@]}" -Wno-format-truncation -D__USE_MINGW_ANSI_STDIO=1 -municode -mwindows -o "$OUT/apps/dimensions.exe" apps/dimensions/*.c apps/common/*.c "$WEBO/libweb.a" -Wl,--stack,16777216 -lwinhttp "${APLIBS[@]}"
+size=$(stat -c %s "$OUT/apps/dimensions.exe")
+[ "$size" -lt $((2 * 1024 * 1024)) ] || { echo "   dimensions.exe is $size bytes: our own desktop programs stay under 2 MB (README: Size rule)"; exit 1; }
+echo "   dimensions.exe: $size bytes"
 "$CC" -O2 -s -Wall -Wextra -o "$OUT/apps/cmd.exe" apps/terminal/cmd/cmd.c
 echo "   cmd.exe: $(stat -c %s "$OUT/apps/cmd.exe") bytes"
+
+# the Portals Boot Manager, for portals-setup.exe to install: C:\PORTALS\SYSTEM\portalsboot.efi
+if [ -x ../bootmgr/build.sh ]; then ../bootmgr/build.sh >/dev/null; cp ../bootmgr/out/portalsboot.efi "$OUT/system/portalsboot.efi"
+elif [ ! -f "$OUT/system/portalsboot.efi" ]; then echo "   (no ../bootmgr: portals-setup.exe cannot install a boot manager)"; fi
 
 # ---- 4. FAT file system with the core, the programs and STARTUP.TXT --------
 # make_fat IMAGE STARTUP_FILE [EXTRA_APP...]
@@ -253,6 +296,7 @@ make_fat() {
     if ls "$OUT"/system/*.dll >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/system/*.dll ::/PORTALS/SYSTEM/; fi
     if ls "$OUT"/system/*.exe >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/system/*.exe ::/PORTALS/SYSTEM/; fi   # explorer.exe
     if [ -f "$OUT/system/certs.pem" ]; then mcopy -i "$img" "$OUT/system/certs.pem" ::/PORTALS/SYSTEM/; fi
+    if [ -f "$OUT/system/portalsboot.efi" ]; then mcopy -i "$img" "$OUT/system/portalsboot.efi" ::/PORTALS/SYSTEM/; fi
     mcopy -i "$img" "$startup" ::/PORTALS/STARTUP.TXT
     for extra in "$@"; do mcopy -i "$img" "$extra" ::/PORTALS/APPS/; done
     if ls "$OUT"/fonts/*.ttf >/dev/null 2>&1; then mmd -i "$img" ::/PORTALS/FONTS; mcopy -i "$img" "$OUT"/fonts/* ::/PORTALS/FONTS/; fi

@@ -32,7 +32,8 @@ typedef struct {
     int irq;                                       /* vector, -1 = polled */
     int has_msix;
     u32 timeout;                                   /* ms for "ready" */
-    char name[8];
+    sg_lock_t lk;
+    char name[8], model[48], serial[24];
     pm_dev_t pm;
 } nctrl;
 
@@ -69,40 +70,52 @@ static int rw(nns *ns, int write, u64 lba, u32 n)
     u32 cmd[16] = { write ? 0x01u : 0x02u, ns->nsid };
     set_prps(ns->c, cmd, n * ns->blk.sector_size);
     cmd[10] = (u32)lba; cmd[11] = (u32)(lba >> 32); cmd[12] = n - 1;
-    return submit(ns->c, &ns->c->io, cmd);
+    sg_lock(&ns->c->lk);
+    int r = submit(ns->c, &ns->c->io, cmd);
+    sg_unlock(&ns->c->lk);
+    return r;
 }
 
 static int nv_read(blkdev *d, u64 lba, u32 count, void *buf)
 {
     nns *ns = d->priv;
     u32 ss = d->sector_size, max = ns->c->max_bytes / ss;
-    while (count) {
+    int r = 0;
+    sg_lock(&ns->c->lk);                              /* the namespaces share the queue and the bounce buffer */
+    while (count && !r) {
         u32 n = count < max ? count : max;
-        if (rw(ns, 0, lba, n)) return -1;
+        if (rw(ns, 0, lba, n)) { r = -1; break; }
         memcpy(buf, ns->c->bounce, n * ss);
         buf = (u8 *)buf + n * ss; lba += n; count -= n;
     }
-    return 0;
+    sg_unlock(&ns->c->lk);
+    return r;
 }
 
 static int nv_write(blkdev *d, u64 lba, u32 count, const void *buf)
 {
     nns *ns = d->priv;
     u32 ss = d->sector_size, max = ns->c->max_bytes / ss;
-    while (count) {
+    int r = 0;
+    sg_lock(&ns->c->lk);
+    while (count && !r) {
         u32 n = count < max ? count : max;
         memcpy(ns->c->bounce, buf, n * ss);
-        if (rw(ns, 1, lba, n)) return -1;
+        if (rw(ns, 1, lba, n)) { r = -1; break; }
         buf = (const u8 *)buf + n * ss; lba += n; count -= n;
     }
-    return 0;
+    sg_unlock(&ns->c->lk);
+    return r;
 }
 
 static int nv_flush(blkdev *d)
 {
     nns *ns = d->priv;
     u32 cmd[16] = { 0x00, ns->nsid };
-    return submit(ns->c, &ns->c->io, cmd);
+    sg_lock(&ns->c->lk);
+    int r = submit(ns->c, &ns->c->io, cmd);
+    sg_unlock(&ns->c->lk);
+    return r;
 }
 
 static void nv_irq(int vector, void *ctx) { (void)vector; storage_irqs++; kevent_set(&((nctrl *)ctx)->ev); }
@@ -210,6 +223,8 @@ static int nvme_probe(pci_dev_t *pd)
     char model[41];
     memcpy(model, c->bounce + 24, 40); model[40] = 0;
     for (int i = 39; i >= 0 && model[i] == ' '; i--) model[i] = 0;
+    memcpy(c->model, model, 41);
+    for (int i = 0, k = 0; i < 20; i++) { char ch = (char)c->bounce[4 + i]; if (ch > ' ' && ch < 127) c->serial[k++] = ch; }
     u8 mdts = c->bounce[77];
     u64 mps_min = 4096ull << ((cap >> 48) & 0xF);
     c->max_bytes = BOUNCE;
@@ -235,6 +250,7 @@ static int nvme_probe(pci_dev_t *pd)
         nns *ns = sg_malloc(sizeof *ns);
         if (!ns) break;
         fmt_snprintf(ns->blk.name, sizeof ns->blk.name, i ? "nvme%dn%u" : "nvme%d", ctrl, nsids[i]);
+        memcpy(ns->blk.model, c->model, sizeof c->model); memcpy(ns->blk.serial, c->serial, sizeof c->serial);
         ns->c = c; ns->nsid = nsids[i];
         ns->blk.sector_size = ss; ns->blk.sectors = nsze;
         ns->blk.read = nv_read; ns->blk.write = nv_write; ns->blk.flush = nv_flush;

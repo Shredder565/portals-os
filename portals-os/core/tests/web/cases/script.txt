@@ -1,0 +1,175 @@
+Scripts and the document; the format is told in basic.txt.
+
+=== order of scripts
+<script>var l = ['a']; document.addEventListener('DOMContentLoaded', () => l.push('dcl')); addEventListener('load', () => l.push('load')); setTimeout(() => l.push('timer'), 0);</script><script defer src=/d.js></script><script src=/b.js></script><script>l.push('c' + (document.getElementById('late') ? 1 : 0));</script><p id=late>
++++ http://t.example/b.js text/javascript
+l.push('b');
++++ http://t.example/d.js text/javascript
+l.push('defer' + (document.getElementById('late') ? 1 : 0));
+@eval l.filter(x => x !== 'timer').join() ==> a,b,c0,defer1,dcl,load
+@eval l.includes('timer') + document.readyState ==> truecomplete
+=== document.write
+<p>1</p><script>document.write('<p id=w>2</p><scr' + 'ipt>var n = 5;</scr' + 'ipt>'); var before = !!document.getElementById('w');</script><p>3</p>
+@eval [...document.querySelectorAll('p')].map(p => p.textContent).join() + n ==> 1,2,35
+=== building the tree
+<div id=d><b>1</b></div>
+@eval const e = document.createElement('p'); e.append('x', document.createElement('i')); e.className = 'k'; d.prepend(e); d.insertBefore(document.createTextNode('t'), d.lastChild); d.innerHTML ==> <p class="k">x<i></i></p>t<b>1</b>
+@eval d.firstChild.nextSibling.nodeType + d.children.length + d.lastElementChild.tagName ==> 5B
+@eval d.querySelector('b').replaceWith('z'); d.textContent ==> xtz
+@eval const f = document.createDocumentFragment(); f.append(document.createElement('u'), document.createElement('s')); d.replaceChildren(f); d.innerHTML + f.childNodes.length ==> <u></u><s></s>0
+@eval d.insertAdjacentHTML('afterend', '<p id=n>n</p>'); d.nextSibling.id ==> n
+@eval d.outerHTML = '<h1 id=h>H</h1>'; document.body.firstElementChild.id + document.contains(h) ==> htrue
+@eval try { h.appendChild(document.body) } catch (e) { e.name } ==> TypeError
+=== clone, contains, position
+<div id=a><p id=b title="q&quot;">x</p></div><p id=c></p>
+@eval const k = a.cloneNode(true); k.outerHTML + (k.firstChild === b) + a.contains(b) + a.contains(c) + (a.compareDocumentPosition(c) & 4) ==> <div id="a"><p id="b" title="q&quot;">x</p></div>falsetruefalse4
+=== classList, dataset, style
+<p id=p class="a b" style="color: red; margin-top: 3px">x</p>
+@eval p.classList.add('c', 'a'); p.classList.remove('b'); p.classList.toggle('t'); [p.className, p.classList.contains('t'), [...p.classList].join('+'), p.classList.toggle('t', false)].join() ==> a c t,true,a+c+t,false
+@eval p.dataset.fooBar = 1; p.getAttribute('data-foo-bar') + Object.keys(p.dataset) + ('fooBar' in p.dataset) ==> 1fooBartrue
+@eval p.style.color = 'blue'; p.style.setProperty('padding-left', '4px'); p.style.marginTop = ''; p.getAttribute('style') + '|' + p.style.paddingLeft + '|' + p.style.backgroundColor + '|' + getComputedStyle(p).color ==> color: blue; padding-left: 4px;|4px||rgb(0, 0, 255)
+=== events
+<div id=d><button id=b onclick="log.push('attr' + this.id + event.type)">x</button></div>
+@eval globalThis.log = []; window.addEventListener('click', () => log.push('win')); d.addEventListener('click', e => log.push('cap' + e.eventPhase), true); d.addEventListener('click', e => log.push('bub' + e.target.id + e.currentTarget.id)); b.addEventListener('click', () => log.push('once'), { once: true }); b.click(); b.click(); log.join() ==> cap1,attrbclick,once,bubbd,win,cap1,attrbclick,bubbd,win
+@eval log.length = 0; b.onclick = e => { e.stopPropagation(); log.push('on'); }; b.click(); log.join() ==> cap1,on
+@eval const e = new CustomEvent('my', { detail: 7, bubbles: true, cancelable: true }); d.addEventListener('my', e => { log.push(e.detail); e.preventDefault(); }); b.dispatchEvent(e) + ' ' + e.defaultPrevented + log.at(-1) ==> false true7
+@eval let n = 0; const t = new EventTarget(); const f = () => n++; t.addEventListener('q', f); t.dispatchEvent(new Event('q')); t.removeEventListener('q', f); t.dispatchEvent(new Event('q')); n ==> 1
+@eval const c = new AbortController(); let m = 0; d.addEventListener('zz', () => m++, { signal: c.signal }); d.dispatchEvent(new Event('zz')); c.abort(); d.dispatchEvent(new Event('zz')); m ==> 1
+=== preventDefault stops a link and a form
+<body style="margin:0;font:16px monospace"><a id=a href=/x onclick="return false">link</a><form id=f action=/y><input type=submit id=s></form>
+@click 10 8
+@nav ==>   0
+@eval f.addEventListener('submit', e => e.preventDefault()); s.click()
+@nav ==>   0
+@eval a.onclick = null; a.click()
+@nav ==> GET http://t.example/x 0
+=== mouse and keys arrive
+<body style="margin:0"><div id=d style="height:50px" tabindex=0>x</div>
+@eval globalThis.l = []; for (const t of ['mousedown', 'mouseup', 'click', 'mousemove', 'keydown']) d.addEventListener(t, e => l.push(t + (e.key || e.clientX))); 0
+@click 20 10
+@key ArrowDown
+@eval l.join() ==> mousemove20,mousedown20,mouseup20,click20,keydownArrowDown
+=== timers
+<script>var n = 0, id = setInterval(() => { if (++n == 3) clearInterval(id); }, 10), a = []; setTimeout((x, y) => a.push(x + y), 5, 1, 2); var c = setTimeout(() => a.push('no'), 5); clearTimeout(c); requestAnimationFrame(t => a.push(typeof t));</script>
+@tick 200
+@tick 200
+@eval n + a.sort().join() ==> 33,number
+=== fetch and json
+<script>var out = []; fetch('/j').then(r => { out.push(r.status, r.ok, r.headers.get('content-type'), r.headers.get('x-a')); return r.json(); }).then(j => out.push(j.a[1])); fetch('/none').then(r => out.push(r.status)); fetch('http://other.example/a').catch(e => out.push(e.name)); fetch('http://open.example/a').then(r => r.text()).then(t => out.push(t.trim()));</script>
++++ http://t.example/j application/json 200 X-A: hi
+{"a":[1,2]}
++++ http://other.example/a text/plain 200
+secret
++++ http://open.example/a text/plain 200 Access-Control-Allow-Origin: *
+public
+@eval out.slice(0).sort().join() ==> 2,200,404,TypeError,application/json,hi,public,true
+@log =~ does not allow this page to read it
+=== requests that are not allowed
+<script>var out = []; fetch('file:///c:/x').catch(e => out.push(1)); fetch('http://o.example/a', { method: 'PUT' }).catch(e => out.push(2)); fetch('http://o.example/a', { headers: { 'X-A': 'b' } }).catch(e => out.push(3)); fetch('/echo', { method: 'POST', body: '{"a":1}', headers: { 'Content-Type': 'application/json', Cookie: 'x', 'X-Ok': '1' } }).then(r => r.text()).then(t => out.push(t));</script>
+@eval out.sort().join().toLowerCase() ==> 1,2,3,post|content-type: application/json\r\nx-ok: 1\r\norigin: http://t.example\r\n|{"a":1}
+=== XMLHttpRequest
+<script>var out = []; var x = new XMLHttpRequest(); x.open('GET', '/j'); x.responseType = 'json'; x.onload = () => out.push(x.status, x.response.a, x.getResponseHeader('Content-Type')); x.onreadystatechange = () => out.push('s' + x.readyState); x.send(); var y = new XMLHttpRequest(); y.open('POST', '/echo'); y.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded'); y.onload = function () { out.push(this.responseText.split('|')[2]); }; y.send('a=1&b=2');</script>
++++ http://t.example/j application/json
+{"a":7}
+@eval out.map(String).sort().join() ==> 200,7,a=1&b=2,application/json,s2,s3,s4
+=== a page from the net reads no files
+<img id=i src="file:///etc/x.png"><script src="file:///x.js"></script><a id=a href="file:///etc/passwd">x</a>
+@log =~ blocked: a page may not read file:///etc/x.png
+@eval a.click()
+@nav ==>   0
+=== storage and cookies
+<script>localStorage.setItem('a', 1); localStorage.b = 'x'; delete localStorage.a; sessionStorage.s = 5; document.cookie = 'k=v; path=/';</script>
+@eval [localStorage.length, localStorage.b, localStorage.getItem('a'), Object.keys(localStorage), sessionStorage.s, document.cookie].join() ==> 1,x,,b,5,k=v
+=== storage of another site is separate
+<p>
+@url http://second.example/
+@eval localStorage.length + String(localStorage.b) ==> 0undefined
+=== location, history, URL
+<p>
+@url http://t.example:81/a/b?x=1&y=ü#h
+@eval [location.host, location.pathname, location.search, location.hash, location.origin].join() ==> t.example:81,/a/b,?x=1&y=%C3%BC,#h,http://t.example:81
+@eval history.pushState({ a: 1 }, '', '/new'); location.href + history.state.a ==> http://t.example:81/new1
+@eval try { history.pushState(0, '', 'http://evil.example/') } catch (e) { 'refused' } ==> refused
+@eval const u = new URL('../c?q=1', 'http://h/a/b/d'); u.searchParams.append('z', 'a b'); u.hash = 'k'; u.port = 8080; u.href ==> http://h:8080/a/c?q=1&z=a+b#k
+@eval location.href = '/go'; 1 ==> 1
+@nav ==> GET http://t.example:81/go 0
+=== a window only opens after a click
+<body style="margin:0"><button id=b onclick="open('/w')">w</button><script>open('/ad')</script>
+@nav ==>   0
+@log =~ without a click
+@click 10 10
+@nav ==> GET http://t.example/w 5
+=== a script that never ends is stopped
+<title>t</title><script>while (true) { try { for (;;); } catch (e) { } }</script><script>document.title = 'after'</script>
+@log =~ took too long
+@title ==> after
+=== scripts that hang again and again are switched off
+<script>setInterval(() => { for (;;); }, 1)</script>
+@tick 100
+@tick 9000
+@tick 9000
+@tick 9000
+@tick 9000
+@log =~ switched off
+=== too much memory ends the page, not the browser
+<script>var a = []; for (;;) a.push(new Array(1000).fill(1).concat('x'.repeat(1000).split('')));</script>
+@dead ==> 1
+=== recursion is an error a script can catch
+<script>var r; try { (function f() { f(); })(); } catch (e) { r = e.name; } var o = {}; for (let i = 0; i < 1e5; i++) o = { o }; var j; try { JSON.stringify(o) } catch (e) { j = e.name } </script>
+@eval r + j ==> RangeErrorRangeError
+=== errors go to the log with their place
+<script>
+nope();</script><script>Promise.reject(new Error('later')); null.x;</script>
+@log =~ 'nope' is not defined
+@log =~ :2)
+@log =~ Uncaught (in promise) Error: later
+=== nodes survive the collector
+<div id=d></div><script>var keep = document.createElement('p'); keep.innerHTML = '<b>kept</b>'; keep.x = { y: 1 }; for (var i = 0; i < 30000; i++) { var e = document.createElement('i'); e.textContent = 'n' + i; e.onclick = () => e; if (i % 1000 == 0) d.appendChild(e); } d.addEventListener('q', function () { window.hit = 1; });</script>
+@eval keep.firstChild.textContent + keep.x.y + d.children.length + d.lastChild.textContent ==> kept130n29000
+@eval d.dispatchEvent(new Event('q')); hit ==> 1
+=== innerHTML does not run scripts, createElement does
+<div id=d></div><script>var n = 0; d.innerHTML = '<script>n = 1<' + '/script><img src=x onerror="n += 10">'; var s = document.createElement('script'); s.textContent = 'n += 100'; document.body.append(s);</script>
+@eval n ==> 110
+=== custom classes and templates
+<template id=t><p class=x>T</p></template><div id=d></div>
+@eval d.append(t.content.cloneNode(true)); d.innerHTML + document.querySelectorAll('.x').length + t.innerHTML ==> <p class="x">T</p>1<p class="x">T</p>
+=== dialogs
+<p>
+@prompt ans
+@eval alert('hey'); confirm('ok?') + prompt('q?', 'd') ==> trueans
+@dialog ==> 2:q?
+=== encoding helpers
+<p>
+@eval btoa('héllo') + atob('aGk=') + new TextDecoder().decode(new TextEncoder().encode('ü€')) + encodeURIComponent('ü') ==> aOlsbG8=hiü€%C3%BC
+@eval structuredClone({ a: [1, new Date(0)], m: new Map([[1, 2]]) }).m.get(1) + crypto.randomUUID().length + new FormData().has('x') ==> 38
+=== innerText and title setter
+<div id=d>a <b>b</b><p>c</p><span style="display:none">no</span><script>1</script>d<br>e</div>
+@eval document.title = 'New <t>'; d.innerText.replace(/\n/g, '/') ==> a b/c/d/e
+@title ==> New <t>
+=== the observer that loads pictures late
+<img id=i data-src=/x.png><script>new IntersectionObserver((l, o) => l.forEach(e => { if (e.isIntersecting) e.target.src = e.target.dataset.src; })).observe(i);</script>
+@eval i.getAttribute('src') ==> /x.png
+=== mixed content is asked for with https
+<img src="http://a.example/x.png"><p>
+@url https://t.example/
+@log =~ https://a.example/x.png
+=== hover styles
+<style>body{margin:0}#a{width:50px;height:50px;background:red}#a:hover{background:lime}</style><div id=a></div>
+@px 10 10 ==> ff0000
+@move 10 10 ==> 0
+@px 10 10 ==> 00ff00
+=== back to an address the page made itself
+<p>
+@eval globalThis.l = []; onpopstate = e => l.push(JSON.stringify(e.state)); history.replaceState({ n: 0 }, ''); history.pushState({ n: 1 }, '', '?p=1'); location.href ==> http://t.example/dir/page.html?p=1
+@seturl http://t.example/dir/page.html
+@eval l + location.search + history.state.n ==> {"n":0}0
+=== module scripts that import nothing
+<script type=module>var hidden = 1; await null; window.a = [typeof this, document.getElementById('late') ? 1 : 0].join();</script><script>var b = 1;</script><p id=late>
+@eval a + typeof hidden + b ==> undefined,1undefined1
+=== a page with a version for browsers without modules
+<script type=module>window.a = 'module';</script><script nomodule>window.a = 'plain';</script><p>
+@eval a ==> plain
+=== a module that imports something is left out with a message
+<script type=module>import x from './x.js'; window.a = 1;</script><p>
+@eval typeof a ==> undefined
+@log =~ SyntaxError

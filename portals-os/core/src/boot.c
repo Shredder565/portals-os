@@ -18,6 +18,37 @@ bootinfo_t boot;
 
 static u8 kernel_stack[64 * 1024] __attribute__((aligned(16)));
 
+/* An installed Portals is started from its EFI system partition, but its files are on a partition of their own:
+ * \EFI\PortalsCore\CORE.CFG next to the kernel says which ("root=GUID", written by setup). */
+static int hexval(u8 c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; }
+static void read_config(EFI_BOOT_SERVICES *bs, EFI_HANDLE dev)
+{
+    EFI_GUID fs_guid = SIMPLE_FS_GUID;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs;
+    EFI_FILE_PROTOCOL *r, *f;
+    u8 t[256];
+    UINTN n = sizeof t - 1;
+    if (EFI_ERROR(bs->HandleProtocol(dev, &fs_guid, (void **)&sfs)) || EFI_ERROR(sfs->OpenVolume(sfs, &r))) return;
+    if (EFI_ERROR(r->Open(r, &f, (CHAR16 *)u"\\EFI\\PortalsCore\\CORE.CFG", EFI_FILE_MODE_READ, 0))) { r->Close(r); return; }
+    if (EFI_ERROR(f->Read(f, &n, t))) n = 0;
+    f->Close(f);
+    r->Close(r);
+    t[n] = 0;
+    static const u8 at[16] = { 6, 4, 2, 0, 11, 9, 16, 14, 19, 21, 24, 26, 28, 30, 32, 34 };      /* where byte k of the GUID is in its text */
+    for (UINTN i = 0; i + 41 <= n; i++) {
+        if (memcmp(t + i, "root=", 5) || (i && t[i - 1] != '\n')) continue;
+        u8 g[16];
+        for (int k = 0; k < 16; k++) {
+            int a = hexval(t[i + 5 + at[k]]), b = hexval(t[i + 6 + at[k]]);
+            if (a < 0 || b < 0) return;
+            g[k] = (u8)(a << 4 | b);
+        }
+        memcpy(storage_boot_guid, g, 16);
+        storage_boot_guid_valid = storage_root_wanted = 1;
+        return;
+    }
+}
+
 static u64 days_from_civil(int y, int m, int d)   /* days since 1601-01-01 */
 {
     y -= m <= 2;
@@ -131,6 +162,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         u8 *dp;
         if (!EFI_ERROR(bs->HandleProtocol(li->DeviceHandle, &dp_guid, (void **)&dp))) {
             for (int guard = 0; guard < 64 && dp[0] != 0x7F; guard++) {
+                if (dp[0] == 3 && dp[1] == 5) boot.from_usb = 1;
                 if (dp[0] == 4 && dp[1] == 1 && dp[41] == 2) {
                     memcpy(storage_boot_guid, dp + 24, 16);
                     storage_boot_guid_valid = 1;
@@ -143,8 +175,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     }
     find_acpi(st);
     read_clock(st);
+    if (boot.image_base) read_config(bs, li->DeviceHandle);
 
-    if (ramdisk_load(image, bs) < 0) kprintf("[portals] cannot read the boot volume; programs are unavailable\n");
+    if (storage_root_wanted) kprintf("[portals] installed on this computer's disk: programs run from its partition\n");
+    else if (ramdisk_load(image, bs) < 0) kprintf("[portals] cannot read the boot volume; programs are unavailable\n");
     else kprintf("[portals] RAM disk: %u files, %u KB copied from the boot volume\n",
                  (unsigned)ramdisk_count(), (unsigned)(ramdisk_bytes() / 1024));
 

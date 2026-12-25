@@ -71,14 +71,17 @@ static void sg_lock_setup(sg_lock_t *l)
 {
     u32 z = 0;
     if (__atomic_compare_exchange_n(&l->state, &z, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        kevent_init(&l->ev, 0, 0);                       /* auto-reset, not signalled */
+        for (int i = 0; i < 4; i++) kevent_init(&l->ev[i], 0, 0);      /* auto-reset, not signalled */
         __atomic_store_n(&l->state, 2, __ATOMIC_RELEASE);
     } else while (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 2) cpu_relax();
 }
 
 /* First come, first served: tickets. (Otherwise a program that writes all the
  * time takes the lock again right after letting it go, and those who waited -
- * awake by then, but not on a CPU yet - never get it.) */
+ * awake by then, but not on a CPU yet - never get it.) The release wakes the one whose
+ * turn it is: an event for every fourth ticket. With one event for all, it woke whoever
+ * waited longest on that event, not the next in line, who then slept out its 10 ms: with
+ * three programs or threads in the file system everything took a hundred times longer. */
 void sg_lock(sg_lock_t *l)
 {
     if (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) != 2) sg_lock_setup(l);
@@ -91,7 +94,12 @@ void sg_lock(sg_lock_t *l)
          * raced with us, or went to another one who waits). A thread being
          * terminated is not put to sleep (kevent_wait returns -1 at once): it
          * yields instead, since it may be closing its files. */
-        if (kevent_wait(&l->ev, 10) < 0) kthread_yield();
+        kevent_t *ev = &l->ev[mine & 3];
+        int r = kevent_wait(ev, 10);
+        if (r < 0) { kthread_yield(); continue; }
+        /* meant for another one of this quarter, who has not taken the lock yet: pass it on */
+        u32 turn = __atomic_load_n(&l->serving, __ATOMIC_SEQ_CST);
+        if (!r && turn != mine && !((turn ^ mine) & 3) && !__atomic_load_n(&l->owner, __ATOMIC_SEQ_CST)) { kevent_set(ev); kthread_yield(); }
     }
     l->owner = me;
     l->depth = 1;
@@ -102,5 +110,5 @@ void sg_unlock(sg_lock_t *l)
     if (--l->depth > 0) return;
     l->owner = 0;
     u32 now = __atomic_add_fetch(&l->serving, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&l->next, __ATOMIC_SEQ_CST) != now) kevent_set(&l->ev);
+    if (__atomic_load_n(&l->next, __ATOMIC_SEQ_CST) != now) kevent_set(&l->ev[now & 3]);
 }

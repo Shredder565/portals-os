@@ -1,6 +1,6 @@
 /*
  * winhttp.c - winhttp.dll for programs (part of portals.dll), over the
- * HTTP/1.1 client net/http (plain or TLS through net/tls, trust anchors from
+ * HTTP/1.1 and HTTP/2 client net/http (plain or TLS through net/tls, trust anchors from
  * crypt32's Root store):
  *
  *   WinHttpOpen / Connect / OpenRequest / AddRequestHeaders / SendRequest /
@@ -9,8 +9,14 @@
  *   QueryDataAvailable / ReadData / CloseHandle, SetOption / QueryOption
  *   (security flags, redirect policy, decompression, timeouts, secure
  *   protocols, URL, server certificate, context value, user agent),
- *   SetTimeouts, CrackUrl, CreateUrl, CheckPlatform, proxy queries (no proxy),
- *   SetStatusCallback.
+ *   SetTimeouts, CrackUrl, CreateUrl, CheckPlatform, SetStatusCallback,
+ *   proxies (named, the user's, the environment's: webopts.c; CONNECT and
+ *   Basic), SetCredentials / QueryAuthSchemes (Basic only), client
+ *   certificates (CLIENT_CERT_CONTEXT), revocation (ENABLE_FEATURE).
+ *
+ * HTTP/2 is used if the program allows it (ENABLE_HTTP_PROTOCOL), as on
+ * Windows. No proxy scripts: WinHttpGetProxyForUrl gives
+ * ERROR_WINHTTP_AUTODETECTION_FAILED. No NTLM, Negotiate or Digest.
  *
  * Synchronous mode blocks in SendRequest (connect, TLS, request, response
  * headers) and ReadData. With WINHTTP_FLAG_ASYNC each call returns at once and
@@ -21,7 +27,7 @@
  * and deflate are decoded when WINHTTP_OPTION_DECOMPRESSION asks for it.
  */
 #include "../../crypt32/user/w32int.h"
-#include "../../../net/http/http.h"
+#include "webopts.h"
 
 #define ERROR_WINHTTP_TIMEOUT 12002
 #define ERROR_WINHTTP_INTERNAL_ERROR 12004
@@ -34,6 +40,7 @@
 #define ERROR_WINHTTP_INCORRECT_HANDLE_STATE 12019
 #define ERROR_WINHTTP_CANNOT_CONNECT 12029
 #define ERROR_WINHTTP_CONNECTION_ERROR 12030
+#define ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED 12044
 #define ERROR_WINHTTP_HEADER_NOT_FOUND 12150
 #define ERROR_WINHTTP_INVALID_SERVER_RESPONSE 12152
 #define ERROR_WINHTTP_REDIRECT_FAILED 12156
@@ -52,6 +59,7 @@
 #define WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE 0x00400000
 #define WINHTTP_CALLBACK_STATUS_REDIRECT 0x00004000
 #define WINHTTP_CALLBACK_FLAG_INVALID_CERT 0x2
+#define WINHTTP_CALLBACK_FLAG_CERT_REVOKED 0x4
 #define WINHTTP_CALLBACK_FLAG_INVALID_CA 0x8
 #define WINHTTP_CALLBACK_FLAG_CERT_CN_INVALID 0x10
 #define WINHTTP_CALLBACK_FLAG_CERT_DATE_INVALID 0x20
@@ -80,6 +88,8 @@ typedef struct whandle {
     int connect_to, send_to, recv_to;
     u32 sec_flags, protocols;
     int redirect_policy, max_redirects, decompress, no_redirects;
+    int http2, revocation;
+    web_cfg web;                                 /* proxy, passwords, client certificate */
     status_cb cb; u32 cb_flags;
     u64 context;
     /* connect */
@@ -122,6 +132,7 @@ static whandle *new_handle(int type, whandle *parent)
     if (!w) { w32_set_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (parent) {
         *w = *parent;                            /* inherit the settings and the callback */
+        web_cfg_copy(&w->web, &parent->web);
         w->agent = parent->agent ? str_dup(parent->agent) : NULL;
         w->host = parent->host ? str_dup(parent->host) : NULL;
         w->verb = w->path = w->headers = NULL; w->req = NULL; w->body = NULL; w->body_len = w->body_total = 0;
@@ -146,6 +157,8 @@ static void release(whandle *w)
     while (w && __atomic_sub_fetch(&w->refs, 1, __ATOMIC_SEQ_CST) == 0) {
         whandle *p = w->parent;
         http_req_free(w->req);
+        if (w->type == H_SESSION) http_pool_trim();
+        web_cfg_free(&w->web);
         proc_free(w->agent); proc_free(w->host); proc_free(w->verb); proc_free(w->path); proc_free(w->headers); proc_free(w->body);
         w->magic = 0;
         proc_free(w);
@@ -165,12 +178,13 @@ static u32 map_error(whandle *w, int e)
     case HTTP_E_CONNECT: return ERROR_WINHTTP_CANNOT_CONNECT;
     case HTTP_E_TIMEOUT: return ERROR_WINHTTP_TIMEOUT;
     case HTTP_E_CERT: case HTTP_E_TLS: {
+        if (e == HTTP_E_TLS && w->req && http_client_cert_wanted(w->req)) return ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED;
         u32 flags = WINHTTP_CALLBACK_FLAG_SECURITY_CHANNEL_ERROR;
         int ce = w->req ? http_cert_error(w->req) : 0;
         if (e == HTTP_E_CERT) {
             flags = ce == X509_E_UNTRUSTED || ce == X509_E_PARTIAL ? WINHTTP_CALLBACK_FLAG_INVALID_CA :
                     ce == X509_E_HOSTNAME ? WINHTTP_CALLBACK_FLAG_CERT_CN_INVALID : ce == X509_E_EXPIRED ? WINHTTP_CALLBACK_FLAG_CERT_DATE_INVALID :
-                    ce == X509_E_USAGE ? WINHTTP_CALLBACK_FLAG_CERT_WRONG_USAGE : WINHTTP_CALLBACK_FLAG_INVALID_CERT;
+                    ce == X509_E_USAGE ? WINHTTP_CALLBACK_FLAG_CERT_WRONG_USAGE : ce == X509_E_REVOKED ? WINHTTP_CALLBACK_FLAG_CERT_REVOKED : WINHTTP_CALLBACK_FLAG_INVALID_CERT;
             wh_log("[winhttp] %s: server certificate refused: %s", w->host, x509_error_names[ce]);
         } else wh_log("[winhttp] %s: TLS failed: %s", w->host, tls_error_name(w->req ? http_tls_error(w->req) : 0));
         notify(w, WINHTTP_CALLBACK_STATUS_SECURE_FAILURE, &flags, 4);
@@ -185,15 +199,24 @@ static u32 map_error(whandle *w, int e)
     return ERROR_WINHTTP_CONNECTION_ERROR;
 }
 
+/* WINHTTP_ACCESS_TYPE: 0 the default, 1 none, 3 this one, 4 automatic (a script would be asked first: the default) */
+static void set_proxy(whandle *w, u32 access, const wchar *proxy, const wchar *bypass)
+{
+    w->web.mode = access == 1 ? WP_NONE : access == 3 ? WP_NAMED : WP_DEFAULT;
+    web_set(&w->web.proxy, access == 3 && proxy ? w_to_utf8(proxy, (size_t)-1) : NULL);
+    web_set(&w->web.bypass, access == 3 && bypass ? w_to_utf8(bypass, (size_t)-1) : NULL);
+}
+
 /* ---- handles ---------------------------------------------------------------------------- */
 static void *WINAPI WinHttpOpen(const wchar *agent, u32 access, const wchar *proxy, const wchar *bypass, u32 flags)
 {
-    (void)access; (void)proxy; (void)bypass;
+    if (access == 3 && (!proxy || !*proxy)) { w32_set_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (!http_roots) http_roots = crypt32_roots;
     whandle *w = new_handle(H_SESSION, NULL);
     if (!w) return NULL;
     w->agent = agent ? w_to_utf8(agent, (size_t)-1) : NULL;
     w->async = (flags & WINHTTP_FLAG_ASYNC) != 0;
+    set_proxy(w, access, proxy, bypass);
     return w;
 }
 
@@ -297,8 +320,7 @@ static u32 do_send(whandle *r)
     memcpy(full, url, ul); memcpy(full + ul, r->path, pl + 1);
     http_req_free(r->req);
     r->req = http_req_new(r->verb, full);
-    proc_free(full);
-    if (!r->req) return ERROR_WINHTTP_INVALID_URL;
+    if (!r->req) { proc_free(full); return ERROR_WINHTTP_INVALID_URL; }
     if (r->headers) http_add_headers(r->req, r->headers);
     http_opts o;
     memset(&o, 0, sizeof o);
@@ -312,7 +334,14 @@ static u32 do_send(whandle *r)
         o.tls_max = r->protocols & 0x2000 ? TLS_V13 : TLS_V12;
     }
     o.cancel = &r->cancel;
+    o.http2 = r->http2;
+    o.check_revocation = r->revocation && !(r->sec_flags & 0x80);               /* SECURITY_FLAG_IGNORE_REVOCATION */
+    web_req wr;
+    web_begin(&wr, &r->web, full, &o);
+    proc_free(full);
+    web_auth(r->req, &r->web);
     int e = http_execute(r->req, r->body, r->body_len, &o);
+    web_end(&wr);
     if (e) { r->state = R_ERROR; return map_error(r, e); }
     const tls_info *ti = http_tls_info(r->req);
     wh_log("[winhttp] %s %s -> %d%s%s%s", r->verb, http_url_string(r->req), http_status(r->req),
@@ -626,16 +655,23 @@ static BOOL WINAPI WinHttpQueryHeaders(void *h, u32 level, const wchar *name, vo
 #define WINHTTP_OPTION_SECURITY_FLAGS 31
 #define WINHTTP_OPTION_URL 34
 #define WINHTTP_OPTION_USER_AGENT 41
+#define WINHTTP_OPTION_PROXY 38
 #define WINHTTP_OPTION_CONTEXT_VALUE 45
+#define WINHTTP_OPTION_CLIENT_CERT_CONTEXT 47
 #define WINHTTP_OPTION_DISABLE_FEATURE 63
 #define WINHTTP_OPTION_SERVER_CERT_CONTEXT 78
+#define WINHTTP_OPTION_ENABLE_FEATURE 79
 #define WINHTTP_OPTION_SECURE_PROTOCOLS 84
 #define WINHTTP_OPTION_REDIRECT_POLICY 88
 #define WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS 89
 #define WINHTTP_OPTION_DECOMPRESSION 118
 #define WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL 133
 #define WINHTTP_OPTION_HTTP_PROTOCOL_USED 134
+#define WINHTTP_OPTION_USERNAME 0x1000           /* server; +1 password; +2, +3 the proxy's */
 #define WINHTTP_DISABLE_REDIRECTS 2
+#define WINHTTP_ENABLE_SSL_REVOCATION 1
+#define WINHTTP_PROTOCOL_FLAG_HTTP2 1
+typedef struct { u32 dwAccessType; wchar *lpszProxy, *lpszProxyBypass; } PROXY_INFO;
 
 static BOOL WINAPI WinHttpSetOption(void *h, u32 opt, const void *buf, u32 len)
 {
@@ -653,7 +689,26 @@ static BOOL WINAPI WinHttpSetOption(void *h, u32 opt, const void *buf, u32 len)
     case WINHTTP_OPTION_REDIRECT_POLICY: w->redirect_policy = (int)v; return TRUE;
     case WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS: w->max_redirects = (int)v; return TRUE;
     case WINHTTP_OPTION_DECOMPRESSION: w->decompress = v != 0; return TRUE;
-    case WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL: return TRUE;   /* HTTP/2 and 3 are not offered (http/1.1 only) */
+    case WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL: w->http2 = (v & WINHTTP_PROTOCOL_FLAG_HTTP2) != 0; return TRUE;   /* (there is no HTTP/3) */
+    case WINHTTP_OPTION_ENABLE_FEATURE: if (v & WINHTTP_ENABLE_SSL_REVOCATION) w->revocation = 1; return TRUE;
+    case WINHTTP_OPTION_PROXY: {
+        const PROXY_INFO *p = buf;
+        if (!p || len < sizeof *p || (p->dwAccessType == 3 && (!p->lpszProxy || !*p->lpszProxy))) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        set_proxy(w, p->dwAccessType, p->lpszProxy, p->lpszProxyBypass);
+        return TRUE;
+    }
+    case WINHTTP_OPTION_CLIENT_CERT_CONTEXT: {
+        if (buf && !crypt32_ctx_x509(buf)) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        const void *old = w->web.cert;
+        w->web.cert = buf ? crypt32_ctx_dup(buf) : NULL;
+        if (old) crypt32_ctx_free(old);
+        return TRUE;
+    }
+    case WINHTTP_OPTION_USERNAME: case WINHTTP_OPTION_USERNAME + 1: case WINHTTP_OPTION_USERNAME + 2: case WINHTTP_OPTION_USERNAME + 3: {
+        char **f[4] = { &w->web.user, &w->web.pass, &w->web.puser, &w->web.ppass };
+        web_set(f[opt - WINHTTP_OPTION_USERNAME], buf ? w_to_utf8(buf, len && ((const wchar *)buf)[len - 1] ? len : (size_t)-1) : NULL);
+        return TRUE;
+    }
     case WINHTTP_OPTION_USER_AGENT: proc_free(w->agent); w->agent = w_to_utf8(buf, len ? len : (size_t)-1); return TRUE;
     }
     return TRUE;                                 /* unknown options are accepted, like many WinHTTP versions */
@@ -684,15 +739,20 @@ static BOOL WINAPI WinHttpQueryOption(void *h, u32 opt, void *buf, u32 *len)
     }
     case WINHTTP_OPTION_CONTEXT_VALUE: return give_opt(&w->context, 8, buf, len);
     case WINHTTP_OPTION_REDIRECT_POLICY: v = (u32)w->redirect_policy; return give_opt(&v, 4, buf, len);
-    case WINHTTP_OPTION_HTTP_PROTOCOL_USED: v = 0; return give_opt(&v, 4, buf, len);
+    case WINHTTP_OPTION_HTTP_PROTOCOL_USED: v = w->type == H_REQUEST && w->req && http_is_http2(w->req) ? WINHTTP_PROTOCOL_FLAG_HTTP2 : 0; return give_opt(&v, 4, buf, len);
     case WINHTTP_OPTION_URL:
         if (w->type == H_REQUEST && w->req) return give_w(http_url_string(w->req), strlen(http_url_string(w->req)), buf, len);
         break;
     case WINHTTP_OPTION_SERVER_CERT_CONTEXT: {
         const u8 *der;
         size_t dl;
-        if (w->type != H_REQUEST || !w->req || http_peer_cert_der(w->req, &der, &dl)) break;
+        if (w->type != H_REQUEST || !w->req || http_peer_cert_der(w->req, 0, &der, &dl)) break;
         const void *cc = crypt32_ctx_new(der, dl);
+        for (int i = 1; cc && !http_peer_cert_der(w->req, i, &der, &dl); i++) {        /* its issuers, for CertGetCertificateChain */
+            x509 *x = x509_new(der, dl);
+            if (x) crypt32_ctx_add_extra(cc, &x, 1);
+            x509_delete(x);
+        }
         return give_opt(&cc, 8, buf, len);
     }
     case WINHTTP_OPTION_USER_AGENT:
@@ -810,14 +870,51 @@ static BOOL WINAPI WinHttpCreateUrl(const URL_COMPONENTS_W *uc, u32 flags, wchar
 
 static BOOL WINAPI WinHttpCheckPlatform(void) { return TRUE; }
 typedef struct { BOOL fAutoDetect; wchar *lpszAutoConfigUrl, *lpszProxy, *lpszProxyBypass; } IE_PROXY;
-static BOOL WINAPI WinHttpGetIEProxyConfigForCurrentUser(IE_PROXY *p) { if (!p) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; } memset(p, 0, sizeof *p); return TRUE; }
-typedef struct { u32 dwAccessType; wchar *lpszProxy, *lpszProxyBypass; } PROXY_INFO;
+/* text for a caller that frees it with GlobalFree */
+static wchar *global_text(const char *s)
+{
+    typedef void *(WINAPI *alloc_fn)(u32, size_t);
+    static alloc_fn f;
+    if (!s) return NULL;
+    if (!f) f = (alloc_fn)find_export(find_dll("kernel32.dll"), "GlobalAlloc");
+    wchar *w = utf8_to_w(s, (size_t)-1), *g = w ? f(0, (w_len(w) + 1) * 2) : NULL;
+    if (g) memcpy(g, w, (w_len(w) + 1) * 2);
+    proc_free(w);
+    return g;
+}
+static BOOL WINAPI WinHttpGetIEProxyConfigForCurrentUser(IE_PROXY *p)
+{
+    char *proxy, *bypass;
+    if (!p) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset(p, 0, sizeof *p);
+    if (web_user_proxy(&proxy, &bypass)) { p->lpszProxy = global_text(proxy); p->lpszProxyBypass = global_text(bypass); }
+    proc_free(proxy); proc_free(bypass);
+    return TRUE;
+}
+/* the machine's own setting (netsh winhttp) does not exist here: no proxy; a program can still give one for itself */
 static BOOL WINAPI WinHttpGetDefaultProxyConfiguration(PROXY_INFO *p) { if (!p) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; } memset(p, 0, sizeof *p); p->dwAccessType = 1; return TRUE; }
-static BOOL WINAPI WinHttpSetDefaultProxyConfiguration(PROXY_INFO *p) { (void)p; return TRUE; }
+static BOOL WINAPI WinHttpSetDefaultProxyConfiguration(PROXY_INFO *p) { if (p && p->dwAccessType == 1) return TRUE; w32_set_error(ERROR_ACCESS_DENIED); return FALSE; }
 static BOOL WINAPI WinHttpGetProxyForUrl(void *h, const wchar *url, void *opts, PROXY_INFO *p) { (void)h; (void)url; (void)opts; (void)p; w32_set_error(ERROR_WINHTTP_AUTODETECTION_FAILED); return FALSE; }
 static BOOL WINAPI WinHttpDetectAutoProxyConfigUrl(u32 f, wchar **u) { (void)f; (void)u; w32_set_error(ERROR_WINHTTP_AUTODETECTION_FAILED); return FALSE; }
-static BOOL WINAPI WinHttpQueryAuthSchemes(void *h, u32 *s, u32 *f, u32 *t) { (void)h; (void)s; (void)f; (void)t; w32_set_error(ERROR_NOT_SUPPORTED); return FALSE; }
-static BOOL WINAPI WinHttpSetCredentials(void *h, u32 t, u32 s, const wchar *u, const wchar *p, void *r) { (void)h; (void)t; (void)s; (void)u; (void)p; (void)r; w32_set_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static BOOL WINAPI WinHttpQueryAuthSchemes(void *h, u32 *s, u32 *f, u32 *t)
+{
+    whandle *r = get(h, H_REQUEST);
+    if (!r) return FALSE;
+    if (!s || !f || !t) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (r->state != R_HEADERS || !web_auth_schemes(r->req, s, f, t)) { w32_set_error(4317); return FALSE; }        /* ERROR_INVALID_OPERATION */
+    return TRUE;
+}
+static BOOL WINAPI WinHttpSetCredentials(void *h, u32 target, u32 scheme, const wchar *u, const wchar *p, void *res)
+{
+    (void)res;
+    whandle *r = get(h, H_REQUEST);
+    if (!r) return FALSE;
+    if (target > 1 || !u) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (scheme != 1) { w32_set_error(ERROR_NOT_SUPPORTED); return FALSE; }        /* Basic only */
+    web_set(target ? &r->web.puser : &r->web.user, w_to_utf8(u, (size_t)-1));
+    web_set(target ? &r->web.ppass : &r->web.pass, w_to_utf8(p ? p : u"", (size_t)-1));
+    return TRUE;
+}
 
 #define E(n) { #n, (void *)n }
 static const export_t winhttp_exports[] = {

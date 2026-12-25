@@ -1204,6 +1204,30 @@ def part_settings(r):
         time.sleep(1)
     else:
         c("Settings: Time & language: 12-hour clock (HKCU\\Control Panel\\International); the taskbar clock follows", False, sorted(hits))
+    # ---- the region and the keyboard (win32/nls) ----------------------------------------------------------
+    def scroll_to(name, tries=14):
+        for _ in range(tries):
+            hs = r.settings_hits()
+            if name in hs and 90 < hs[name][1] < r.H - 120: return hs[name]
+            r.d.wheel(-3); time.sleep(0.8)
+        return None
+    r.d.move(W // 2 + 100, H // 2)
+    k = scroll_to("add keyboard")
+    if c("Settings: Time & language: regions and keyboards are listed", k is not None and any(x.startswith("region ") for x in r.settings_hits()), sorted(r.settings_hits())):
+        r.click(*k); time.sleep(1.2)
+        r.d.move(W // 2 + 100, H // 2)
+        k = scroll_to("add 00000407"); r.shot("69b-settings-keyboards")
+        p = r.mark()
+        if k: r.click(*k)
+        m = r.wait(r"\[settings\] keyboards: 2, first 00000409: 0", 15)
+        t = r.wait(r"\[explorer\] taskbar keyboard ENG at (\d+),(\d+)", 15, p)
+        c("... add the German one: the taskbar shows the layout in use", m is not None and t is not None)
+        if t:
+            r.shot("69c-taskbar-keyboard")
+            r.click(int(t.group(1)), int(t.group(2)))
+            c("... a click on it takes the next layout", r.wait(r"\[explorer\] taskbar keyboard DEU at", 15, p) is not None)
+            r.key("alt-shift"); time.sleep(0.5)
+            c("... Alt+Shift goes back", len(r.find_all(r"taskbar keyboard ENG at", p)) >= 2 or r.wait(r"taskbar keyboard ENG at[\s\S]*taskbar keyboard ENG at", 15, p) is not None)
     # ---- apps: default programs -------------------------------------------------------------------------
     p = r.mark()
     hits = go("nav apps", "apps")

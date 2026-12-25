@@ -47,7 +47,7 @@ static SC_HANDLE create(SC_HANDLE scm, const wchar_t *name, DWORD start, const w
 
 int main(int argc, char **argv)
 {
-    setvbuf(stdout, NULL, _IONBF, 0);
+    /* stdout stays as it is: Portals writes it line by line, so other output cannot land inside a line */
     SC_HANDLE scm, a, b, c;
     SERVICE_STATUS ss;
     DWORD pid = 0, pid2 = 0, n;

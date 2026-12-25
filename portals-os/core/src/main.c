@@ -187,10 +187,15 @@ static void run_program(const char *cmdline, int background) { shell_run_token(c
 static void run_startup(void)
 {
     const rd_file *f = fs_find("\\PORTALS\\STARTUP.TXT");
-    if (!f || !f->data) { con_puts("[portals] no \\PORTALS\\STARTUP.TXT, skipping startup programs\n"); return; }
-    char *text = kmalloc(f->size + 1);
-    if (!text) return;
-    memcpy(text, f->data, f->size + 1);
+    char *text = NULL;
+    volume_t *v = f && f->data ? NULL : fs_volume('C');            /* installed: it is on C:, not in the RAM disk */
+    void *h;
+    if (v && v->fs->open(v->vol, "PORTALS\\STARTUP.TXT", FS_O_READ, &h) == 0) {
+        u64 n = v->fs->size(h);
+        if (n < 65536 && (text = kzalloc(n + 1)) && v->fs->read(h, 0, text, n) != (s64)n) { kfree(text); text = NULL; }
+        v->fs->close(h);
+    } else if (f && f->data && (text = kmalloc(f->size + 1))) memcpy(text, f->data, f->size + 1);
+    if (!text) { con_puts("[portals] no \\PORTALS\\STARTUP.TXT, skipping startup programs\n"); return; }
     char *p = text;
     if ((u8)p[0] == 0xEF && (u8)p[1] == 0xBB && (u8)p[2] == 0xBF) p += 3;   /* UTF-8 BOM */
     while (*p) {
@@ -212,6 +217,11 @@ static void shell_thread(void *arg)
     /* drivers may wait for their devices' interrupts: they start in thread context */
     drivers_init();
     fs_automount();
+    /* a USB stick is found by the "usb" thread, after the drivers have started */
+    for (int i = 0; i < 200 && boot.from_usb && storage_boot_guid_valid && !fs_volume('C'); i++) sleep_ms(50);
+    if (storage_root_wanted && !fs_volume('C'))
+        kprintf("\n[portals] THE PARTITION PORTALS IS INSTALLED ON WAS NOT FOUND. Was the disk removed or changed?\n"
+                "[portals] Start from the installation stick and choose \"Repair start-up\". Nothing is written to other partitions.\n\n");
     cm_boot();                      /* the registry: hives from C:\PORTALS\CONFIG */
     se_boot();                      /* accounts, the logon session, the service control manager */
     kprintf("[portals] screen: %ux%u framebuffer console; %llu MB free memory; %d CPU(s)\n",

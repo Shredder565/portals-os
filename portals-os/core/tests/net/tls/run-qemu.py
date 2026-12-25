@@ -24,7 +24,8 @@ import webserver  # noqa: E402
 
 CC = os.environ.get("CC", "x86_64-w64-mingw32-gcc")
 APPS = [("tlsget", "-municode", "-lwinhttp -lcrypt32"), ("inetget", "", "-lwininet"), ("urldl", "-municode", "-lurlmon -luuid"),
-        ("schan", "", "-lsecur32 -lcrypt32 -lws2_32"), ("cngtest", "", "-lbcrypt"), ("fwtest", "", "-lws2_32")]
+        ("schan", "", "-lsecur32 -lcrypt32 -lws2_32"), ("cngtest", "", "-lbcrypt"), ("fwtest", "", "-lws2_32"),
+        ("certmt", "", "-lcrypt32"), ("webtest", "-municode", "-lwinhttp -lcrypt32 -lncrypt -lbcrypt -ladvapi32 -lsecur32")]
 
 
 def free_port():
@@ -55,7 +56,10 @@ class Run:
             cmd = "%s -O2 -s -Wall %s -o %s %s %s" % (CC, flags, out, os.path.join(HERE, "apps", name + ".c"), libs)
             if subprocess.call(cmd, shell=True):
                 raise SystemExit("FAIL tls: cannot build %s" % name)
-        subprocess.check_call([sys.executable, os.path.join(HERE, "mkcerts.py"), os.path.join(w, "pki")], stdout=subprocess.DEVNULL)
+        self.p = {k: free_port() for k in ("https", "http", "ecdsa", "expired", "wild", "dns", "o12", "o13", "fw", "h2", "h2c", "proxy", "rocsp", "rcrl", "rgood")}
+        # (the second argument: where the certificates of the rev-* servers say that their OCSP responder and CRL are)
+        subprocess.check_call([sys.executable, os.path.join(HERE, "mkcerts.py"), os.path.join(w, "pki"), "http://portals-tls.example:%d" % self.p["http"]], stdout=subprocess.DEVNULL)
+        subprocess.check_call(["bash", os.path.join(HERE, "mkpfx.sh"), os.path.join(w, "pki"), os.path.join(w, "pfx")])
         o = self.a.out
         esp = os.path.join(w, "esp.img")
         if os.path.exists(esp):
@@ -68,6 +72,7 @@ class Run:
         subprocess.check_call(["mcopy", "-i", esp] + apps + ["::/PORTALS/APPS/"])
         shutil.copy(os.path.join(w, "pki", "roots.pem"), os.path.join(w, "TESTROOT.PEM"))
         subprocess.check_call(["mcopy", "-i", esp, os.path.join(w, "TESTROOT.PEM"), "::/PORTALS/APPS/TESTROOT.PEM"])
+        subprocess.check_call(["mcopy", "-i", esp] + [os.path.join(w, "pfx", f + ".pfx") for f in ("chain", "ec", "server")] + [os.path.join(w, "pki", f + ".pem") for f in ("leaf-rsa", "int-rsa")] + ["::/PORTALS/APPS/"])
         certs = os.path.join(o, "system", "certs.pem")
         if os.path.exists(certs):
             subprocess.check_call(["mcopy", "-i", esp, certs, "::/PORTALS/SYSTEM/certs.pem"])
@@ -79,11 +84,11 @@ class Run:
 
     def servers(self):
         pki = os.path.join(self.a.work, "pki")
-        self.p = {k: free_port() for k in ("https", "http", "ecdsa", "expired", "wild", "dns", "o12", "o13", "fw")}
         p = self.p
         cmd = [sys.executable, os.path.join(HERE, "webserver.py"), "--certdir", pki, "--https", str(p["https"]), "--http", str(p["http"]),
                "--extra-https", "%d:leaf-ec" % p["ecdsa"], "--extra-https", "%d:expired" % p["expired"],
-               "--extra-https", "%d:leaf-wild" % p["wild"], "--dns", str(p["dns"]), "--dns-ip", "10.0.2.2",
+               "--extra-https", "%d:leaf-wild" % p["wild"], "--extra-https", "%d:rev-ocsp" % p["rocsp"],
+               "--extra-https", "%d:rev-crl" % p["rcrl"], "--extra-https", "%d:rev-good" % p["rgood"], "--dns", str(p["dns"]), "--dns-ip", "10.0.2.2",
                "--ready", os.path.join(self.a.work, "web.ready")]
         self.procs.append(subprocess.Popen(cmd, stdout=open(os.path.join(self.a.work, "web.log"), "w"), stderr=subprocess.STDOUT))
         www = os.path.join(self.a.work, "www")
@@ -94,8 +99,18 @@ class Run:
             self.procs.append(subprocess.Popen(["openssl", "s_server", "-quiet", "-WWW", "-accept", "127.0.0.1:%d" % p[key], "-cert", os.path.join(pki, cert + ".pem"),
                                                 "-key", os.path.join(pki, cert + ".key"), "-cert_chain", os.path.join(pki, cert + "-chain.pem"), ver],
                                                cwd=www, stdout=subprocess.DEVNULL, stderr=open(os.path.join(self.a.work, key + ".log"), "w")))
-        for _ in range(100):
-            if os.path.exists(os.path.join(self.a.work, "web.ready")):
+        ready = ["web"]
+        self.node = shutil.which("node")
+        if self.node:                                        # HTTP/2: Node's server, once with and once without client certificates
+            for key, extra in (("h2", []), ("h2c", [os.path.join(pki, "roots.pem")])):
+                self.procs.append(subprocess.Popen([self.node, os.path.join(HERE, "h2server.js"), pki, str(p[key]), os.path.join(self.a.work, key + ".ready")] + extra,
+                                                   stdout=subprocess.DEVNULL, stderr=open(os.path.join(self.a.work, key + ".log"), "w")))
+                ready.append(key)
+        self.procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "proxy.py"), str(p["proxy"]), os.path.join(self.a.work, "proxy.ready")],
+                                           stdout=open(os.path.join(self.a.work, "proxy.log"), "w"), stderr=subprocess.STDOUT))
+        ready.append("proxy")
+        for _ in range(200):
+            if all(os.path.exists(os.path.join(self.a.work, k + ".ready")) for k in ready):
                 break
             time.sleep(0.1)
 
@@ -218,7 +233,21 @@ class Run:
                     ["FAIL", "status=0x800b0101"])
         # 5. CNG
         self.expect("bcrypt (CNG): SHA, HMAC, AES-GCM/CBC, ECDH, ECDSA, PBKDF2, RNG", "cngtest", "RESULT cngtest", ["OK", "failed=0"], timeout=300)
-        # 6. firewall
+        # 6. HTTP/2, proxies, revocation, client certificates, private keys, a Schannel server
+        self.expect("crypt32: eight threads build the same chain", "certmt 60 C:\\PORTALS\\APPS\\leaf-rsa.pem C:\\PORTALS\\APPS\\int-rsa.pem", "RESULT certmt", ["OK", "bad=0"], timeout=600)
+        if self.node:
+            mark = len(self.ser.text())
+            out = self.expect("HTTP/2, proxies, revocation, client certificates, PFX and keys, Schannel server",
+                              "webtest %s %s" % (H, " ".join(str(p[k]) for k in ("http", "h2", "h2c", "proxy", "rocsp", "rcrl", "rgood"))), "RESULT webtest", ["OK", "failed=0"], timeout=900)
+            t = self.ser.text()[mark:]
+            for l in t.splitlines():
+                if "FAILED" in l:
+                    print("    " + l.strip())
+            self.check("CONNECT" in open(os.path.join(self.a.work, "proxy.log")).read(), "the proxy saw a CONNECT")
+            self.check(t.count(", resumed") >= 4, "Schannel sessions resumed (TLS 1.2 and 1.3)", "%d" % t.count(", resumed"))
+        else:
+            print("SKIP tls webtest: no node for the HTTP/2 server")
+        # 7. firewall
         self.firewall()
 
     def poke(self, timeout=12):

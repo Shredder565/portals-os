@@ -19,20 +19,30 @@
  * with INPUT_MOUSE_ABSOLUTE set and dx/dy scaled to 0..65535 over the whole
  * screen (kapi.h). A boot mouse whose report descriptor we cannot use is
  * switched to the boot protocol (3 buttons, X, Y, maybe a wheel byte).
+ *
+ * Joysticks and game pads (application collection Joystick, Game Pad or
+ * Multi-axis Controller, and DualShock 4 / DualSense): drivers/input/gamepad.c
+ * turns their reports into the state programs read; vibration of the two Sony
+ * pads goes out as their output report. Xbox pads are not HID: xpad.c.
  */
 #include "usb.h"
 #include "input/hidparse.h"
+#include "input/gamepad.h"
 
 #define HID_KBD    1
 #define HID_MOUSE  2
 #define HID_TABLET 3
+#define HID_PAD    4
 #define HID_SET_REPORT   0x09
 #define HID_SET_IDLE     0x0A
 #define HID_SET_PROTOCOL 0x0B
 
 typedef struct { u16 off; u8 size, sgn, rel, rid; s32 min, max; } hfield;
 
+typedef struct hid_pad { pad_dev p; pad_map m; pad_state st; u8 *rdesc; struct hid_dev *h; } hid_pad;
+
 typedef struct hid_dev {
+    hid_pad *pad;
     usb_dev *d;
     usb_iface *intf;
     usb_ep *ep;
@@ -102,7 +112,7 @@ static void key(u8 usage, int down, u8 m)
 {
     if (usage >= sizeof keys / sizeof *keys || !keys[usage].vk) return;
     keydef k = keys[usage];
-    int shift = (m & 0x22) != 0, ctrl = (m & 0x11) != 0;
+    int shift = (m & 0x22) != 0;
     if (down && (usage == 0x39 || usage == 0x53 || usage == 0x47)) {
         locks ^= usage == 0x53 ? 1 : usage == 0x39 ? 2 : 4;
         usb_defer(set_leds, NULL);
@@ -114,9 +124,6 @@ static void key(u8 usage, int down, u8 m)
     }
     if ((locks & 2) && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
     push_key(k.sc, k.vk, (u8)c, down, kmods(m));
-    char typed = c;
-    if (ctrl && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) typed = (char)((c | 0x20) - 'a' + 1);
-    if (down && typed && !con_screen_released()) con_input_push((u8)typed);
 }
 
 static int has(const u8 *r, u8 k) { for (int i = 2; i < 8; i++) if (r[i] == k) return 1; return 0; }
@@ -159,7 +166,8 @@ static void parse_report(hid_dev *h, const u8 *p, int n)
         h->ids = d->uses_ids;
         for (int i = 0; i < d->n; i++) {
             const hid_field *q = &d->f[i];
-            if (q->type != HID_INPUT || (q->flags & HID_F_ARRAY)) continue;
+            if (q->type != HID_INPUT || (q->flags & HID_F_ARRAY) || !q->bits || q->bits > 32) continue;
+            if (q->app == 0x00010004 || q->app == 0x00010005 || q->app == 0x00010008) continue;      /* a joystick's axes are not a pointer */
             hfield f = { q->bitoff, q->bits, (q->flags & HID_F_SIGNED) != 0, (q->flags & HID_F_REL) != 0, q->report_id, q->lmin, q->lmax };
             u32 u = q->usage;
             if (u == HID_U_X && !h->x.size) h->x = f;
@@ -218,7 +226,61 @@ static void hid_cb(usb_ep *ep, void *ctx, const u8 *data, int len)
     hid_dev *h = ctx;
     if (len <= 0 || !data) return;
     if (h->kind == HID_KBD) kbd_report(h, data, len);
+    else if (h->kind == HID_PAD) {
+        hid_pad *g = h->pad;
+        u8 r[80];                                              /* for raw input: the ID byte is always there, 0 without IDs */
+        if (!pad_hid_report(&g->m, data, len, &g->st)) return;
+        if (len > (int)sizeof r - 1) len = (int)sizeof r - 1;
+        r[0] = 0;
+        memcpy(r + !g->m.ids, data, (u64)len);
+        pad_input(&g->p, &g->st, r, len + !g->m.ids);
+    }
     else pointer_report(h, data, len);
+}
+
+/* ---- game controllers ---------------------------------------------------------------- */
+static void hid_pad_out(void *arg)                             /* usb thread: the motors as last wished */
+{
+    hid_pad *g = arg;
+    hid_dev *h = g->h;
+    u8 out[64];
+    int n = pad_rumble_hid(g->m.kind, out, g->p.want_big, g->p.want_small);
+    if (n <= 0 || h->d->gone) return;
+    usb_ep *ep = usb_find_ep(h->intf, USB_EP_INTR, 0);
+    if (ep) usb_bulk(ep, out, (u32)n, 200);
+    else usb_control(h->d, USB_RT_CLASS_IF, HID_SET_REPORT, (u16)(0x0200 | out[0]), h->intf->num, out, (u16)n);
+}
+static int hid_pad_rumble(pad_dev *p, u16 big, u16 small_) { (void)big; (void)small_; usb_defer(hid_pad_out, p->priv); return 0; }
+
+/* rd (kept if it is a pad) */
+static int hid_pad_probe(hid_dev *h, u8 *rd, int len, char *what, int size)
+{
+    if (!pad_map_init || !pad_add || !hid_parse || len <= 0) return -1;
+    usb_dev *d = h->d;
+    hid_desc *hd = kmalloc(sizeof *hd);
+    hid_pad *g = kzalloc(sizeof *g);
+    if (!hd || !g || hid_parse(rd, len, hd) <= 0 || pad_map_init(&g->m, hd, le16(d->desc + 8), le16(d->desc + 10))) { kfree(hd); kfree(g); return -1; }
+    int longest = 0, app = 0;
+    for (int i = 0; i < 256; i++) { int b = hid_report_bytes(hd, HID_INPUT, i); if (b > longest) longest = b; }
+    for (int i = 0; i < hd->napp && !app; i++) if (hd->app[i] == 0x00010004 || hd->app[i] == 0x00010005 || hd->app[i] == 0x00010008) app = (int)(hd->app[i] & 15);
+    kfree(hd);
+    pad_info *n = &g->p.info;
+    n->vid = le16(d->desc + 8); n->pid = le16(d->desc + 10); n->version = le16(d->desc + 12);
+    n->kind = g->m.kind; n->nbtn = g->m.nbtn; n->npov = g->m.npov; n->naxes = g->m.naxes; n->axis_mask = g->m.axis_mask;
+    n->motors = g->m.kind != PAD_KIND_GENERIC ? 2 : 0;
+    n->hid = 1; n->usage = app ? app : 5; n->in_len = longest + 1;
+    const char *nm = d->product[0] ? d->product : "Game controller";
+    if (g->m.kind == PAD_KIND_DS4) nm = "DualShock 4 Wireless Controller";
+    if (g->m.kind == PAD_KIND_DS5) nm = "DualSense Wireless Controller";
+    strncpy(n->name, nm, sizeof n->name - 1);
+    g->h = h; g->rdesc = rd;
+    g->p.rdesc = rd; g->p.rdesc_len = (u16)len; g->p.priv = g;
+    if (n->motors) g->p.rumble = hid_pad_rumble;
+    pad_neutral(&g->st);
+    h->pad = g;
+    h->kind = HID_PAD;
+    fmt_snprintf(what, (size_t)size, "%s, %d buttons, %d axes, %d hats", app == 4 ? "joystick" : "game pad", n->nbtn, n->naxes, n->npov);
+    return 0;
 }
 
 /* ---- probe / disconnect ---------------------------------------------------------- */
@@ -244,8 +306,11 @@ static int hid_probe(usb_dev *d, usb_iface *i)
         u8 *rd = rlen ? kmalloc(rlen) : NULL;
         int r = rd ? usb_control(d, USB_DIR_IN | USB_RT_STD_IF, USB_REQ_GET_DESCRIPTOR, USB_DT_REPORT << 8, i->num, rd, rlen) : -1;
         if (r > 0) parse_report(h, rd, r);
+        int isptr = h->x.size && h->y.size && h->x.rid == h->y.rid;
+        if (!isptr && r > 0 && hid_pad_probe(h, rd, r, what, sizeof what) == 0) rd = NULL;     /* the pad keeps it */
         kfree(rd);
-        if (h->x.size && h->y.size && h->x.rid == h->y.rid) {
+        if (h->kind == HID_PAD) ;
+        else if (h->x.size && h->y.size && h->x.rid == h->y.rid) {
             h->kind = h->x.rel ? HID_MOUSE : HID_TABLET;
             if (h->kind == HID_TABLET) fmt_snprintf(what, sizeof what, "tablet (absolute, %d..%d), %d buttons", h->x.min, h->x.max, h->nbuttons);
             else fmt_snprintf(what, sizeof what, "mouse, %d buttons%s", h->nbuttons, h->wheel.size ? ", wheel" : "");
@@ -264,8 +329,14 @@ static int hid_probe(usb_dev *d, usb_iface *i)
         }
     }
     usb_control(d, USB_RT_CLASS_IF, HID_SET_IDLE, 0, i->num, NULL, 0);           /* report only on change */
-    if (usb_intr_start(ep, ep->mps, hid_cb, h)) { kfree(h); return -1; }
     i->drvdata = h;
+    if (h->kind == HID_PAD) pad_add(&h->pad->p);
+    if (usb_intr_start(ep, ep->mps, hid_cb, h)) {
+        if (h->pad) { pad_remove(&h->pad->p); usb_defer_cancel(h->pad); kfree(h->pad->rdesc); kfree(h->pad); }
+        i->drvdata = NULL;
+        kfree(h);
+        return -1;
+    }
     if (h->kind == HID_KBD) { h->next = keyboards; keyboards = h; set_leds(NULL); }
     klog("usb", "device %d: HID %s\n", d->id, what);
     return 0;
@@ -276,7 +347,12 @@ static void hid_disconnect(usb_dev *d, usb_iface *i)
     (void)d;
     hid_dev *h = i->drvdata;
     if (!h) return;
-    if (h->kind == HID_KBD) {
+    if (h->kind == HID_PAD) {
+        pad_remove(&h->pad->p);
+        usb_defer_cancel(h->pad);
+        kfree(h->pad->rdesc);
+        kfree(h->pad);
+    } else if (h->kind == HID_KBD) {
         for (hid_dev **pp = &keyboards; *pp; pp = &(*pp)->next) if (*pp == h) { *pp = h->next; break; }
         static const u8 none[8];
         kbd_report(h, none, 8);                                /* nothing stays pressed */
@@ -294,7 +370,7 @@ static void hid_describe(usb_dev *d, usb_iface *i, char *buf, int size)
 {
     (void)d;
     hid_dev *h = i->drvdata;
-    fmt_snprintf(buf, (size_t)size, "HID %s", !h ? "?" : h->kind == HID_KBD ? "keyboard" : h->kind == HID_MOUSE ? "mouse" : "tablet");
+    fmt_snprintf(buf, (size_t)size, "HID %s", !h ? "?" : h->kind == HID_KBD ? "keyboard" : h->kind == HID_MOUSE ? "mouse" : h->kind == HID_PAD ? "game controller" : "tablet");
 }
 
 const usb_class usb_hid_class = { "hid", hid_probe, hid_disconnect, hid_describe };

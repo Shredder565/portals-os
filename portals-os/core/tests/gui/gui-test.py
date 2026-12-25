@@ -9,6 +9,19 @@ any check failed. QEMU is always killed at the end. Standard library only.
 import argparse, os, re, shlex, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 
 
+def settle(text, pos):
+    """The guest's log arrives character by character: once something was found, let its line end
+    (or, for a prompt, let it stay quiet for a moment) before anybody reads the rest of the line."""
+    size, quiet, end = -1, time.time(), time.time() + 2
+    while time.time() < end:
+        t = text()
+        if "\n" in t[pos:] or (len(t) == size and time.time() - quiet > 0.25):
+            return
+        if len(t) != size:
+            size, quiet = len(t), time.time()
+        time.sleep(0.02)
+
+
 class Serial:
     def __init__(self, path, log):
         self.sock = connect(path)
@@ -41,6 +54,8 @@ class Serial:
         while time.time() < end:
             m = rx.search(self.text(), start)
             if m:
+                settle(self.text, m.end())
+                m = rx.search(self.text(), start) or m
                 return m, m.end()
             time.sleep(0.1)
         return None, start
@@ -1048,15 +1063,17 @@ def main():
         pos = len(ser.text())
         d.key("ctrl-alt-p")
         m1, _ = ser.wait_re(r"\[gui\] stats: (\d+) frames, (\d+) Kpixels composed, compose (\d+) ms, GUI threads busy (\d+) ms", 10, pos)
+        t1 = time.time()
         time.sleep(5)
         pos = len(ser.text())
         d.key("ctrl-alt-p")
+        secs = max(1.0, (time.time() - t1) / 5)            # the limits are for 5 s; waiting and typing take time too
         m2, _ = ser.wait_re(r"\[gui\] stats: (\d+) frames, (\d+) Kpixels composed, compose (\d+) ms, GUI threads busy (\d+) ms", 10, pos)
         if m1 and m2:
             frames = int(m2.group(1)) - int(m1.group(1))
             kpix = int(m2.group(2)) - int(m1.group(2))
             busy = int(m2.group(4)) - int(m1.group(4))
-            check("idle: only the clock changes (<= 12 frames, < 400 Kpixels in 5 s)", frames <= 12 and kpix < 400,
+            check("idle: only the clock changes (<= 12 frames, < 400 Kpixels in 5 s)", frames <= 12 * secs and kpix < 400 * secs,
                   "%d frames, %d Kpixels in 5 s with the clock running" % (frames, kpix))
             check("idle: GUI threads use < 5%% of a CPU", busy < 250, "%d ms of work in 5 s, without KVM" % busy)
         else:

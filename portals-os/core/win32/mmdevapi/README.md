@@ -121,5 +121,6 @@ continuous positions; the wav backend cannot record).
 ## Next
 
 XAudio2 (on these streams), DirectSoundCapture, loopback capture, the
-mixer in float with more channels, device change notifications when USB audio
-or HDMI audio arrive.
+mixer in float with more channels, HDMI audio. (USB devices arrive and go: every
+endpoint is listed, `IMMNotificationClient` is called, a stream opened on a device
+that is gone returns `AUDCLNT_E_DEVICE_INVALIDATED`, default streams move along.)

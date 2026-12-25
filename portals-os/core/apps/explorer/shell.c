@@ -50,8 +50,8 @@ static int napps;
 static DWORD apps_tick;
 static const struct { const WCHAR *exe, *title; } builtin_apps[] = {
     { L"explorer.exe", L"File Explorer" }, { L"settings.exe", L"Settings" }, { L"terminal.exe", L"Terminal" },
-    { L"taskmgr.exe", L"Task Manager" }, { L"notepad.exe", L"Notepad" }, { L"run.exe", L"Run" } };
-#define NBUILTIN 6
+    { L"taskmgr.exe", L"Task Manager" }, { L"notepad.exe", L"Notepad" }, { L"run.exe", L"Run" }, { L"dimensions.exe", L"Dimensions" } };
+#define NBUILTIN 7
 #define PIN_START L"StartPinned"
 #define PIN_BAR L"TaskbarPinned"
 static WCHAR pin_start[1024], pin_bar[1024];              /* "explorer.exe|settings.exe|..." */
@@ -198,7 +198,7 @@ static void scan_apps(void)
 /* ---- pinned programs --------------------------------------------------------- */
 static void pins_load(void)
 {
-    if (!reg_get_sz(HKEY_CURRENT_USER, SHELL_KEY, PIN_START, pin_start, 1024)) lstrcpyW(pin_start, L"explorer.exe|settings.exe|terminal.exe|taskmgr.exe|notepad.exe|run.exe");
+    if (!reg_get_sz(HKEY_CURRENT_USER, SHELL_KEY, PIN_START, pin_start, 1024)) lstrcpyW(pin_start, L"explorer.exe|settings.exe|terminal.exe|taskmgr.exe|notepad.exe|run.exe|dimensions.exe");
     if (!reg_get_sz(HKEY_CURRENT_USER, SHELL_KEY, PIN_BAR, pin_bar, 1024)) lstrcpyW(pin_bar, L"explorer.exe|terminal.exe|settings.exe|taskmgr.exe");
 }
 /* the n-th name of a list (0 when there is none) */
@@ -448,7 +448,7 @@ static LRESULT CALLBACK DeskProc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 
 /* ==== running programs (the taskbar's buttons, Alt+Tab) ======================= */
-typedef struct { HWND hwnd; DWORD pid; WCHAR title[100]; WCHAR exe[64]; WCHAR app[64]; int icon, seen; } Task;
+typedef struct { HWND hwnd; DWORD pid; WCHAR title[100]; WCHAR exe[64]; WCHAR app[64]; int icon, seen, own; u32 px[32 * 32]; } Task;      /* own: px is the window's icon */
 static Task tasks[64];
 static int ntasks;
 static HWND active_hwnd;
@@ -480,6 +480,28 @@ static void exe_of_pid(DWORD pid, WCHAR *out)
     if (Process32FirstW(s, &pe)) do { if (pe.th32ProcessID == pid) { lstrcpynW(out, pe.szExeFile, 64); break; } } while (Process32NextW(s, &pe));
     CloseHandle(s);
 }
+static int window_icon(HWND h, u32 *px)
+{
+    typedef BOOL (WINAPI *wi_fn)(HWND, u32 *);
+    static wi_fn f;
+    if (!f) f = (wi_fn)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "PortalsWindowIcon");
+    return f && f(h, px);
+}
+/* a running program's picture: the icon of its window, else the one we know for its file */
+static void task_icon(Canvas *c, const Task *t, float fx, float fy, int size)
+{
+    if (!t->own) { ui_icon(c, t->icon, fx, fy, (float)size, T.bar_text, t->app); return; }
+    for (int j = 0; j < size; j++) for (int i = 0; i < size; i++) {
+        const int x0 = i * 32 / size, y0 = j * 32 / size, x1 = max((i + 1) * 32 / size, x0 + 1), y1 = max((j + 1) * 32 / size, y0 + 1);
+        unsigned a = 0, r = 0, g = 0, b = 0, n = 0;
+        for (int v = y0; v < y1; v++) for (int u = x0; u < x1; u++) { const u32 p = t->px[v * 32 + u], k = p >> 24; a += k; r += (p >> 16 & 255) * k; g += (p >> 8 & 255) * k; b += (p & 255) * k; n++; }
+        const int px = (int)fx + i, py = (int)fy + j;
+        if (!a || px < 0 || py < 0 || px >= c->w || py >= c->h) continue;
+        u32 *d = &c->px[py * c->w + px];
+        const unsigned k = a / n, q = 255 - k;
+        *d = (((*d >> 16 & 255) * q + r / a * k) / 255) << 16 | (((*d >> 8 & 255) * q + g / a * k) / 255) << 8 | ((*d & 255) * q + b / a * k) / 255;
+    }
+}
 static void tasks_refresh(void)
 {
     WinList wl;
@@ -499,7 +521,7 @@ static void tasks_refresh(void)
             ui_app_title(tasks[at].exe[0] ? tasks[at].exe : L"app", tasks[at].app, 64);
             tasks[at].icon = ui_icon_for_exe(tasks[at].exe);
         }
-        if (at >= 0) { tasks[at].seen = 1; GetWindowTextW(h, tasks[at].title, 100); }
+        if (at >= 0) { tasks[at].seen = 1; GetWindowTextW(h, tasks[at].title, 100); tasks[at].own = window_icon(h, tasks[at].px); }
     }
     int n = 0;
     for (int i = 0; i < ntasks; i++) if (tasks[i].seen) tasks[n++] = tasks[i];
@@ -507,7 +529,7 @@ static void tasks_refresh(void)
 }
 
 /* ==== the taskbar ============================================================= */
-enum { B_START, B_PIN, B_TASK, B_TRAYAPP, B_NET, B_VOL, B_BAT, B_CLOCK, B_DESK };
+enum { B_START, B_PIN, B_TASK, B_TRAYAPP, B_NET, B_VOL, B_BAT, B_CLOCK, B_DESK, B_LANG };
 typedef struct { RECT r; int kind, idx; } Btn;
 static Btn btns[120];
 static int nbtns, bar_hot = -1, bar_down = -1, start_open;
@@ -555,6 +577,7 @@ static void bar_layout(void)
     if (battery) { SetRect(&btns[nbtns].r, rx - 64, 4, rx, BAR_H - 4); btns[nbtns].kind = B_BAT; btns[nbtns++].idx = 0; rx -= 66; }
     SetRect(&btns[nbtns].r, rx - 32, 4, rx, BAR_H - 4); btns[nbtns].kind = B_VOL; btns[nbtns++].idx = 0; rx -= 32;
     SetRect(&btns[nbtns].r, rx - 32, 4, rx, BAR_H - 4); btns[nbtns].kind = B_NET; btns[nbtns++].idx = 0; rx -= 36;
+    if (GetKeyboardLayoutList(0, NULL) > 1) { SetRect(&btns[nbtns].r, rx - 38, 4, rx, BAR_H - 4); btns[nbtns].kind = B_LANG; btns[nbtns++].idx = 0; rx -= 40; }      /* the keyboard layout, if there is a choice */
     for (int i = ntray - 1; i >= 0; i--) { SetRect(&btns[nbtns].r, rx - 28, 8, rx, BAR_H - 8); btns[nbtns].kind = B_TRAYAPP; btns[nbtns++].idx = i; rx -= 28; }
 }
 
@@ -579,6 +602,13 @@ static int volume_pct(int *muted)
     return v;
 }
 
+static void lang_text(WCHAR t[12])                        /* "DEU", for a variant "ENG-I" */
+{
+    DWORD l = (DWORD)(ULONG_PTR)GetKeyboardLayout(0);
+    if (!GetLocaleInfoW(l & 0xFFFF, LOCALE_SABBREVLANGNAME, t, 8)) lstrcpyW(t, L"?");
+    if ((l & 0xFFFF) == 0x409) lstrcpyW(t, L"ENG");
+    if (l >> 28 == 0xF) lstrcatW(t, L"-I");
+}
 static void bar_draw(void)
 {
     cv_size(&cvBar, SW, BAR_H);
@@ -606,7 +636,7 @@ static void bar_draw(void)
             int act = t->hwnd == active_hwnd && !IsIconic(t->hwnd);
             if (act) { cv_round(c, (float)x, (float)y, (float)w, (float)h, 6, 0x45322A, 255); cv_round_line(c, (float)x, (float)y, (float)w, (float)h, 6, 1, 0x5A4536, 255); }
             else if (hot) cv_round(c, (float)x, (float)y, (float)w, (float)h, 6, T.bar_hover, 255);
-            ui_icon(c, t->icon, x + (w - 24) / 2.0f, y + (h - 24) / 2.0f - 2 + (down ? 1 : 0), 24, T.bar_text, t->app);
+            task_icon(c, t, x + (w - 24) / 2.0f, y + (h - 24) / 2.0f - 2 + (down ? 1 : 0), 24);
             int pw = act ? 16 : 6;
             cv_round(c, x + (w - pw) / 2.0f, (float)(BAR_H - 8), (float)pw, 3, 1.5f, act ? T.accent : 0x9C8570, 255);
             break;
@@ -628,6 +658,13 @@ static void bar_draw(void)
             if (hot) cv_round(c, (float)x, (float)y, (float)w, (float)h, 5, T.bar_hover, 255);
             ui_icon(c, net_up() ? IC_NETWORK : IC_NONET, x + (w - 18) / 2.0f, y + (h - 18) / 2.0f, 18, T.bar_text, NULL);
             break;
+        case B_LANG: {
+            WCHAR t[12];
+            if (hot) cv_round(c, (float)x, (float)y, (float)w, (float)h, 5, T.bar_hover, 255);
+            lang_text(t);
+            cv_text_in(c, f, x, y, w, h, t, T.bar_text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            break;
+        }
         case B_VOL: {
             int muted, v = volume_pct(&muted);
             if (hot) cv_round(c, (float)x, (float)y, (float)w, (float)h, 5, T.bar_hover, 255);
@@ -685,6 +722,7 @@ static void bar_log(void)
             ui_log("[explorer] taskbar window %p \"%s\" (%s)%s at %d,%d\n", tasks[b->idx].hwnd, a, e, tasks[b->idx].hwnd == active_hwnd ? " active" : "", cx, cy);
         }
         else if (b->kind == B_CLOCK) ui_log("[explorer] taskbar clock at %d,%d\n", cx, cy);
+        else if (b->kind == B_LANG) { WCHAR t[12]; lang_text(t); WideCharToMultiByte(CP_UTF8, 0, t, -1, a, sizeof a, NULL, NULL); ui_log("[explorer] taskbar keyboard %s at %d,%d\n", a, cx, cy); }
         else if (b->kind == B_VOL) ui_log("[explorer] taskbar volume at %d,%d\n", cx, cy);
         else if (b->kind == B_NET) ui_log("[explorer] taskbar network at %d,%d\n", cx, cy);
         else if (b->kind == B_TRAYAPP) ui_log("[explorer] taskbar tray icon %u at %d,%d\n", tray[b->idx].id, cx, cy);
@@ -762,6 +800,7 @@ static void bar_click(int i, int right)
     }
     case B_TRAYAPP: PostMessageW(tray[b->idx].hwnd, tray[b->idx].cbmsg, tray[b->idx].id, WM_LBUTTONUP); break;
     case B_NET: launch_cmd(L"settings.exe network"); break;
+    case B_LANG: ActivateKeyboardLayout((HKL)(ULONG_PTR)HKL_NEXT, 0); break;
     case B_VOL: fly_toggle(1, (b->r.left + b->r.right) / 2); break;
     case B_BAT: launch_cmd(L"settings.exe power"); break;
     case B_CLOCK: fly_toggle(2, (b->r.left + b->r.right) / 2); break;
@@ -773,6 +812,7 @@ enum { HK_ALTTAB = 1, HK_ALTSHIFTTAB, HK_WIN_E, HK_WIN_R, HK_WIN_D, HK_TASKMGR, 
 static LRESULT CALLBACK BarProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_SHELLHOOKMSG && WM_SHELLHOOKMSG) {
+        if (w == HSHELL_LANGUAGE) { bar_repaint(); bar_log(); return 0; }              /* another keyboard layout (the kernel's win32/nls/kernel/kbd.c) */
         if (w == HSHELL_PORTALS_TRAY) { tray_refresh(); bar_repaint(); bar_log(); return 0; }
         if (w == HSHELL_WINDOWACTIVATED || w == HSHELL_RUDEAPPACTIVATED) {
             HWND a = (HWND)l;
@@ -1160,7 +1200,7 @@ static void switch_draw(void)
         for (int k = 0; k < ntasks; k++) if (tasks[k].hwnd == sw_list[i]) t = &tasks[k];
         if (i == sw_sel) { cv_round(c, (float)(x + 2), 12, (float)(cw - 4), (float)(H - 24), 8, 0x45322A, 255); cv_round_line(c, (float)(x + 2), 12, (float)(cw - 4), (float)(H - 24), 8, 2, T.accent, 255); }
         if (!t) continue;
-        ui_icon(c, t->icon, x + (cw - 48) / 2.0f, 28, 48, T.bar_text, t->app);
+        task_icon(c, t, x + (cw - 48) / 2.0f, 28, 48);
         cv_text_in(c, f, x + 8, 88, cw - 16, 34, t->title[0] ? t->title : t->app, T.bar_text, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 }

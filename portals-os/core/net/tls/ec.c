@@ -172,7 +172,7 @@ static const curve *get_curve(int id)
 {
     if (id != EC_P256 && id != EC_P384) return NULL;
     curve *c = &curves[id];
-    if (c->ready) return c;
+    if (__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE)) return c;
     int bytes = id == EC_P256 ? 32 : 48, n = bytes / 8;
     const u8 *P = id == EC_P256 ? P256_P : P384_P, *N = id == EC_P256 ? P256_N : P384_N;
     const u8 *B = id == EC_P256 ? P256_B : P384_B, *GX = id == EC_P256 ? P256_GX : P384_GX, *GY = id == EC_P256 ? P256_GY : P384_GY;
@@ -186,8 +186,9 @@ static const curve *get_curve(int id)
     from_be(v, n, GX, bytes); mf_to(&t.fp, t.g.x, v);
     from_be(v, n, GY, bytes); mf_to(&t.fp, t.g.y, v);
     memcpy(t.g.z, t.fp.one, sizeof t.g.z);
-    t.ready = 1;
-    *c = t;                                     /* racing threads compute the same values */
+    /* racing threads write the same values; ready goes last, when all the rest is there */
+    memcpy(c, &t, __builtin_offsetof(curve, ready));
+    __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
     return c;
 }
 

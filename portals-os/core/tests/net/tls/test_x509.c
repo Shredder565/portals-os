@@ -38,7 +38,7 @@ static x509 *load_cert(const char *dir, const char *file)
 }
 
 static const char *short_names[] = { "ok", "parse", "untrusted", "partial", "expired", "signature", "basic-constraints",
-                                     "usage", "name-constraints", "hostname", "extension" };
+                                     "usage", "name-constraints", "hostname", "extension", "revoked" };
 
 int main(int argc, char **argv)
 {
@@ -77,6 +77,40 @@ int main(int argc, char **argv)
     }
     if (f) fclose(f);
     CHECK(ncases >= 20, "cases run: %d", ncases);
+
+    /* revocation: OCSP responses and CRLs (revoke.txt), then each of them damaged: no answer may be made up, nothing may be read outside */
+    snprintf(path, sizeof path, "%s/revoke.txt", dir);
+    f = fopen(path, "r");
+    int nrev = 0, wrong = 0;
+    long tried = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        char kind[8], file[80], cn[80], in[80], want[16];
+        if (sscanf(line, "%7s %79s %79s %79s %15s", kind, file, cn, in, want) != 5) continue;
+        x509 *c = load_cert(dir, cn), *is = load_cert(dir, in);
+        snprintf(path, sizeof path, "%s/%s", dir, file);
+        char *d = slurp(path, &len);
+        rev_info ri;
+        int (*check)(const u8 *, size_t, const x509 *, const x509 *, s64, rev_info *) = kind[0] == 'o' ? ocsp_check : crl_check;
+        int st = check((u8 *)d, len, c, is, now, &ri), w = !strcmp(want, "good") ? REV_GOOD : !strcmp(want, "revoked") ? REV_REVOKED : !strcmp(want, "unknown") ? REV_UNKNOWN : REV_BAD;
+        CHECK(st == w, "%s: expected %s, got %d", file, want, st);
+        if (st == w) printf("   ok %-28s -> %s\n", file, want);
+        if (st == REV_REVOKED) CHECK(ri.when < now && ri.when > now - 10 * 86400 && (ri.reason == 1 || kind[0] == 'c'), "%s: when and why (%d)", file, ri.reason);
+        srand(7);
+        for (int i = 0; i < (len > 5000 ? 1500 : 6000); i++, tried++) {
+            size_t n = i % 5 == 0 ? (size_t)rand() % (len + 1) : len;
+            u8 *m = malloc(n ? n : 1);
+            memcpy(m, d, n);
+            for (int k = rand() % 4; n && k >= 0; k--) { size_t at = (size_t)rand() % n; if (i % 3 == 0 && at > 90) at %= 90; m[at] = rand() % 3 ? (u8)(m[at] ^ 1 << rand() % 8) : (u8)rand(); }
+            int same = n == len && !memcmp(m, d, n), r = check(m, n, c, is, now, &ri);
+            if (!same && r != REV_BAD && r != w) wrong++;
+            free(m);
+        }
+        free(d); x509_delete(c); x509_delete(is);
+        nrev++;
+    }
+    if (f) fclose(f);
+    CHECK(nrev >= 22 && !wrong, "revocation: %d cases, %d damaged answers changed the result", nrev, wrong);
+    printf("   ok revocation: %d answers, %ld damaged ones\n", nrev, tried);
 
     /* a closer look at one certificate */
     x509 *c = load_cert(dir, "leaf-ec.pem");

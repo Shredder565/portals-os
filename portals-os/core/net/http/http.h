@@ -4,8 +4,10 @@
  * optional "ignore" flags), requests with headers and a body, status line and
  * headers, chunked transfer, Content-Length or read-to-close bodies,
  * redirects (301/302/303/307/308, relative Locations, method rules), and
- * Content-Encoding gzip/deflate decoding (inflate.c). One connection per
- * request (no keep-alive pool yet), no proxy.
+ * Content-Encoding gzip/deflate decoding (inflate.c). HTTP/2 (http2.c) if
+ * the program wants it and the server chooses it. Connections are used again
+ * (conn.c: a pool for the process, TLS sessions, proxies, the server's
+ * certificate and its revocation).
  *
  * The sockets come from netio.h: Winsock (ws2_32 in portals.dll) in Portals,
  * POSIX sockets in the host tests.
@@ -22,11 +24,21 @@ int  netio_send(netsock s, const void *p, int n);
 int  netio_recv(netsock s, void *p, int n);          /* bytes, 0 = closed, < 0 error (HTTP_E_TIMEOUT...) */
 void netio_set_timeouts(netsock s, int recv_ms, int send_ms);
 void netio_close(netsock s);
+int  netio_pending(netsock s);                       /* 1: data, or the end of the connection, can be read without waiting */
+/* a lock and a condition in one; all zero is ready */
+typedef struct { void *p[12]; } hsync;
+void sync_lock(hsync *s);
+void sync_unlock(hsync *s);
+void sync_wait(hsync *s, int ms);                    /* gives the lock back until sync_wake (or the time is over) */
+void sync_wake(hsync *s);                            /* all who wait */
+u64  netio_ms(void);
+const char *netio_env(const char *name);             /* an environment variable, or NULL */
 
 enum {
     HTTP_E_RESOLVE = -1, HTTP_E_CONNECT = -2, HTTP_E_TIMEOUT = -3, HTTP_E_TLS = -4, HTTP_E_CERT = -5,
     HTTP_E_PROTOCOL = -6, HTTP_E_REDIRECTS = -7, HTTP_E_CLOSED = -8, HTTP_E_URL = -9, HTTP_E_NOMEM = -10,
-    HTTP_E_DECODE = -11, HTTP_E_SEND = -12, HTTP_E_CANCELLED = -13
+    HTTP_E_DECODE = -11, HTTP_E_SEND = -12, HTTP_E_CANCELLED = -13,
+    HTTP_E_AGAIN = -14                           /* inside: the server did not look at the request, a new connection may */
 };
 const char *http_error_name(int e);
 
@@ -55,7 +67,20 @@ typedef struct {
     const char *user_agent;
     int tls_min, tls_max;                        /* 0 = TLS 1.2 .. 1.3 */
     volatile int *cancel;                        /* set to 1 from another thread: stop */
+    int http2;                                   /* 1: offer HTTP/2 (only over TLS) */
+    int no_reuse;                                /* a connection of its own, closed afterwards */
+    int check_revocation;                        /* ask the certificate's OCSP responder or CRL (a stapled answer is always looked at). An answer
+                                                  * that does not come lets the certificate pass, as in browsers: revfetch.c */
+    const char *proxy;                           /* "host:port", or per scheme "http=host:port;https=host:port"; NULL: straight */
+    const char *proxy_bypass;                    /* "localhost;*.example.com;10.*;<local>" */
+    const char *proxy_user, *proxy_pass;         /* Basic */
+    x509 *const *client_certs; int n_client_certs; const tls_privkey *client_key;       /* for servers that ask */
 } http_opts;
+/* the proxy the environment names for this URL (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY; also in small letters): "[user:pass@]host:port" -> 1 */
+int  http_env_proxy(const http_url *u, char *out, size_t max);
+int  http_bypass(const char *list, const char *host);
+void http_pool_trim(void);                       /* close the connections that wait */
+
 
 typedef struct http_req http_req;
 http_req *http_req_new(const char *method, const char *url);   /* NULL if the URL is bad */
@@ -76,7 +101,10 @@ int  http_redirects(const http_req *r);
 int  http_cert_error(const http_req *r);         /* X509_E_* of the last TLS connection */
 int  http_tls_error(const http_req *r);          /* TLS_E_* */
 const tls_info *http_tls_info(const http_req *r);   /* NULL on plain HTTP */
-int  http_peer_cert_der(const http_req *r, const u8 **der, size_t *len);
+int  http_is_http2(const http_req *r);
+int  http_reused(const http_req *r);             /* went over a connection that was there already */
+int  http_client_cert_wanted(const http_req *r); /* the server asked for a certificate and we had none */
+int  http_peer_cert_der(const http_req *r, int i, const u8 **der, size_t *len);        /* the i-th certificate the server sent, 0 its own */
 void http_req_free(http_req *r);
 
 /* trust anchors for HTTPS: set once (Portals: crypt32's Root store) */

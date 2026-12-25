@@ -23,6 +23,11 @@
  *    (resampled, converted) into every running input stream.
  *  - Without a sound card a "null" output consumes at the same pace
  *    (timer-driven), so programs that play sounds still run normally.
+ *  - Several devices (drivers/usb/uac.c: headsets and DACs that come and go): a
+ *    stream is mixed for the default device, or for the one it was opened on;
+ *    each running device has its own ring and position. A device that is
+ *    plugged in becomes the default; when it goes, its streams continue on the
+ *    one before it, from what was last heard (attach).
  *  - The device stops 3 s after the last output stream closed (codec in
  *    power state D3) and starts again on the next one.
  * Also here: generated tones (Beep, MessageBeep, "sound test") and the
@@ -39,6 +44,9 @@
 struct audio_stream {
     struct audio_stream *next;
     int dir;
+    audio_dev_t *on;                /* the device it is mixed for now (NULL: capture without any device) */
+    u32 want;                       /* id of the device it was opened on, 0 = the default one */
+    int lost;                       /* that device is gone */
     audio_fmt_t f;
     u8 *buf; u32 size, pages;
     u64 wr, rd;                     /* bytes: written by the program / taken by the mixer (out); the other way for in */
@@ -59,25 +67,23 @@ struct audio_stream {
 
 static spinlock_t mx = SPINLOCK_INIT;
 static kevent_t wake;
-static audio_dev_t *devs[4];
+#define MAXDEV 8
+static audio_dev_t *devs[MAXDEV];
 static int ndev;
-static audio_dev_t *cur;
+static audio_dev_t *defdev[2];      /* the default devices: output, capture */
+static u32 next_dev = 1;
+static volatile u32 gen = 1;        /* devices or defaults changed */
+static kevent_t gen_ev;
 static audio_dev_t null_dev;
 static u64 null_t0[2];
 static audio_stream_t *streams;
 static u32 master_vol = 0xFFFF;
-static int master_mute, hw_muted;
+static int master_mute;
 static int thread_on;
 static u32 want_rate;
 static spinlock_t start_lock = SPINLOCK_INIT;
-/* output position (device frames, absolute) */
-static u64 mixed, played, start_frame, last_ms;
-static u32 last_hw;
-static u64 xruns, clips, mixed_chunks;
-/* capture position */
-static u64 cap_total, cap_rd, cap_last_ms;
-static u32 cap_last_hw;
-static u64 cap_overflows;
+static u64 xruns, clips, mixed_chunks, cap_overflows;
+static volatile int klog_dir[2];    /* the default changed: the mixer thread says so */
 
 static s32 acc[CHUNK * 2], tmp[BIG * 2], src[BIG * 2];
 
@@ -96,9 +102,8 @@ static void null_describe(audio_dev_t *d, const char *w, void (*out)(void *, con
     out(ctx, "no sound card found: sounds are mixed and timed, but not heard (null output)");
 }
 
-static audio_dev_t *device(void)
+static audio_dev_t *null_get(void)
 {
-    if (cur) return cur;
     if (!null_dev.ring) {
         null_dev.period_frames = 1024;
         null_dev.ring_frames = 8 * 1024;
@@ -112,8 +117,26 @@ static audio_dev_t *device(void)
         null_dev.start = null_start; null_dev.stop = null_stop; null_dev.hw_pos = null_pos;
         null_dev.set_rate = null_rate; null_dev.describe = null_describe;
     }
-    cur = &null_dev;
-    return cur;
+    return &null_dev;
+}
+/* The default device for a direction. Output always has one (the null device); capture may have none. */
+static audio_dev_t *device(int dir) { audio_dev_t *d = defdev[dir]; return d ? d : dir ? NULL : null_get(); }
+/* ... held, so that it cannot go away under the caller; dev_put() when done */
+static audio_dev_t *dev_hold(int dir)
+{
+    if (!null_get()) return NULL;
+    u64 f = spin_lock_irqsave(&mx);
+    audio_dev_t *d = device(dir);
+    if (d) d->users++;
+    spin_unlock_irqrestore(&mx, f);
+    return d;
+}
+static void dev_put(audio_dev_t *d)
+{
+    if (!d) return;
+    u64 f = spin_lock_irqsave(&mx);
+    d->users--;
+    spin_unlock_irqrestore(&mx, f);
 }
 
 /* ---- positions -------------------------------------------------------------------------- */
@@ -146,17 +169,29 @@ static u64 stream_played(audio_stream_t *s, u64 p)
     return res;
 }
 
+/* Times round the ring since the last look that the position alone does not show (the mixer thread was away for longer than
+ * the ring). The clock alone may not say so: an emulated card that is behind (a busy host) catches up later, and its
+ * sound would count as heard long before it is. The interrupts, one per period, bound how far it can have come. */
+static u64 unseen(audio_dev_t *d, u64 delta, u64 el, u64 *irqs, u64 r)
+{
+    u64 n = d->irqs - *irqs, most = (n + 1) * (u64)d->period_frames;
+    *irqs = d->irqs;
+    if (el + r / 8 < delta + r) return 0;
+    u64 k = (el + r / 8 - delta) / r, m = most < delta ? 0 : (most - delta) / r;
+    return (d == &null_dev || k < m ? k : m) * r;
+}
+
 static void update_played(audio_dev_t *d, u64 now)
 {
     if (!d->running[0]) return;
     u32 r = (u32)d->ring_frames;
     u32 pos = d->hw_pos(d, 0) % r;
-    u64 delta = (pos + r - last_hw) % r;
-    u64 el = now > last_ms ? (now - last_ms) * d->rate / 1000 : 0;
-    if (el > delta + r / 2) delta += ((el - delta + r / 2) / r) * r;    /* a wrap we did not see */
-    played += delta;
-    last_hw = pos;
-    if (now > last_ms) last_ms = now;
+    u64 delta = (pos + r - d->last_hw) % r;
+    u64 el = now > d->last_ms ? (now - d->last_ms) * d->rate / 1000 : 0;
+    delta += unseen(d, delta, el, &d->last_irqs, r);
+    d->played += delta;
+    d->last_hw = pos;
+    if (now > d->last_ms) d->last_ms = now;
 }
 
 /* ---- mixing ------------------------------------------------------------------------------------ */
@@ -200,7 +235,7 @@ static void mix_chunk(audio_dev_t *d, int n)
     memset(acc, 0, sizeof(s32) * 2 * (u64)n);
     u32 mg = master_mute ? 0 : dsp_gain(master_vol);
     for (audio_stream_t *s = streams; s; s = s->next) {
-        if (s->dir != AUDIO_OUT) continue;
+        if (s->dir != AUDIO_OUT || s->on != d) continue;
         if (s->tone) {
             if (!s->done) {
                 gen_tone(s, n);
@@ -208,7 +243,7 @@ static void mix_chunk(audio_dev_t *d, int n)
                 if (!s->tleft) s->done = 1;
                 dsp_mix(acc, tmp, n, mg, mg);
             }
-            hist_push(s, mixed + (u64)n, s->rd > s->ttotal * 4 ? s->ttotal * 4 : s->rd);
+            hist_push(s, d->mixed + (u64)n, s->rd > s->ttotal * 4 ? s->ttotal * 4 : s->rd);
             continue;
         }
         if (!s->paused) {
@@ -224,12 +259,12 @@ static void mix_chunk(audio_dev_t *d, int n)
             u32 gr = (u32)(((u64)dsp_gain(s->vol >> 16) * mg) >> 16);
             if (made > 0) dsp_mix(acc, tmp, made, gl, gr);
         }
-        hist_push(s, mixed + (u64)n, s->rd);
+        hist_push(s, d->mixed + (u64)n, s->rd);
     }
-    u32 idx = (u32)((mixed - start_frame) % (u64)d->ring_frames);
+    u32 idx = (u32)((d->mixed - d->start_frame) % (u64)d->ring_frames);
     clips += (u64)dsp_clip16(acc, d->ring + 2 * idx, n);
     cflush(d->ring + 2 * idx, (u64)n * 4);
-    mixed += (u64)n;
+    d->mixed += (u64)n;
     mixed_chunks++;
 }
 
@@ -237,16 +272,16 @@ static void mix_chunk(audio_dev_t *d, int n)
 static void mix_output(audio_dev_t *d, u64 now, int prefill)
 {
     if (!prefill) update_played(d, now);
-    if (played > mixed) { xruns++; mixed = played; }
-    u64 target = played + (u64)(d->ring_frames - d->period_frames);
-    while (mixed < target) {
-        u64 n = target - mixed;
-        u32 idx = (u32)((mixed - start_frame) % (u64)d->ring_frames);
+    if (d->played > d->mixed) { xruns++; d->mixed = d->played; }
+    u64 target = d->played + (u64)(d->ring_frames - d->period_frames);
+    while (d->mixed < target) {
+        u64 n = target - d->mixed;
+        u32 idx = (u32)((d->mixed - d->start_frame) % (u64)d->ring_frames);
         if (n > CHUNK) n = CHUNK;
         if (n > (u64)d->ring_frames - idx) n = (u64)d->ring_frames - idx;
         mix_chunk(d, (int)n);
     }
-    for (audio_stream_t *s = streams; s; s = s->next) if (s->dir == AUDIO_OUT) {
+    for (audio_stream_t *s = streams; s; s = s->next) if (s->dir == AUDIO_OUT && s->on == d) {
         kevent_set(&s->ev);
         if (s->uev && s->rd != s->uev_rd) { s->uev_rd = s->rd; kevent_set(s->uev); }
     }
@@ -256,23 +291,23 @@ static void capture(audio_dev_t *d, u64 now)
 {
     u32 r = (u32)d->in_ring_frames;
     u32 pos = d->hw_pos(d, 1) % r;
-    u64 delta = (pos + r - cap_last_hw) % r;
-    u64 el = now > cap_last_ms ? (now - cap_last_ms) * d->rate / 1000 : 0;
-    if (el > delta + r / 2) delta += ((el - delta + r / 2) / r) * r;
-    cap_total += delta;
-    cap_last_hw = pos;
-    if (now > cap_last_ms) cap_last_ms = now;
-    if (cap_total - cap_rd > (u64)(r - (u32)d->period_frames)) { cap_overflows++; cap_rd = cap_total - (r - (u32)d->period_frames); }
-    while (cap_rd < cap_total) {
-        u32 idx = (u32)(cap_rd % r);
-        u64 n = cap_total - cap_rd;
+    u64 delta = (pos + r - d->cap_last_hw) % r;
+    u64 el = now > d->cap_last_ms ? (now - d->cap_last_ms) * d->rate / 1000 : 0;
+    delta += unseen(d, delta, el, &d->cap_last_irqs, r);
+    d->cap_total += delta;
+    d->cap_last_hw = pos;
+    if (now > d->cap_last_ms) d->cap_last_ms = now;
+    if (d->cap_total - d->cap_rd > (u64)(r - (u32)d->period_frames)) { cap_overflows++; d->cap_rd = d->cap_total - (r - (u32)d->period_frames); }
+    while (d->cap_rd < d->cap_total) {
+        u32 idx = (u32)(d->cap_rd % r);
+        u64 n = d->cap_total - d->cap_rd;
         if (n > CHUNK) n = CHUNK;
         if (n > r - idx) n = r - idx;
         s16 *p = d->in_ring + 2 * idx;
         cflush(p, n * 4);                                   /* drop stale cache lines before reading DMA data */
         for (u64 i = 0; i < 2 * n; i++) acc[i] = p[i];
         for (audio_stream_t *s = streams; s; s = s->next) {
-            if (s->dir != AUDIO_IN || !s->running) continue;
+            if (s->dir != AUDIO_IN || s->on != d || !s->running) continue;
             int used = 0, made = dsp_rs_run(&s->rs, acc, (int)n, &used, tmp, BIG);
             u32 gl = dsp_gain(s->vol & 0xFFFF), gr = dsp_gain(s->vol >> 16);
             if (gl != 65536 || gr != 65536)
@@ -285,30 +320,78 @@ static void capture(audio_dev_t *d, u64 now)
             kevent_set(&s->ev);
             if (s->uev) kevent_set(s->uev);
         }
-        cap_rd += n;
+        d->cap_rd += n;
     }
 }
 
 /* ---- the mixer thread ---------------------------------------------------------------------------- */
+/* Put a stream on a device (mx held; the mixer thread, or the stream is new): from there on it is converted to that
+ * device's rate and its position counts that device's frames. What the old device had taken but not played yet is
+ * taken again, so a change of device does not skip a piece. */
+static void attach(audio_stream_t *s, audio_dev_t *d, u64 now)
+{
+    audio_dev_t *o = s->on;
+    if (o == d) return;
+    if (o && s->dir == AUDIO_OUT) {
+        if (!o->leaving) update_played(o, now);
+        u64 heard = stream_played(s, o->played);
+        if (s->tone) {
+            u64 all = s->ttotal, left = all - (heard / 4 > all ? all : heard / 4);
+            s->ttotal = d->rate == o->rate ? all : all * d->rate / o->rate;
+            s->tleft = d->rate == o->rate ? left : left * d->rate / o->rate;
+            s->tfade = d->rate / 200;
+            if (s->tfade * 2 > s->ttotal) s->tfade = s->ttotal / 2 + 1;
+            s->rd = (s->ttotal - s->tleft) * 4;
+            s->done = !s->tleft;
+        } else if (heard < s->rd) {
+            u64 oldest = s->wr > s->size ? s->wr - s->size : 0;       /* the program may have written over it since */
+            if (heard < oldest) { heard = oldest + s->f.block - 1; heard -= heard % s->f.block; }
+            if (heard < s->rd) s->rd = heard;
+        }
+        s->hn = s->hpos = 0;
+    }
+    s->on = d;
+    if (!d) return;
+    if (s->tone) s->tstep = (u32)(((u64)s->tfreq << 32) / d->rate);
+    else if (s->dir == AUDIO_OUT) dsp_rs_init(&s->rs, s->f.rate, d->rate);
+    else dsp_rs_init(&s->rs, d->rate, s->f.rate);
+    if (s->dir == AUDIO_OUT) hist_push(s, d->mixed, s->rd);
+}
+static audio_dev_t *wanted(audio_stream_t *s)                         /* mx held */
+{
+    if (s->want) {
+        for (int i = 0; i < ndev; i++) if (devs[i]->id == s->want && !devs[i]->leaving) return devs[i];
+        s->want = 0; s->lost = 1;
+    }
+    return device(s->dir);
+}
+
 static void dev_start(audio_dev_t *d, int dir)
 {
     u64 f = spin_lock_irqsave(&mx);
     if (dir == 0) {
         memset(d->ring, 0, (u64)d->ring_frames * 4);
         cflush(d->ring, (u64)d->ring_frames * 4);
-        start_frame = played = mixed;
-        last_hw = 0;
-        last_ms = tick_ms();
-        mix_output(d, last_ms, 1);
+        d->start_frame = d->played = d->mixed;
+        d->last_hw = 0;
+        d->last_ms = tick_ms(); d->last_irqs = d->irqs;
+        mix_output(d, d->last_ms, 1);
     } else {
         memset(d->in_ring, 0, (u64)d->in_ring_frames * 4);
         cflush(d->in_ring, (u64)d->in_ring_frames * 4);
-        cap_total = cap_rd = 0; cap_last_hw = 0; cap_last_ms = tick_ms();
+        d->cap_total = d->cap_rd = 0; d->cap_last_hw = 0; d->cap_last_ms = tick_ms(); d->cap_last_irqs = d->irqs;
     }
     spin_unlock_irqrestore(&mx, f);
-    if (d->start(d, dir) == 0) d->running[dir] = 1;
-    if (dir == 0) { f = spin_lock_irqsave(&mx); last_ms = tick_ms(); spin_unlock_irqrestore(&mx, f); }
-    else { f = spin_lock_irqsave(&mx); cap_last_ms = tick_ms(); spin_unlock_irqrestore(&mx, f); }
+    int r = d->start(d, dir);
+    f = spin_lock_irqsave(&mx);
+    if (r == 0) d->running[dir] = 1;
+    else {                                                           /* nothing played: take the sound back, try again in a second */
+        d->retry_ms[dir] = tick_ms() + 1000;
+        if (dir == 0) for (audio_stream_t *s = streams; s; s = s->next) if (s->on == d && s->dir == AUDIO_OUT && !s->tone) { u64 h = stream_played(s, d->played); if (h < s->rd) s->rd = h; s->hn = s->hpos = 0; hist_push(s, d->played, s->rd); }
+        if (dir == 0) d->mixed = d->played;
+    }
+    if (dir == 0) { d->last_ms = tick_ms(); d->last_irqs = d->irqs; } else { d->cap_last_ms = tick_ms(); d->cap_last_irqs = d->irqs; }
+    spin_unlock_irqrestore(&mx, f);
 }
 
 static void dev_stop(audio_dev_t *d, int dir)
@@ -321,6 +404,7 @@ static void reinit_rates(audio_dev_t *d)
 {
     u64 f = spin_lock_irqsave(&mx);
     for (audio_stream_t *s = streams; s; s = s->next) {
+        if (s->on != d) continue;
         if (s->tone) { s->tstep = (u32)(((u64)s->tfreq << 32) / d->rate); continue; }
         if (s->dir == AUDIO_OUT) dsp_rs_init(&s->rs, s->f.rate, d->rate);
         else dsp_rs_init(&s->rs, d->rate, s->f.rate);
@@ -328,32 +412,42 @@ static void reinit_rates(audio_dev_t *d)
     spin_unlock_irqrestore(&mx, f);
 }
 
-static void mixer_thread(void *arg)
-{
-    (void)arg;
-    current_thread()->prio = 15;    /* like Windows' audio threads (MMCSS "Pro Audio" runs even higher) */
-    u64 idle_out = tick_ms(), last_poll = 0;
-    for (;;) {
-        audio_dev_t *d = device();
-        int busy = d && (d->running[0] || d->running[1]);
-        kevent_wait(&wake, busy ? 8 : 250);
-        if (!d) continue;
-        u64 now = tick_ms();
-        int want_out = 0, want_in = 0;
-        audio_stream_t *dead = NULL;
-        u64 f = spin_lock_irqsave(&mx);
-        for (audio_stream_t **pp = &streams; *pp;) {
-            audio_stream_t *s = *pp;
-            if (s->tone && s->autofree && s->done && stream_played(s, played) >= s->ttotal * 4) {
-                *pp = s->next; s->next = dead; dead = s; continue;
-            }
-            if (s->dir == AUDIO_OUT) want_out = 1;
-            else if (s->running) want_in = 1;
-            pp = &s->next;
-        }
-        spin_unlock_irqrestore(&mx, f);
-        while (dead) { audio_stream_t *n = dead->next; kfree(dead); dead = n; }
+static void changed(void) { gen++; kevent_set(&gen_ev); }
 
+/* A device was unplugged: nothing may point to it any more. Its streams go to the default device (mixer thread). */
+static void remove_dev(audio_dev_t *d)
+{
+    u64 now = tick_ms(), f = spin_lock_irqsave(&mx);
+    int k = 0;
+    while (k < ndev && devs[k] != d) k++;
+    if (k < ndev) { ndev--; for (; k < ndev; k++) devs[k] = devs[k + 1]; }
+    for (int dir = 0; dir < 2; dir++) {
+        if (defdev[dir] != d) continue;
+        defdev[dir] = NULL;
+        for (int i = ndev - 1; i >= 0 && !defdev[dir]; i--)          /* the one that came last before it */
+            if (!devs[i]->leaving && (dir ? devs[i]->in_ring_frames : devs[i]->ring_frames)) defdev[dir] = devs[i];
+        klog_dir[dir] = 1;
+    }
+    for (audio_stream_t *s = streams; s; s = s->next) if (s->on == d) attach(s, wanted(s), now);
+    spin_unlock_irqrestore(&mx, f);
+    for (int dir = 0; dir < 2; dir++) if (d->running[dir]) dev_stop(d, dir);
+    changed();
+    kevent_set(&d->left);
+}
+
+/* One device's turn (mixer thread): start or stop it, mix, capture. */
+static void run_dev(audio_dev_t *d)
+{
+    u64 now = tick_ms();
+    int want_out = 0, want_in = 0;
+    u64 f = spin_lock_irqsave(&mx);
+    for (audio_stream_t *s = streams; s; s = s->next) {
+        if (s->on != d) continue;
+        if (s->dir == AUDIO_OUT) want_out = 1;
+        else if (s->running) want_in = 1;
+    }
+    spin_unlock_irqrestore(&mx, f);
+    if (d == defdev[0] || (d == &null_dev && !defdev[0])) {
         if (want_rate && want_rate != d->rate) {
             int was[2] = { d->running[0], d->running[1] };
             if (was[0]) dev_stop(d, 0);
@@ -364,18 +458,55 @@ static void mixer_thread(void *arg)
             if (was[1]) dev_start(d, 1);
         }
         want_rate = 0;
-        if (want_out) idle_out = now;
-        if (want_out && !d->running[0]) dev_start(d, 0);
-        else if (!want_out && d->running[0] && now - idle_out > IDLE_MS) dev_stop(d, 0);
-        if (want_in && !d->running[1] && d->in_ring_frames) dev_start(d, 1);
-        else if (!want_in && d->running[1]) dev_stop(d, 1);
-        if (hw_muted != master_mute && d->set_mute) { hw_muted = master_mute; d->set_mute(d, master_mute); }
+    }
+    if (want_out) d->idle_ms = now;
+    if (want_out && !d->running[0] && d->ring_frames && now >= d->retry_ms[0]) dev_start(d, 0);
+    else if (!want_out && d->running[0] && now - d->idle_ms > IDLE_MS) dev_stop(d, 0);
+    if (want_in && !d->running[1] && d->in_ring_frames && now >= d->retry_ms[1]) dev_start(d, 1);
+    else if (!want_in && d->running[1]) dev_stop(d, 1);
+    if (d->hw_muted != master_mute && d->set_mute) { d->hw_muted = master_mute; d->set_mute(d, master_mute); }
 
-        f = spin_lock_irqsave(&mx);
-        if (d->running[0]) mix_output(d, now, 0);
-        if (d->running[1]) capture(d, now);
+    f = spin_lock_irqsave(&mx);
+    if (d->running[0]) mix_output(d, now, 0);
+    if (d->running[1]) capture(d, now);
+    spin_unlock_irqrestore(&mx, f);
+    if (d->poll && now - d->poll_ms >= 500) { d->poll_ms = now; d->poll(d); }
+}
+
+static void mixer_thread(void *arg)
+{
+    (void)arg;
+    current_thread()->prio = 15;    /* like Windows' audio threads (MMCSS "Pro Audio" runs even higher) */
+    for (;;) {
+        int busy = null_dev.running[0];
+        for (int i = 0; i < ndev; i++) busy |= devs[i]->running[0] | devs[i]->running[1];
+        kevent_wait(&wake, busy ? 8 : 250);
+        if (!null_get()) continue;
+        u64 now = tick_ms();
+        audio_stream_t *dead = NULL;
+        audio_dev_t *list[MAXDEV + 1];
+        int n = 0;
+        for (int i = 0; i < ndev; i++) if (devs[i]->leaving) { remove_dev(devs[i]); i = -1; }    /* (only this thread takes devices off the list) */
+        u64 f = spin_lock_irqsave(&mx);
+        for (audio_stream_t **pp = &streams; *pp;) {
+            audio_stream_t *s = *pp;
+            if (s->tone && s->autofree && s->done && stream_played(s, s->on->played) >= s->ttotal * 4) {
+                *pp = s->next; s->next = dead; dead = s; continue;
+            }
+            attach(s, wanted(s), now);
+            pp = &s->next;
+        }
+        for (int i = 0; i < ndev; i++) list[n++] = devs[i];
+        list[n++] = &null_dev;
         spin_unlock_irqrestore(&mx, f);
-        if (d->poll && now - last_poll >= 500) { last_poll = now; d->poll(d); }
+        while (dead) { audio_stream_t *x = dead->next; kfree(dead); dead = x; }
+        for (int i = 0; i < n; i++) run_dev(list[i]);
+        for (int dir = 0; dir < 2; dir++) if (klog_dir[dir]) {
+            klog_dir[dir] = 0;
+            audio_dev_t *d = dev_hold(dir);
+            klog("sound", "default %s device: %s\n", dir ? "recording" : "playback", d && d != &null_dev ? d->desc : "none");
+            dev_put(d);
+        }
     }
 }
 
@@ -390,23 +521,95 @@ static void ensure_thread(void)
 
 int audio_register(audio_dev_t *d)
 {
-    if (ndev >= 4) return -1;
+    kevent_init(&d->left, 0, 0);
+    if (!d->form[0]) d->form[0] = AUDIO_FORM_SPEAKERS;
+    if (!d->form[1]) d->form[1] = AUDIO_FORM_MIC;
+    u64 f = spin_lock_irqsave(&mx);
+    if (ndev >= MAXDEV) { spin_unlock_irqrestore(&mx, f); return -1; }
+    d->id = next_dev++;
+    int hot = d->key[0] != 0, at = ndev;
+    for (int i = 0; i < ndev && !hot; i++) if (!devs[i]->key[0]) { strcpy(d->key, d->name); break; }     /* the second built-in card needs a name of its own */
+    /* pluggable devices take over; of the built-in cards the first one stays the default */
     devs[ndev++] = d;
-    if (!cur || (cur == &null_dev && !null_dev.running[0] && !null_dev.running[1])) cur = d;
-    klog("sound", "%s: %s, %u Hz, ring %d frames (%d periods)%s\n", d->name, d->desc, d->rate, d->ring_frames,
-         d->ring_frames / d->period_frames, d->in_ring_frames ? ", capture" : "");
+    if (d->ring_frames && (!defdev[0] || hot)) { klog_dir[0] = defdev[0] != NULL; defdev[0] = d; }
+    if (d->in_ring_frames && (!defdev[1] || hot)) { klog_dir[1] = defdev[1] != NULL; defdev[1] = d; }
+    spin_unlock_irqrestore(&mx, f);
+    klog("sound", "%s: %s, %u Hz, ring %d frames (%d periods)%s\n", d->name, d->desc, d->rate, d->ring_frames ? d->ring_frames : d->in_ring_frames,
+         (d->ring_frames ? d->ring_frames : d->in_ring_frames) / d->period_frames, !d->in_ring_frames ? "" : d->ring_frames ? ", capture" : ", capture only");
     ensure_thread();
-    return ndev - 1;
+    changed();
+    kevent_set(&wake);
+    return at;
+}
+
+void audio_unregister(audio_dev_t *d)
+{
+    u64 f = spin_lock_irqsave(&mx);
+    int there = 0;
+    for (int i = 0; i < ndev; i++) if (devs[i] == d) there = 1;
+    d->leaving = there;
+    spin_unlock_irqrestore(&mx, f);
+    if (!there) return;
+    kevent_set(&wake);
+    while (kevent_wait(&d->left, 1000) != 0) kevent_set(&wake);   /* the mixer thread lets go of it */
+    while (d->users) sleep_ms(1);
+}
+
+int audio_dev_info(int index, audio_devinfo_t *o)
+{
+    memset(o, 0, sizeof *o);
+    u64 f = spin_lock_irqsave(&mx);
+    int r = -1, k = 0;
+    for (int i = 0; i < ndev; i++) {
+        audio_dev_t *d = devs[i];
+        if (d->leaving || k++ != index) continue;
+        o->id = d->id; o->dirs = (d->ring_frames ? 1 : 0) | (d->in_ring_frames ? 2 : 0);
+        o->deflt = (defdev[0] == d ? 1 : 0) | (defdev[1] == d ? 2 : 0);
+        o->rate = d->rate; o->form[0] = d->form[0]; o->form[1] = d->form[1];
+        memcpy(o->key, d->key, sizeof o->key); memcpy(o->desc, d->desc, sizeof o->desc);
+        r = 0;
+        break;
+    }
+    spin_unlock_irqrestore(&mx, f);
+    return r;
+}
+
+int audio_set_default(int dir, u32 id)
+{
+    int r = -1;
+    dir = dir != 0;
+    u64 f = spin_lock_irqsave(&mx);
+    for (int i = 0; i < ndev; i++) {
+        audio_dev_t *d = devs[i];
+        if (d->id != id || d->leaving || !(dir ? d->in_ring_frames : d->ring_frames)) continue;
+        if (defdev[dir] != d) { defdev[dir] = d; klog_dir[dir] = 1; }
+        r = 0;
+    }
+    spin_unlock_irqrestore(&mx, f);
+    if (r == 0) { changed(); kevent_set(&wake); }
+    return r;
+}
+
+u32 audio_generation(u32 seen, u64 timeout_ms)
+{
+    u64 end = tick_ms() + timeout_ms;
+    while (gen == seen) {
+        u64 now = tick_ms();
+        if (now >= end) break;
+        kevent_reset(&gen_ev);
+        if (gen != seen) break;
+        if (kevent_wait(&gen_ev, end - now > 200 ? 200 : end - now) < 0) break;     /* (another waiter may have reset it) */
+    }
+    return gen;
 }
 
 void audio_dev_irq(audio_dev_t *d) { d->irqs++; kevent_set(&wake); }
 
 /* ---- streams --------------------------------------------------------------------------------------- */
-audio_stream_t *audio_stream_open(int dir, const audio_fmt_t *fm, u32 buf_ms)
+audio_stream_t *audio_stream_open(int dir, const audio_fmt_t *fm, u32 buf_ms) { return audio_stream_open_on(0, dir, fm, buf_ms); }
+audio_stream_t *audio_stream_open_on(u32 dev, int dir, const audio_fmt_t *fm, u32 buf_ms)
 {
-    if (!dsp_fmt_ok(fm)) return NULL;
-    audio_dev_t *d = device();
-    if (!d || (dir == AUDIO_IN && !d->in_ring_frames)) return NULL;
+    if (!dsp_fmt_ok(fm) || !null_get()) return NULL;
     ensure_thread();
     audio_stream_t *s = kzalloc(sizeof *s);
     if (!s) return NULL;
@@ -426,9 +629,15 @@ audio_stream_t *audio_stream_open(int dir, const audio_fmt_t *fm, u32 buf_ms)
     s->running = dir == AUDIO_OUT;
     kevent_init(&s->ev, 0, 0);
     u64 f = spin_lock_irqsave(&mx);
-    if (dir == AUDIO_OUT) dsp_rs_init(&s->rs, fm->rate, d->rate);
-    else dsp_rs_init(&s->rs, d->rate, fm->rate);
-    hist_push(s, mixed, 0);
+    s->want = dev;
+    audio_dev_t *d = wanted(s);
+    if (!d || s->lost) {                                      /* no such device (any more), or nothing to record with */
+        spin_unlock_irqrestore(&mx, f);
+        page_free((u64)(uintptr_t)s->buf, s->pages);
+        kfree(s);
+        return NULL;
+    }
+    attach(s, d, tick_ms());
     s->next = streams;
     streams = s;
     spin_unlock_irqrestore(&mx, f);
@@ -447,6 +656,8 @@ void audio_stream_close(audio_stream_t *s)
     kfree(s);
     kevent_set(&wake);
 }
+
+int audio_stream_lost(audio_stream_t *s) { return s->lost; }
 
 static u64 remaining(u64 deadline, u64 timeout)
 {
@@ -509,12 +720,12 @@ s64 audio_stream_read(audio_stream_t *s, void *buf, u64 n, u64 timeout_ms)
 
 void audio_stream_pos(audio_stream_t *s, audio_pos_t *p)
 {
-    audio_dev_t *d = device();
     u64 f = spin_lock_irqsave(&mx);
-    if (d && s->dir == AUDIO_OUT) update_played(d, tick_ms());
+    audio_dev_t *d = s->on;
+    if (d && s->dir == AUDIO_OUT && !d->leaving) update_played(d, tick_ms());
     p->written = s->wr;
     p->consumed = s->rd;
-    p->played = s->dir == AUDIO_OUT ? stream_played(s, played) : s->wr;
+    p->played = s->dir == AUDIO_OUT ? stream_played(s, d->played) : s->wr;
     p->queued = s->wr - s->rd;
     p->underruns = s->underruns + s->overflows;
     p->buffer = s->size;
@@ -523,12 +734,11 @@ void audio_stream_pos(audio_stream_t *s, audio_pos_t *p)
 
 int audio_stream_wait(audio_stream_t *s, u64 target, u64 timeout_ms)
 {
-    audio_dev_t *d = device();
     u64 deadline = timeout_ms == KWAIT_INFINITE ? 0 : tick_ms() + timeout_ms;
     for (;;) {
         u64 f = spin_lock_irqsave(&mx);
         u64 v;
-        if (s->dir == AUDIO_OUT) { if (d) update_played(d, tick_ms()); v = stream_played(s, played); }
+        if (s->dir == AUDIO_OUT) { if (!s->on->leaving) update_played(s->on, tick_ms()); v = stream_played(s, s->on->played); }
         else v = s->wr - s->rd;
         int kicked = s->kick;
         s->kick = 0;
@@ -550,12 +760,12 @@ void audio_stream_kick(audio_stream_t *s)
 
 void audio_stream_reset(audio_stream_t *s)
 {
-    audio_dev_t *d = device();
     u64 f = spin_lock_irqsave(&mx);
+    audio_dev_t *d = s->on;
     s->wr = s->rd = 0;
     s->hn = s->hpos = 0;
     s->was_full = 0;
-    if (s->dir == AUDIO_OUT) { dsp_rs_init(&s->rs, s->f.rate, d ? d->rate : 48000); hist_push(s, mixed, 0); }
+    if (s->dir == AUDIO_OUT) { dsp_rs_init(&s->rs, s->f.rate, d ? d->rate : 48000); hist_push(s, d ? d->mixed : 0, 0); }
     else dsp_rs_init(&s->rs, d ? d->rate : 48000, s->f.rate);
     spin_unlock_irqrestore(&mx, f);
     kevent_set(&s->ev);
@@ -588,9 +798,9 @@ kevent_t *audio_stream_set_event(audio_stream_t *s, kevent_t *ev)
 
 int audio_stream_set_rate(audio_stream_t *s, u32 rate)
 {
-    audio_dev_t *d = device();
     if (rate < 1000 || rate > 192000 || s->tone) return -1;
     u64 f = spin_lock_irqsave(&mx);
+    audio_dev_t *d = s->on;
     s->f.rate = rate;                                       /* keep the phase: no click when a game bends the pitch */
     if (s->dir == AUDIO_OUT) s->rs.step = ((u64)rate << 32) / (d ? d->rate : 48000);
     else s->rs.step = ((u64)(d ? d->rate : 48000) << 32) / rate;
@@ -609,8 +819,7 @@ void audio_stream_volume(audio_stream_t *s, u32 lr, int set, u32 *out)
 /* ---- tones, master volume, info ----------------------------------------------------------------- */
 int audio_tone(u32 freq, u32 ms, int wait)
 {
-    audio_dev_t *d = device();
-    if (!d || freq < 20 || freq > 20000 || !ms) return -1;
+    if (!null_get() || freq < 20 || freq > 20000 || !ms) return -1;
     if (ms > 10000) ms = 10000;
     ensure_thread();
     audio_stream_t *s = kzalloc(sizeof *s);
@@ -621,13 +830,15 @@ int audio_tone(u32 freq, u32 ms, int wait)
     s->f.block = 4;
     kevent_init(&s->ev, 0, 0);
     u64 f = spin_lock_irqsave(&mx);
+    audio_dev_t *d = device(AUDIO_OUT);
+    s->on = d;
     s->f.rate = d->rate;
     s->tstep = (u32)(((u64)freq << 32) / d->rate);
     s->ttotal = s->tleft = (u64)ms * d->rate / 1000;
     s->tfade = d->rate / 200;                           /* 5 ms fade in/out: no clicks */
     if (s->tfade * 2 > s->ttotal) s->tfade = s->ttotal / 2 + 1;
     s->autofree = !wait;
-    hist_push(s, mixed, 0);
+    hist_push(s, d->mixed, 0);
     s->next = streams;
     streams = s;
     spin_unlock_irqrestore(&mx, f);
@@ -651,14 +862,15 @@ void audio_master(int set, u32 vol, int mute, u32 *vol_out, int *mute_out)
 
 void audio_get_info(audio_info_t *i)
 {
-    audio_dev_t *d = device();
     memset(i, 0, sizeof *i);
+    audio_dev_t *d = dev_hold(AUDIO_OUT);
     if (!d) return;
     i->present = d != &null_dev;
-    i->capture = d->in_ring_frames > 0;
+    i->capture = defdev[1] != NULL;
     i->rate = d->rate;
     i->rates = d->rates;
     strncpy(i->desc, d->desc, sizeof i->desc - 1);
+    dev_put(d);
 }
 
 /* ---- shell: sound ------------------------------------------------------------------------------- */
@@ -686,11 +898,8 @@ static int word(const char *a, const char *w)
     return strncmp(a, w, n) == 0 && (a[n] == 0 || a[n] == ' ');
 }
 
-static void sound_cmd(const char *args)
+static void sound_do(audio_dev_t *d, const char *a)
 {
-    const char *a = skip(args ? args : "");
-    audio_dev_t *d = device();
-    if (!d) { kprintf("sound: out of memory\n"); return; }
     if (word(a, "test")) {
         a += 4;
         u32 fr = num(&a), ms = num(&a);
@@ -730,28 +939,40 @@ static void sound_cmd(const char *args)
                        (d->rates & AUDIO_RATE_44100) ? " 44100" : "", (d->rates & AUDIO_RATE_48000) ? " 48000" : "");
         return;
     }
+    if (word(a, "use")) {                                     /* sound use NAME: the default device for what it can do */
+        a = skip(a + 3);
+        u32 id = 0;
+        int dirs = 0;
+        u64 f = spin_lock_irqsave(&mx);
+        for (int i = 0; i < ndev; i++) if (!strcmp(devs[i]->name, a)) { id = devs[i]->id; dirs = (devs[i]->ring_frames ? 1 : 0) | (devs[i]->in_ring_frames ? 2 : 0); }
+        spin_unlock_irqrestore(&mx, f);
+        if ((dirs & 1) && audio_set_default(AUDIO_OUT, id) == 0) kprintf("sound: playing on %s\n", a);
+        if ((dirs & 2) && audio_set_default(AUDIO_IN, id) == 0) kprintf("sound: recording from %s\n", a);
+        if (!dirs) kprintf("sound: no device \"%s\" (\"sound\" lists them)\n", a);
+        return;
+    }
     if (*a && !word(a, "widgets") && !word(a, "dump") && !word(a, "gpio")) {
-        kprintf("usage: sound [widgets | dump | test [Hz [ms]] | vol [0-100] | mute | unmute | rate 44100|48000 | gpio MASK]\n");
+        kprintf("usage: sound [widgets | dump | test [Hz [ms]] | vol [0-100] | mute | unmute | rate 44100|48000 | use NAME | gpio MASK]\n");
         return;
     }
     if (*a) { if (d->describe) d->describe(d, a, out_line, NULL); return; }
     u32 v; int m;
     audio_master(0, 0, 0, &v, &m);
     for (int i = 0; i < ndev; i++)
-        kprintf("%s%s: %s\n", devs[i] == d ? "* " : "  ", devs[i]->name, devs[i]->desc);
+        kprintf("%s%s: %s%s\n", devs[i] == d ? "* " : "  ", devs[i]->name, devs[i]->desc, devs[i] == defdev[1] ? " (records)" : "");
     if (d == &null_dev) kprintf("* null: %s\n", d->desc);
     kprintf("  rate %u Hz 16-bit stereo, ring %d frames, output %s, capture %s, master volume %u%%%s\n", d->rate, d->ring_frames,
             d->running[0] ? "running" : "stopped", !d->in_ring_frames ? "none" : d->running[1] ? "running" : "stopped",
             (v * 100 + 0x7FFF) / 0xFFFF, m ? " (muted)" : "");
     u64 f = spin_lock_irqsave(&mx);
     update_played(d, tick_ms());
-    u64 mx_ = mixed, pl = played, xr = xruns, cl = clips, ir = d->irqs, co = cap_overflows;
+    u64 mx_ = d->mixed, pl = d->played, xr = xruns, cl = clips, ir = d->irqs, co = cap_overflows;
     int ns = 0;
     struct { int dir, tone; u32 rate, ch, bits, vol, under; u64 q, pl; } info[8];
     for (audio_stream_t *s = streams; s && ns < 8; s = s->next, ns++) {
         info[ns].dir = s->dir; info[ns].tone = s->tone; info[ns].rate = s->f.rate; info[ns].ch = s->f.channels;
         info[ns].bits = s->f.bits; info[ns].vol = s->vol; info[ns].under = s->underruns + s->overflows;
-        info[ns].q = s->wr - s->rd; info[ns].pl = stream_played(s, played);
+        info[ns].q = s->wr - s->rd; info[ns].pl = stream_played(s, s->on ? s->on->played : 0);
     }
     spin_unlock_irqrestore(&mx, f);
     kprintf("  frames mixed %llu, played %llu, interrupts %llu, xruns %llu, clipped samples %llu, capture overflows %llu\n",
@@ -765,9 +986,18 @@ static void sound_cmd(const char *args)
     if (d->describe) d->describe(d, "", out_line, NULL);
 }
 
+static void sound_cmd(const char *args)
+{
+    audio_dev_t *d = dev_hold(AUDIO_OUT);
+    if (!d) { kprintf("sound: out of memory\n"); return; }
+    sound_do(d, skip(args ? args : ""));
+    dev_put(d);
+}
+
 static int audio_init(void)
 {
     kevent_init(&wake, 0, 0);
+    kevent_init(&gen_ev, 1, 0);
     kapi_shell_command("sound", "sound cards and the mixer (sound widgets | test [Hz [ms]] | vol N | mute | rate R)", sound_cmd);
     return 0;
 }

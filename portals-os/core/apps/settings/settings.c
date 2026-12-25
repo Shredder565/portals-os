@@ -5,13 +5,16 @@
  *   System            Display (resolutions from EnumDisplaySettings, changed with
  *                     ChangeDisplaySettings and kept in the registry after "Keep
  *                     changes"), Sound (the audio endpoint's master volume and
- *                     mute: IAudioEndpointVolume in apps/common/sound.c), Power
- *                     (battery, what closing the lid does, sleep / restart / shut down)
+ *                     mute: IAudioEndpointVolume in apps/common/sound.c; the devices, and which
+ *                     one is the default), Power
+ *                     (battery, what closing the lid does, sleep / restart / shut down), Controllers
+ *                     (game controllers with their buttons and axes live, a vibration test)
  *   Network & internet  adapters and their addresses (iphlpapi), DHCP renew; the
  *                     firewall: on/off, inbound rules (firewallapi.dll)
  *   Personalisation   wallpaper (the Portals picture, one colour, or a BMP/JPEG
  *                     file), accent colour, dark or light brown
- *   Apps              the program that opens each file type (HKCR; changes go to
+ *   Apps              the installed programs (Uninstall keys of HKLM and HKCU) with Remove,
+ *                     the program that opens each file type (HKCR; changes go to
  *                     HKCU\Software\Classes)
  *   Accounts          users, add a user, passwords (NetUser*)
  *   Time & language   clock, time zone, 12/24-hour clock, date format
@@ -29,6 +32,8 @@
 #include <intrin.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include "../../win32/xinput/gamepad_abi.h"
+#include "../../win32/winmm/wave_abi.h"
 
 enum { P_SYSTEM, P_NETWORK, P_PERSONAL, P_APPS, P_ACCOUNTS, P_TIME, P_ABOUT, P_COUNT };
 static const WCHAR *page_name[P_COUNT] = { L"System", L"Network & internet", L"Personalisation", L"Apps", L"Accounts", L"Time & language", L"About" };
@@ -36,16 +41,17 @@ static const char *page_id[P_COUNT] = { "system", "network", "personalisation", 
 static const WCHAR *page_sub[P_COUNT] = { L"Display, sound, power", L"Adapters, firewall", L"Background, colours", L"Default programs", L"Users, passwords",
                                           L"Time zone, clock, region", L"This computer" };
 static const int page_icon[P_COUNT] = { IC_DISPLAY, IC_NETWORK, IC_PALETTE, IC_APPGRID, IC_ACCOUNTS, IC_CLOCK, IC_INFO };
-/* System has three parts, shown one at a time */
-enum { T_DISPLAY, T_SOUND, T_POWER, T_COUNT };
-static const WCHAR *tab_name[T_COUNT] = { L"Display", L"Sound", L"Power" };
-static const char *tab_id[T_COUNT] = { "display", "sound", "power" };
-static const int tab_icon[T_COUNT] = { IC_DISPLAY, IC_SOUND, IC_POWER };
+/* System has four parts, shown one at a time */
+enum { T_DISPLAY, T_SOUND, T_POWER, T_PADS, T_COUNT };
+static const WCHAR *tab_name[T_COUNT] = { L"Display", L"Sound", L"Power", L"Controllers" };
+static const char *tab_id[T_COUNT] = { "display", "sound", "power", "controllers" };
+static const int tab_icon[T_COUNT] = { IC_DISPLAY, IC_SOUND, IC_POWER, IC_PLUG };
 static int sys_tab;
 
 enum { H_NAV = 1, H_MODE, H_KEEP, H_REVERT, H_VOL, H_MUTE, H_BEEP, H_RENEW, H_WALLMODE, H_WALLCOL, H_BROWSE, H_ACCENT, H_DARK, H_TZ, H_LID,
        H_SLEEP, H_RESTART, H_SHUTDOWN, H_PW, H_PWSAVE, H_PWCANCEL, H_ADDUSER, H_TIMEADJ, H_TAB, H_FWON, H_FWDEL, H_FWNEW, H_FWADD, H_FWCANCEL, H_FWACT,
-       H_FWPROTO, H_CLOCK24, H_DATEFMT, H_APPSET, H_APPRESET };
+       H_FWPROTO, H_CLOCK24, H_DATEFMT, H_APPSET, H_APPRESET, H_RUMBLE, H_SNDOUT, H_SNDIN,
+       H_SYNC, H_SYNCNOW, H_RTC, H_LIST, H_REGION, H_KBUSE, H_KBDEL, H_KBADD, H_UNINST };
 typedef struct { RECT r; int id, arg; char name[48]; } Hit;
 static Hit hits[260];
 static int nhits, hot = -1, page = P_SYSTEM, scroll, content_h, drag_id;
@@ -188,20 +194,71 @@ static void draw_display(int x, int *py, int w)
 
 /* ==== Sound ======================================================================== */
 static int vol_x0, vol_x1;
+static snd_dev snds[12];
+static int nsnd;
+static unsigned int snd_sum;                                  /* of what is shown: a change draws the page again */
+typedef int (WINAPI *snd_fn)(int, snd_dev *);
+typedef int (WINAPI *sndset_fn)(int, unsigned int);
+static FARPROC snd_proc(const char *n) { HMODULE m = LoadLibraryW(L"mmdevapi.dll"); return m ? GetProcAddress(m, n) : NULL; }
+static void snd_title(const snd_dev *d, int in, WCHAR *o, int cch)
+{
+    static const WCHAR *out_n[6] = { L"Speakers", L"Speakers", L"Line out", L"Headphones", L"Speakers", L"Headset" }, *in_n[6] = { L"Microphone", L"Microphone", L"Line in", L"Microphone", L"Microphone", L"Headset microphone" };
+    WCHAR n[48], t[120];
+    int f = d->form[in] >= 0 && d->form[in] < 6 ? d->form[in] : 0;
+    MultiByteToWideChar(CP_UTF8, 0, d->desc, -1, n, 48);
+    n[47] = 0;
+    wsprintfW(t, L"%s (%s)", in ? in_n[f] : out_n[f], n);
+    lstrcpynW(o, t, cch);
+}
+static int snd_scan(void)                                     /* 1: something changed */
+{
+    static snd_fn f;
+    if (!f) f = (snd_fn)(void *)snd_proc("PortalsSoundDevice");
+    unsigned int sum = 0;
+    nsnd = 0;
+    while (f && nsnd < 12 && f(nsnd, &snds[nsnd])) { sum = sum * 31 + snds[nsnd].id * 4 + snds[nsnd].deflt + 1; nsnd++; }
+    int ch = sum != snd_sum;
+    snd_sum = sum;
+    return ch;
+}
+static void snd_log(void)
+{
+    WCHAR t[80];
+    for (int i = 0; i < nsnd; i++)
+        for (int in = 0; in < 2; in++)
+            if ((snds[i].dirs >> in) & 1) { snd_title(&snds[i], in, t, 80); ui_log("[settings] sound device %s %d %s%s\n", in ? "in" : "out", i, u8(t), (snds[i].deflt >> in) & 1 ? " default" : ""); }
+}
+/* the devices of one direction with a dot at the default one */
+static void snd_list(int x, int *py, int w, int in)
+{
+    int y = *py, n = 0;
+    WCHAR t[80];
+    for (int i = 0; i < nsnd; i++) n += (snds[i].dirs >> in) & 1;
+    card(x, y, w, (n ? n : 1) * 40 + 12);
+    if (!n) cv_text(&cv, ui_font(13, 0), x + 20, y + 16, in ? L"No microphone was found." : L"No audio device was found.", T.dim);
+    for (int i = 0, k = 0; i < nsnd; i++) {
+        if (!((snds[i].dirs >> in) & 1)) continue;
+        int ry = y + 6 + k++ * 40, on = (snds[i].deflt >> in) & 1;
+        char nm[32];
+        wsprintfA(nm, "%s %d", in ? "input" : "output", i);
+        hit(x + 6, ry, w - 12, 38, in ? H_SNDIN : H_SNDOUT, (int)snds[i].id, nm);
+        if (is_hot() || on) cv_round(&cv, (float)(x + 6), (float)ry, (float)(w - 12), 38, 5, on ? T.sel : T.hover, 255);
+        radio(x + 20, ry + 10, on);
+        snd_title(&snds[i], in, t, 80);
+        cv_text_in(&cv, ui_font(13, 0), x + 52, ry + 10, w - 200, 20, t, T.text, DT_SINGLELINE | DT_END_ELLIPSIS);
+        cv_text_in(&cv, ui_font(12, 0), x + w - 140, ry + 11, 120, 18, on ? L"Default" : snds[i].key[0] ? L"USB" : L"Built in", on ? T.accent : T.dim, DT_RIGHT | DT_SINGLELINE);
+    }
+    *py = y + (n ? n : 1) * 40 + 12 + 24;
+}
 static void draw_sound(int x, int *py, int w)
 {
     int y = *py, v, m;
     ui_sound_get(&v, &m);
     heading(x, &y, L"Output");
     card(x, y, w, 132);
-    WCHAR dev[64] = L"Speakers";
-    {
-        typedef UINT (WINAPI *caps_fn)(UINT_PTR, void *, UINT);
-        HMODULE wm = LoadLibraryW(L"winmm.dll");
-        caps_fn f = wm ? (caps_fn)(void *)GetProcAddress(wm, "waveOutGetDevCapsW") : NULL;
-        struct { WORD mid, pid; UINT ver; WCHAR name[32]; DWORD fmts; WORD ch, r; DWORD sup; } caps;
-        if (f && f(0, &caps, sizeof caps) == 0 && caps.name[0]) lstrcpynW(dev, caps.name, 64);
-    }
+    snd_scan();
+    WCHAR dev[80] = L"Speakers";
+    for (int i = 0; i < nsnd; i++) if (snds[i].deflt & 1) snd_title(&snds[i], 0, dev, 80);
     ui_icon(&cv, IC_SOUND, (float)(x + 20), (float)(y + 18), 22, T.text, NULL);
     cv_text(&cv, ui_font(13, 1), x + 54, y + 14, dev, T.text);
     cv_text(&cv, ui_font(12, 0), x + 54, y + 33, ui_sound_device() ? L"Default output device (audio endpoint)" : L"No audio device found: the setting is kept for later", T.dim);
@@ -223,6 +280,10 @@ static void draw_sound(int x, int *py, int w)
     cv_text(&cv, ui_font(13, 0), x + 20, y + 22, L"Play a test sound", T.text);
     button(x + w - 116, y + 16, 96, L"Test", H_BEEP, 0, "test", 0);
     y += 64 + 24;
+    heading(x, &y, L"Where sound is played");
+    snd_list(x, &y, w, 0);
+    heading(x, &y, L"Where sound is recorded");
+    snd_list(x, &y, w, 1);
     *py = y;
 }
 
@@ -447,8 +508,104 @@ static void assoc_scan(void)
     for (int i = 0; i < nassoc; i++) assoc_fill(&assoc[i]);
     for (int i = 0; i < nassoc && i < 3; i++) ui_log("[settings] apps: %s opens with %s\n", u8(assoc[i].ext), assoc[i].cmd[0] ? u8(assoc[i].cmd) : "(nothing)");
 }
+static void refresh_log(void);
+/* what setup programs registered: ...\CurrentVersion\Uninstall, for the computer (HKLM) and for the user (HKCU) */
+#define UNINST L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+typedef struct { WCHAR key[100], name[100], ver[40], pub[80], cmd[400]; DWORD kb; int user, fixed; } App;
+static App apps[100];
+static int napps;
+static HANDLE uninst;                                      /* the uninstaller that runs */
+static int app_cmp(const void *a, const void *b) { return lstrcmpiW(((const App *)a)->name, ((const App *)b)->name); }
+static int installed_scan(void)                              /* 1: the list is another one than before */
+{
+    static App old[100];
+    const int was = napps;
+    memcpy(old, apps, sizeof old);
+    napps = 0;
+    for (int u = 0; u < 2; u++) {
+        HKEY root = u ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE, k;
+        if (RegOpenKeyExW(root, UNINST, 0, KEY_READ, &k)) continue;
+        for (DWORD i = 0; napps < 100; i++) {
+            App *a = &apps[napps];
+            WCHAR path[200], parent[8] = L"";
+            DWORD n = 100, v = 0;
+            const LONG e = RegEnumKeyExW(k, i, a->key, &n, NULL, NULL, NULL, NULL);
+            if (e == ERROR_MORE_DATA) continue;
+            if (e) break;
+            a->name[0] = a->ver[0] = a->pub[0] = a->cmd[0] = 0; a->kb = 0; a->user = u;
+            wsprintfW(path, L"%s\\%s", UNINST, a->key);
+            reg_get_sz(root, path, L"DisplayName", a->name, 100);
+            reg_get_sz(root, path, L"ParentKeyName", parent, 8);
+            if (!a->name[0] || parent[0] || (reg_get_dw(root, path, L"SystemComponent", &v) && v)) continue;      /* updates and hidden parts: not in the list, as on Windows */
+            reg_get_sz(root, path, L"DisplayVersion", a->ver, 40); reg_get_sz(root, path, L"Publisher", a->pub, 80); reg_get_sz(root, path, L"UninstallString", a->cmd, 400);
+            reg_get_dw(root, path, L"EstimatedSize", &a->kb);
+            v = 0; a->fixed = !a->cmd[0] || (reg_get_dw(root, path, L"NoRemove", &v) && v);
+            napps++;
+        }
+        RegCloseKey(k);
+    }
+    qsort(apps, (size_t)napps, sizeof apps[0], app_cmp);
+    int same = was == napps;
+    for (int i = 0; same && i < napps; i++) if (lstrcmpW(old[i].key, apps[i].key) || lstrcmpW(old[i].ver, apps[i].ver)) same = 0;
+    if (!same) for (int i = 0; i < napps && i < 20; i++) ui_log("[settings] installed: %s, version %s, %s\n", u8(apps[i].name), u8(apps[i].ver), apps[i].user ? "for this user" : "for everyone");
+    return !same;
+}
+static void app_remove(const App *a)
+{
+    WCHAR m[260], cmd[400], file[400];
+    const WCHAR *args = L"";
+    wsprintfW(m, L"Remove %s from this computer?", a->name);
+    if (uninst || MessageBoxW(hMain, m, L"Settings", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    ExpandEnvironmentStringsW(a->cmd, cmd, 400);
+    /* the program and its arguments: in quotes, or the shortest beginning that is a file (names with spaces), as CreateProcess does */
+    if (cmd[0] == L'"') { WCHAR *q = wcschr(cmd + 1, L'"'); lstrcpynW(file, cmd + 1, q ? (int)(q - cmd) : 400); args = q ? q + 1 : L""; }
+    else {
+        WCHAR *q = cmd;
+        for (;;) {
+            q = wcschr(q, L' ');
+            if (!q) { lstrcpyW(file, cmd); args = L""; if (GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES) { q = wcschr(cmd, L' '); if (q) { lstrcpynW(file, cmd, (int)(q - cmd) + 1); args = q + 1; } } break; }
+            lstrcpynW(file, cmd, (int)(q - cmd) + 1);
+            const DWORD at = GetFileAttributesW(file);
+            if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) { args = q + 1; break; }
+            q++;
+        }
+    }
+    while (*args == L' ') args++;
+    ui_log("[settings] removing %s: %s\n", u8(a->name), u8(a->cmd));
+    SHELLEXECUTEINFOW x = { .cbSize = sizeof x, .fMask = SEE_MASK_NOCLOSEPROCESS, .hwnd = hMain, .lpFile = file, .lpParameters = args, .nShow = SW_SHOWNORMAL };
+    if (!ShellExecuteExW(&x)) { ui_log("[settings] the uninstaller did not start: %u\n", (unsigned)GetLastError()); return; }     /* (the shell said why) */
+    uninst = x.hProcess;
+}
+static void installed_tick(void)
+{
+    if (uninst && WaitForSingleObject(uninst, 0) == WAIT_OBJECT_0) { DWORD c = 0; GetExitCodeProcess(uninst, &c); CloseHandle(uninst); uninst = NULL; ui_log("[settings] the uninstaller ended: %u\n", (unsigned)c); }
+    if (installed_scan()) refresh_log();
+}
+static void draw_installed(int x, int *py, int w)
+{
+    int y = *py;
+    heading(x, &y, L"Installed apps");
+    if (!napps) { card(x, y, w, 48); cv_text(&cv, ui_font(13, 0), x + 20, y + 15, L"No programs were installed with a setup program.", T.dim); *py = y + 48 + 24; return; }
+    card(x, y, w, napps * 52 + 12);
+    for (int i = 0; i < napps; i++) {
+        const App *a = &apps[i];
+        const int ry = y + 6 + i * 52;
+        WCHAR t[200], sz[40] = L"";
+        char nm[48];
+        if (a->kb >= 1024) wsprintfW(sz, L"%u.%u MB", (unsigned)(a->kb / 1024), (unsigned)(a->kb % 1024 * 10 / 1024)); else if (a->kb) wsprintfW(sz, L"%u KB", (unsigned)a->kb);
+        wsprintfW(t, L"%s%s%s%s%s", a->ver, a->ver[0] && a->pub[0] ? L"  |  " : L"", a->pub, a->user ? L"  |  " : L"", a->user ? L"only for you" : L"");
+        ui_icon(&cv, IC_APP, (float)(x + 18), (float)(ry + 13), 26, T.text, a->name);
+        cv_text_in(&cv, ui_font(13, 1), x + 60, ry + 8, w - 60 - 230, 20, a->name, T.text, DT_SINGLELINE | DT_END_ELLIPSIS);
+        cv_text_in(&cv, ui_font(12, 0), x + 60, ry + 28, w - 60 - 230, 18, t, T.dim, DT_SINGLELINE | DT_END_ELLIPSIS);
+        cv_text_in(&cv, ui_font(12, 0), x + w - 220, ry + 17, 96, 18, sz, T.dim, DT_SINGLELINE | DT_RIGHT);
+        wsprintfA(nm, "remove %.40s", u8(a->name));
+        if (!a->fixed) button(x + w - 112, ry + 10, 92, L"Remove", H_UNINST, i, nm, 0);
+    }
+    *py = y + napps * 52 + 12 + 24;
+}
 static void draw_apps(int x, int *py, int w)
 {
+    draw_installed(x, py, w);
     int y = *py;
     heading(x, &y, L"Default programs by file type");
     cv_text_in(&cv, ui_font(13, 0), x, y - 4, w, 20, L"The program that opens a file when you double-click it. Your choices are kept for your account.", T.dim, DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -541,22 +698,67 @@ static void draw_personal(int x, int *py, int w)
 }
 
 /* ==== Time =========================================================================== */
-static const struct { int bias; const WCHAR *name, *label; } zones[] = {
-    { 480, L"Pacific Standard Time", L"(UTC-08:00) Pacific Time" }, { 300, L"Eastern Standard Time", L"(UTC-05:00) Eastern Time" },
-    { 180, L"E. South America Standard Time", L"(UTC-03:00) Brasilia" }, { 0, L"Coordinated Universal Time", L"(UTC) Coordinated Universal Time" },
-    { -60, L"W. Europe Standard Time", L"(UTC+01:00) Amsterdam, Berlin, Paris, Rome" }, { -120, L"E. Europe Standard Time", L"(UTC+02:00) Athens, Helsinki, Kyiv" },
-    { -180, L"Arabic Standard Time", L"(UTC+03:00) Istanbul, Baghdad, Riyadh" }, { -330, L"India Standard Time", L"(UTC+05:30) Chennai, Kolkata, Mumbai" },
-    { -480, L"China Standard Time", L"(UTC+08:00) Beijing, Singapore, Perth" }, { -540, L"Tokyo Standard Time", L"(UTC+09:00) Tokyo, Seoul" },
-    { -600, L"AUS Eastern Standard Time", L"(UTC+10:00) Sydney, Melbourne" }, { -720, L"New Zealand Standard Time", L"(UTC+12:00) Auckland, Wellington" },
-};
+typedef struct { DWORD klid, hkl; char name[40]; DWORD rtl; } KbInfo;       /* win32/nls/kbd.h */
+typedef struct { DWORD enabled, state; LONGLONG last, off; ULONGLONG count; char server[64]; } NtpInfo;     /* win32/nls/tz.h */
+static int (WINAPI *tz_get)(int, const char **, const char **, const char **);
+static ULONGLONG (WINAPI *clock_op)(UINT, ULONGLONG);
+static BOOL (WINAPI *set_region)(const WCHAR *);
+static BOOL (WINAPI *kb_known)(UINT, KbInfo *);
+static DWORD (WINAPI *kb_set)(const DWORD *, UINT);
+static void time_fns(void)
+{
+    if (tz_get) return;
+    HMODULE k = GetModuleHandleW(L"kernel32.dll"), u = GetModuleHandleW(L"user32.dll");
+    tz_get = (void *)GetProcAddress(k, "PortalsTimeZone"); clock_op = (void *)GetProcAddress(k, "PortalsClock"); set_region = (void *)GetProcAddress(k, "PortalsSetUserLocale");
+    kb_known = (void *)GetProcAddress(u, "PortalsKeyboardKnown"); kb_set = (void *)GetProcAddress(u, "PortalsKeyboardSet");
+}
+/* the zones shown at once; "More time zones" shows all of them */
+static const char *const zones[] = { "Pacific Standard Time", "Eastern Standard Time", "E. South America Standard Time", "GMT Standard Time", "W. Europe Standard Time", "FLE Standard Time",
+    "Turkey Standard Time", "India Standard Time", "China Standard Time", "Tokyo Standard Time", "AUS Eastern Standard Time", "New Zealand Standard Time" };
 #define NZONES ((int)(sizeof zones / sizeof zones[0]))
+static int list_open;                                      /* 1 all time zones, 2 all regions, 3 all keyboard layouts */
+static int zone_by_key(const char *key) { const char *k; int n = tz_get ? tz_get(-1, NULL, NULL, NULL) : 0; for (int i = 0; i < n; i++) { tz_get(i, &k, NULL, NULL); if (!lstrcmpA(k, key)) return i; } return -1; }
+static int region_n;
+static struct { WCHAR name[12], label[80]; } regions[64];
+static BOOL CALLBACK region_cb(LPWSTR n, DWORD f, LPARAM p)
+{
+    (void)p;
+    if (!*n || (f & LOCALE_NEUTRALDATA) || region_n >= 64) return TRUE;
+    lstrcpynW(regions[region_n].name, n, 12);
+    GetLocaleInfoEx(n, LOCALE_SENGLISHDISPLAYNAME, regions[region_n].label, 80);
+    region_n++;
+    return TRUE;
+}
+static DWORD my_kb[8];                                     /* the user's layouts, the one in use first */
+static int n_my_kb;
+static KbInfo kb_all[64];
+static int n_kb_all;
+static void kb_read(void)
+{
+    HKL l[8];
+    int n = GetKeyboardLayoutList(8, l);
+    if (!n_kb_all) while (n_kb_all < 64 && kb_known && kb_known((UINT)n_kb_all, &kb_all[n_kb_all])) n_kb_all++;
+    n_my_kb = 0;
+    for (int i = 0; i < n; i++) for (int k = 0; k < n_kb_all; k++) if (kb_all[k].hkl == (DWORD)(ULONG_PTR)l[i]) { my_kb[n_my_kb++] = kb_all[k].klid; break; }
+}
+static const char *kb_label(DWORD klid) { for (int i = 0; i < n_kb_all; i++) if (kb_all[i].klid == klid) return kb_all[i].name; return "?"; }
+static void row(int x, int y, int w, const char *label, int on, int id, int arg, const char *name)
+{
+    WCHAR t[90];
+    MultiByteToWideChar(CP_UTF8, 0, label, -1, t, 90);
+    hit(x + 6, y, w - 12, 34, id, arg, name);
+    if (is_hot() || on) cv_round(&cv, (float)(x + 6), (float)y, (float)(w - 12), 34, 5, on ? T.sel : T.hover, 255);
+    radio(x + 20, y + 8, on);
+    cv_text(&cv, ui_font(13, 0), x + 52, y + 8, t, T.text);
+}
 static void draw_time(int x, int *py, int w)
 {
     int y = *py;
     SYSTEMTIME st;
-    TIME_ZONE_INFORMATION tz;
+    DYNAMIC_TIME_ZONE_INFORMATION tz;
+    time_fns();
     GetLocalTime(&st);
-    GetTimeZoneInformation(&tz);
+    GetDynamicTimeZoneInformation(&tz);
     static const WCHAR *mon[12] = { L"January", L"February", L"March", L"April", L"May", L"June", L"July", L"August", L"September", L"October", L"November", L"December" };
     static const WCHAR *dn[7] = { L"Sunday", L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday" };
     WCHAR t[80];
@@ -569,20 +771,52 @@ static void draw_time(int x, int *py, int w)
     button(x + w - 192, y + 38, 54, L"+1 h", H_TIMEADJ, 60, "time +60", 0);
     button(x + w - 134, y + 38, 54, L"-1 min", H_TIMEADJ, -1, "time -1", 0);
     button(x + w - 76, y + 38, 54, L"+1 min", H_TIMEADJ, 1, "time +1", 0);
-    y += 108 + 24;
-    heading(x, &y, L"Time zone");
-    card(x, y, w, NZONES * 36 + 12);
-    for (int i = 0; i < NZONES; i++) {
-        int ry = y + 6 + i * 36;
-        char nm[32];
-        wsprintfA(nm, "zone %d", -zones[i].bias);
-        hit(x + 6, ry, w - 12, 34, H_TZ, i, nm);
-        int on = tz.Bias == zones[i].bias;
-        if (is_hot() || on) cv_round(&cv, (float)(x + 6), (float)ry, (float)(w - 12), 34, 5, on ? T.sel : T.hover, 255);
-        radio(x + 20, ry + 8, on);
-        cv_text(&cv, ui_font(13, 0), x + 52, ry + 8, zones[i].label, T.text);
+    y += 108 + 12;
+    card(x, y, w, 132);
+    if (clock_op) {
+        NtpInfo ni;
+        ZeroMemory(&ni, sizeof ni);
+        clock_op(3, (ULONGLONG)(ULONG_PTR)&ni);
+        static const WCHAR *const st_name[] = { L"Off", L"No network", L"Waiting for the time server", L"Synchronised", L"The time server did not answer" };
+        cv_text(&cv, ui_font(13, 0), x + 20, y + 14, L"Set the time automatically", T.text);
+        MultiByteToWideChar(CP_UTF8, 0, ni.server, -1, t, 60);
+        WCHAR line[160];
+        wsprintfW(line, L"%s (%s)", st_name[ni.state < 5 ? ni.state : 0], t);
+        cv_text(&cv, ui_font(12, 0), x + 20, y + 33, line, T.dim);
+        if (ni.enabled) button(x + w - 176, y + 14, 96, L"Now", H_SYNCNOW, 0, "sync now", 0);
+        toggle(x + w - 64, y + 20, (int)ni.enabled, H_SYNC, "time sync");
+        cv_fill(&cv, x + 1, y + 66, w - 2, 1, T.border);
+        int local = clock_op(2, 0) == 1;
+        cv_text(&cv, ui_font(13, 0), x + 20, y + 80, L"The computer's own clock keeps local time", T.text);
+        cv_text(&cv, ui_font(12, 0), x + 20, y + 99, L"On if Windows is installed on this computer too", T.dim);
+        toggle(x + w - 64, y + 88, local, H_RTC, "rtc local");
     }
-    y += NZONES * 36 + 12 + 24;
+    y += 132 + 24;
+    heading(x, &y, L"Time zone");
+    {
+        char key[128];
+        WideCharToMultiByte(CP_UTF8, 0, tz.TimeZoneKeyName, -1, key, sizeof key, NULL, NULL);
+        int cur = zone_by_key(key), n = tz_get ? tz_get(-1, NULL, NULL, NULL) : 0, shown[200], k = 0;
+        if (list_open == 1) for (int i = 0; i < n && k < 200; i++) shown[k++] = i;
+        else {
+            int in = 0;
+            for (int i = 0; i < NZONES; i++) { shown[k] = zone_by_key(zones[i]); in |= shown[k] == cur; if (shown[k] >= 0) k++; }
+            if (!in && cur >= 0) { for (int i = k++; i > 0; i--) shown[i] = shown[i - 1]; shown[0] = cur; }
+        }
+        card(x, y, w, k * 36 + 12 + 40);
+        for (int i = 0; i < k; i++) {
+            const char *zk, *zl;
+            char nm[48];
+            DYNAMIC_TIME_ZONE_INFORMATION zi;
+            tz_get(shown[i], &zk, &zl, NULL);
+            int ry = y + 6 + i * 36, bias = EnumDynamicTimeZoneInformation((DWORD)shown[i], &zi) ? 0 : -(int)zi.Bias;
+            if (list_open == 1 || i >= NZONES) lstrcpynA(nm, zk, 48); else wsprintfA(nm, "zone %d", bias);
+            row(x, ry, w, zl, shown[i] == cur, H_TZ, shown[i], nm);
+        }
+        y += k * 36 + 6;
+        button(x + 20, y + 2, 170, list_open == 1 ? L"Fewer time zones" : L"More time zones", H_LIST, 1, "all zones", 0);
+        y += 46 + 24;
+    }
     heading(x, &y, L"Clock and date format");
     card(x, y, w, 118);
     cv_text(&cv, ui_font(13, 0), x + 20, y + 22, L"24-hour clock", T.text);
@@ -596,12 +830,58 @@ static void draw_time(int x, int *py, int w)
         for (int i = 0; i < 3; i++) pill(x + w - 20 - (3 - i) * 116 + 6, y + 78, 110, dl[i], T.datefmt == i, H_DATEFMT, i, dnm[i]);
     }
     y += 118 + 24;
-    heading(x, &y, L"Language and region");
-    card(x, y, w, 104);
-    kv(x + 20, y + 16, w - 40, L"Display language", L"English (United States)");
-    kv(x + 20, y + 40, w - 40, L"Keyboard layout", L"US");
-    kv(x + 20, y + 64, w - 40, L"Text encoding", L"Unicode (UTF-8 is the system code page)");
-    y += 104 + 24;
+    heading(x, &y, L"Region");
+    {
+        WCHAR me[LOCALE_NAME_MAX_LENGTH] = L"";
+        GetUserDefaultLocaleName(me, LOCALE_NAME_MAX_LENGTH);
+        if (!region_n) EnumSystemLocalesEx(region_cb, LOCALE_ALL, 0, NULL);
+        int k = 0, n = list_open == 2 ? region_n : 1;
+        card(x, y, w, n * 36 + 12 + 40);
+        for (int i = 0; i < region_n; i++) {
+            int on = !lstrcmpW(regions[i].name, me);
+            char nm[48], lb[90];
+            if (!on && list_open != 2) continue;
+            WideCharToMultiByte(CP_UTF8, 0, regions[i].name, -1, nm, 12, NULL, NULL);
+            WideCharToMultiByte(CP_UTF8, 0, regions[i].label, -1, lb, 90, NULL, NULL);
+            char hn[24];
+            wsprintfA(hn, "region %s", nm);
+            row(x, y + 6 + 36 * k++, w, lb, on, H_REGION, i, hn);
+        }
+        y += n * 36 + 6;
+        button(x + 20, y + 2, 170, list_open == 2 ? L"Fewer regions" : L"Other regions", H_LIST, 2, "all regions", 0);
+        cv_text(&cv, ui_font(12, 0), x + 206, y + 9, L"Dates, numbers, sorting, and the language of programs that have it", T.dim);
+        y += 46 + 24;
+    }
+    heading(x, &y, L"Keyboard");
+    {
+        kb_read();
+        card(x, y, w, n_my_kb * 36 + 12 + 40);
+        for (int i = 0; i < n_my_kb; i++) {
+            char nm[48];
+            int ry = y + 6 + i * 36;
+            wsprintfA(nm, "keyboard %08X", (unsigned)my_kb[i]);
+            row(x, ry, w, kb_label(my_kb[i]), i == 0, H_KBUSE, i, nm);
+            if (n_my_kb > 1) { wsprintfA(nm, "remove %08X", (unsigned)my_kb[i]); hit(x + w - 48, ry + 2, 30, 30, H_KBDEL, i, nm); cv_text(&cv, ui_font(15, 0), x + w - 39, ry + 6, L"\u00D7", is_hot() ? T.text : T.dim); }
+        }
+        y += n_my_kb * 36 + 6;
+        button(x + 20, y + 2, 170, list_open == 3 ? L"Close" : L"Add a keyboard", H_LIST, 3, "add keyboard", 0);
+        cv_text(&cv, ui_font(12, 0), x + 206, y + 9, L"Windows key + Space or Alt + Shift: the next one", T.dim);
+        y += 46 + 12;
+        if (list_open == 3) {
+            card(x, y, w, n_kb_all * 36 + 12);
+            for (int i = 0; i < n_kb_all; i++) {
+                char nm[48];
+                int have = 0;
+                for (int k = 0; k < n_my_kb; k++) have |= my_kb[k] == kb_all[i].klid;
+                wsprintfA(nm, "add %08X", (unsigned)kb_all[i].klid);
+                row(x, y + 6 + i * 36, w, kb_all[i].name, have, H_KBADD, i, nm);
+            }
+            y += n_kb_all * 36 + 12;
+        }
+        y += 12;
+    }
+    kv(x + 20, y, w - 40, L"Text encoding", L"Unicode (UTF-8 is the system code page)");
+    y += 24 + 24;
     *py = y;
 }
 
@@ -649,6 +929,118 @@ static void draw_power(int x, int *py, int w)
     button(x + 260, y + 17, 110, L"Shut down", H_SHUTDOWN, 0, "shutdown", 0);
     y += 66 + 24;
     *py = y;
+}
+
+/* ==== Controllers ====================================================================== */
+typedef unsigned long long (WINAPI *pad_fn)(unsigned long long op, unsigned long long a, void *b, unsigned long long c);
+static pad_info pad_i[8];
+static pad_state pad_s[8];
+static int npads, rumbling = -1;
+static DWORD rumble_end;
+static unsigned long long pad_call(int op, unsigned long long a, void *b)
+{
+    static pad_fn f;
+    if (!f) { HMODULE m = LoadLibraryW(L"xinput1_4.dll"); f = m ? (pad_fn)(void *)GetProcAddress(m, "PortalsGamepad") : NULL; }
+    return f ? f((unsigned long long)op, a, b, 0) : (unsigned long long)-1;
+}
+static int pads_scan(void)                                    /* 1: something changed */
+{
+    pad_info i; pad_state s;
+    int n = 0, ch = 0;
+    ZeroMemory(&i, sizeof i); ZeroMemory(&s, sizeof s);
+    for (; n < 8 && pad_call(PADOP_ENUM, (unsigned)n, &i) == 0; n++) {
+        if (pad_call(PADOP_STATE, i.id, &s)) break;
+        if (n >= npads || i.id != pad_i[n].id || s.packet != pad_s[n].packet) ch |= n >= npads || i.id != pad_i[n].id ? 3 : 1;
+        pad_i[n] = i; pad_s[n] = s;
+    }
+    if (n != npads) ch |= 3;
+    npads = n;
+    return ch;
+}
+static void redraw(void);
+static void refresh_log(void);
+static void pads_tick(void)
+{
+    int ch = pads_scan();
+    if (rumbling >= 0 && (int)(GetTickCount() - rumble_end) >= 0) { pad_call(PADOP_RUMBLE, (unsigned)rumbling, NULL); rumbling = -1; ch |= 1; }
+    if (ch & 2) refresh_log(); else if (ch) redraw();
+}
+static void pads_rumble(int id)
+{
+    rumbling = id; rumble_end = GetTickCount() + 700;
+    pad_call(PADOP_RUMBLE, (unsigned)id, (void *)(ULONG_PTR)0xA000C000u);
+    ui_log("[settings] vibration test on controller %d\n", id);
+}
+static void stick(int x, int y, unsigned short ax, unsigned short ay, const WCHAR *name, int down)
+{
+    cv_ring(&cv, x + 45.0f, y + 45.0f, 44, 2, T.border, 255);
+    cv_fill(&cv, x + 45, y + 8, 1, 74, T.border); cv_fill(&cv, x + 8, y + 45, 74, 1, T.border);
+    cv_circle(&cv, x + 45 + (ax - 32768) * 34 / 32768.0f, y + 45 + (ay - 32768) * 34 / 32768.0f, 9, down ? T.accent_hi : T.accent, 255);
+    cv_text_in(&cv, ui_font(12, 0), x - 20, y + 96, 130, 18, name, T.dim, DT_CENTER | DT_SINGLELINE);
+}
+static void draw_pads(int x, int *py, int w)
+{
+    static const WCHAR *axn[8] = { L"X axis", L"Y axis", L"Z axis", L"X rotation", L"Y rotation", L"Z rotation", L"Slider", L"Slider 2" };
+    static const WCHAR *xbn[10] = { L"A", L"B", L"X", L"Y", L"LB", L"RB", L"Back", L"Start", L"L3", L"R3" };
+    int y = *py;
+    WCHAR t[160];
+    heading(x, &y, L"Game controllers");
+    if (!npads) {
+        card(x, y, w, 72);
+        ui_icon(&cv, IC_PLUG, (float)(x + 20), (float)(y + 24), 22, T.dim, NULL);
+        cv_text(&cv, ui_font(13, 0), x + 54, y + 26, L"No game controller is connected. Plug one in: it appears here by itself.", T.dim);
+        y += 72 + 16;
+    }
+    for (int k = 0; k < npads; k++) {
+        const pad_info *i = &pad_i[k];
+        const pad_state *s = &pad_s[k];
+        int xb = i->kind == PAD_KIND_X360 || i->kind == PAD_KIND_X360W || i->kind == PAD_KIND_XONE, sony = i->kind == PAD_KIND_DS4 || i->kind == PAD_KIND_DS5;
+        int rows = 0;
+        for (int a = 0; a < 8; a++) rows += (i->axis_mask >> a) & 1;
+        int h = 72 + (rows * 24 > 140 ? rows * 24 : 140) + 20 + ((i->nbtn + 12) / 13) * 34 + 10;
+        card(x, y, w, h);
+        ui_icon(&cv, IC_PLUG, (float)(x + 20), (float)(y + 18), 22, T.text, NULL);
+        MultiByteToWideChar(CP_UTF8, 0, i->name, -1, t, 100);
+        cv_text(&cv, ui_font(14, 1), x + 54, y + 13, t, T.text);
+        if (i->xslot >= 0) wsprintfW(t, L"USB %04X:%04X  \x00B7  player %d for games that use XInput", i->vid, i->pid, i->xslot + 1);
+        else wsprintfW(t, L"USB %04X:%04X  \x00B7  for games that use DirectInput", i->vid, i->pid);
+        cv_text(&cv, ui_font(12, 0), x + 54, y + 34, t, T.dim);
+        char nm[40];
+        wsprintfA(nm, "vibration %u", i->id);
+        if (i->motors) button(x + w - 146, y + 16, 126, rumbling == (int)i->id ? L"Vibrating" : L"Test vibration", H_RUMBLE, (int)i->id, nm, 0);
+        cv_fill(&cv, x + 1, y + 64, w - 2, 1, T.border);
+        int ty = y + 78, left = x + 24;
+        int rx = xb ? PAD_AX_RX : PAD_AX_Z, ry = xb ? PAD_AX_RY : PAD_AX_RZ;
+        if ((i->axis_mask & 3) == 3) { stick(left, ty, s->ax[0], s->ax[1], i->usage == 4 ? L"Stick" : L"Left stick", xb ? (s->buttons >> 8) & 1 : sony ? (s->buttons >> 10) & 1 : 0); left += 116; }
+        if (i->usage != 4 && ((i->axis_mask >> rx) & 1) && ((i->axis_mask >> ry) & 1)) { stick(left, ty, s->ax[rx], s->ax[ry], L"Right stick", xb ? (s->buttons >> 9) & 1 : sony ? (s->buttons >> 11) & 1 : 0); left += 116; }
+        if (i->npov) {                                        /* the hat: eight dots around a middle one */
+            static const signed char dx[8] = { 0, 1, 1, 1, 0, -1, -1, -1 }, dy[8] = { -1, -1, 0, 1, 1, 1, 0, -1 };
+            cv_circle(&cv, left + 45.0f, ty + 45.0f, 5, s->pov[0] < 0 ? T.accent : T.border, 255);
+            for (int d = 0; d < 8; d++) cv_circle(&cv, left + 45 + dx[d] * (d & 1 ? 22.0f : 30.0f), ty + 45 + dy[d] * (d & 1 ? 22.0f : 30.0f), d & 1 ? 5.0f : 7.0f, s->pov[0] == d * 4500 ? T.accent : T.border, 255);
+            cv_text_in(&cv, ui_font(12, 0), left - 20, ty + 96, 130, 18, i->usage == 4 ? L"Hat" : L"Directional pad", T.dim, DT_CENTER | DT_SINGLELINE);
+            left += 116;
+        }
+        int bx = left + 96, bw = x + w - 70 - bx, ay = ty;
+        if (bw > 40) for (int a = 0; a < 8; a++) {
+            if (!((i->axis_mask >> a) & 1)) continue;
+            cv_text(&cv, ui_font(12, 0), left + 14, ay, xb && a == PAD_AX_Z ? L"Triggers" : sony && a == PAD_AX_RX ? L"L2" : sony && a == PAD_AX_RY ? L"R2" : axn[a], T.dim);
+            cv_round(&cv, (float)bx, (float)(ay + 5), (float)bw, 8, 4, T.border, 255);
+            cv_round(&cv, (float)bx, (float)(ay + 5), (float)(8 + (bw - 8) * s->ax[a] / 65535), 8, 4, T.accent, 255);
+            wsprintfW(t, L"%d%%", s->ax[a] * 100 / 65535);
+            cv_text_in(&cv, ui_font(12, 0), bx + bw + 6, ay, 44, 18, t, T.dim, DT_RIGHT | DT_SINGLELINE);
+            ay += 24;
+        }
+        ty += (rows * 24 > 140 ? rows * 24 : 140) + 6;
+        for (int b = 0; b < i->nbtn && b < 32; b++) {
+            int cx = x + 24 + (b % 13) * 52, cy = ty + (b / 13) * 34, on = (s->buttons >> b) & 1;
+            cv_round(&cv, (float)cx, (float)cy, 46, 26, 13, on ? T.accent : T.hover, 255);
+            cv_round_line(&cv, (float)cx, (float)cy, 46, 26, 13, 1, on ? T.accent_hi : T.border, 255);
+            if (xb && b < 10) lstrcpyW(t, xbn[b]); else wsprintfW(t, L"%d", b + 1);
+            cv_text_in(&cv, ui_font(12, on), cx, cy, 46, 26, t, on ? T.accent_text : T.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        y += h + 16;
+    }
+    *py = y + 8;
 }
 
 /* ==== Accounts ======================================================================== */
@@ -822,7 +1214,7 @@ static void draw(void)
     if (page != P_NETWORK && hFwName) fw_fields(0, 0, 0);
     switch (page) {
     case P_SYSTEM: {
-        /* the three parts of System as tabs */
+        /* the parts of System as tabs */
         int tx = x;
         for (int i = 0; i < T_COUNT; i++) {
             char nm[32];
@@ -836,7 +1228,7 @@ static void draw(void)
             tx += tw + 10;
         }
         y += 36 + 24;
-        if (sys_tab == T_DISPLAY) draw_display(x, &y, w); else if (sys_tab == T_SOUND) draw_sound(x, &y, w); else draw_power(x, &y, w);
+        if (sys_tab == T_DISPLAY) draw_display(x, &y, w); else if (sys_tab == T_SOUND) draw_sound(x, &y, w); else if (sys_tab == T_PADS) draw_pads(x, &y, w); else draw_power(x, &y, w);
         break;
     }
     case P_NETWORK: draw_network(x, &y, w); draw_firewall(x, &y, w); break;
@@ -891,7 +1283,7 @@ static void go_page(int p)
     KillTimer(hMain, 2);
     fw_adding = 0; fw_msg[0] = 0;
     if (p == P_SYSTEM) display_scan();
-    if (p == P_APPS) assoc_scan();
+    if (p == P_APPS) { installed_scan(); assoc_scan(); SetTimer(hMain, 5, 1500, NULL); } else KillTimer(hMain, 5);
     if (p == P_ACCOUNTS) users_scan();
     if (p == P_ABOUT) {
         WCHAR pv[40] = L"";
@@ -924,6 +1316,10 @@ static void go_page(int p)
         ui_log("[settings] network: %d adapter%s%s; firewall %s, %u rules\n", n, n == 1 ? "" : "s", first, !fw_have ? "unavailable" : fw_hdr.enabled ? "on" : "off", fw_have ? (unsigned)fw_hdr.nrules : 0);
     }
     if (p == P_TIME) SetTimer(hMain, 2, 1000, NULL);       /* the clock ticks only while this page is shown */
+    KillTimer(hMain, 3);
+    KillTimer(hMain, 4);
+    if (p == P_SYSTEM && sys_tab == T_SOUND) { snd_scan(); snd_log(); SetTimer(hMain, 4, 1000, NULL); }     /* devices that come and go */
+    if (p == P_SYSTEM && sys_tab == T_PADS) SetTimer(hMain, 3, 30, NULL);     /* controllers are read only while they are shown */
     WCHAR t[80];
     wsprintfW(t, L"Settings - %s", p == P_SYSTEM ? tab_name[sys_tab] : page_name[p]);
     SetWindowTextW(hMain, t);
@@ -1012,6 +1408,7 @@ static void on_click(Hit *h)
         notify_all();
         break;
     }
+    case H_UNINST: if (h->arg < napps) app_remove(&apps[h->arg]); return;
     case H_APPSET: {
         Assoc *a = &assoc[h->arg];
         WCHAR file[MAX_PATH] = L"", key[200], cmd[MAX_PATH + 16];
@@ -1055,6 +1452,13 @@ static void on_click(Hit *h)
     case H_KEEP: pending_end(1); return;
     case H_REVERT: pending_end(0); return;
     case H_MUTE: { int v, m; ui_sound_get(&v, &m); ui_sound_set(v, !m); sound_log(); notify_all(); break; }
+    case H_SNDOUT: case H_SNDIN: {
+        sndset_fn f = (sndset_fn)(void *)snd_proc("PortalsSetDefaultSound");
+        int ok = f && f(h->id == H_SNDIN, (unsigned)h->arg);
+        ui_log("[settings] default sound %s %d: %s\n", h->id == H_SNDIN ? "input" : "output", h->arg, ok ? "ok" : "refused");
+        break;
+    }
+    case H_RUMBLE: pads_rumble(h->arg); return;
     case H_BEEP: MessageBeep(MB_OK); Beep(880, 200); break;
     case H_RENEW: {
         typedef DWORD (WINAPI *rn_fn)(void *);
@@ -1103,13 +1507,43 @@ static void on_click(Hit *h)
         notify_all();
         break;
     case H_TZ: {
-        TIME_ZONE_INFORMATION tz;
+        DYNAMIC_TIME_ZONE_INFORMATION tz;
         ZeroMemory(&tz, sizeof tz);
-        tz.Bias = zones[h->arg].bias;
-        lstrcpynW(tz.StandardName, zones[h->arg].name, 32); lstrcpynW(tz.DaylightName, zones[h->arg].name, 32);
-        BOOL ok = SetTimeZoneInformation(&tz);
-        ui_log("[settings] time zone bias %d: %s\n", zones[h->arg].bias, ok ? "ok" : "refused");
+        BOOL ok = EnumDynamicTimeZoneInformation((DWORD)h->arg, &tz) == 0 && SetDynamicTimeZoneInformation(&tz);
+        ui_log("[settings] time zone bias %d: %s (%s)\n", (int)tz.Bias, ok ? "ok" : "refused", u8(tz.TimeZoneKeyName));
+        list_open = 0;
         notify_all();
+        break;
+    }
+    case H_SYNC: case H_SYNCNOW: case H_RTC: {
+        NtpInfo ni;
+        ZeroMemory(&ni, sizeof ni);
+        clock_op(3, (ULONGLONG)(ULONG_PTR)&ni);
+        if (!IsUserAnAdmin()) { if (elevate_offer(L"Changing the clock", "time")) return; break; }
+        if (h->id == H_RTC) { int local = clock_op(2, clock_op(2, 0) == 1 ? 2 : 1) == 1; ui_log("[settings] board clock: %s\n", local ? "local time" : "UTC"); }
+        else if (h->id == H_SYNCNOW) { clock_op(5, 0); ui_log("[settings] time: synchronise now\n"); }
+        else { ULONGLONG e = clock_op(4, !ni.enabled); ui_log("[settings] time synchronisation %s: %u\n", ni.enabled ? "off" : "on", (unsigned)e); }
+        break;
+    }
+    case H_LIST: list_open = list_open == h->arg ? 0 : h->arg; break;
+    case H_REGION: {
+        BOOL ok = set_region && set_region(regions[h->arg].name);
+        ui_log("[settings] region %s: %s\n", u8(regions[h->arg].name), ok ? "ok" : "refused");
+        list_open = 0;
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"intl", SMTO_ABORTIFHUNG, 200, NULL);
+        theme_load();
+        notify_all();
+        break;
+    }
+    case H_KBUSE: case H_KBDEL: case H_KBADD: {
+        DWORD l[8];
+        int n = 0;
+        if (h->id == H_KBADD) for (int i = 0; i < n_my_kb; i++) if (my_kb[i] == kb_all[h->arg].klid) return;
+        if (h->id == H_KBUSE) l[n++] = my_kb[h->arg];
+        for (int i = 0; i < n_my_kb && n < 8; i++) if (i != h->arg || h->id == H_KBADD) l[n++] = my_kb[i];
+        if (h->id == H_KBADD && n < 8) { l[n++] = kb_all[h->arg].klid; list_open = 0; }
+        DWORD e = kb_set ? kb_set(l, (UINT)n) : 1;
+        ui_log("[settings] keyboards: %d, first %08X: %u\n", n, (unsigned)l[0], (unsigned)e);
         break;
     }
     case H_TIMEADJ: {
@@ -1206,6 +1640,9 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == 1) { if (--pend_left <= 0) pending_end(0); else redraw(); }
         else if (w == 2) redraw();
+        else if (w == 3) pads_tick();
+        else if (w == 5) installed_tick();
+        else if (w == 4 && snd_scan()) { snd_log(); refresh_log(); }
         return 0;
     case WM_DISPLAYCHANGE: display_scan(); redraw(); return 0;
     case WM_ACTIVATE: if (LOWORD(w) != WA_INACTIVE && hMain && started) refresh_log(); break;   /* (the window may have moved; other programs may have changed things) */

@@ -1,0 +1,293 @@
+Page tests for webtest.c. A line of three "=" and a name begins one; then the page; "+++ URL TYPE STATUS HEADER" other files;
+then lines with "@": an action, or "@what arguments ==> the exact result" ("=~": it is contained).
+
+=== title and entities
+<title> A &amp; B
+ &euro;&#8364;&#x41; </title><p id=p>x &lt;y&gt; &notit; &copy 3 &nbsp;|</p>
+@title ==> A & B €€A
+@eval p.textContent ==> x <y> ¬it; © 3 \xc2\xa0|
+=== implied tags
+<p>one<p>two<ul><li>a<li>b</ul><table><tr><td>1<td>2<tr><td>3</table><dl><dt>x<dd>y</dl>
+@eval document.body.innerHTML ==> <p>one</p><p>two</p><ul><li>a</li><li>b</li></ul><table><tbody><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></tbody></table><dl><dt>x</dt><dd>y</dd></dl>
+=== misnested formatting
+<p>1<b>2<i>3</b>4</i>5</p>
+@eval document.body.innerHTML ==> <p>1<b>2<i>3</i></b><i>4</i>5</p>
+=== foster parenting
+<table><b>x</b><tr><td>1</table>
+@eval document.body.innerHTML ==> <b>x</b><table><tbody><tr><td>1</td></tr></tbody></table>
+=== comments, raw text, attributes
+<!-- a > b --><script>var s = "<p>no</p>";</script><div ID=q Data-X='1 2' checked class="a  b">t</div><textarea>
+<b>raw</b></textarea>
+@eval q.getAttribute('data-x') + q.classList.length + q.dataset.x + q.hasAttribute('checked') + s ==> 1 221 2true<p>no</p>
+@eval document.querySelector('textarea').value ==> <b>raw</b>
+=== charset from meta
+<meta charset=iso-8859-1><p id=p>\xe4\xf6</p>
+@eval p.textContent ==> äö
+=== charset from the header
+<p id=p>\xcf\xf0</p>
+@type text/html; charset=windows-1251
+@eval p.textContent ==> Пр
+=== plain text
+a <b> c
+@type text/plain
+@eval document.querySelector('pre').textContent ==> a <b> c
+=== block widths
+<style>body{margin:0}#a{width:50%;padding:10px;border:5px solid;margin:10px auto}#b{box-sizing:border-box;width:200px;padding:20px;height:50px}#c{width:calc(100% - 100px);max-width:300px;min-height:7px}</style><div id=a>x</div><div id=b></div><div id=c></div>
+@eval const r = e => { let q = e.getBoundingClientRect(); return [q.x, q.y, q.width, q.height].join(); }; [r(a), r(b), r(c)].join(' ') ==> 185,10,430,46 0,66,200,50 0,116,300,7
+=== margins collapse
+<style>body{margin:0}p{margin:10px 0}div{margin:20px 0}</style><p id=a>a</p><div id=d><p id=b>b</p></div><p id=c>c</p>
+@eval [a, b, c].map(e => e.getBoundingClientRect().y).join() ==> 10,46,82
+=== inline wrapping and alignment
+<style>body{margin:0;font:16px/20px monospace;width:160px}#r{text-align:right}</style><p style="margin:0">aaaa bbbb cccc dddd eeee</p><div id=r><span id=s>ab</span></div>
+@layout =~ line 0 0,2 w152 "aaaa bbbb cccc dddd"
+@layout =~ line 1 0,22 w32 "eeee"
+@eval s.getBoundingClientRect().x ==> 144
+=== long words are cut only with overflow-wrap
+<style>body{margin:0;width:80px;font:16px monospace}#b{overflow-wrap:anywhere}</style><div id=a>aaaaaaaaaaaaaaa</div><div id=b>aaaaaaaaaaaaaaa</div>
+@eval a.offsetHeight + ' ' + b.offsetHeight ==> 16 32
+=== floats and clear
+<style>body{margin:0}.l{float:left;width:100px;height:50px;background:red}.r{float:right;width:60px;height:30px}#c{clear:both}</style><div class=l></div><div class=r id=r></div><span id=s>text</span><div id=c>x</div>
+@eval s.getBoundingClientRect().x + ' ' + r.getBoundingClientRect().x + ' ' + c.getBoundingClientRect().y ==> 100 740 50
+@px 50 25 ==> ff0000
+=== positions
+<style>body{margin:0}#w{position:relative;width:200px;height:100px;margin-left:50px}#a{position:absolute;right:10px;bottom:20px;width:30px;height:10px;background:#0f0}#f{position:fixed;top:5px;left:5px;width:10px;height:10px;background:#00f}#r{position:relative;left:7px;top:3px;width:5px;height:5px}</style><div id=w><div id=a></div><div id=r></div></div><div id=f></div><div style="height:2000px"></div>
+@eval [a, r, f].map(e => { let q = e.getBoundingClientRect(); return q.x + ',' + q.y; }).join(' ') ==> 210,70 57,3 5,5
+@px 225 75 ==> 00ff00
+@px 10 10 ==> 0000ff
+@eval scrollTo(0, 60); scrollY + ' ' + a.getBoundingClientRect().y + ' ' + f.getBoundingClientRect().y ==> 60 10 5
+@px 10 10 ==> 0000ff
+=== z-index
+<style>body{margin:0}div{position:absolute;width:50px;height:50px}</style><div style="background:red;z-index:2"></div><div style="background:blue;z-index:1;left:10px"></div><div style="background:green;z-index:-1;left:20px;width:100px"></div>
+@px 20 20 ==> ff0000
+@px 55 20 ==> 0000ff
+@px 100 20 ==> 008000
+=== flexbox
+<style>body{margin:0}.f{display:flex;width:400px;gap:10px}.f>*{height:20px}#c{flex:1}#b{width:50px;flex:none}</style><div class=f><div id=a style="width:100px"></div><div id=b></div><div id=c></div></div><div class=f style="justify-content:space-between;align-items:center;height:60px"><i id=d style="width:20px"></i><i id=e style="width:20px"></i></div><div class=f style="flex-direction:column;height:200px"><div id=g style="flex-grow:1"></div><div id=h></div></div><div class=f style="flex-wrap:wrap"><div style="width:300px"></div><div id=i style="width:200px"></div></div>
+@eval [a, b, c, d, e, g, h, i].map(e => { let q = e.getBoundingClientRect(); return [q.x, q.y, q.width, q.height].join(); }).join(' ') ==> 0,0,100,20 110,0,50,20 170,0,230,20 0,40,20,20 380,40,20,20 0,80,400,170 0,260,400,20 0,310,200,20
+=== flex shrink
+<style>body{margin:0}.f{display:flex;width:300px}.f>*{width:200px;height:9px}</style><div class=f><div id=a></div><div id=b style="flex-shrink:3"></div></div>
+@eval a.offsetWidth + ' ' + b.offsetWidth ==> 175 125
+=== grid
+<style>body{margin:0}.g{display:grid;width:320px;grid-template-columns:100px 1fr 2fr;gap:10px 5px;grid-auto-rows:20px}</style><div class=g><i id=a></i><i id=b></i><i id=c></i><i id=d style="grid-column:2 / 4"></i><i id=e style="grid-column:span 2"></i></div><div class=g style="grid-template-areas:'h h h' 'n m m'"><i id=h style="grid-area:h"></i><i id=m style="grid-area:m"></i></div><div class=g style="grid-template-columns:repeat(auto-fill,minmax(90px,1fr))"><i id=x></i><i id=y></i></div>
+@eval [a, b, c, d, e, h, m, y].map(e => { let q = e.getBoundingClientRect(); return [q.x, q.y, q.width, q.height].map(Math.round).join(); }).join(' ') ==> 0,0,100,20 105,0,70,20 180,0,140,20 105,30,215,20 0,60,175,20 0,80,320,20 105,110,215,20 108,130,103,20
+=== tables
+<style>body{margin:0;font:16px monospace}table{border-collapse:collapse}td{border:1px solid #000;padding:0}</style><table id=t><tr><td id=a>aa<td id=b rowspan=2>b<tr><td id=c>cccc</table><table id=u width=400 cellspacing=0 cellpadding=0><tr><td id=d width=100>x<td id=e>y</table>
+@eval a.offsetWidth === c.offsetWidth && b.offsetHeight > a.offsetHeight + c.offsetHeight - 3 ==> true
+@eval u.offsetWidth + ' ' + d.offsetWidth + ' ' + e.offsetWidth ==> 400 102 298
+=== table percent and centre
+<body style="margin:0"><center><table id=t border=0 cellpadding=0 cellspacing=0 width="85%" bgcolor="#f6f6ef"><tr><td>x</table></center>
+@eval t.offsetWidth + ' ' + t.getBoundingClientRect().x ==> 680 60
+@px 400 4 ==> f6f6ef
+=== overflow
+<style>body{margin:0}#o{width:100px;height:50px;overflow:hidden}#i{width:300px;height:200px;background:#123456}#s{width:100px;height:40px;overflow:auto}</style><div id=o><div id=i></div></div><div id=s><div style="height:500px">x</div></div>
+@px 50 20 ==> 123456
+@px 150 20 ==> ffffff
+@eval s.scrollTop = 100; s.scrollTop + ' ' + s.scrollHeight + ' ' + s.clientHeight + ' ' + document.documentElement.scrollHeight ==> 100 500 40 600
+@wheel 20 70 50 ==> 0
+@eval s.scrollTop ==> 150
+=== cascade
+<style>p{color:red}.x{color:blue}#a{color:green}p.y{color:#010203 !important}div>p:first-child+p{color:#0a0b0c}</style><p id=a class=x>1</p><p id=b class=x>2</p><p id=c class="x y" style="color:red">3</p><div><p>.</p><p id=d>4</p></div><p id=e style="color:rgb(1 2 3 / 50%)">5</p>
+@eval [a, b, c, d, e].map(e => getComputedStyle(e).color).join(' ') ==> rgb(0, 128, 0) rgb(0, 0, 255) rgb(1, 2, 3) rgb(10, 11, 12) rgba(1, 2, 3, 0.502)
+=== variables and inheritance
+<style>:root{--m:#112233;--p:4px}div{--m:var(--n,#445566);color:var(--m);padding:calc(var(--p)*2)}em{color:inherit}</style><b id=a style="color:var(--m)">x</b><div id=b><em id=c>y</em></div>
+@eval [a, b, c].map(e => getComputedStyle(e).color).join(' ') + getComputedStyle(b).paddingTop ==> rgb(17, 34, 51) rgb(68, 85, 102) rgb(68, 85, 102)8px
+=== media queries
+<style>#a{color:red}@media (max-width:600px){#a{color:blue}}@media print{#a{color:green}}@media screen and (min-width:900px){#a{color:#000}}</style><p id=a>x</p>
+@eval getComputedStyle(a).color ==> rgb(255, 0, 0)
+@resize 500 400
+@eval getComputedStyle(a).color + matchMedia('(max-width: 600px)').matches ==> rgb(0, 0, 255)true
+=== selectors
+<ul><li>1<li class=k>2<li data-v="abc">3<li lang=en-us>4<li>5</ul><form><input disabled><input required checked type=checkbox></form>
+@eval ['li:nth-child(odd)', 'li:nth-child(3n+1)', 'li:not(.k)', '[data-v^=ab]', '[data-v$=bc i]', 'li:lang(en)', 'li:last-child', ':disabled', ':checked', 'ul:has(.k)', 'li:is(.k,[lang])', '.k ~ li', 'li:nth-last-child(-n+2)', 'form > input:first-of-type', 'nosuch'].map(s => document.querySelectorAll(s).length).join() ==> 3,2,4,1,1,1,1,1,1,1,2,3,2,1,0
+@eval try { document.querySelector('a[') } catch (e) { e.name } ==> SyntaxError
+=== generated content and counters
+<style>q2::before{content:"<" attr(title) ">"}ol{counter-reset:c;list-style:none}li::before{counter-increment:c;content:counter(c) ") "}</style><q2 title=T>x</q2><ol><li>a<li>b</ol>
+@layout =~ "T"
+@layout =~ "2"
+=== lists
+<ol start=3><li>a<li>b</ol><ul><li>c</ul>
+@eval document.querySelectorAll('li').length ==> 3
+=== backgrounds, borders, radius
+<style>body{margin:0}#a{width:100px;height:100px;background:#fff linear-gradient(#ff0000,#0000ff);border-radius:50px}#b{width:50px;height:20px;border:5px solid #00ff00;background:#abcdef}</style><div id=a></div><div id=b></div>
+@px 2 2 ==> ffffff
+@px 50 1 ==> fb0004
+@px 2 110 ==> 00ff00
+@px 30 115 ==> abcdef
+=== opacity and visibility
+<style>body{margin:0}div{width:50px;height:20px;background:#000}</style><div style="opacity:.5"></div><div style="visibility:hidden"></div><div style="display:none"></div><div></div>
+@px 10 10 ==> 7f7f7f
+@px 10 30 ==> ffffff
+@px 10 50 ==> 000000
+=== bidi
+<p dir=rtl style="margin:0;width:200px;font:16px monospace" id=p>אבג abc</p>
+@layout =~ "אבג "
+@layout =~ "abc"
+@eval getComputedStyle(p).direction ==> rtl
+=== picture sizes
+<body style="margin:0"><img id=a src=/a.gif><img id=b src=/a.gif width=30><img id=c src=/no.png alt=none>
++++ http://t.example/a.gif image/gif 200
+HEX 474946383961020001008000 00ff000000ff00 2c000000000200010000 0202440a 003b
+@eval a.naturalWidth + ' ' + a.offsetWidth + ' ' + b.offsetWidth + ' ' + b.offsetHeight + ' ' + a.complete + c.naturalWidth ==> 2 2 30 15 true0
+=== svg inside a page
+<body style="margin:0"><svg width=40 height=40 viewBox="0 0 4 4"><rect width=2 height=4 fill="#ff0000"/><path d="M2 0h2v2h-2z" fill="lime"/><circle cx=3 cy=3 r=1 style="fill:blue"/></svg>
+@px 10 20 ==> ff0000
+@px 30 10 ==> 00ff00
+@px 30 30 ==> 0000ff
+=== svg as a picture
+<body style="margin:0"><img id=i src=/x.svg>
++++ http://t.example/x.svg image/svg+xml 200
+<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#336699"/></svg>
+@eval i.naturalWidth + 'x' + i.offsetHeight ==> 20x10
+@px 10 5 ==> 336699
+=== zoom
+<body style="margin:0"><div id=a style="width:100px;height:10px;background:red"></div>
+@zoom 1.5
+@px 145 12 ==> ff0000
+@eval a.offsetWidth + ' ' + innerWidth + ' ' + a.getBoundingClientRect().height ==> 100 533 10
+=== external style sheet with import and media
+<link rel=stylesheet href=/a.css><link rel=stylesheet media=print href=/p.css><p id=p>x</p>
++++ http://t.example/a.css text/css
+ @import "b.css"; p{font-size:20px}
++++ http://t.example/b.css text/css
+p{color:#0000ff;font-size:9px}
+@eval getComputedStyle(p).color + getComputedStyle(p).fontSize ==> rgb(0, 0, 255)20px
+=== a sheet with the wrong type is not used
+<link rel=stylesheet href=/a.css><p id=p>x</p>
++++ http://t.example/a.css text/html
+p{color:red}
+@eval getComputedStyle(p).color ==> rgb(0, 0, 0)
+@log =~ is no style sheet
+=== find
+<p>Foo bar</p><p>FOO</p><div style="height:3000px"></div><p>foo</p>
+@find 0 foo ==> 1/3
+@find 1 foo ==> 2/3
+@find 1 foo ==> 3/3
+@scroll =~ 2
+@find 1 foo ==> 1/3
+=== selecting text
+<body style="margin:0;font:16px monospace"><div>hello world</div><div>second line</div>
+@drag 0 8 40 8
+@selection ==> hello
+@drag 48 8 48 24
+@selection ==> world\nsecond
+@click 20 24 0 2
+@selection ==> second
+@selectall
+@selection ==> hello world\nsecond line
+=== links
+<body style="margin:0;font:16px monospace"><a href="../x?a=1#b">link</a> <a href="#t">here</a> <a href="q" target=_blank>new</a><div style="height:3000px"></div><p id=t>t</p>
+@move 10 8 ==> 1
+@hover ==> http://t.example/x?a=1#b
+@click 10 8
+@nav ==> GET http://t.example/x?a=1#b 4
+@click 10 8 2
+@nav ==> GET http://t.example/x?a=1#b 5
+@click 100 8 
+@nav ==> GET http://t.example/dir/q 5
+@click 50 8
+@scroll =~ 2
+@eval location.hash ==> #t
+=== forms: get
+<body style="margin:0"><form action=/s><input name=q id=q><input type=checkbox name=c value=1 checked><input type=checkbox name=d><input type=radio name=r value=a><input type=radio name=r value=b checked><select name=s><option>x<option value=2 selected>y</select><input type=hidden name=h value="ä&"><button name=go value=1>Go</button><input name=dis disabled value=x></form>
+@click 20 10
+@text a b+c
+@key Enter
+@nav ==> GET http://t.example/s?q=a+b%2Bc&c=1&r=b&s=2&h=%C3%A4%26&go=1 4
+=== forms: post, required, reset
+<body style="margin:0"><form id=f method=post action=/p><input name=q id=q required value=v><textarea name=t>l1
+l2</textarea><input type=submit id=s></form>
+@eval q.value = ''; s.click()
+@dialog =~ fill in
+@eval f.reset(); q.value ==> v
+@eval s.click()
+@nav ==> POST http://t.example/p 0 q=v&t=l1%0D%0Al2
+=== forms: multipart
+<form id=f method=post enctype=multipart/form-data action=/p><input name=q value=v></form>
+@eval f.submit()
+@nav =~ name="q"\r\n\r\nv\r\n
+=== editing text
+<body style="margin:0"><input id=q value="hello" style="width:200px"><br><textarea id=t></textarea>
+@click 10 10
+@key End
+@text  wörld
+@eval q.value ==> hello wörld
+@key Backspace
+@key ArrowLeft 1
+@key ArrowLeft 1
+@text X
+@eval q.value ==> hello wöX
+@key Home
+@key Delete
+@eval q.value + q.selectionStart ==> ello wöX0
+@key Tab
+@text a
+@key Enter
+@text b
+@eval t.value.replace('\n', '/') + document.activeElement.id ==> a/bt
+=== maxlength and password
+<body style="margin:0"><input id=q maxlength=3><input id=p type=password>
+@click 10 10
+@text abcdef
+@eval q.value ==> abc
+@key Tab
+@text secret
+@selectall
+@selection ==> 
+@eval p.value ==> secret
+=== checkbox, radio, label, select by hand
+<body style="margin:0;font:16px monospace"><label for=c>lab</label><input type=checkbox id=c><input type=radio name=r id=r1><input type=radio name=r id=r2 checked><select id=s><option>a<option>b<option>c</select>
+@popup 2
+@click 5 8
+@eval c.checked ==> true
+@click 31 10
+@eval c.checked ==> false
+@eval r1.click(); r1.checked + ' ' + r2.checked ==> true false
+@eval globalThis.ch = 0; s.onchange = () => { ch++; }; s.getBoundingClientRect().x > 50 ==> true
+@click 100 10
+@eval s.value + s.selectedIndex + ch ==> c21
+=== details
+<body style="margin:0"><details id=d><summary>more</summary><p id=p>inside</p></details>
+@eval p.offsetHeight ==> 0
+@click 30 8
+@eval p.offsetHeight > 0 && d.open ==> true
+=== meta refresh and base
+<base href="http://o.example/sub/"><meta http-equiv=refresh content="0; url=next.html"><a id=a href=x>x</a>
+@eval a.href ==> http://o.example/sub/x
+@nav ==> GET http://o.example/sub/next.html 2
+=== noscript without scripts
+<body><noscript>plain</noscript><script>document.title = 'no'</script><title>t</title>
+@noscript
+@title ==> t
+@layout =~ "plain"
+=== deep nesting does not hurt
+<body><script>document.body.innerHTML = '<div>'.repeat(50000) + 'x'; </script>
+@eval document.querySelectorAll('div').length > 100 ==> true
+=== quirks
+<table border=0><tr><td>x</table>
+@eval document.compatMode ==> BackCompat
+=== justify and text-transform
+<style>body{margin:0;font:16px monospace;width:100px}p{margin:0;text-align:justify;text-transform:uppercase}</style><p>aa bb cc dd ee ff</p>
+@layout =~ "AA 
+=== aspect ratio and min/max
+<style>body{margin:0}#a{width:200px;aspect-ratio:2/1}#b{width:min(300px,50%);height:max(10px,1em)}#c{width:clamp(50px,10vw,70px);height:1px}</style><div id=a></div><div id=b></div><div id=c></div>
+@eval a.offsetHeight + ' ' + b.offsetWidth + ' ' + b.offsetHeight + ' ' + c.offsetWidth ==> 100 300 16 70
+=== a space in a text box is typed, elsewhere it scrolls
+<body style="margin:0"><input id=q><div style="height:5000px"></div>
+@click 10 10
+@text a
+@key Space
+@scroll ==> 0
+@click 300 300
+@key Space
+@scroll ==> 540
+=== a page like example.com
+<!doctype html><html><head><title>Example Domain</title><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><style type="text/css">body{background-color:#f0f0f2;margin:0;padding:0;font-family:-apple-system,system-ui,"Segoe UI",sans-serif}div{width:600px;margin:5em auto;padding:2em;background-color:#fdfdff;border-radius:.5em;box-shadow:2px 3px 7px 2px rgba(0,0,0,.02)}a:link,a:visited{color:#38488f;text-decoration:none}@media (max-width:700px){div{margin:0 auto;width:auto}}</style></head><body><div><h1>Example Domain</h1><p>Some words.</p><p><a href="https://site.example/domains">More information...</a></p></div></body></html>
+@eval const q = document.querySelector('div').getBoundingClientRect(); [q.x, q.y, q.width].join() + getComputedStyle(document.links[0]).color ==> 68,80,664rgb(56, 72, 143)
+@px 10 10 ==> f0f0f2
+@px 400 100 ==> fdfdff
+@resize 600 500
+@eval document.querySelector('div').getBoundingClientRect().x ==> 0
+=== a list of links in nested tables
+<html><head><style>body{font-family:Verdana;font-size:10pt;color:#828282}td{font-size:10pt;color:#828282}.title{overflow:hidden}.subtext{font-size:7pt}a:link{color:#000;text-decoration:none}.votearrow{width:10px;height:10px;margin:3px 2px 6px}</style></head><body><center><table id=main border=0 cellpadding=0 cellspacing=0 width="85%" bgcolor="#f6f6ef"><tr><td bgcolor="#ff6600"><table border=0 cellpadding=0 cellspacing=0 width="100%" style="padding:2px"><tr><td style="line-height:12pt;height:10px"><b><a href=n>News</a></b></td><td id=login style="text-align:right;padding-right:4px">login</td></tr></table></td></tr><tr style="height:10px"></tr><tr><td><table border=0 cellpadding=0 cellspacing=0><tr class=athing><td align=right valign=top class=title>1.</td><td valign=top class=votelinks><center><a href=v><div class=votearrow></div></a></center></td><td class=title><a id=t1 href=x>A story about pumpkins</a></td></tr><tr><td colspan=2></td><td class=subtext>12 points</td></tr></table></td></tr></table></center></body></html>
+@eval main.offsetWidth + ' ' + (t1.getBoundingClientRect().x - main.getBoundingClientRect().x < 60) + ' ' + (Math.round(login.getBoundingClientRect().right) >= 730) ==> 666 true true
+@px 400 12 ==> ff6600

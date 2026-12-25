@@ -1,8 +1,8 @@
 /*
  * winmm.c - winmm.dll for Windows programs (user mode, inside portals.dll):
  * waveOut* (playback), waveIn* (capture), PlaySound / sndPlaySound, the
- * multimedia timer (timeGetTime, timeSetEvent ...) and harmless answers for
- * MIDI, mixer, aux, joystick and MCI ("no such device").
+ * multimedia timer (timeGetTime, timeSetEvent ...), joyGetPosEx and harmless answers for
+ * MIDI, mixer, aux and MCI ("no such device").
  *
  * Sound goes to the kernel mixer through system calls 0x1C00.. (see
  * ../wave_abi.h); several programs (and several streams of one program)
@@ -35,6 +35,7 @@
  */
 #include "../../../src/user/user.h"
 #include "../wave_abi.h"
+#include "../../xinput/gamepad_abi.h"
 
 typedef u32 DWORD, UINT, MMRESULT;
 typedef u16 WORD;
@@ -54,6 +55,8 @@ USER_SYSCALL(NtSndCtl, 0x1C05);
 USER_SYSCALL(NtSndInfo, 0x1C06);
 USER_SYSCALL(NtSndBeep, 0x1C07);
 USER_SYSCALL(NtSndMaster, 0x1C08);
+USER_SYSCALL(NtSndDevs, 0x1C09);
+USER_SYSCALL(NtSndOpenOn, 0x1C0C);
 
 #define MMSYSERR_NOERROR      0
 #define MMSYSERR_ERROR        1
@@ -167,6 +170,19 @@ static int parse_fmt(const WAVEFORMATEX *wf, snd_fmt *f)
     return 0;
 }
 
+/* waveOut / waveIn device numbers: 0 is the default device, the others follow in the order they came. NULL = how many. */
+static UINT wave_dev(int in, UINT nth, snd_dev *out)
+{
+    snd_dev d;
+    UINT n = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (u64 i = 0; NtSndDevs(i, &d) == 0; i++) {
+            if (!((d.dirs >> in) & 1) || (int)((d.deflt >> in) & 1) == pass) continue;
+            if (out && n == nth) { *out = d; return 1; }
+            n++;
+        }
+    return out ? 0 : n;
+}
 static int have_device(int capture)
 {
     snd_info i;
@@ -179,6 +195,7 @@ static int have_device(int capture)
 typedef struct wdev {
     u32 magic;                      /* 'WOUT' or 'WIN_' */
     int in;
+    UINT id;                        /* the device number it was opened with */
     u64 kh;
     snd_fmt f;
     u32 avg;                        /* bytes per second */
@@ -380,7 +397,8 @@ static MMRESULT wave_open(HANDLE *ph, UINT dev, const WAVEFORMATEX *wf, DWORD_PT
 {
     kinit();
     snd_fmt f;
-    if (dev != WAVE_MAPPER && dev != 0) return MMSYSERR_BADDEVICEID;
+    snd_dev sd = { 0 };
+    if (dev != WAVE_MAPPER && !wave_dev(in, dev, &sd)) return MMSYSERR_BADDEVICEID;
     if (!have_device(in)) return dev == WAVE_MAPPER ? MMSYSERR_NODRIVER : MMSYSERR_BADDEVICEID;
     if (parse_fmt(wf, &f)) return WAVERR_BADFORMAT;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
@@ -396,7 +414,8 @@ static MMRESULT wave_open(HANDLE *ph, UINT dev, const WAVEFORMATEX *wf, DWORD_PT
     w->f = f;
     w->avg = f.rate * f.block;
     w->cbtype = ct; w->cb = cb; w->inst = inst;
-    u64 r = NtSndOpen((u64)in, &f, (u64)(in ? 500 : 250), &w->kh);
+    u64 r = NtSndOpenOn((u64)in, &f, (u64)(in ? 500 : 250), &w->kh, (u64)(dev == WAVE_MAPPER || dev == 0 ? 0 : sd.id));     /* number 0 follows the default device */
+    w->id = dev == WAVE_MAPPER ? 0 : dev;
     if (r) { proc_free(w); return r == ~0ull ? MMSYSERR_NODRIVER : (MMRESULT)r; }
     int slot = -1;
     ulock(&tab_lk);
@@ -510,7 +529,7 @@ static MMRESULT wave_pos(HANDLE h, MMTIME *t, UINT cb, int in)
 static MMRESULT wave_caps(UINT_PTR_ dev, void *caps, UINT cb, int in, int wide);
 
 /* ---- waveOut ------------------------------------------------------------------------ */
-static UINT WINAPI waveOutGetNumDevs(void) { return have_device(0) ? 1 : 0; }
+static UINT WINAPI waveOutGetNumDevs(void) { return wave_dev(0, 0, NULL); }
 static MMRESULT WINAPI waveOutOpen(HANDLE *ph, UINT dev, const WAVEFORMATEX *wf, DWORD_PTR cb, DWORD_PTR inst, DWORD fl)
 { return wave_open(ph, dev, wf, cb, inst, fl, 0); }
 static MMRESULT WINAPI waveOutClose(HANDLE h) { return wave_close(h, 0); }
@@ -563,12 +582,12 @@ static MMRESULT WINAPI waveOutGetVolume(HANDLE h, DWORD *vol)
 }
 static MMRESULT WINAPI waveOutGetDevCapsA(UINT_PTR_ dev, void *c, UINT cb) { return wave_caps(dev, c, cb, 0, 0); }
 static MMRESULT WINAPI waveOutGetDevCapsW(UINT_PTR_ dev, void *c, UINT cb) { return wave_caps(dev, c, cb, 0, 1); }
-static MMRESULT WINAPI waveOutGetID(HANDLE h, UINT *id) { if (!wget(h, 0)) return MMSYSERR_INVALHANDLE; if (!id) return MMSYSERR_INVALPARAM; *id = 0; return 0; }
+static MMRESULT WINAPI waveOutGetID(HANDLE h, UINT *id) { wdev *w = wget(h, 0); if (!w) return MMSYSERR_INVALHANDLE; if (!id) return MMSYSERR_INVALPARAM; *id = w->id; return 0; }
 static MMRESULT WINAPI waveOutNotSupported(HANDLE h, DWORD *p) { (void)h; (void)p; return MMSYSERR_NOTSUPPORTED; }
 static MMRESULT WINAPI waveOutMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b) { (void)h; (void)m; (void)a; (void)b; return MMSYSERR_NOTSUPPORTED; }
 
 /* ---- waveIn ---------------------------------------------------------------------------- */
-static UINT WINAPI waveInGetNumDevs(void) { return have_device(1) ? 1 : 0; }
+static UINT WINAPI waveInGetNumDevs(void) { return wave_dev(1, 0, NULL); }
 static MMRESULT WINAPI waveInOpen(HANDLE *ph, UINT dev, const WAVEFORMATEX *wf, DWORD_PTR cb, DWORD_PTR inst, DWORD fl)
 { return wave_open(ph, dev, wf, cb, inst, fl, 1); }
 static MMRESULT WINAPI waveInClose(HANDLE h) { return wave_close(h, 1); }
@@ -603,7 +622,7 @@ static MMRESULT WINAPI waveInStop(HANDLE h)
 }
 static MMRESULT WINAPI waveInGetDevCapsA(UINT_PTR_ dev, void *c, UINT cb) { return wave_caps(dev, c, cb, 1, 0); }
 static MMRESULT WINAPI waveInGetDevCapsW(UINT_PTR_ dev, void *c, UINT cb) { return wave_caps(dev, c, cb, 1, 1); }
-static MMRESULT WINAPI waveInGetID(HANDLE h, UINT *id) { if (!wget(h, 1)) return MMSYSERR_INVALHANDLE; if (!id) return MMSYSERR_INVALPARAM; *id = 0; return 0; }
+static MMRESULT WINAPI waveInGetID(HANDLE h, UINT *id) { wdev *w = wget(h, 1); if (!w) return MMSYSERR_INVALHANDLE; if (!id) return MMSYSERR_INVALPARAM; *id = w->id; return 0; }
 static MMRESULT WINAPI waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b) { (void)h; (void)m; (void)a; (void)b; return MMSYSERR_NOTSUPPORTED; }
 
 /* WAVEOUTCAPS / WAVEINCAPS (packed): wMid, wPid, vDriverVersion, szPname[32],
@@ -611,8 +630,10 @@ static MMRESULT WINAPI waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
 static MMRESULT wave_caps(UINT_PTR_ dev, void *caps, UINT cb, int in, int wide)
 {
     snd_info i;
-    if (dev != WAVE_MAPPER && dev != 0xFFFFFFFFFFFFFFFFull && dev != 0 && !wget((HANDLE)dev, in)) return MMSYSERR_BADDEVICEID;
-    if (NtSndInfo(&i) != 0 || !(in ? i.capture : i.present)) return MMSYSERR_BADDEVICEID;
+    snd_dev sd;
+    UINT id = dev == WAVE_MAPPER || dev == 0xFFFFFFFFFFFFFFFFull ? 0 : dev < 256 ? (UINT)dev : wget((HANDLE)dev, in) ? wget((HANDLE)dev, in)->id : 0xFFFF;
+    if (!wave_dev(in, id, &sd)) return MMSYSERR_BADDEVICEID;
+    memcpy(i.desc, sd.desc, sizeof i.desc);
     if (!caps) return MMSYSERR_INVALPARAM;
     u8 b[84];
     memset(b, 0, sizeof b);
@@ -951,9 +972,80 @@ static MMRESULT WINAPI timeKillEvent(UINT id)
 
 /* ---- devices Portals does not have yet: MIDI, mixer, aux, joystick, MCI ---------------------------- */
 static UINT WINAPI zero_devs(void) { return 0; }
-static MMRESULT WINAPI no_driver4(u64 a, u64 b, u64 c, u64 d) { (void)a; (void)b; (void)c; (void)d; return MMSYSERR_NODRIVER; }
 static MMRESULT WINAPI bad_device4(u64 a, u64 b, u64 c, u64 d) { (void)a; (void)b; (void)c; (void)d; return MMSYSERR_BADDEVICEID; }
-static MMRESULT WINAPI joy_unplugged(u64 a, u64 b) { (void)a; (void)b; return 167; }    /* JOYERR_UNPLUGGED */
+/* ---- joysticks: the kernel's list of game controllers (drivers/input/gamepad_sys.c) ---- */
+USER_SYSCALL(MmGamepad, 0x1E60);
+#define JOYERR_PARMS 165
+#define JOYERR_UNPLUGGED 167
+typedef struct { DWORD dwSize, dwFlags, dwXpos, dwYpos, dwZpos, dwRpos, dwUpos, dwVpos, dwButtons, dwButtonNumber, dwPOV, r1, r2; } JOYINFOEX_;
+static int joy_info(u64 id, pad_info *i) { return id < 16 && MmGamepad((u64)PADOP_ENUM, id, i, 0ull) == 0; }
+static UINT WINAPI joyGetNumDevs(void) { return 16; }            /* how many there could be, as on Windows */
+/* winmm's six axes: X Y Z R U V. R is Rz; a pad without Rz (Xbox) has its right stick on U and R. */
+static void joy_axes(const pad_info *i, const pad_state *s, DWORD *a)
+{
+    int rz = (i->axis_mask >> PAD_AX_RZ) & 1;
+    a[0] = s->ax[PAD_AX_X]; a[1] = s->ax[PAD_AX_Y]; a[2] = s->ax[PAD_AX_Z];
+    a[3] = s->ax[rz ? PAD_AX_RZ : PAD_AX_RY]; a[4] = s->ax[PAD_AX_RX]; a[5] = rz ? s->ax[PAD_AX_RY] : 0;
+    if (!((i->axis_mask >> PAD_AX_Z) & 1) && ((i->axis_mask >> PAD_AX_S0) & 1)) a[2] = s->ax[PAD_AX_S0];      /* a throttle */
+}
+static MMRESULT WINAPI joyGetPosEx(UINT id, JOYINFOEX_ *j)
+{
+    pad_info i; pad_state s;
+    if (!j || j->dwSize < sizeof *j) return JOYERR_PARMS;
+    if (id >= 16) return JOYERR_PARMS;
+    if (!joy_info(id, &i) || MmGamepad((u64)PADOP_STATE, (u64)i.id, &s, 0ull)) return JOYERR_UNPLUGGED;
+    DWORD a[6];
+    joy_axes(&i, &s, a);
+    j->dwXpos = a[0]; j->dwYpos = a[1]; j->dwZpos = a[2]; j->dwRpos = a[3]; j->dwUpos = a[4]; j->dwVpos = a[5];
+    j->dwButtons = s.buttons;
+    j->dwButtonNumber = 0;
+    for (u32 b = s.buttons; b; b &= b - 1) j->dwButtonNumber++;
+    j->dwPOV = i.npov && s.pov[0] >= 0 ? (DWORD)s.pov[0] : 0xFFFF;
+    return 0;
+}
+static MMRESULT WINAPI joyGetPos(UINT id, DWORD *o)              /* JOYINFO: x, y, z, buttons */
+{
+    JOYINFOEX_ j = { .dwSize = sizeof j };
+    if (!o) return MMSYSERR_INVALPARAM;
+    MMRESULT r = joyGetPosEx(id, &j);
+    if (r) return r;
+    o[0] = j.dwXpos; o[1] = j.dwYpos; o[2] = j.dwZpos; o[3] = j.dwButtons & 15;
+    return 0;
+}
+static MMRESULT joy_caps(u64 id, u8 *c, UINT cb, int wide)
+{
+    pad_info i;
+    u32 need = wide ? 728 : 404, n = wide ? 64 : 32;             /* JOYCAPSW / JOYCAPSA */
+    if (!c || cb < 4) return JOYERR_PARMS;
+    if (id == (u64)-1) id = 0;
+    if (id >= 16) return MMSYSERR_NODRIVER;
+    if (!joy_info(id, &i)) return JOYERR_PARMS;
+    u8 b[728];
+    memset(b, 0, sizeof b);
+    *(u16 *)b = i.vid; *(u16 *)(b + 2) = i.pid;
+    if (wide) for (int k = 0; k < 31 && i.name[k]; k++) ((wchar *)(b + 4))[k] = (u8)i.name[k];
+    else memcpy(b + 4, i.name, 31);
+    u32 *v = (u32 *)(b + 4 + n);
+    int rz = (i.axis_mask >> PAD_AX_RZ) & 1, naxes = i.naxes > 6 ? 6 : i.naxes;
+    u32 caps = 0;
+    if (i.axis_mask & (1u << PAD_AX_Z | 1u << PAD_AX_S0)) caps |= 1;             /* JOYCAPS_HASZ, HASR, HASU, HASV, HASPOV, POV4DIR, POVCTS */
+    if (rz || (i.axis_mask >> PAD_AX_RY & 1)) caps |= 2;
+    if (i.axis_mask >> PAD_AX_RX & 1) caps |= 4;
+    if (rz && (i.axis_mask >> PAD_AX_RY & 1)) caps |= 8;
+    if (i.npov) caps |= 0x10 | 0x20;
+    u32 vals[19] = { 0, 65535, 0, 65535, 0, 65535, (u32)i.nbtn, 10, 1000, 0, 65535, 0, 65535, 0, 65535, caps, 6, (u32)naxes, 32 };
+    memcpy(v, vals, sizeof vals);
+    if (cb > need) cb = need;
+    memcpy(c, b, cb);
+    return 0;
+}
+static MMRESULT WINAPI joyGetDevCapsA(u64 id, u8 *c, UINT cb) { return joy_caps(id, c, cb, 0); }
+static MMRESULT WINAPI joyGetDevCapsW(u64 id, u8 *c, UINT cb) { return joy_caps(id, c, cb, 1); }
+static MMRESULT WINAPI joyGetThreshold(UINT id, UINT *t) { pad_info i; if (!t) return JOYERR_PARMS; *t = 0; return joy_info(id, &i) ? 0 : JOYERR_PARMS; }
+static MMRESULT WINAPI joySetThreshold(UINT id, UINT t) { pad_info i; (void)t; return joy_info(id, &i) ? 0 : JOYERR_PARMS; }
+static MMRESULT WINAPI joySetCapture(void *w, UINT id, UINT p, BOOL c) { (void)w; (void)id; (void)p; (void)c; return JOYERR_UNPLUGGED; }
+static MMRESULT WINAPI joyReleaseCapture(UINT id) { (void)id; return 0; }
+static void WINAPI joyConfigChanged_(void) { }
 static MMRESULT WINAPI mci_unsupported(u64 a, u64 b, u64 c, u64 d) { (void)a; (void)b; (void)c; (void)d; return 261; }   /* MCIERR_UNRECOGNIZED_COMMAND */
 static BOOL WINAPI mciGetErrorStringA(DWORD e, char *s, UINT n)
 {
@@ -993,12 +1085,12 @@ static const export_t winmm_exports[] = {
     { "timeGetTime", (void *)WINAPI_timeGetTime }, E(timeBeginPeriod), E(timeEndPeriod), E(timeGetDevCaps),
     E(timeGetSystemTime), E(timeSetEvent), E(timeKillEvent),
     { "midiOutGetNumDevs", (void *)zero_devs }, { "midiInGetNumDevs", (void *)zero_devs }, { "auxGetNumDevs", (void *)zero_devs },
-    { "mixerGetNumDevs", (void *)zero_devs }, { "joyGetNumDevs", (void *)zero_devs },
+    { "mixerGetNumDevs", (void *)zero_devs },
     { "midiOutOpen", (void *)bad_device4 }, { "midiInOpen", (void *)bad_device4 }, { "midiOutGetDevCapsA", (void *)bad_device4 },
     { "midiOutGetDevCapsW", (void *)bad_device4 }, { "mixerOpen", (void *)bad_device4 }, { "mixerGetDevCapsA", (void *)bad_device4 },
     { "mixerGetDevCapsW", (void *)bad_device4 }, { "auxGetDevCapsA", (void *)bad_device4 }, { "auxGetDevCapsW", (void *)bad_device4 },
-    { "joyGetDevCapsA", (void *)no_driver4 }, { "joyGetDevCapsW", (void *)no_driver4 },
-    { "joyGetPos", (void *)joy_unplugged }, { "joyGetPosEx", (void *)joy_unplugged },
+    E(joyGetNumDevs), E(joyGetDevCapsA), E(joyGetDevCapsW), E(joyGetPos), E(joyGetPosEx), E(joyGetThreshold), E(joySetThreshold),
+    E(joySetCapture), E(joyReleaseCapture), { "joyConfigChanged", (void *)joyConfigChanged_ },
     { "mciSendStringA", (void *)mci_unsupported }, { "mciSendStringW", (void *)mci_unsupported },
     { "mciSendCommandA", (void *)mci_unsupported }, { "mciSendCommandW", (void *)mci_unsupported },
     E(mciGetErrorStringA), E(mciGetErrorStringW),

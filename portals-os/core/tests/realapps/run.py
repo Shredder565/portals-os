@@ -13,7 +13,7 @@ ap.add_argument('--cache', default=os.environ.get('REALAPPS_CACHE', CORE + '/out
 ap.add_argument('--only', default='', help='comma separated: programs (first word of a case) to run')
 ap.add_argument('--timeout', type=int, default=int(os.environ.get('TIMEOUT', '600')))
 ap.add_argument('--keep', action='store_true', help='keep the downloads and the unpacked files')
-a = ap.parse_args()
+a = ap.parse_args(None if __name__ == '__main__' else [])      # (net.py imports this file)
 W = a.cache
 os.makedirs(W, exist_ok=True)
 
@@ -61,7 +61,7 @@ def one(pkg, pattern):
     return m
 
 RT = [('conda-vc14_runtime', '**/vcruntime140.dll'), ('conda-vc14_runtime', '**/vcruntime140_1.dll'), ('conda-vc14_runtime', '**/msvcp140.dll')]
-def C(name, toolchain, files, cmds, group='tools', rt=False, live=None): return dict(name=name, toolchain=toolchain, files=files, cmds=cmds, group=group, rt=rt, live=live)
+def C(name, toolchain, files, cmds, group='tools', rt=False, live=None, skip=()): return dict(name=name, toolchain=toolchain, files=files, cmds=cmds, group=group, rt=rt, live=live, skip=skip)      # skip: what a copied folder leaves out
 
 def tk_live(q):
     """Type and click like a person, and look at the screen: the canvas must show its shapes, the entry its text."""
@@ -82,9 +82,77 @@ def tk_live(q):
     return bad
 
 
+def places(q, rx):
+    """the line that says where the controls are: {name: (x, y)}"""
+    m = q.wait(rx)
+    return {k: (int(x), int(y)) for k, x, y in re.findall(r'(\w+)=(\d+),(\d+)', m[0])} if m else {}
+def expect(q, bad, what, rx):
+    if not q.wait(rx, 60): bad.append(what)
+def near(p, rgb, tol=3): return all(abs(a_ - b) <= tol for a_, b in zip(p, rgb))
+
+def qt_live(q):
+    at = places(q, r'qt ready .*')
+    if not at: return ['the window did not come up']
+    bad, px = [], q.screen()
+    x, y = at['canvas']
+    for dx, dy, rgb, what in ((50, 50, (255, 165, 0), 'the orange circle'), (140, 50, (0, 0, 255), 'the blue square'), (5, 110, (255, 255, 255), 'the white canvas')):
+        if not near(px(x + dx, y + dy), rgb): bad.append(f'{what} is not on the screen: {px(x + dx, y + dy)}')
+    q.keys('shift-h i spc x ret'); expect(q, bad, 'the typed text did not arrive', r'entry=Hi x')
+    q.click(at['button'], 20, 12); expect(q, bad, 'the button did not answer', r'button pressed')
+    q.click(at['check'], 12, 12); expect(q, bad, 'the check box did not answer', r'check True')
+    q.click(at['combo'], 20, 12); time.sleep(1); q.keys('down ret'); expect(q, bad, 'the combo box did not answer', r'combo two')
+    q.click(at['list'], 40, 40); expect(q, bad, 'the list did not answer', r'list item 1')
+    q.keys('ctrl-h'); expect(q, bad, 'the shortcut did not arrive', r'menu hello')
+    q.keys('alt-f'); time.sleep(1); q.keys('d'); time.sleep(3); q.keys('ret'); expect(q, bad, 'the message box did not answer', r'answer Yes')
+    q.keys('alt-f'); time.sleep(1); q.keys('q'); expect(q, bad, 'the window did not close', r'closing')
+    return bad
+
+def wx_live(q):
+    at = places(q, r'wx ready .*')
+    if not at: return ['the window did not come up']
+    bad = []
+    q.keys('shift-h i ret'); expect(q, bad, 'EDIT: the typed text did not arrive', r'entry=Hi')
+    q.keys('alt-p'); expect(q, bad, 'BUTTON: Alt+P did not press it', r'button')
+    q.click(at['c'], 6, 7); expect(q, bad, 'BUTTON: the check box did not answer', r'check True')
+    q.click(at['ch'], 20, 12); time.sleep(1); q.keys('down ret'); expect(q, bad, 'COMBOBOX did not answer', r'choice two')
+    q.click(at['sp'], 30, 6); expect(q, bad, 'msctls_updown32 did not answer', r'spin 6')
+    q.click(at['tr'], 80, 60); expect(q, bad, 'SysTreeView32 did not answer', r'tree Apple')
+    q.click(at['l'], 60, 64); expect(q, bad, 'SysListView32 did not answer', r'list file 1')
+    q.click(at['cl'], 8, 42); expect(q, bad, 'LISTBOX (owner drawn) did not answer', r'checklist 2 True')
+    q.click(at['rb'], 85, 28); expect(q, bad, 'the radio buttons did not answer', r'radio Green')
+    q.click(at['sl'], 200, 12); expect(q, bad, 'msctls_trackbar32 did not answer', r'slider \d+')
+    q.click(at['nb'], 15, -20); expect(q, bad, 'ToolbarWindow32 did not answer', r'tool 1')
+    q.keys('ctrl-h'); expect(q, bad, 'the accelerator did not arrive', r'menu hello')
+    q.keys('alt-f'); time.sleep(1); q.keys('m'); time.sleep(3); q.keys('ret'); expect(q, bad, 'the message box did not answer', r'answer yes')
+    q.click(at['nb'], 115, 15); expect(q, bad, 'SysTabControl32 did not answer', r'page 1')
+    time.sleep(3)
+    px, (x, y) = q.screen(), at['nb']
+    for dx, dy, rgb, what in ((84, 118, (255, 165, 0), 'the circle'), (64, 280, (0, 255, 255), 'the region'), (94, 270, (255, 255, 255), 'the hole in the region')):
+        if not near(px(x + dx, y + dy), rgb): bad.append(f'{what} is not on the screen: {px(x + dx, y + dy)}')
+    q.keys('alt-f4'); expect(q, bad, 'the window did not close', r'closing')
+    return bad
+
+def sdl_live(q):
+    if not q.wait(r'sdl ready'): return ['the window did not come up']
+    bad = []
+    m = re.search(r'class pygame, process \d+\) at .* client at (\d+),(\d+)', q.log())
+    x, y = int(m[1]), int(m[2])
+    px = q.screen()
+    if px(x + 100, y + 280) != (0, 200, 0): bad.append(f'the rectangle is not on the screen: {px(x + 100, y + 280)}')
+    q.keys('shift-z'); expect(q, bad, 'the key did not arrive', r"key z 'Z'")
+    q.click((x, y), 200, 30); expect(q, bad, 'the click did not arrive', r'click \(200, 30\) 1')
+    q.keys('f'); expect(q, bad, 'no full screen', r'display mode 640x480'); time.sleep(3)
+    px = q.screen()
+    if px(100, 280) != (0, 200, 0) or px(320, 470) != (90, 20, 20): bad.append(f'full screen: the picture does not fill it: {px(100, 280)} {px(320, 470)}')
+    q.keys('f'); expect(q, bad, 'the display mode did not come back', r'display mode (?!640x480)')
+    q.keys('esc'); expect(q, bad, 'the program did not end', r'bye')
+    return bad
+
 # cmds: (command line, exit code, [text that must be in the output, or a compiled regular expression])
 # %D = the program's folder on D:, D:\w = the files/ folder
 R = re.compile
+PY = [('conda-python', 'python.exe'), ('conda-python', 'python315.dll'), ('conda-python', 'python3.dll'), ('conda-libzlib', '**/zlib.dll')]
+SITE = 'lib/python/site-packages/'
 CASES = [
     C('ninja', 'MSVC C++, static CRT', [('ninja', '**/ninja.exe')], [
         (r'%D\ninja.exe --version', 0, ['1.13.2']),
@@ -147,6 +215,19 @@ CASES = [
     C('python', 'MSVC C, UCRT DLLs', [('conda-python', 'python.exe'), ('conda-python', 'python315.dll'), ('conda-python', 'python3.dll'), ('conda-libzlib', '**/zlib.dll')], [
         (r'%D\python.exe --version', 0, ['Python 3.15.3']),
         (r'%D\python.exe D:\w\python.py', 0, ['3.15.3 win32', '[0, 1, 4, 9, 16]', 'child', '42', "3 ['x.txt']", '900150983cd24fb0d6963f7d28e17f72 True', "b'hi'", "b'yo'", 'caught division by zero'])], 'python', rt=True),
+    C('python-qt', 'Qt 6.12 Widgets (PySide6; MSVC C++); a GUI program', PY + [('shiboken6', 'shiboken6', SITE + 'shiboken6'), *(('pyside6-essentials', 'PySide6/' + f, SITE + 'PySide6') for f in ('Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'QtCore.pyd', 'QtGui.pyd',
+        'QtWidgets.pyd', 'pyside6.abi3.dll', '__init__.py', '_config.py', '_git_pyside_version.py', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'msvcp140_codecvt_ids.dll')),
+        ('pyside6-essentials', 'PySide6/plugins/platforms/qwindows.dll', SITE + 'PySide6/plugins/platforms'), ('pyside6-essentials', 'PySide6/plugins/styles', SITE + 'PySide6/plugins/styles')],
+        [(r'%D\python.exe D:\w\qt_t.py', 0, ['qt core 6.12.1', 'app windows windows11', 'bye 0'])], 'qt', rt=True, live=qt_live, skip=('include', '*.lib', '*.pyi')),
+    C('python-wx', 'wxWidgets 3.4 (wxPython; MSVC C++), native controls; a GUI program', PY + [('wxpython', 'wx', SITE + 'wx')],
+        [(r'%D\python.exe D:\w\wx_t.py', 0, ['wx 4.4.0 msw', 'bye'])], 'wx', rt=True, live=wx_live, skip=('include', 'locale', 'py', 'tools', 'svg', '*.pyi', '*ribbon*', '*webview*', '*html2*', 'libcairo*', 'WebView2*')),
+    C('python-sdl', 'SDL 2.32 (pygame-ce; MSVC C); a GUI program', PY + [('pygame-ce', 'pygame', SITE + 'pygame')],
+        [(r'%D\python.exe D:\w\sdl_t.py', 0, ['driver windows', 'fullscreen (640, 480) True', 'fullscreen (640, 480) False', 'key escape', 'bye'])], 'sdl', rt=True, live=sdl_live, skip=('tests', 'docs', 'examples', '*.pyi')),
+    C('msi-ccswitch', "a Windows Installer package made with WiX 3 (x64, per user), by our msiexec; its program is not started: it needs WebView2", [('cc-switch-setup', '**/*.msi')], [
+        (r'C:\PORTALS\SYSTEM\msiexec.exe /i %D\cc-switch-v4.0.47-windows.msi /qn INSTALLDIR=D:\ccs WVRTINSTALLED=1', 0, []),
+        (r'cmd /c dir D:\ccs', 0, ['cc-switch.exe', R(r'56\D?966\D?144')]),
+        (r'C:\PORTALS\SYSTEM\msiexec.exe /x %D\cc-switch-v4.0.47-windows.msi /qn', 0, []),
+        (r'cmd /c if exist D:\ccs\cc-switch.exe (exit 1) else exit 0', 0, [])], 'msi'),
     C('node', 'MSVC C++ (V8), static CRT', [('conda-nodejs', 'node.exe')], [
         (r'%D\node.exe --version', 0, ['v24.24.0']),
         (r'%D\node.exe D:\w\node.js', 0, ['win32 10.0.22631', 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', 'from cmd', 'worker 6', 'served /x', 'async 33', 'timer', 'exit 0', '1. Januar 1970'])], 'node'),
@@ -166,13 +247,14 @@ class Live:
     def log(self):
         if not os.path.exists(self.out + '/serial.log'): return ''
         return open(self.out + '/serial.log', 'rb').read().decode('utf-8', 'replace').replace('\r', '')
-    def wait(self, rx):
-        limit = min(self.end, time.time() + 300)
-        while time.time() < limit and self.proc.poll() is None:
+    def wait(self, rx, secs=300):
+        limit = min(self.end, time.time() + secs)
+        while True:
+            over = time.time() >= limit or self.proc.poll() is not None        # looked at before the log: the machine may write its last line and power off in between
             m = re.compile(rx).search(self.log(), self.pos)
             if m: self.pos = m.end(); return m
+            if over: return None
             time.sleep(0.5)
-        return None
     def mon(self, c):
         try:
             self.s.sendall((c + '\n').encode()); time.sleep(0.4)
@@ -183,6 +265,9 @@ class Live:
         while x > 0 or y > 0:
             dx, dy = min(x, 100), min(y, 100)
             self.mon(f'mouse_move {dx} {dy}'); x -= dx; y -= dy
+    def click(self, at, dx=0, dy=0): self.move(at[0] + dx, at[1] + dy); self.mon('mouse_button 1'); self.mon('mouse_button 0'); time.sleep(0.5)
+    def keys(self, ks):
+        for k in ks.split(): self.mon('sendkey ' + k)
     def screen(self):
         f = self.out + '/screen.ppm'
         self.mon('screendump ' + f); time.sleep(2)
@@ -191,7 +276,8 @@ class Live:
         w, o = int(h[1]), h.end()
         return lambda x, y: tuple(d[o + 3 * (y * w + x):o + 3 * (y * w + x) + 3])
 
-def boot(group, cases, mem):
+def boot(group, cases, mem, prep=None, pre=(), net=('-net', 'none'), room=24):
+    """prep(folder of the data disk), pre: first lines of the script, net: QEMU's network, room: free MB on D:  (net.py)"""
     out = f'{W}/{group}'
     shutil.rmtree(out, ignore_errors=True)
     disk = out + '/d'
@@ -204,15 +290,16 @@ def boot(group, cases, mem):
             os.makedirs(d)
             for pkg, pat, *sub in c['files'] + (RT if c['rt'] else []):
                 f, t = one(pkg, pat)[0], d + '/' + (sub[0] if sub else '')
-                if os.path.isdir(f): shutil.copytree(f, t); continue
+                if os.path.isdir(f): shutil.copytree(f, t, ignore=shutil.ignore_patterns(*c['skip'], '__pycache__')); continue
                 os.makedirs(t, exist_ok=True)
-                shutil.copy(f, t + '/' + os.path.basename(f).lower())
-            if c['name'] == 'python':
-                shutil.copytree(one('conda-python', 'lib/python')[0], d + '/lib/python', ignore=shutil.ignore_patterns('test', 'idlelib', 'Tools', '__pycache__', 'config*', 'lib2to3', 'ensurepip', 'turtledemo'))
+                shutil.copy(f, t + '/' + (os.path.basename(f) if sub else os.path.basename(f).lower()))
+            if c['name'].startswith('python'):
+                shutil.copytree(one('conda-python', 'lib/python')[0], d + '/lib/python', dirs_exist_ok=True, ignore=shutil.ignore_patterns('test', 'idlelib', 'Tools', '__pycache__', 'config-*', 'lib2to3', 'turtledemo', *([] if prep else ['ensurepip'])))
             run.append(c)
         except Skip as e: print(f"SKIP {c['name']}: {e}")
     if not run: return []
-    script = ['set NO_COLOR=1']
+    if prep: prep(disk)
+    script = ['set NO_COLOR=1', *pre]
     for c in run:
         for cmd, _, _ in c['cmds']: script.append('echo @@CASE ' + c['name']); script.append(cmd.replace('%D', 'D:\\' + c['name']))
     script += ['echo @@CASE end', 'mem', 'shutdown']
@@ -221,20 +308,27 @@ def boot(group, cases, mem):
     sh('mformat', '-i', esp, '-T', str(96 * 2048), '-h', '64', '-s', '32', '-v', 'PORTALS', '::')
     sh('mmd', '-i', esp, '::/EFI', '::/EFI/BOOT', '::/PORTALS', '::/PORTALS/APPS', '::/PORTALS/SYSTEM')
     sh('mcopy', '-i', esp, CORE + '/out/BOOTX64.EFI', '::/EFI/BOOT/BOOTX64.EFI')
-    sh('mcopy', '-i', esp, CORE + '/out/apps/cmd.exe', '::/PORTALS/APPS/')
+    sh('mcopy', '-i', esp, CORE + '/out/apps/cmd.exe', *([CORE + '/out/apps/certutil.exe'] if prep else []), '::/PORTALS/APPS/')
+    if prep and os.path.exists(CORE + '/out/system/certs.pem'): sh('mcopy', '-i', esp, CORE + '/out/system/certs.pem', '::/PORTALS/SYSTEM/')
+    if group in ('qt', 'wx', 'sdl', 'msi'):                          # the fonts and the DLLs beside the built-in ones, as on an installed system
+        sh('mmd', '-i', esp, '::/PORTALS/FONTS')
+        sh('mcopy', '-i', esp, *glob.glob(CORE + '/out/fonts/*'), '::/PORTALS/FONTS/')
+        sh('mcopy', '-i', esp, *glob.glob(CORE + '/out/system/*.dll'), CORE + '/out/system/msiexec.exe', '::/PORTALS/SYSTEM/')
     open(out + '/startup.txt', 'w').write('\n'.join(script) + '\n')
     sh('mcopy', '-i', esp, out + '/startup.txt', '::/PORTALS/STARTUP.TXT')
     sh('python3', CORE + '/tools/mkgpt.py', out + '/c.img', esp)
     os.remove(esp)
     size = sum(os.path.getsize(os.path.join(r, f)) + 8192 for r, _, fs in os.walk(disk) for f in fs)
-    sh('mkfs.fat', '-C', '-F', '32', '-n', 'DATA', out + '/d.img', str(max(66 << 10, size * 11 // 10240 + (24 << 10))))
+    sh('mkfs.fat', '-C', '-F', '32', '-n', 'DATA', out + '/d.img', str(max(66 << 10, size * 11 // 10240 + (room << 10))))
     sh('bash', '-c', 'mcopy -s -i "$0" "$1"/* ::/', out + '/d.img', disk)
     shutil.rmtree(disk)
     code = os.environ.get('OVMF_CODE', '/usr/share/OVMF/OVMF_CODE_4M.fd')
     shutil.copy(os.environ.get('OVMF_VARS', '/usr/share/OVMF/OVMF_VARS_4M.fd'), out + '/vars.fd')
-    q = ['qemu-system-x86_64', '-machine', 'q35', '-m', str(mem), '-smp', '2', '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={out}/vars.fd',
+    # (numpy needs more than QEMU's default CPU. No AVX2: QEMU 8.2 without KVM reads all of VPMASKMOVD's 32 bytes, also those masked
+    # out, and so faults at the end of a buffer where a processor does not; the search functions of Node's C++ library use it)
+    q = ['qemu-system-x86_64', '-machine', 'q35', '-m', str(mem), '-smp', '2', *(['-cpu', 'max,-avx2'] if prep else []), '-drive', f'if=pflash,format=raw,readonly=on,file={code}', '-drive', f'if=pflash,format=raw,file={out}/vars.fd',
          '-drive', f'format=raw,file={out}/c.img', '-drive', f'if=none,id=dd,format=raw,file={out}/d.img', '-device', 'virtio-blk-pci,drive=dd', '-serial', f'file:{out}/serial.log',
-         '-display', 'none', '-net', 'none', '-no-reboot', '-monitor', f'unix:{out}/mon,server,nowait'] + os.environ.get('QEMU_EXTRA', '').split()
+         '-display', 'none', *net, '-no-reboot', '-monitor', f'unix:{out}/mon,server,nowait'] + os.environ.get('QEMU_EXTRA', '').split()
     p = subprocess.Popen(q, stdout=subprocess.DEVNULL, stderr=open(out + '/qemu.err', 'w'))
     t0 = time.time()
     live = {}
@@ -255,7 +349,7 @@ def boot(group, cases, mem):
         for k, (cmd, code_, want) in enumerate(c['cmds']):
             t = strip(texts.get(c['name'], [])[k]) if k < len(texts.get(c['name'], [])) else ''
             t = t.replace('\nportals> echo', '\n')
-            exe = 'cmd.exe' if cmd.startswith('cmd ') else re.match(r'%D\\(?:\S*\\)?([^\s\\]+)', cmd)[1]
+            exe = 'cmd.exe' if cmd.startswith('cmd ') else re.match(r'\S*\\([^\s\\]+)', cmd)[1]
             ex = re.findall(r'\[portals\] ' + re.escape(exe) + r' exited with code (-?\d+)', t)
             if not ex or int(ex[-1]) != code_: bad.append(f'{cmd}: exit code {ex[-1] if ex else "none"}, expected {code_}')
             for w in want:
@@ -265,17 +359,19 @@ def boot(group, cases, mem):
         for b in bad: print('     ' + b)
         if bad and texts.get(c['name']): print('\n'.join('     | ' + l[:200] for t in texts[c['name']] for l in strip(t).split('\n')[:25]))
         res.append(not bad)
-    m = re.findall(r'^Memory: (\d+) MB free', log, re.M)
     for f in ('c.img', 'd.img', 'vars.fd'): os.path.exists(f'{out}/{f}') and os.remove(f'{out}/{f}')
     if late or 'KERNEL PANIC' in log: res.append(False)
     return res
 
-only = set(a.only.split(',')) - {''}
-res = []
-for group, mem in (('tools', 1024), ('big', 1024), ('gui', 1024), ('python', 1024), ('node', 512)):
-    cs = [c for c in CASES if c['group'] == group and (not only or c['name'] in only)]
-    if cs: res += boot(group, cs, mem)
-if not a.keep: shutil.rmtree(W + '/ex', ignore_errors=True)
-if not res: print('SKIP real programs: nothing could be downloaded'); sys.exit(0)
-print(f'{sum(res)} of {len(res)} real programs passed')
-sys.exit(0 if all(res) else 1)
+def main():
+    only = set(a.only.split(',')) - {''}
+    res = []
+    for group, mem in (('tools', 1024), ('big', 1024), ('gui', 1024), ('qt', 1024), ('wx', 1024), ('sdl', 1024), ('msi', 1024), ('python', 1024), ('node', 512)):
+        cs = [c for c in CASES if c['group'] == group and (not only or c['name'] in only)]
+        if cs: res += boot(group, cs, mem, room=160 if group == "msi" else 24)
+    if not a.keep: shutil.rmtree(W + '/ex', ignore_errors=True)
+    if not res: print('SKIP real programs: nothing could be downloaded'); return 0
+    print(f'{sum(res)} of {len(res)} real programs passed')
+    return 0 if all(res) else 1
+
+if __name__ == '__main__': sys.exit(main())

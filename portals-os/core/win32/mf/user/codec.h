@@ -6,7 +6,18 @@
 #ifndef PORTALS_MF_CODEC_H
 #define PORTALS_MF_CODEC_H
 
-#ifdef MF_HOST
+#ifdef PORTALS_WEB_BUILD                    /* the web engine (core/web) uses the JPEG decoder: plain C, no threads */
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdlib.h>
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64;
+#define codec_alloc(n) calloc(1, (n))
+#define codec_free(p) free(p)
+typedef struct { void *h; } codec_thread_t;
+static inline int codec_cpus(void) { return 1; }
+#elif defined(MF_HOST)
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -26,6 +37,15 @@ static inline void codec_thread_join(codec_thread_t *t) { pthread_join(t->t, NUL
 static inline void codec_wait(volatile u32 *a, u32 v) { syscall(SYS_futex, a, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0); }
 static inline void codec_wake(volatile u32 *a) { syscall(SYS_futex, a, FUTEX_WAKE_PRIVATE, 64, NULL, NULL, 0); }
 static inline int codec_cpus(void) { return (int)sysconf(_SC_NPROCESSORS_ONLN); }
+#elif defined(PORTALS_PLAIN_DLL)       /* windowscodecs.dll (win32/wincodec): the JPEG decoder alone, no threads */
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdlib.h>
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
+typedef int8_t s8; typedef int16_t s16; typedef int32_t s32; typedef int64_t s64;
+#define codec_alloc(n) calloc(1, (n))
+#define codec_free(p) free(p)
 #else
 #include "../../../src/user/user.h"
 static inline void *codec_alloc(size_t n) { void *p = proc_alloc(n); if (p) memset(p, 0, n); return p; }

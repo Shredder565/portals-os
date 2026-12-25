@@ -75,7 +75,7 @@ static int hash_oid(const der_t *o)
 }
 
 /* AlgorithmIdentifier of a signature -> alg, hash, PSS salt */
-static int parse_sig_alg(der_t alg, int *sa, int *sh, int *salt)
+int x509_parse_sig_alg(der_t alg, int *sa, int *sh, int *salt)
 {
     der_t oid;
     if (der_expect(&alg, 0x06, &oid)) return -1;
@@ -123,7 +123,7 @@ static s64 days_from_civil(int y, int m, int d)
     int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     return era * 146097 + doe - 719468;
 }
-static int parse_time(u8 tag, der_t v, s64 *out)
+int x509_parse_time(u8 tag, der_t v, s64 *out)
 {
     int dig[14], n = (int)v.n, yl = tag == 0x17 ? 2 : tag == 0x18 ? 4 : 0;
     if (!yl || n != yl + 11 || v.p[n - 1] != 'Z') return -1;
@@ -287,7 +287,7 @@ int x509_parse(x509 *c, const u8 *der, size_t len)
     if (der_read(&cert, &t, &alg2, &c->sig_alg_der) || t != 0x30) goto bad;
     if (der_expect(&cert, 0x03, &sig) || sig.n < 1 || sig.p[0] || cert.n) goto bad;
     c->sig.p = sig.p + 1; c->sig.n = sig.n - 1;
-    if (parse_sig_alg(alg2, &c->sig_alg, &c->sig_hash, &c->pss_salt)) { c->sig_alg = SIGALG_NONE; }
+    if (x509_parse_sig_alg(alg2, &c->sig_alg, &c->sig_hash, &c->pss_salt)) { c->sig_alg = SIGALG_NONE; }
     c->version = 1;
     if (!der_expect(&tbs, 0xA0, &x)) {
         der_t v;
@@ -301,8 +301,8 @@ int x509_parse(x509 *c, const u8 *der, size_t len)
     if (der_read(&tbs, &t, NULL, &c->issuer) || t != 0x30) goto bad;
     der_t validity, tv;
     if (der_expect(&tbs, 0x30, &validity)) goto bad;
-    if (der_read(&validity, &t, &tv, NULL) || parse_time(t, tv, &c->not_before)) goto bad;
-    if (der_read(&validity, &t, &tv, NULL) || parse_time(t, tv, &c->not_after)) goto bad;
+    if (der_read(&validity, &t, &tv, NULL) || x509_parse_time(t, tv, &c->not_before)) goto bad;
+    if (der_read(&validity, &t, &tv, NULL) || x509_parse_time(t, tv, &c->not_after)) goto bad;
     if (der_read(&tbs, &t, NULL, &c->subject) || t != 0x30) goto bad;
     der_t spki_in;
     if (der_read(&tbs, &t, &spki_in, &c->spki) || t != 0x30 || parse_spki(c, spki_in)) goto bad;
@@ -790,7 +790,7 @@ int x509_store_add_pem(x509_store *s, const char *pem, size_t len)
 /* ---- path validation ----------------------------------------------------------------------------------- */
 const char *x509_error_names[] = { "ok", "certificate could not be parsed", "untrusted root", "missing intermediate (partial chain)",
     "expired or not yet valid", "bad signature", "basic constraints", "key usage", "name constraints", "host name mismatch",
-    "unknown critical extension" };
+    "unknown critical extension", "revoked by its issuer" };
 
 static int same_name(const der_t *a, const der_t *b) { return a->n == b->n && !memcmp(a->p, b->p, a->n); }
 static int in_chain(const x509_chain *ch, const x509 *c)

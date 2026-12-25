@@ -482,6 +482,9 @@ static void nt_volinfo(void *vol, vfs_volinfo *o)
  * Writing
  * ========================================================================================= */
 static int pend_add(ntvol *v, u64 lcn, u64 n);
+/* The Portals system partition (its GPT type says so, drivers/setup) was formatted by us and is only ever written by us: always "full". */
+const u8 portals_part_type[16] = { 'P', 'O', 'R', 'T', 'A', 'L', 'S', 'C', 'O', 'R', 'E', ' ', 'N', 'T', 'F', 'S' };
+static int wfull(ntvol *v) { return ntfs_write_mode == NTFS_WRITE_FULL || (ntfs_write_mode == NTFS_WRITE_SAFE && !memcmp(v->dev->type_guid, portals_part_type, 16)); }
 static int can_write(ntvol *v) { return v->writable && ntfs_write_mode != NTFS_WRITE_OFF; }
 static int nt_can_write(void *vol) { return can_write(vol); }
 
@@ -490,7 +493,7 @@ const char *ntfs_write_status(void *vol)
     ntvol *v = vol;
     if (!v->writable) return v->why;
     if (ntfs_write_mode == NTFS_WRITE_OFF) return "read-only (ntfs_write = off)";
-    return ntfs_write_mode == NTFS_WRITE_FULL ? "read-write (ntfs_write = full)" : "read-write (ntfs_write = safe)";
+    return wfull(v) ? "read-write (ntfs_write = full)" : "read-write (ntfs_write = safe)";
 }
 
 /* $Volume's flags (bit 0: dirty), main record and mirror. */
@@ -1227,7 +1230,7 @@ static int ix_insert_at(ictx *c, int l, const u8 *ent, u32 len)
         if (!e) e = ix_write_level(c, l, BC_DIR);
         return e;
     }
-    if (ntfs_write_mode != NTFS_WRITE_FULL) return VFS_E_NOT_SUPPORTED;
+    if (!wfull(c->v)) return VFS_E_NOT_SUPPORTED;
     if (l == 0) {
         int e = ix_promote_root(c);                                /* the old root's entries are now level 1 */
         return e ? e : ix_insert_at(c, 1, ent, len);
@@ -1249,12 +1252,12 @@ static int ix_add(ntvol *v, u64 dir, const u8 *key, u32 klen, u64 ref, int dry)
 {
     ictx c;
     int e = ix_open(v, dir, &c), found;
-    if (!e && ix_large(&c) && ntfs_write_mode != NTFS_WRITE_FULL) e = VFS_E_NOT_SUPPORTED;
+    if (!e && ix_large(&c) && !wfull(v)) e = VFS_E_NOT_SUPPORTED;
     if (!e) e = ix_find(&c, key, &found);
     if (!e && found) e = VFS_E_FILE_EXISTS;
     u8 ent[1024];
     u32 len = make_entry(ent, ref, key, klen);
-    if (!e && dry && ntfs_write_mode != NTFS_WRITE_FULL && ix_room(&c, c.depth - 1) < len) e = VFS_E_NOT_SUPPORTED;
+    if (!e && dry && !wfull(v) && ix_room(&c, c.depth - 1) < len) e = VFS_E_NOT_SUPPORTED;
     if (!e && !dry) e = ix_insert_at(&c, c.depth - 1, ent, len);
     ix_close(&c);
     return e;
@@ -1521,7 +1524,7 @@ static int ix_del(ntvol *v, u64 dir, const u8 *key, u64 ref, int dry)
 {
     ictx c;
     int e = ix_open(v, dir, &c), found = 0;
-    if (!e && ix_large(&c) && ntfs_write_mode != NTFS_WRITE_FULL) e = VFS_E_NOT_SUPPORTED;
+    if (!e && ix_large(&c) && !wfull(v)) e = VFS_E_NOT_SUPPORTED;
     if (!e) e = ix_find(&c, key, &found);
     if (!e && !found) e = VFS_E_FILE_NOT_FOUND;
     int l = c.depth - 1;
@@ -1532,7 +1535,7 @@ static int ix_del(ntvol *v, u64 dir, const u8 *key, u64 ref, int dry)
         int alone = h + r32(h) == ent && (r16(ent + r16(ent + 8) + 12) & IE_END);
         if (alone && l > 0) e = ix_rm_alone(&c, l, dry);           /* the leaf would be empty */
         else if (!dry) { ix_cut(&c, l, c.p[l].eoff); e = ix_write_level(&c, l, BC_DIR); }
-        if (e == VFS_E_NOT_SUPPORTED && ntfs_write_mode == NTFS_WRITE_FULL) e = dry ? 0 : ix_rebuild(&c, key, ref);
+        if (e == VFS_E_NOT_SUPPORTED && wfull(v)) e = dry ? 0 : ix_rebuild(&c, key, ref);
     } else if (!e) {
         /* inner node: the predecessor (rightmost of the left subtree) or the
          * successor (leftmost of the right subtree) takes its place - from a
@@ -1575,7 +1578,7 @@ static int ix_del(ntvol *v, u64 dir, const u8 *key, u64 ref, int dry)
             ix_cut(&c, d, poff);
             e = ix_write_level(&c, d, BC_DIR);
         }
-        if (e == VFS_E_NOT_SUPPORTED && ntfs_write_mode == NTFS_WRITE_FULL) e = dry ? 0 : ix_rebuild(&c, key, ref);
+        if (e == VFS_E_NOT_SUPPORTED && wfull(v)) e = dry ? 0 : ix_rebuild(&c, key, ref);
     }
     ix_close(&c);
     return e;

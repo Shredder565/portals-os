@@ -24,6 +24,10 @@
  * driver's callback and are queued again. Waiters also look themselves
  * every 50 ms while they wait.
  *
+ * Isochronous endpoints (audio): one TD per frame, up to 32 frames ahead,
+ * linked into the frame list in front of the skeleton QHs; the interrupt
+ * handler takes back the frames that have passed and queues them again.
+ *
  * Root ports: UHCI has no port-change interrupt, so a small kernel thread
  * reads the two port registers every 250 ms (only those; nothing else polls
  * at idle). Low-speed devices get the LS bit in their TDs (the controller
@@ -67,6 +71,7 @@
 #define TD_STALL  (1u << 22)
 #define TD_ERRS   (0x7Eu << 16)             /* stalled, buffer, babble, NAK, CRC/timeout, bitstuff */
 #define TD_IOC    (1u << 24)
+#define TD_IOS    (1u << 25)
 #define TD_LS     (1u << 26)
 #define TD_SPD    (1u << 29)
 #define PID_SETUP 0x2D
@@ -96,6 +101,16 @@ typedef struct uep {
     kevent_t lock;
 } uep;
 
+#define NFR 32
+typedef struct uiso {                       /* an isochronous endpoint: one TD per frame */
+    usb_ep *uep;
+    const usb_iso_client *c;
+    utd_t *td;
+    u8 *buf; u32 pages, stride;
+    int in, n, fstep, frame[NFR], tail, next;
+    struct uiso *more;
+} uiso;
+
 typedef struct udev { uep *ep0; uep *eps[32]; u8 *ctl_buf; volatile int users; } udev;
 
 typedef struct uhc {
@@ -106,6 +121,7 @@ typedef struct uhc {
     u32 *frames;
     uqh_t *skel[NSKEL], *async;
     uep *eps;
+    uiso *iso;
     spinlock_t lock;
 } uhc;
 
@@ -209,9 +225,51 @@ static int chain_check(uhc *u, uep *p)
 
 static void intr_recover(void *arg);
 
+/* ---- isochronous (u->lock held) ---- */
+static int frame_now(uhc *u) { return inw((u16)(u->io + FRNUM)) & 1023; }
+static void iso_put(uhc *u, uiso *s, int k)
+{
+    int now = frame_now(u), ahead = (s->next - now) & 1023;
+    if (ahead < 2 || ahead > 512) s->next = (now + 3) & 1023;
+    int f = s->next;
+    s->frame[k] = f;
+    s->next = (f + s->fstep) & 1023;
+    u8 *b = s->buf + (u32)k * s->stride;
+    int len = s->in ? s->uep->mps : s->c->fill(s->c->ctx, b, s->uep->mps);
+    utd_t *t = &s->td[k];
+    td_fill(t, u->frames[f], s->uep->dev, s->uep->addr, s->in ? PID_IN : PID_OUT, 0, phys(b), (u32)(len < 0 ? 0 : len), TD_IOC | TD_IOS);
+    t->cs &= ~(3u << 27);                                    /* no retries */
+    wmb();
+    u->frames[f] = phys(t);
+}
+static void iso_unlink(uhc *u, uiso *s, int k)
+{
+    volatile u32 *l = &u->frames[s->frame[k]];
+    for (int g = 0; g < 64 && !(*l & (LP_T | LP_QH)); g++) {
+        if ((*l & ~15u) == phys(&s->td[k])) { *l = s->td[k].link; return; }
+        l = &((utd_t *)(u64)(*l & ~15u))->link;
+    }
+}
+static void iso_scan(uhc *u)
+{
+    for (uiso *s = u->iso; s; s = s->more)
+        for (int g = 0; g < NFR; g++) {
+            int k = s->tail, past = (frame_now(u) - s->frame[k]) & 1023;
+            if (!past || past > 512) break;
+            iso_unlink(u, s, k);
+            u32 cs = s->td[k].cs;
+            int bad = (cs & (TD_ACTIVE | (TD_ERRS & ~(1u << 19)))) != 0, len = (int)((cs + 1) & 0x7FF);
+            if (s->in) s->c->done(s->c->ctx, s->buf + (u32)k * s->stride, bad ? -1 : len > s->uep->mps ? s->uep->mps : len);
+            else s->c->done(s->c->ctx, NULL, bad ? -1 : (int)s->td[k].len);
+            iso_put(u, s, k);
+            s->tail = (k + 1) % s->n;
+        }
+}
+
 static void scan(uhc *u)
 {
     u64 f = spin_lock_irqsave(&u->lock);
+    if (u->iso) iso_scan(u);
     for (uep *p = u->eps; p; p = p->next) {
         if (p->busy && !p->done) {
             if (chain_check(u, p)) { p->done = 1; kevent_set(&p->ev); }
@@ -431,11 +489,64 @@ static int u_configure(usb_dev *ud)
     return 0;
 }
 
+static void iso_stop(uhc *u, uiso *s)
+{
+    u64 f = spin_lock_irqsave(&u->lock);
+    for (uiso **pp = &u->iso; *pp; pp = &(*pp)->more) if (*pp == s) {
+        *pp = s->more;
+        for (int k = 0; k < s->n; k++) iso_unlink(u, s, k);
+        break;
+    }
+    spin_unlock_irqrestore(&u->lock, f);
+}
+static void iso_free(uiso *s)
+{
+    if (s->td) page_free(phys(s->td), 1);
+    if (s->buf) page_free(phys(s->buf), s->pages);
+    kfree(s);
+}
+static int u_iso_open(usb_ep *uep, int packets, const usb_iso_client *c)
+{
+    usb_dev *ud = uep->dev;
+    uhc *u = ud->hc->priv;
+    if (uep->hcpriv || uep->mps > 1023) return USB_EIO;
+    uiso *s = kzalloc(sizeof *s);
+    if (!s) return USB_ENOMEM;
+    int b = uep->interval < 1 ? 1 : uep->interval > 5 ? 5 : uep->interval;
+    s->uep = uep; s->c = c; s->in = uep->addr >> 7; s->fstep = 1 << (b - 1); s->stride = 1024;
+    s->n = packets < 8 ? 8 : packets > NFR ? NFR : packets;
+    s->td = (utd_t *)page_alloc(1);
+    s->pages = (u32)((u64)s->n * s->stride / PAGE_SIZE) + 1;
+    s->buf = (u8 *)page_alloc(s->pages);
+    if (!s->td || !s->buf) { iso_free(s); return USB_ENOMEM; }
+    u64 f = spin_lock_irqsave(&u->lock);
+    int gone = ud->gone;
+    if (!gone) {
+        uep->hcpriv = s;
+        s->next = (frame_now(u) + 3) & 1023;
+        for (int k = 0; k < s->n; k++) iso_put(u, s, k);
+        s->more = u->iso; u->iso = s;
+    }
+    spin_unlock_irqrestore(&u->lock, f);
+    if (gone) { iso_free(s); return USB_EGONE; }
+    return 0;
+}
+static void u_iso_close(usb_ep *uep)
+{
+    uiso *s = uep->hcpriv;
+    if (!s) return;
+    iso_stop(uep->dev->hc->priv, s);
+    uep->hcpriv = NULL;
+    sleep_ms(3);
+    iso_free(s);
+}
+
 static int u_hub_set(usb_dev *ud, int nports, int ttt, int mtt) { (void)ud; (void)nports; (void)ttt; (void)mtt; return 0; }
 
 static void u_dev_gone(usb_dev *ud)
 {
     uhc *u = ud->hc->priv;
+    for (uiso *s = u->iso, *n; s; s = n) { n = s->more; if (s->uep->dev == ud) iso_stop(u, s); }
     u64 f = spin_lock_irqsave(&u->lock);
     ud->gone = 1;
     for (uep *p = u->eps; p; p = p->next) {
@@ -517,7 +628,7 @@ static int u_start(usb_hc *hc);
 
 static const usb_hc_ops uhci_ops = {
     u_port_status, u_port_reset, u_dev_add, u_ep0_mps, u_configure, u_hub_set,
-    u_control, u_bulk, u_intr_start, u_dev_gone, u_dev_remove, u_stop, u_start,
+    u_control, u_bulk, u_intr_start, u_dev_gone, u_dev_remove, u_iso_open, u_iso_close, u_stop, u_start,
 };
 
 /* Root ports have no change interrupt: look at them 4 times a second. */

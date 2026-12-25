@@ -586,8 +586,15 @@ void g_icon(surf_t *s, rect_t clip, int x, int y, int size, int kind, const char
 }
 
 /* ---- mouse pointers --------------------------------------------------- */
+/* a pointer that a program made (UM_CURSORIMAGE): premultiplied ARGB */
+static u32 *ci_px;
+static int ci_w, ci_h, ci_hx, ci_hy;
+void g_cursor_image(u32 *px, int w, int h, int hx, int hy) { kg_free(ci_px); ci_px = px; ci_w = w; ci_h = h; ci_hx = hx; ci_hy = hy; }
+
 void g_cursor_rect(int kind, int x, int y, rect_t *r)
 {
+    if (kind == CUR_NONE) { *r = mkrect(x, y, x, y); return; }
+    if (kind == CUR_IMAGE) { *r = mkrect(x - ci_hx, y - ci_hy, x - ci_hx + ci_w, y - ci_hy + ci_h); return; }
     if (kind < 0 || kind >= CUR_COUNT) kind = 0;
     r->l = x - cur_hx[kind]; r->t = y - cur_hy[kind];
     r->r = r->l + cur_w[kind] + 1; r->b = r->t + cur_h[kind] + 1;
@@ -595,6 +602,17 @@ void g_cursor_rect(int kind, int x, int y, rect_t *r)
 
 void g_cursor(surf_t *s, rect_t clip, int x, int y, int kind)
 {
+    if (kind == CUR_NONE) return;
+    if (kind == CUR_IMAGE) {
+        const rect_t a = r_and(clipto(s, clip, mkrect(0, 0, s->w, s->h)), mkrect(x - ci_hx, y - ci_hy, x - ci_hx + ci_w, y - ci_hy + ci_h));
+        for (int yy = a.t; yy < a.b; yy++) for (int xx = a.l; xx < a.r; xx++) {
+            const u32 p = ci_px[(yy - y + ci_hy) * ci_w + xx - x + ci_hx], inv = 255 - (p >> 24), q = SPX(s, xx, yy);
+            u32 o = 0;
+            for (int sh = 0; sh < 24; sh += 8) { const u32 v = (p >> sh & 255) + (q >> sh & 255) * inv / 255; o |= (v > 255 ? 255 : v) << sh; }
+            SPX(s, xx, yy) = o;
+        }
+        return;
+    }
     if (kind < 0 || kind >= CUR_COUNT) kind = 0;
     if (kind == CUR_WAIT) {
         g_circle_aa(s, clip, x + 0.5f, y + 0.5f, 9.5f, 0xFFFFFF);

@@ -103,6 +103,19 @@ def dns_server(sock):
             sock.sendto(a, addr)
 
 
+def settle(text, pos):
+    """The guest's log arrives character by character: once something was found, let its line end
+    (or, for a prompt, let it stay quiet for a moment) before anybody reads the rest of the line."""
+    size, quiet, end = -1, time.time(), time.time() + 2
+    while time.time() < end:
+        t = text()
+        if "\n" in t[pos:] or (len(t) == size and time.time() - quiet > 0.25):
+            return
+        if len(t) != size:
+            size, quiet = len(t), time.time()
+        time.sleep(0.02)
+
+
 class Serial:
     def __init__(self, path, log):
         end = time.time() + 20
@@ -140,6 +153,7 @@ class Serial:
         while time.time() < end:
             i = self.text().find(needle, start)
             if i >= 0:
+                settle(self.text, i + len(needle))
                 return i + len(needle)
             time.sleep(0.05)
         return -1

@@ -84,7 +84,7 @@ HOSTS = ["portals-tls.example", "localhost", "127.0.0.1", "::1"]
 def server(fname, kind, issuer, ik, chain, **kw):
     k = key(kind)
     c = make("portals-tls.example", k, issuer, ik, sans=kw.pop("sans", HOSTS), **kw)
-    save(fname, c, k)
+    save(fname, c, k); _keys[fname] = k
     with open(os.path.join(OUT, fname + "-chain.pem"), "wb") as f:
         for x in [c] + chain:
             f.write(x.public_bytes(serialization.Encoding.PEM))
@@ -165,6 +165,63 @@ k = key("p256")
 save("cn-only", make("cn-only.example", k, int_ec, k_int_ec), k)
 case("cn-only", "cn-only.example", "ok", "cn-only.pem", "int-ec.pem")
 case("cn-only-wrong", "other.example", "hostname", "cn-only.pem", "int-ec.pem")
+# ---- a client certificate, and one that names an OCSP responder and a CRL (mkcerts.py OUTDIR BASE-URL: http://127.0.0.1:port) ----
+for kind, nm in (("p256", "client-ec"), ("rsa2048", "client-rsa")):
+    k = key(kind)
+    save(nm, make("Portals Test Client", k, int_ec, k_int_ec, eku=(ExtendedKeyUsageOID.CLIENT_AUTH,)), k)
+    with open(os.path.join(OUT, nm + "-chain.pem"), "wb") as f: f.write(open(os.path.join(OUT, nm + ".pem"), "rb").read() + int_ec.public_bytes(serialization.Encoding.PEM))
+# ---- revocation: answers of an OCSP responder and CRLs; revoke.txt: kind file certificate issuer expected ----
+from cryptography.x509 import ocsp
+rev = []
+def write(fn, data):
+    with open(os.path.join(OUT, fn), "wb") as f: f.write(data)
+def answer(fn, expect, cert=leaf_ec, issuer=int_ec, signer=None, sk=None, status=ocsp.OCSPCertStatus.GOOD, this=NOW - DAY, nxt=NOW + 6 * DAY, when=None, reason=None, alg=hashes.SHA1(), certs=None, about=None, h=hashes.SHA256()):
+    signer, sk = signer or issuer, sk or k_int_ec
+    b = ocsp.OCSPResponseBuilder().add_response(cert=cert, issuer=issuer, algorithm=alg, cert_status=status, this_update=this, next_update=nxt, revocation_time=when, revocation_reason=reason).responder_id(ocsp.OCSPResponderEncoding.HASH, signer)
+    if certs: b = b.certificates(certs)
+    write(fn, b.sign(sk, h).public_bytes(serialization.Encoding.DER))
+    rev.append("ocsp %s %s.pem int-ec.pem %s" % (fn, about or "leaf-ec", expect))
+k_resp = key("p256")
+resp = make("Portals OCSP Responder", k_resp, int_ec, k_int_ec, eku=(ExtendedKeyUsageOID.OCSP_SIGNING,))
+R = ocsp.OCSPCertStatus.REVOKED
+answer("ocsp-good.der", "good"); answer("ocsp-sha256.der", "good", alg=hashes.SHA256()); answer("ocsp-no-next.der", "good", this=NOW - DAY / 2, nxt=None)
+answer("ocsp-revoked.der", "revoked", status=R, when=NOW - 3 * DAY, reason=x509.ReasonFlags.key_compromise)
+answer("ocsp-unknown.der", "unknown", status=ocsp.OCSPCertStatus.UNKNOWN)
+answer("ocsp-delegated.der", "good", signer=resp, sk=k_resp, certs=[resp])
+answer("ocsp-old.der", "bad", this=NOW - 20 * DAY, nxt=NOW - 10 * DAY); answer("ocsp-future.der", "bad", this=NOW + 2 * DAY); answer("ocsp-no-next-old.der", "bad", this=NOW - 3 * DAY, nxt=None)
+answer("ocsp-other-cert.der", "bad", about="leaf-wild"); answer("ocsp-wrong-key.der", "bad", signer=forged, sk=k_forge)
+answer("ocsp-not-a-responder.der", "bad", signer=leaf_wild, sk=_keys["leaf-wild"], certs=[leaf_wild])      # a certificate of the same issuer, but not for OCSP
+write("ocsp-try-later.der", ocsp.OCSPResponseBuilder.build_unsuccessful(ocsp.OCSPResponseStatus.TRY_LATER).public_bytes(serialization.Encoding.DER))
+rev.append("ocsp ocsp-try-later.der leaf-ec.pem int-ec.pem bad")
+def crl(fn, expect, serials=(), sk=k_int_ec, issuer=int_ec, this=NOW - DAY, nxt=NOW + 6 * DAY, ext=None):
+    b = x509.CertificateRevocationListBuilder().issuer_name(issuer.subject).last_update(this).next_update(nxt)
+    for i, n in enumerate(serials):
+        r = x509.RevokedCertificateBuilder().serial_number(n).revocation_date(NOW - 2 * DAY)
+        b = b.add_revoked_certificate((r.add_extension(x509.CRLReason(x509.ReasonFlags.superseded), False) if i % 2 else r).build())
+    if ext: b = b.add_extension(ext, True)
+    write(fn, b.sign(sk, hashes.SHA256()).public_bytes(serialization.Encoding.DER))
+    rev.append("crl %s leaf-ec.pem int-ec.pem %s" % (fn, expect))
+others = [x509.random_serial_number() for _ in range(300)]
+crl("crl-empty.der", "good"); crl("crl-others.der", "good", others); crl("crl-revoked.der", "revoked", others + [leaf_ec.serial_number])
+crl("crl-old.der", "bad", this=NOW - 20 * DAY, nxt=NOW - 10 * DAY); crl("crl-wrong-key.der", "bad", sk=key("p256")); crl("crl-other-issuer.der", "bad", issuer=int_rsa, sk=k_int_rsa)
+crl("crl-delta.der", "bad", ext=x509.DeltaCRLIndicator(1))
+crl("crl-idp.der", "good", ext=x509.IssuingDistributionPoint([x509.UniformResourceIdentifier("http://crl.example/x.crl")], None, True, False, None, False, False))
+crl("crl-idp-ca-only.der", "bad", ext=x509.IssuingDistributionPoint(None, None, False, True, None, False, False))
+with open(os.path.join(OUT, "revoke.txt"), "w") as f: f.write("\n".join(rev) + "\n")
+# servers whose certificate says where to ask: BASE/ocsp, BASE/crl/ID.crl (tests/net/tls/webserver.py answers)
+if len(sys.argv) > 2:
+    for nm, ex in (("rev-ocsp", 1), ("rev-crl", 2), ("rev-good", 1)):
+        k = key("p256"); base = sys.argv[2]
+        b = (x509.CertificateBuilder().subject_name(name("portals-tls.example")).issuer_name(int_ec.subject).public_key(k.public_key()).serial_number(x509.random_serial_number())
+             .not_valid_before(NOW - DAY).not_valid_after(NOW + 365 * DAY).add_extension(x509.SubjectAlternativeName([x509.DNSName("portals-tls.example"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False))
+        if ex == 1: b = b.add_extension(x509.AuthorityInformationAccess([x509.AccessDescription(x509.AuthorityInformationAccessOID.OCSP, x509.UniformResourceIdentifier(base + "/ocsp/" + nm))]), False)
+        else: b = b.add_extension(x509.CRLDistributionPoints([x509.DistributionPoint([x509.UniformResourceIdentifier(base + "/crl/" + nm)], None, None, None)]), False)
+        c = b.sign(k_int_ec, hashes.SHA256()); save(nm, c, k)
+        write(nm + "-chain.pem", c.public_bytes(serialization.Encoding.PEM) + int_ec.public_bytes(serialization.Encoding.PEM))
+        write(nm + ".ocsp", ocsp.OCSPResponseBuilder().add_response(cert=c, issuer=int_ec, algorithm=hashes.SHA1(), cert_status=ocsp.OCSPCertStatus.GOOD if nm == "rev-good" else R, this_update=NOW - DAY, next_update=NOW + 6 * DAY,
+              revocation_time=None if nm == "rev-good" else NOW - DAY, revocation_reason=None).responder_id(ocsp.OCSPResponderEncoding.HASH, int_ec).sign(k_int_ec, hashes.SHA256()).public_bytes(serialization.Encoding.DER))
+        write(nm + ".crl", x509.CertificateRevocationListBuilder().issuer_name(int_ec.subject).last_update(NOW - DAY).next_update(NOW + 6 * DAY).add_revoked_certificate(
+              x509.RevokedCertificateBuilder().serial_number(c.serial_number).revocation_date(NOW - DAY).build()).sign(k_int_ec, hashes.SHA256()).public_bytes(serialization.Encoding.DER))
 with open(os.path.join(OUT, "cases.txt"), "w") as f:
     f.write("\n".join(cases) + "\n")
 print("mkcerts: %d validation cases, certificates in %s" % (len(cases), OUT))

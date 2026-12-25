@@ -97,11 +97,23 @@ static u32 parent_bg(HWND h, HDC dc, UINT msg, u32 def)
 /* ===================================================================== */
 typedef struct { int sb[6]; int focused; } sbctl_t;             /* a SCROLLBAR control */
 static LRESULT WINAPI ScrollBarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+static LRESULT WINAPI ScrollBarProc_(HWND h, UINT msg, WPARAM wp, LPARAM lp);          /* PAINTABLE: the ones that are registered */
+static LRESULT WINAPI ListBoxProc_(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+static LRESULT WINAPI ComboBoxProc_(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+/* one of our controls: by its procedure (the class may be a program's copy of ours), or by its class (the procedure may be a program's subclass) */
+static int is_kind(HWND h, const wnd_info *i, WNDPROC p, const wchar *cls, const wchar *cls2)
+{
+    wchar n[64];
+    if (i->proc == p) return 1;
+    n[0] = 0;
+    SYS(NtClassLong, h, -0x100, 0, n);
+    return !wicmp(n, cls) || (cls2 && !wicmp(n, cls2));
+}
 
 static int is_sbctl(HWND h)
 {
     wnd_info i;
-    return info(h, &i) && i.proc == ScrollBarProc;
+    return info(h, &i) && is_kind(h, &i, ScrollBarProc_, (const wchar *)L"ScrollBar", NULL);
 }
 static void sb_read(HWND h, int bar, int *sb)
 {
@@ -939,13 +951,16 @@ static void cb_edit_from_list(HWND h, cb_t *c)
     (void)h;
 }
 
+/* the width of the arrow's part and the text's inset: programs that measured a box themselves counted on 17 and 3 pixels */
+static int cb_arrow(int W) { return W >= 110 ? 34 : 22; }
+static int cb_inset(int W) { return W >= 110 ? 11 : 6; }
 static void cb_layout(HWND h, cb_t *c, wnd_info *wi)
 {
     int W = wi->client_cx;
     if (cb_type(wi->style) == CBS_SIMPLE) {
         if (c->edit) SetWindowPos_(c->edit, 1, 1, W - 2, c->field_h - 2);
         if (c->list) SetWindowPos_(c->list, 0, c->field_h + 2, W, wi->client_cy - c->field_h - 2);
-    } else if (c->edit) SetWindowPos_(c->edit, 6, 3, W - 34 - 6, c->field_h - 6);
+    } else if (c->edit) SetWindowPos_(c->edit, W >= 110 ? 6 : 3, 3, W - cb_arrow(W) - (W >= 110 ? 6 : 3), c->field_h - 6);
     (void)h;
 }
 
@@ -967,11 +982,11 @@ static void cb_paint(HWND h, cb_t *c, wnd_info *wi)
     u32 fill = !en ? 0xF3F0ED : c->pressed || c->dropped ? 0xF0EBE6 : c->hot ? 0xF7F3EF : 0xFDFCFB;
     pd_round(dc, PD_FILL_ROUND, 0, 0, W, H, 5, en ? TH_CTRL_BORDER : 0xE0D8D0);
     pd_round(dc, PD_FILL_ROUND, 1, 1, W - 1, H - 1, 4, type == CBS_DROPDOWN ? 0xFFFFFF : fill);
-    if (type == CBS_DROPDOWN) pd_round(dc, PD_FILL_ROUND, W - 34, 2, W - 2, H - 2, 3, fill);
+    if (type == CBS_DROPDOWN) pd_round(dc, PD_FILL_ROUND, W - cb_arrow(W), 2, W - 2, H - 2, 3, fill);
     if (en && (c->focused || c->dropped)) pd_fill(dc, 3, H - 2, W - 3, H, TH_ACCENT);
     else if (en) pd_fill(dc, 4, H - 1, W - 4, H, 0xB9AB9C);
     /* the chevron */
-    float cx = W - 17.5f, cy = H / 2.0f;
+    float cx = W - cb_arrow(W) / 2.0f - 0.5f, cy = H / 2.0f;
     u32 ch = en ? 0x5A4A3E : 0xB8ACA0;
     for (int k = 0; k < 2; k++) {
         pd_line(dc, cx - 4.5f, cy - 2.0f + k * 0.6f, cx, cy + 2.5f + k * 0.6f, ch);
@@ -984,7 +999,7 @@ static void cb_paint(HWND h, cb_t *c, wnd_info *wi)
             memset(&di, 0, sizeof di);
             di.CtlType = ODT_COMBOBOX; di.CtlID = (UINT)wi->id; di.itemID = (UINT)i; di.itemAction = ODA_DRAWENTIRE;
             di.itemState = ODS_COMBOBOXEDIT | (c->focused && !c->dropped ? ODS_SELECTED | ODS_FOCUS : 0) | (en ? 0 : ODS_DISABLED);
-            di.hwndItem = h; di.hDC = dc; di.rcItem.left = 4; di.rcItem.top = 3; di.rcItem.right = W - 34; di.rcItem.bottom = H - 3;
+            di.hwndItem = h; di.hDC = dc; di.rcItem.left = 4; di.rcItem.top = 3; di.rcItem.right = W - cb_arrow(W); di.rcItem.bottom = H - 3;
             di.itemData = i >= 0 ? (ULONG_PTR)send_msg(c->list, LB_GETITEMDATA, (WPARAM)i, 0) : 0;
             if (wi->parent) send_msg(wi->parent, WM_DRAWITEM, di.CtlID, (LPARAM)&di);
         } else if (i >= 0) {
@@ -992,9 +1007,9 @@ static void cb_paint(HWND h, cb_t *c, wnd_info *wi)
             buf[0] = 0;
             if (send_msg(c->list, LB_GETTEXTLEN, (WPARAM)i, 0) < 511) send_msg(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)buf);
             int fh = pd_widths(dc)[95];
-            RECT clip = { 2, 2, W - 36, H - 2 };
+            RECT clip = { 2, 2, W - cb_arrow(W) - 2, H - 2 };
             SYS(NtClip, dc, 1, 0, 0, &clip);
-            pd_text(dc, 11, (H - fh) / 2, en ? TH_CTRL_TEXT : 0xA89C90, buf, wlen(buf));
+            pd_text(dc, cb_inset(W), (H - fh) / 2, en ? TH_CTRL_TEXT : 0xA89C90, buf, wlen(buf));
             SYS(NtClip, dc, 0, 0);
         }
     }
@@ -1215,7 +1230,7 @@ static LRESULT WINAPI ComboBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: {
         if (type == CBS_SIMPLE) return 0;
         int x = (short)(lp & 0xFFFF);
-        if (type == CBS_DROPDOWN && x < wi.client_cx - 34) return 0;
+        if (type == CBS_DROPDOWN && x < wi.client_cx - cb_arrow(wi.client_cx)) return 0;
         if (GetFocus() != h && !(c->edit && GetFocus() == c->edit)) SetFocus(c->edit ? c->edit : h);
         if (c->dropped) return 0;
         cb_drop(h, c);
@@ -1312,8 +1327,8 @@ static LRESULT WINAPI ComboBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case CB_GETCOMBOBOXINFO: {
         struct { DWORD cbSize; RECT rcItem, rcButton; DWORD stateButton; HWND hwndCombo, hwndItem, hwndList; } *ci = (void *)lp;
         if (!ci) return FALSE;
-        ci->rcItem.left = 4; ci->rcItem.top = 3; ci->rcItem.right = wi.client_cx - 34; ci->rcItem.bottom = c->field_h - 3;
-        ci->rcButton.left = wi.client_cx - 34; ci->rcButton.top = 2; ci->rcButton.right = wi.client_cx - 2; ci->rcButton.bottom = c->field_h - 2;
+        ci->rcItem.left = 4; ci->rcItem.top = 3; ci->rcItem.right = wi.client_cx - cb_arrow(wi.client_cx); ci->rcItem.bottom = c->field_h - 3;
+        ci->rcButton.left = wi.client_cx - cb_arrow(wi.client_cx); ci->rcButton.top = 2; ci->rcButton.right = wi.client_cx - 2; ci->rcButton.bottom = c->field_h - 2;
         ci->stateButton = c->dropped ? 8 : 0; ci->hwndCombo = h; ci->hwndItem = c->edit ? c->edit : h; ci->hwndList = c->list;
         return TRUE;
     }
@@ -1330,7 +1345,7 @@ int ctl_ansi_message(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT *r)
     if (!lbm && !cbm) return 0;
     wnd_info wi;
     if (!info(h, &wi)) return 0;
-    int is_lb = wi.proc == ListBoxProc, is_cb = wi.proc == ComboBoxProc;
+    int is_lb = lbm && is_kind(h, &wi, ListBoxProc_, (const wchar *)L"ListBox", (const wchar *)L"ComboLBox"), is_cb = cbm && is_kind(h, &wi, ComboBoxProc_, (const wchar *)L"ComboBox", NULL);
     if (!(lbm && is_lb) && !(cbm && is_cb)) return 0;
     UINT st = wi.style;
     int strs = is_lb ? lb_strings(st) : (!(st & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE)) || (st & CBS_HASSTRINGS));
@@ -1373,14 +1388,17 @@ int ctl_ansi_message(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT *r)
     return 0;
 }
 
+PAINTABLE(ListBoxProc)
+PAINTABLE(ComboBoxProc)
+PAINTABLE(ScrollBarProc)
 /* ==== registration ===================================================== */
 void ctl2_register_classes(void)
 {
     static const struct { const wchar *name; WNDPROC proc; UINT style; u32 cursor; } c[] = {
-        { (const wchar *)L"ListBox", ListBoxProc, CS_DBLCLKS, 32512 },
-        { (const wchar *)L"ComboLBox", ListBoxProc, CS_DBLCLKS, 32512 },
-        { (const wchar *)L"ComboBox", ComboBoxProc, CS_DBLCLKS, 32512 },
-        { (const wchar *)L"ScrollBar", ScrollBarProc, CS_DBLCLKS, 32512 },
+        { (const wchar *)L"ListBox", ListBoxProc_, CS_DBLCLKS, 32512 },
+        { (const wchar *)L"ComboLBox", ListBoxProc_, CS_DBLCLKS, 32512 },
+        { (const wchar *)L"ComboBox", ComboBoxProc_, CS_DBLCLKS, 32512 },
+        { (const wchar *)L"ScrollBar", ScrollBarProc_, CS_DBLCLKS, 32512 },
     };
     for (int i = 0; i < 4; i++) {
         WNDCLASSEX_ wc;

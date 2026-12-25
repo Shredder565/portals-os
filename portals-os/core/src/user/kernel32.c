@@ -789,7 +789,6 @@ static BOOL WINAPI GetExitCodeProcess(HANDLE h, DWORD *code)
 }
 /* ==== text conversion ====================================================
  * MultiByteToWideChar, WideCharToMultiByte, GetACP, GetCPInfo ... are in k32x.c. */
-static BOOL WINAPI IsDBCSLeadByteEx(u32 cp, u8 c) { (void)cp; (void)c; return FALSE; }
 static BOOL WINAPI IsDBCSLeadByte(u8 c) { (void)c; return FALSE; }
 
 /* ==== environment ========================================================
@@ -973,7 +972,7 @@ const export_t kernel32_exports[] = {
     E(HeapSetInformation), E(HeapSize), E(HeapValidate),
     E(InitOnceExecuteOnce), E(InitOnceInitialize), E(InitializeConditionVariable),
     E(InitializeCriticalSection), E(InitializeCriticalSectionAndSpinCount), E(InitializeCriticalSectionEx),
-    E(InitializeSRWLock), E(IsDBCSLeadByte), E(IsDBCSLeadByteEx),
+    E(InitializeSRWLock), E(IsDBCSLeadByte),
     E(IsDebuggerPresent), E(LeaveCriticalSection),
     E(LocalAlloc), E(LocalFree),
     E(PulseEvent),

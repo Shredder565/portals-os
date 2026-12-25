@@ -94,6 +94,7 @@ typedef struct cm_key {
 } cm_key;
 #define CK_VOLATILE 1
 #define CK_DELETED  2
+#define CK_ZONES    4                        /* the "Time Zones" key: its content is made when somebody first goes there */
 
 typedef struct cm_hive {
     const char *file;                        /* "SYSTEM": C:\PORTALS\CONFIG\SYSTEM */
@@ -674,6 +675,17 @@ static void defaults(void)
     d = dk(sw, "Classes\\txtfile\\shell\\open\\command"); dsz_new(d, "", "\"C:\\PORTALS\\APPS\\notepad.exe\" \"%1\"");
     static const char *const text_ext[] = { ".log", ".ini", ".cfg", ".md", ".csv", ".bat", ".cmd", ".c", ".h" };
     for (unsigned i = 0; i < sizeof text_ext / sizeof text_ext[0]; i++) { fmt_snprintf(buf, sizeof buf, "Classes\\%s", text_ext[i]); d = dk(sw, buf); dsz_new(d, "", "txtfile"); }
+    /* web pages and addresses open in Dimensions (apps/dimensions) */
+    static const char *const web_ext[] = { ".html", ".htm", ".svg" };
+    for (unsigned i = 0; i < sizeof web_ext / sizeof web_ext[0]; i++) { fmt_snprintf(buf, sizeof buf, "Classes\\%s", web_ext[i]); d = dk(sw, buf); dsz_new(d, "", "htmlfile"); }
+    d = dk(sw, "Classes\\htmlfile"); dsz_new(d, "", "Web Page");
+    static const char *const web_cls[] = { "htmlfile", "http", "https" };
+    for (unsigned i = 0; i < sizeof web_cls / sizeof web_cls[0]; i++) {
+        fmt_snprintf(buf, sizeof buf, "Classes\\%s", web_cls[i]); d = dk(sw, buf); if (i) dsz_new(d, "URL Protocol", "");
+        fmt_snprintf(buf, sizeof buf, "Classes\\%s\\shell\\open\\command", web_cls[i]); d = dk(sw, buf); dsz_new(d, "", "\"C:\\PORTALS\\APPS\\dimensions.exe\" \"%1\"");
+    }
+    d = dk(sw, "Classes\\.msi"); dsz_new(d, "", "Msi.Package"); d = dk(sw, "Classes\\Msi.Package"); dsz_new(d, "", "Windows Installer Package");      /* win32/msi */
+    d = dk(sw, "Classes\\Msi.Package\\shell\\open\\command"); dsz_new(d, "", "\"C:\\PORTALS\\SYSTEM\\msiexec.exe\" /i \"%1\"");
     d = dk(sw, "Classes\\.exe"); dsz_new(d, "", "exefile");
     d = dk(sw, "Classes\\exefile"); dsz_new(d, "", "Application");
     d = dk(sw, "Portals"); dsz(d, "Version", PORTALS_VERSION); dsz(d, "ConfigDirectory", CONFIG_DIR);
@@ -690,9 +702,13 @@ static void defaults(void)
     fmt_snprintf(buf, sizeof buf, "%d", n_cpus); dsz(d, "NUMBER_OF_PROCESSORS", buf);
     d = dk(sys, "CurrentControlSet\\Control\\Session Manager"); ddw(d, "SafeDllSearchMode", 1);
     d = dk(sys, "CurrentControlSet\\Control\\TimeZoneInformation");
-    dsz(d, "TimeZoneKeyName", "UTC"); ddw(d, "Bias", 0); ddw(d, "ActiveTimeBias", 0); ddw(d, "StandardBias", 0);
-    ddw(d, "DaylightBias", 0); dsz(d, "StandardName", "Coordinated Universal Time"); dsz(d, "DaylightName", "Coordinated Universal Time");
-    ddw(d, "RealTimeIsUniversal", 1); ddw(d, "DynamicDaylightTimeDisabled", 1);
+    if (!val_find(d, (const wchar *)L"Bias", 4)) {
+        dsz(d, "TimeZoneKeyName", "UTC"); ddw(d, "Bias", 0); ddw(d, "ActiveTimeBias", 0); ddw(d, "StandardBias", 0);
+        ddw(d, "DaylightBias", 0); dsz(d, "StandardName", "Coordinated Universal Time"); dsz(d, "DaylightName", "Coordinated Universal Time");
+    }
+    if (!val_find(d, (const wchar *)L"RealTimeIsUniversal", 19)) ddw(d, "RealTimeIsUniversal", 1);
+    d = dk(sys, "CurrentControlSet\\Services\\W32Time\\Parameters");
+    dsz_new(d, "NtpServer", "time.cloudflare.com,0x9"); dsz_new(d, "Type", "NTP");
     d = dk(sys, "CurrentControlSet\\Control\\Nls\\CodePage"); dsz(d, "ACP", "65001"); dsz(d, "OEMCP", "65001"); dsz(d, "MACCP", "10000");
     d = dk(sys, "CurrentControlSet\\Control\\Nls\\Language"); dsz(d, "Default", "0409"); dsz(d, "InstallLanguage", "0409");
     d = dk(sys, "CurrentControlSet\\Control\\ProductOptions"); dsz(d, "ProductType", "WinNT");
@@ -733,7 +749,7 @@ static void user_defaults(cm_key *u, const char *profile, int own_paths)
     dsz_new(d, "LocaleName", "en-US"); dsz_new(d, "Locale", "00000409"); dsz_new(d, "sShortDate", "M/d/yyyy");
     dsz_new(d, "sLongDate", "dddd, MMMM d, yyyy"); dsz_new(d, "sTimeFormat", "h:mm:ss tt"); dsz_new(d, "sDecimal", ".");
     dsz_new(d, "sThousand", ","); dsz_new(d, "sList", ","); dsz_new(d, "iCountry", "1"); dsz_new(d, "sCurrency", "$");
-    d = dk(u, "Keyboard Layout\\Preload"); dsz_new(d, "1", "00000409");
+    dk(u, "Keyboard Layout\\Preload");                    /* filled by win32/nls/kernel/kbd.c at the first sign-in */
     d = dk(u, "Console"); ddw(d, "VirtualTerminalLevel", 1);
 }
 
@@ -906,6 +922,37 @@ static int eqa(const wchar *w, u16 wl, const char *a)
     return 1;
 }
 
+/* HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones: some 140 keys with the rules of each year. They come from
+ * the tables of win32/nls (volatile: the hive on the disk does not carry them), and only once a program looks there. */
+int  nls_tz_count(void) __attribute__((weak));
+void nls_tz_entry(int i, const char **key, const char **label, int *first, int *last) __attribute__((weak));
+void nls_tz_rules(int i, int year, u8 tzi[44], wchar std[32], wchar dlt[32]) __attribute__((weak));
+static void zones_fill(cm_key *k)
+{
+    k->flags &= (u16)~CK_ZONES;
+    for (int i = 0; nls_tz_count && i < nls_tz_count(); i++) {
+        const char *key, *label;
+        int first, last;
+        u8 t[44];
+        wchar w[64], std[32], dlt[32];
+        nls_tz_entry(i, &key, &label, &first, &last);
+        cm_key *z = key_new(k, w, a2wn(key, w, 64), 1);
+        if (!z) return;
+        nls_tz_rules(i, 0, t, std, dlt);
+        dsz(z, "Display", label);
+        u32 n = 0; while (std[n]) n++;
+        dset(z, "Std", REG_SZ, std, n * 2 + 2);
+        for (n = 0; dlt[n]; n++) { }
+        dset(z, "Dlt", REG_SZ, dlt, n * 2 + 2);
+        dset(z, "TZI", REG_BINARY, t, 44);
+        if (!first) continue;
+        cm_key *y = key_new(z, w, a2wn("Dynamic DST", w, 64), 1);
+        if (!y) return;
+        ddw(y, "FirstEntry", (u32)first); ddw(y, "LastEntry", (u32)last);
+        for (int j = first; j <= last; j++) { char nm[8]; fmt_snprintf(nm, sizeof nm, "%d", j); nls_tz_rules(i, j, t, NULL, NULL); dset(y, nm, REG_BINARY, t, 44); }
+    }
+}
+
 /* Walk path below r (create: make missing keys). Returns a status; *created = 1 if the
  * last key was made now. Caller holds cm_lock. */
 static u32 walk(kref *r, const wchar *path, u32 len, int create, int is_volatile, int *created)
@@ -929,6 +976,7 @@ static u32 walk(kref *r, const wchar *path, u32 len, int create, int is_volatile
                 notify(r->k, NF_NAME);
             }
             r->k = n;
+            if (n->flags & CK_ZONES) zones_fill(n);
         } else {
             cm_key *u = child(r->k, c, cl), *m = child(r->k2, c, cl);
             if (!u && !m) {
@@ -1932,6 +1980,8 @@ static void reg_cmd(const char *args)
 }
 
 /* ---- start-up, the lazy writer, shutdown --------------------------------------------------- */
+void time_settings_loaded(void) __attribute__((weak));
+void kbd_settings_loaded(void) __attribute__((weak));
 static void lazy_writer(void *arg)
 {
     (void)arg;
@@ -1948,7 +1998,12 @@ void cm_boot(void)
     cm_lock();
     cm_build();
     default_profile();
+    wchar tz[12];
+    cm_key *nt = dk(hives[1].root, "Microsoft\\Windows NT\\CurrentVersion"), *z = nt && nls_tz_count ? key_new(nt, tz, a2wn("Time Zones", tz, 12), 1) : NULL;
+    if (z && !z->nkids) z->flags |= CK_ZONES;
     cm_unlock();
+    if (time_settings_loaded) time_settings_loaded();     /* the time zone, the board's clock (win32/nls/kernel/time_sys.c) */
+    if (kbd_settings_loaded) kbd_settings_loaded();       /* the sign-in screen's keyboard layouts (win32/nls/kernel/kbd.c) */
     save_all();                                           /* defaults of a first start: on disk now */
     kthread_create("registry", lazy_writer, NULL);
 }

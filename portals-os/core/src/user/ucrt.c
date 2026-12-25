@@ -543,6 +543,42 @@ static int WINAPI crt___stdio_common_vswprintf(u64 opt, wchar *b, size_t n, cons
     if ((size_t)(u32)r >= n) return -1;
     return r;
 }
+/* the _p family: "%2$s %1$d". On x64 every argument takes one 8-byte slot, so the arguments are put in the order of use and the numbers dropped. */
+static int WINAPI crt___stdio_common_vswprintf_p(u64 opt, wchar *b, size_t n, const wchar *fmt, void *loc, va_list ap)
+{
+    if (!fmt) { set_errno(EINVAL); return -1; }
+    size_t len = 0;
+    int pos = 0;
+    for (; fmt[len]; len++) if (fmt[len] == '%') { size_t k = len + 1; while (fmt[k] >= '0' && fmt[k] <= '9') k++; if (fmt[k] == '$' && k > len + 1) pos = 1; }
+    if (!pos) return crt___stdio_common_vswprintf(opt | 2, b, n, fmt, loc, ap);
+    wchar *f = proc_alloc((len + 1) * 2);
+    u64 *slot = proc_alloc(100 * 8);
+    int ns = 0, r = -1;
+    size_t o = 0;
+    const u64 *arg = (const u64 *)ap;
+    if (f && slot) {
+        for (size_t i = 0; i < len; ) {
+            if (fmt[i] != '%') { f[o++] = fmt[i++]; continue; }
+            f[o++] = fmt[i++];
+            if (fmt[i] == '%') { f[o++] = fmt[i++]; continue; }
+            u32 v = 0;
+            size_t k = i;
+            while (fmt[k] >= '0' && fmt[k] <= '9' && v < 1000) v = v * 10 + (u32)(fmt[k++] - '0');
+            if (fmt[k] != '$' || !v || v > 100 || ns >= 98) goto bad;       /* numbered and plain directives do not mix */
+            i = k + 1;
+            while (fmt[i] && strchr("-+ #0123456789.*'", (char)fmt[i]) && fmt[i] < 128) {          /* "*3$": a width that is an argument */
+                f[o++] = fmt[i];
+                if (fmt[i++] == '*') { u32 w = 0; while (fmt[i] >= '0' && fmt[i] <= '9' && w < 1000) w = w * 10 + (u32)(fmt[i++] - '0'); if (fmt[i++] != '$' || !w || w > 100 || ns >= 98) goto bad; slot[ns++] = arg[w - 1]; }
+            }
+            slot[ns++] = arg[v - 1];
+        }
+        f[o] = 0;
+        r = crt___stdio_common_vswprintf(opt | 2, b, n, f, loc, (va_list)slot);
+        if (0) { bad: set_errno(EINVAL); r = -1; }
+    }
+    proc_free(f); proc_free(slot);
+    return r;
+}
 static int WINAPI crt___stdio_common_vswprintf_s(u64 opt, wchar *b, size_t n, const wchar *fmt, void *loc, va_list ap)
 {
     if (!b || !n || !fmt) { set_errno(EINVAL); return -1; }
@@ -847,8 +883,10 @@ static int crt_swscanf(const wchar *s, const wchar *fmt, ...)
 }
 
 /* ==== strings ================================================================================= */
-static wchar wlow(wchar c) { return (c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7) ? c + 32 : c; }
-static wchar wup(wchar c) { return (c >= 'a' && c <= 'z') || (c >= 0xE0 && c <= 0xFE && c != 0xF7) ? c - 32 : c; }
+wchar nls_upper(wchar c), nls_lower(wchar c);                       /* win32/nls/user/chars.c */
+void nls_ctype(wchar c, u16 t[3]);
+static wchar wlow(wchar c) { return nls_lower(c); }
+static wchar wup(wchar c) { return nls_upper(c); }
 static wchar *WINAPI crt_wcsncpy(wchar *d, const wchar *s, size_t n) { size_t i = 0; for (; i < n && s[i]; i++) d[i] = s[i]; for (; i < n; i++) d[i] = 0; return d; }
 static wchar *WINAPI crt_wcsncat(wchar *d, const wchar *s, size_t n) { wchar *e = d + wcslen(d); while (n-- && *s) *e++ = *s++; *e = 0; return d; }
 static int WINAPI crt__wcsicmp(const wchar *a, const wchar *b)
@@ -914,17 +952,18 @@ static size_t WINAPI crt_wcsxfrm(wchar *d, const wchar *s, size_t n) { size_t l 
 static int WINAPI crt__stricoll(const char *a, const char *b) { return stricmp_(a, b); }
 static int WINAPI crt_towlower(int c) { return wlow((wchar)c); }
 static int WINAPI crt_towupper(int c) { return wup((wchar)c); }
-static int WINAPI crt_iswalpha(int c) { return (c < 128 && ((c | 32) >= 'a' && (c | 32) <= 'z')) || (c >= 0xC0 && c != 0xD7 && c != 0xF7); }
-static int WINAPI crt_iswdigit(int c) { return c >= '0' && c <= '9'; }
+static int wtype(int c) { u16 t[3]; if (c < 0 || c > 0xFFFF) return 0; nls_ctype((wchar)c, t); return t[0]; }
+static int WINAPI crt_iswalpha(int c) { return c < 128 ? (c | 32) >= 'a' && (c | 32) <= 'z' : (wtype(c) & 0x100) != 0; }
+static int WINAPI crt_iswdigit(int c) { return c < 128 ? c >= '0' && c <= '9' : (wtype(c) & 4) != 0; }
 static int WINAPI crt_iswalnum(int c) { return crt_iswalpha(c) || crt_iswdigit(c); }
-static int WINAPI crt_iswspace(int c) { return is_space(c) || c == 0xA0 || c == 0x3000 || c == 0x2028; }
-static int WINAPI crt_iswupper(int c) { return wlow((wchar)c) != c; }
-static int WINAPI crt_iswlower(int c) { return wup((wchar)c) != c; }
+static int WINAPI crt_iswspace(int c) { return c < 128 ? is_space(c) : (wtype(c) & 8) != 0; }
+static int WINAPI crt_iswupper(int c) { return c < 128 ? c >= 'A' && c <= 'Z' : (wtype(c) & 1) != 0; }
+static int WINAPI crt_iswlower(int c) { return c < 128 ? c >= 'a' && c <= 'z' : (wtype(c) & 2) != 0; }
 static int WINAPI crt_iswxdigit(int c) { return digit_val(c) < 16 && c < 128; }
-static int WINAPI crt_iswpunct(int c) { return (c > 32 && c < 127 && !crt_iswalnum(c)) || (c >= 0xA1 && c <= 0xBF); }
-static int WINAPI crt_iswprint(int c) { return c >= 32 && c != 127 && !(c >= 0x80 && c < 0xA0); }
-static int WINAPI crt_iswgraph(int c) { return crt_iswprint(c) && c != ' '; }
-static int WINAPI crt_iswcntrl(int c) { return c < 32 || c == 127 || (c >= 0x80 && c < 0xA0); }
+static int WINAPI crt_iswpunct(int c) { return c < 128 ? c > 32 && c < 127 && !crt_iswalnum(c) : (wtype(c) & 0x10) != 0; }
+static int WINAPI crt_iswcntrl(int c) { return c < 128 ? (c >= 0 && c < 32) || c == 127 : (wtype(c) & 0x20) != 0; }
+static int WINAPI crt_iswprint(int c) { return c < 128 ? c >= 32 && c != 127 : wtype(c) && !crt_iswcntrl(c); }
+static int WINAPI crt_iswgraph(int c) { return crt_iswprint(c) && !crt_iswspace(c); }
 static int WINAPI crt_iswblank(int c) { return c == ' ' || c == '\t'; }
 static int WINAPI crt_isblank(int c) { return c == ' ' || c == '\t'; }
 static int WINAPI crt_iswctype(int c, unsigned short m)
@@ -1148,6 +1187,17 @@ static int WINAPI crt_getenv_s(size_t *ret, char *b, size_t n, const char *name)
     memcpy(b, v, l);
     return 0;
 }
+static int WINAPI crt__wgetenv_s(size_t *ret, wchar *b, size_t n, const wchar *name)
+{
+    const wchar *v = crt__wgetenv(name);
+    size_t l = v ? wcslen(v) + 1 : 0;
+    if (ret) *ret = l;
+    if (b && n) b[0] = 0;
+    if (!b || !v) return 0;
+    if (n < l) return ERANGE;
+    memcpy(b, v, l * 2);
+    return 0;
+}
 static int WINAPI crt__dupenv_s(char **out, size_t *len, const char *name)
 {
     const char *v = env_get(name);
@@ -1321,41 +1371,94 @@ static unsigned short WINAPI crt__byteswap_ushort(unsigned short v) { return (un
 static unsigned long WINAPI crt__byteswap_ulong(unsigned long v) { return __builtin_bswap32((u32)v); }
 static u64 WINAPI crt__byteswap_uint64(u64 v) { return __builtin_bswap64(v); }
 
-/* ==== time (UTC) ================================================================================== */
+/* ==== time ==========================================================================================
+ * Local time with daylight saving, by the rules of the year in question (win32/nls/user/tz.c). The TZ environment
+ * variable works as in Microsoft's library: "CET-1CEST" (three letters, hours west, a daylight name), with US rules. */
 typedef struct { int sec, min, hour, mday, mon, year, wday, yday, isdst; } tm_;
 static tm_ tm_buf;                                         /* like the CRT: one per... process here */
-static long tz_timezone;
+s32  tz_bias_utc(s64 ft, int *id);
+s32  tz_local_choices(s64 ft, s32 *std, s32 *day, int *id);
+void tz_names(s32 *bias, s32 *dst, char std[64], char day[64]);
+static long tz_timezone, tz_dstbias;
 static int tz_daylight;
-static char tz_std[] = "UTC", tz_dst[] = "UTC";
-static char *tz_names[2] = { tz_std, tz_dst };
-static u32 (WINAPI *tz_get)(void *);
-static long tz_secs(void)                                  /* UTC - local time, in seconds */
+static char tz_std[64] = "UTC", tz_dst[64] = "UTC";
+static char *tz_strs[2] = { tz_std, tz_dst };
+static int tz_from_env, tz_done;                           /* TZ is set: bias tz_timezone, US daylight saving if tz_daylight */
+static void WINAPI crt__tzset(void)
 {
-    u8 tzi[172];
-    if (!tz_get) tz_get = (u32 (WINAPI *)(void *))find_export(find_dll("kernel32.dll"), "GetTimeZoneInformation");
-    static u32 at;
-    static long v;
-    u32 now = (u32)tick_ms();
-    if (!at || now - at > 1000) { tz_get(tzi); v = *(s32 *)tzi * 60l; at = now ? now : 1; }
-    return v;
+    const char *e = env_get("TZ");
+    tz_from_env = 0; tz_done = 1;
+    if (e && *e) {
+        int n = 0, sign = 1, v[3] = { 0, 0, 0 };
+        while (n < 3 && e[n] && e[n] != ',') n++;
+        memcpy(tz_std, e, (size_t)n); tz_std[n] = 0;
+        e += n;
+        if (*e == '-' || *e == '+') sign = *e++ == '-' ? -1 : 1;
+        for (int k = 0; k < 3; k++) { while (*e >= '0' && *e <= '9') v[k] = v[k] * 10 + *e++ - '0'; if (*e != ':') break; e++; }
+        for (n = 0; n < 3 && e[n]; n++) tz_dst[n] = e[n];
+        tz_dst[n] = 0;
+        tz_timezone = sign * (v[0] * 3600l + v[1] * 60 + v[2]);
+        tz_daylight = n > 0; tz_dstbias = -3600;
+        tz_from_env = 1;
+        return;
+    }
+    s32 b, d;
+    tz_names(&b, &d, tz_std, tz_dst);
+    tz_timezone = b * 60l; tz_daylight = d != 0; tz_dstbias = d * 60l;
 }
-static void WINAPI crt__tzset(void) { tz_timezone = tz_secs(); }
+static void tz_ready(void) { if (!tz_done) crt__tzset(); }
+int to_tm(long long t, tm_ *r);
+static int us_dst(long long s)                             /* s: seconds of local standard time; second Sunday of March, 2:00, to the first one of November */
+{
+    tm_ t;
+    to_tm(s, &t);
+    int sun = t.mday - t.wday;                             /* this week's Sunday, as a day of this month */
+    if (t.mon == 2) return sun > 14 || (sun >= 8 && (t.wday || t.hour >= 2));
+    if (t.mon == 10) return sun < 1 || (sun <= 7 && !t.wday && t.hour < 1);
+    return t.mon > 2 && t.mon < 10;
+}
+#define UNIX_FT(s) (((s) + 11644473600ll) * 10000000ll)
+static long tz_at(long long utc, int *dst)                 /* UTC - local time in seconds, at a time */
+{
+    int id;
+    tz_ready();
+    if (tz_from_env) { *dst = tz_daylight && us_dst(utc - tz_timezone); return tz_timezone - (*dst ? 3600 : 0); }
+    long b = tz_bias_utc(UNIX_FT(utc), &id) * 60l;
+    *dst = id == 2;
+    return b;
+}
+static long long local_to_utc(long long s, int isdst)      /* mktime: s = local time as if it were UTC; isdst < 0: find out */
+{
+    s32 std, day;
+    int id;
+    long b;
+    tz_ready();
+    if (tz_from_env) { std = (s32)(tz_timezone / 60); int d = isdst < 0 ? tz_daylight && us_dst(s) : isdst > 0 && tz_daylight; return s + tz_timezone - (d ? 3600 : 0); }
+    b = tz_local_choices(UNIX_FT(s), &std, &day, &id);
+    if (isdst > 0) return s + (id ? day : std) * 60l;
+    if (isdst == 0) return s + std * 60l;
+    if (id == 2 && b == day && tz_bias_utc(UNIX_FT(s + std * 60l), &id) == std) return s + std * 60l;      /* it occurs twice: the second one, like Microsoft's */
+    return s + b * 60l;
+}
 static int *WINAPI crt___daylight(void) { return &tz_daylight; }
 static long *WINAPI crt___timezone(void) { return &tz_timezone; }
-static char **WINAPI crt___tzname(void) { return tz_names; }
-static long *WINAPI crt___dstbias(void) { static long b = -3600; return &b; }
-static int WINAPI crt__get_timezone(long *t) { *t = tz_secs(); return 0; }
-static int WINAPI crt__get_daylight(int *d) { *d = 0; return 0; }
-static int WINAPI crt__get_dstbias(long *d) { *d = -3600; return 0; }
+static char **WINAPI crt___tzname(void) { return tz_strs; }
+static long *WINAPI crt___dstbias(void) { return &tz_dstbias; }
+static int WINAPI crt__get_timezone(long *t) { tz_ready(); *t = tz_timezone; return 0; }
+static int WINAPI crt__get_daylight(int *d) { tz_ready(); *d = tz_daylight; return 0; }
+static int WINAPI crt__get_dstbias(long *d) { tz_ready(); *d = tz_dstbias; return 0; }
 static int WINAPI crt__get_tzname(size_t *ret, char *b, size_t n, int i)
 {
-    if (ret) *ret = 4;
-    if (b && n >= 4) strcpy(b, i ? tz_dst : tz_std);
+    if (i < 0 || i > 1) return EINVAL;
+    tz_ready();
+    size_t l = strlen(tz_strs[i]) + 1;
+    if (ret) *ret = l;
+    if (b && n >= l) strcpy(b, tz_strs[i]);
     else if (b) return ERANGE;
     return 0;
 }
 
-static int to_tm(long long t, tm_ *r)
+int to_tm(long long t, tm_ *r)
 {
     long long days = t / 86400, rem = t % 86400;
     if (rem < 0) { rem += 86400; days--; }
@@ -1388,14 +1491,22 @@ static tm_ *WINAPI crt__gmtime64(const long long *t) { if (!t || *t < 0) { set_e
 static tm_ *WINAPI crt__gmtime32(const int *t) { long long v = *t; return crt__gmtime64(&v); }
 static int WINAPI crt__gmtime64_s(tm_ *r, const long long *t) { if (!r || !t || *t < 0) return EINVAL; to_tm(*t, r); return 0; }
 static int WINAPI crt__gmtime32_s(tm_ *r, const int *t) { long long v = *t; return crt__gmtime64_s(r, &v); }
-static tm_ *WINAPI crt__localtime64(const long long *t) { if (!t || *t < 0) { set_errno(EINVAL); return NULL; } to_tm(*t - tz_secs(), &tm_buf); return &tm_buf; }
+static void crt_to_local(long long t, tm_ *r) { int d; long b = tz_at(t, &d); to_tm(t - b, r); r->isdst = d; }
+static tm_ *WINAPI crt__localtime64(const long long *t) { if (!t || *t < 0) { set_errno(EINVAL); return NULL; } crt_to_local(*t, &tm_buf); return &tm_buf; }
 static tm_ *WINAPI crt__localtime32(const int *t) { long long v = *t; return crt__localtime64(&v); }
-static int WINAPI crt__localtime64_s(tm_ *r, const long long *t) { if (!r || !t || *t < 0) return EINVAL; to_tm(*t - tz_secs(), r); return 0; }
+static int WINAPI crt__localtime64_s(tm_ *r, const long long *t) { if (!r || !t || *t < 0) return EINVAL; crt_to_local(*t, r); return 0; }
 static int WINAPI crt__localtime32_s(tm_ *r, const int *t) { long long v = *t; return crt__localtime64_s(r, &v); }
 static long long WINAPI crt__mkgmtime64(tm_ *t) { return from_tm(t); }
 static int WINAPI crt__mkgmtime32(tm_ *t) { return (int)from_tm(t); }
-static long long WINAPI crt__mktime64(tm_ *t) { return from_tm(t) + tz_secs(); }
-static int WINAPI crt__mktime32(tm_ *t) { return (int)(from_tm(t) + tz_secs()); }
+static long long WINAPI crt__mktime64(tm_ *t)
+{
+    int dst = t->isdst;
+    long long s = local_to_utc(from_tm(t), dst);
+    if (s < 0) return -1;
+    crt_to_local(s, t);
+    return s;
+}
+static int WINAPI crt__mktime32(tm_ *t) { return (int)crt__mktime64(t); }
 static long long WINAPI crt__time64(long long *t)
 {
     long long v = (long long)((filetime_now() - 116444736000000000ull) / 10000000ull);
@@ -1468,8 +1579,8 @@ static size_t do_strftime(char *out, size_t max, const char *f, const tm_ *t)
             case 'W': fmt_snprintf(tmp, sizeof tmp, "%02d", (t->yday + 7 - (t->wday + 6) % 7) / 7); break;
             case 'y': fmt_snprintf(tmp, sizeof tmp, "%02d", y % 100); break;
             case 'Y': fmt_snprintf(tmp, sizeof tmp, "%d", y); break;
-            case 'z': { long o = -tz_secs() / 60; fmt_snprintf(tmp, sizeof tmp, "%c%02ld%02ld", o < 0 ? '-' : '+', (o < 0 ? -o : o) / 60, (o < 0 ? -o : o) % 60); break; }
-            case 'Z': s = "UTC"; break;
+            case 'z': { tm_ c = *t; long long u = from_tm(&c); long o = (long)((u - local_to_utc(u, t->isdst)) / 60); fmt_snprintf(tmp, sizeof tmp, "%c%02ld%02ld", o < 0 ? '-' : '+', (o < 0 ? -o : o) / 60, (o < 0 ? -o : o) % 60); break; }
+            case 'Z': tz_ready(); s = tz_strs[t->isdst > 0]; break;
             case '%': s = "%"; break;
             default: if (!*f) return 0; tmp[0] = '%'; tmp[1] = *f; tmp[2] = 0; break;
             }
@@ -1668,16 +1779,32 @@ static double WINAPI crt_nextafter(double x, double y)
     memcpy(&x, &b, 8);
     return x;
 }
+/* erf and erfc in the x87 format: a series of positive terms up to 3, a continued fraction above */
+static ld erfc_cf(ld x)                                    /* x > 0: erfc(x) */
+{
+    ld f = 0;
+    for (int k = 120; k > 0; k--) f = (k * 0.5L) / (x + f);
+    return exp2l_(-x * x * LOG2EL) / ((x + f) * 1.772453850905516027298L);
+}
+static ld erf_series(ld x)
+{
+    ld t = x, sum = x, x2 = x * x;
+    for (int n = 1; n < 200; n++) { t *= 2 * x2 / (2 * n + 1); sum += t; if (t < sum * 1e-21L) break; }
+    return sum * exp2l_(-x2 * LOG2EL) * 1.128379167095512573896L;
+}
 static double WINAPI crt_erf(double x)
 {
-    /* Abramowitz-Stegun 7.1.26 refined with a series near 0 */
+    if (isnan_(x)) return x;
     double ax = x < 0 ? -x : x;
-    if (ax < 0.5) { double x2 = x * x; return x * 1.1283791670955126 * (1 - x2 / 3 + x2 * x2 / 10 - x2 * x2 * x2 / 42 + x2 * x2 * x2 * x2 / 216); }
-    double t = 1 / (1 + 0.3275911 * ax);
-    double y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * crt_exp(-ax * ax);
-    return x < 0 ? -y : y;
+    ld r = ax > 6 ? 1.0L : ax < 3 ? erf_series(ax) : 1 - erfc_cf(ax);
+    return (double)(x < 0 ? -r : r);
 }
-static double WINAPI crt_erfc(double x) { return 1 - crt_erf(x); }
+static double WINAPI crt_erfc(double x)
+{
+    if (isnan_(x)) return x;
+    if (x > 27.3) return 0;
+    return (double)(x < 0.5 ? 1 - (x < 0 ? -(ld)-crt_erf(x) : erf_series(x)) : x < 2 ? 1 - erf_series(x) : erfc_cf(x));
+}
 static double WINAPI crt_tgamma(double x)
 {
     if (x == crt_floor(x) && x <= 0) return __builtin_nan("");
@@ -1689,7 +1816,16 @@ static double WINAPI crt_tgamma(double x)
     for (int i = 1; i < 9; i++) a += g[i] / (x + i);
     return 2.5066282746310002 * crt_pow(t, x + 0.5) * crt_exp(-t) * a;
 }
-static double WINAPI crt_lgamma(double x) { double g = crt_tgamma(x); return crt_log(g < 0 ? -g : g); }
+static double WINAPI crt_lgamma(double x)
+{
+    if (isinf_(x)) return __builtin_inf();
+    if (x > 20) {                                          /* Stirling's series (tgamma overflows at 171) */
+        ld v = x, v2 = v * v;
+        return (double)((v - 0.5L) * x_fyl2x(v, LN2L) - v + 0.918938533204672741780L + (1 / 12.0L - (1 / 360.0L - (1 / 1260.0L - 1 / (1680 * v2)) / v2) / v2) / v);
+    }
+    double g = crt_tgamma(x);
+    return isnan_(g) && !isnan_(x) ? __builtin_inf() : crt_log(g < 0 ? -g : g);
+}
 static int WINAPI crt__isnan(double x) { return isnan_(x); }
 static int WINAPI crt__finite(double x) { return !isnan_(x) && !isinf_(x); }
 static int WINAPI crt__fpclass(double x)
@@ -1829,7 +1965,7 @@ const export_t ucrt_exports[] = {
     X(_ui64tow), X(_itow_s),
     /* printf */
     X(__stdio_common_vfprintf), X(__stdio_common_vsprintf), X(__stdio_common_vsprintf_s), X(__stdio_common_vsnprintf_s),
-    X(__stdio_common_vfwprintf), X(__stdio_common_vswprintf), X(__stdio_common_vswprintf_s), X(__stdio_common_vsnwprintf_s),
+    X(__stdio_common_vfwprintf), X(__stdio_common_vswprintf), X(__stdio_common_vswprintf_p), X(__stdio_common_vswprintf_s), X(__stdio_common_vsnwprintf_s),
     A("__stdio_common_vfprintf_s", crt___stdio_common_vfprintf), A("__stdio_common_vfprintf_p", crt___stdio_common_vfprintf),
     A("__stdio_common_vfwprintf_s", crt___stdio_common_vfwprintf), A("__stdio_common_vsprintf_p", crt___stdio_common_vsprintf),
     A("vswprintf", crt_vswprintf_c99), A("_vswprintf", crt_vswprintf_ms), X(_vsnwprintf), X(swprintf), A("_swprintf", crt_swprintf),
@@ -1854,7 +1990,7 @@ const export_t ucrt_exports[] = {
     X(mbstowcs), X(wcstombs), X(mbstowcs_s), X(wcstombs_s), X(mbtowc), X(wctomb), X(mblen), X(mbrtowc), X(wcrtomb),
     X(mbrlen), X(mbsinit), X(btowc), X(wctob), X(mbsrtowcs), X(wcsrtombs),
     /* environment */
-    X(_wgetenv), X(getenv_s), X(_dupenv_s), X(_wdupenv_s), X(_putenv), X(_putenv_s), X(_wputenv), A("putenv", crt__putenv),
+    X(_wgetenv), X(getenv_s), X(_wgetenv_s), X(_dupenv_s), X(_wdupenv_s), X(_putenv), X(_putenv_s), X(_wputenv), A("putenv", crt__putenv),
     /* heap */
     X(_recalloc), X(_expand), X(_aligned_offset_malloc), A("_aligned_malloc", crt__aligned_malloc2),
     A("_aligned_free", crt__aligned_free2), X(_aligned_realloc), X(_aligned_msize),
@@ -1864,7 +2000,7 @@ const export_t ucrt_exports[] = {
     /* time */
     X(_tzset), A("tzset", crt__tzset), X(__daylight), X(__timezone), X(__tzname), X(__dstbias), X(_get_timezone),
     X(_get_daylight), X(_get_dstbias), X(_get_tzname), A("_daylight", &tz_daylight), A("_timezone", &tz_timezone),
-    A("_tzname", tz_names), X(_gmtime64), A("gmtime", crt__gmtime64), X(_gmtime32), X(_gmtime64_s), X(_gmtime32_s),
+    A("_tzname", tz_strs), X(_gmtime64), A("gmtime", crt__gmtime64), X(_gmtime32), X(_gmtime64_s), X(_gmtime32_s),
     X(_localtime64), A("localtime", crt__localtime64), X(_localtime32),
     X(_localtime64_s), X(_localtime32_s), X(_mktime64), A("mktime", crt__mktime64),
     X(_mktime32), X(_mkgmtime64), A("_mkgmtime", crt__mkgmtime64), X(_mkgmtime32),
@@ -1888,3 +2024,4 @@ const export_t ucrt_exports[] = {
     A("_setjmp", crt__setjmp), A("_setjmpex", crt__setjmp), A("setjmp", crt__setjmp), A("__intrinsic_setjmp", crt__setjmp), A("__intrinsic_setjmpex", crt__setjmp), A("longjmp", crt_longjmp),
     { NULL, NULL }
 };
+#include "ucrtmath.h"

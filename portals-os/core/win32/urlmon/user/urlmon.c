@@ -7,7 +7,7 @@
  * from it cancels), OnStopBinding. "Cache" files go to the temp folder.
  */
 #include "../../crypt32/user/w32int.h"
-#include "../../../net/http/http.h"
+#include "../../winhttp/user/webopts.h"
 
 #define S_OK 0
 #define E_FAIL ((HRESULT)0x80004005)
@@ -46,7 +46,13 @@ static HRESULT download(const char *url, const wchar *wurl, const wchar *path, c
     http_opts o;
     memset(&o, 0, sizeof o);
     o.max_redirects = 10; o.decompress = 1; o.user_agent = "Mozilla/4.0 (compatible; Portals urlmon)";
+    o.check_revocation = (int)web_user_setting("CertificateRevocation", 1);
+    web_cfg cfg;                                 /* the user's proxy, or the environment's */
+    web_req wr;
+    memset(&cfg, 0, sizeof cfg);
+    web_begin(&wr, &cfg, url, &o);
     int e = http_execute(r, NULL, 0, &o);
+    web_end(&wr);
     if (e) {
         hr = e == HTTP_E_CERT || e == HTTP_E_TLS ? INET_E_SECURITY_PROBLEM : e == HTTP_E_RESOLVE || e == HTTP_E_CONNECT ? INET_E_CANNOT_CONNECT :
              e == HTTP_E_TIMEOUT ? INET_E_CONNECTION_TIMEOUT : e == HTTP_E_URL ? INET_E_INVALID_URL : INET_E_DOWNLOAD_FAILURE;

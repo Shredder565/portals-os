@@ -22,7 +22,8 @@ steps = [
   "bash core/build.sh >/dev/null",
   'install -D -m 644 core/out/BOOTX64.EFI "$DESTDIR/usr/lib/portals/core/BOOTX64.EFI"',
   'for f in core/out/apps/*.exe core/out/apps/*.dll; do install -D -m 644 "$f" "$DESTDIR/usr/lib/portals/core/apps/$(basename "$f")"; done',
-  'for f in core/out/system/*.dll; do install -D -m 644 "$f" "$DESTDIR/usr/lib/portals/core/system/$(basename "$f")"; done',
+  'for f in $(find core/out/system -maxdepth 1 -type f); do install -D -m 644 "$f" "$DESTDIR/usr/lib/portals/core/system/$(basename "$f")"; done',
+  'for f in $(find core/out/fonts -maxdepth 1 -type f 2>/dev/null); do install -D -m 644 "$f" "$DESTDIR/usr/lib/portals/core/fonts/$(basename "$f")"; done',
   'install -D -m 644 core/tests/STARTUP.TXT "$DESTDIR/usr/lib/portals/core/STARTUP.TXT"',
   'install -D -m 644 core/README.md "$DESTDIR/usr/share/doc/portals-core/README.md"',
 ]

@@ -32,6 +32,7 @@ static inline rect_t r_or(rect_t a, rect_t b)
 }
 static inline rect_t r_off(rect_t a, int dx, int dy) { return mkrect(a.l + dx, a.t + dy, a.r + dx, a.b + dy); }
 static inline int r_has(const rect_t *r, int x, int y) { return x >= r->l && x < r->r && y >= r->t && y < r->b; }
+#include "region.h"
 #define SPX(s, x, y) ((s)->px[(long long)(y) * (s)->stride + (x)])
 
 /* fonts: a request (face name, height, weight, italic...) drawn with a TrueType
@@ -92,6 +93,7 @@ int    font_fixed(finst *in);
 const char *font_family(finst *in);
 int    font_has_glyph(finst *in, u32 cp);
 void   font_syscalls_register(void);
+void   font_process_exit(u32 pid);
 void   wm_fonts_changed(void);           /* wm.c: the font set changed while the desktop is on: redraw */
 void   wm_drag_image(const wchar *label, int on, int effect);   /* wm.c: the label that follows the pointer while dragging */
 /* clipbrd.c: the clipboard and drag and drop broker */
@@ -106,6 +108,7 @@ int  g_text_w_a(const gfont *f, const char *t);
 void g_icon(surf_t *s, rect_t clip, int x, int y, int size, int kind, const char *name);
 void g_cursor(surf_t *s, rect_t clip, int x, int y, int kind);
 void g_cursor_rect(int kind, int x, int y, rect_t *r);
+void g_cursor_image(u32 *px, int w, int h, int hx, int hy);
 
 
 /* ==== window objects (user32.c) ========================================== */
@@ -144,7 +147,9 @@ typedef struct wnd {
     LONG_PTR userdata;
     u8     *extra;  int cbextra;
     surf_t  surf;                  /* top-level windows: their own pixels (incl. frame) */
-    rect_t  upd;  int has_upd, erase;
+    rgn_t   upd;  int erase;       /* what WM_PAINT has to draw, client coordinates; WM_ERASEBKGND is due */
+    int     intpaint;              /* RDW_INTERNALPAINT: WM_PAINT comes without an update region too */
+    rgn_t  *rgn;                   /* SetWindowRgn: window coordinates, NULL = the whole rectangle */
     int     destroying, minimized, maximized;
     int     msgonly;                     /* a message-only window (parent HWND_MESSAGE): never on the screen */
     rect_t  restore;
@@ -154,6 +159,7 @@ typedef struct wnd {
     int     hot, pressed;          /* caption button under the mouse / pressed */
     int     created;
     int     minw, minh;            /* WM_GETMINMAXINFO, reported by user mode */
+    int     nc_custom;             /* the program's WM_NCCALCSIZE gave other insets than the style (UM_NCINSETS) */
     int     menu_h, menu_hot;      /* menu bar (NR_MenuBar): height (0 = none), highlighted item (-1 = none) */
     wchar  *menu_items;            /* its items: "File\0Edit\0\0" */
     int     sb[2][6];              /* standard scroll bars (SB_HORZ, SB_VERT): SBI_* (NR_ScrollBar) */
@@ -161,10 +167,14 @@ typedef struct wnd {
     int     shell_listed;          /* the shell hook windows were told about it (HSHELL_WINDOWCREATED) */
     u32     lw_key; u8 lw_alpha, lw_flags;   /* SetLayeredWindowAttributes: colour key, alpha, LWA_* */
     u8      corner;                /* DWMWA_WINDOW_CORNER_PREFERENCE: 0 default, 1 square, 2 round, 3 small round */
+    u8      glass;                 /* DwmEnableBlurBehindWindow: the client area's pixels have (premultiplied) alpha */
     u32     ring;                  /* DWMWA_BORDER_COLOR | 0x80000000 when set */
+    u32    *icon_px;               /* 32 x 32 straight ARGB (SH_WNDICON), or NULL: the letter tile */
     struct wshare *share;          /* share.c: present buffers shared with the process (OpenGL / Direct3D), or NULL */
 } wnd;
 
+void g_wnd_icon(surf_t *s, rect_t clip, int x, int y, int size, const wnd *w);      /* wm.c */
+#define LWF_PIXELS 4            /* lw_flags: UpdateLayeredWindow, the pixels have their own (premultiplied) alpha */
 #define WND_MAGIC 0x574E4421u
 wnd *wnd_get(HWND h);              /* NULL if not a live window */
 wnd *wnd_top(wnd *w);              /* top-level ancestor */
@@ -177,6 +187,9 @@ void nc_metrics(UINT style, UINT exstyle, int child, int *l, int *t, int *r, int
 int  wnd_min_track(wnd *w, int *minw, int *minh);
 void wnd_post(wnd *w, UINT msg, WPARAM wp, LPARAM lp);
 void wnd_invalidate(wnd *w, const rect_t *client_rect, int erase);
+void wnd_invalidate_rgn(wnd *w, const rgn_t *client_rgn, int erase);
+void wnd_scroll_children(wnd *w, const rect_t *client_rect, int dx, int dy);
+u64  wnd_region_op(int op, HWND h, HRGN rgn, int c, int d);     /* NR_Region: the operations on windows */
 void wnd_set_pos(wnd *w, int x, int y, int cx, int cy, int move, int size);
 void wnd_activate(wnd *w, int how);
 void wnd_set_focus(wnd *w);
@@ -241,6 +254,7 @@ surf_t *wm_screen_surface(void);
 
 /* ==== shell.c: the shell interface (hook windows, taskman, work area, hot keys, tray) ==== */
 int  shell_active(void);                     /* a shell program's taskbar exists: the built-in taskbar and Start menu are off */
+wnd *shell_taskman_window(void);             /* SetTaskmanWindow: the shell's taskbar */
 wnd *shell_desktop_window(void);             /* SetShellWindow: stays at the bottom of the z-order */
 wnd *shell_taskman_window(void);
 int  shell_work_area(rect_t *r, int W, int H);   /* 1 if the shell decides the work area */
@@ -260,9 +274,25 @@ void display_load_saved(void);               /* display.c: the saved display mod
 void wm_shell_changed(void);                 /* wm.c: the shell came or went: z-order, taskbar, repaint */
 void wm_request_power(int what);             /* wm.c: 1 shut down, 2 restart, 3 back to the console (done by the input thread) */
 extern u64 g_last_input_ms;
+void wm_set_cursor_image(u32 *argb, int w, int h, int hx, int hy);   /* premultiplied; taken over */
+int  wm_cursor_state(void);                  /* UM_CURSORINFO */
+void wm_warp(int x, int y);                  /* the pointer goes there, as if it had been moved */
+int  wm_begin_drag(wnd *w, int ht);          /* the left button is down: move (HTCAPTION) or size w until it goes up */
+extern int g_cursor_hidden;                  /* ShowCursor: below zero */
+
+/* ==== usermisc.c ========================================================== */
+int  um_cage(int *x, int *y);
+void um_process_gone(u32 pid);
+u64  user_send_op(int op, u64 a, u64 b, u64 c, u64 d);       /* win32k.c: UM_SEND .. UM_DATA (no lock held) */
+u64  user_queue_status(void);
+void user_discard(HWND h, UINT lo, UINT hi);
+void validate_all(wnd *w);
+int  gdi_copy_from(HDC src, surf_t *d, int sx, int sy, int w, int h);       /* gdi.c: pixels with their alpha */
 
 /* ==== gdi32.c ============================================================ */
-HDC   gdi_window_dc(wnd *w, int client, const rect_t *clip_client);   /* window/client DC */
+HDC   gdi_window_dc(wnd *w, int client, rgn_t *paint);                /* window/client DC; paint: BeginPaint's update region (taken over) or NULL */
+int   gdi_rgn_take(HRGN h, rgn_t *out);   /* out = a copy of a region object; -1: there is none */
+int   gdi_rgn_put(HRGN h, const rgn_t *in);
 void  gdi_release_window_dc(HDC h);
 void  gdi_process_exit(u32 pid);
 HFONT gdi_stock_font(int which);
@@ -272,9 +302,6 @@ HBRUSH gdi_sys_brush(int index);
 u32   gdi_brush_color(HBRUSH b, int *is_null);
 COLORREF gdi_sys_color(int index);
 HGDIOBJ gdi_stock(int i);
-/* direct drawing: the DC's surface, clip and origin */
-int   gdi_dc_target(HDC h, surf_t **s, rect_t *clip, int *ox, int *oy);
-void  gdi_dc_touched(HDC h, rect_t r);
 
 /* ==== helpers ============================================================ */
 int   wstrlen(const wchar *s);

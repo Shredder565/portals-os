@@ -226,6 +226,7 @@ NTSTATUS WINAPI NtQuerySystemInformation(u32 cls, void *buf, u32 len, u32 *ret)
         memset(t, 0, sizeof t);
         t[1] = filetime_now();
         t[0] = t[1] - tick_ms() * 10000;                   /* boot time */
+        t[2] = *(volatile u32 *)0x7FFE0020 | (u64)*(volatile u32 *)0x7FFE0024 << 32;     /* time zone bias */
         return put_info(buf, len, ret, t, sizeof t);
     }
     case 8: {                                              /* SystemProcessorPerformanceInformation */

@@ -2,7 +2,7 @@
  * dialog.c - dialog boxes from templates (user32): DialogBoxParam,
  * DialogBoxIndirectParam, CreateDialogParam, CreateDialogIndirectParam (A
  * and W), EndDialog, DefDlgProc, MapDialogRect, GetDialogBaseUnits,
- * GetNextDlgTabItem / GetNextDlgGroupItem.
+ * (GetNextDlgTabItem, GetNextDlgGroupItem, IsDialogMessage: user32.c.)
  *
  * A template is a DLGTEMPLATE or DLGTEMPLATEEX resource (what rc/windres
  * make of DIALOG / DIALOGEX): the dialog's style, size in dialog units,
@@ -62,6 +62,14 @@ static int IsIconic_(HWND h) { return (int)SYS(NtQuery, Q_ISICONIC, h); }
 static LRESULT dlg_default(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
+    case WM_ERASEBKGND: {                                        /* the dialog's own procedure may choose the colour */
+        HBRUSH b = (HBRUSH)send_msg(h, WM_CTLCOLORDLG, wp, (LPARAM)h);
+        RECT r;
+        if (!b) break;
+        GetClientRect(h, &r);
+        FillRect((HDC)wp, &r, b);
+        return 1;
+    }
     case WM_CLOSE: send_msg(h, WM_COMMAND, IDCANCEL, (LPARAM)(HWND)SYS(NtQuery, Q_GETDLGITEM, h, IDCANCEL)); return 0;
     case WM_NEXTDLGCTL: {
         HWND t = lp & 0xFFFF ? (HWND)wp : first_tab(h);
@@ -178,21 +186,6 @@ static HWND first_tab(HWND dlg)
     return NULL;
 }
 
-static HWND WINAPI GetNextDlgTabItem(HWND dlg, HWND ctl, BOOL prev)
-{
-    HWND kids[128], list[128];
-    int n = (int)SYS(NtListWindows, dlg, kids, 128), k = 0, cur = -1;
-    for (int i = 0; i < n; i++) {
-        wnd_info w;
-        if (!SYS(NtWndInfo, kids[i], &w) || !(w.style & WS_TABSTOP) || !(w.style & WS_VISIBLE) || (w.style & WS_DISABLED)) continue;
-        if (kids[i] == ctl) cur = k;
-        list[k++] = kids[i];
-    }
-    if (!k) return ctl;
-    if (cur < 0) return list[prev ? k - 1 : 0];
-    return list[(cur + (prev ? k - 1 : 1)) % k];
-}
-static HWND WINAPI GetNextDlgGroupItem(HWND dlg, HWND ctl, BOOL prev) { return GetNextDlgTabItem(dlg, ctl, prev); }
 
 static const wchar *ctl_class(const wchar *c, int *placeholder)
 {
@@ -241,6 +234,7 @@ static HWND create_dialog(HINSTANCE inst, const void *tmpl, HWND owner, DLGPROC 
     if (IS_INTRES(title)) title = NULL;
     dlg_class();
 
+    if (style & DS_CONTROL) { style &= ~(UINT)(WS_CAPTION | WS_SYSMENU); exstyle |= 0x10000; }          /* a page inside another dialog: no frame, its controls take part in Tab */
     /* window rectangle from the client size in dialog units */
     int child = (style & WS_CHILD) != 0;
     int l, t, r, b;
@@ -444,7 +438,7 @@ static BOOL WINAPI EndDialog(HWND h, INT_PTR result)
 static const export_t dialog_exports[] = {
     E(CreateDialogIndirectParamA), E(CreateDialogIndirectParamW), E(CreateDialogParamA), E(CreateDialogParamW),
     E(DefDlgProcA), E(DefDlgProcW), E(DialogBoxIndirectParamA), E(DialogBoxIndirectParamW), E(DialogBoxParamA),
-    E(DialogBoxParamW), E(EndDialog), E(GetDialogBaseUnits), E(GetNextDlgGroupItem), E(GetNextDlgTabItem), E(MapDialogRect),
+    E(DialogBoxParamW), E(EndDialog), E(GetDialogBaseUnits), E(MapDialogRect),
     { NULL, NULL }
 };
 USER_DLL(user32_dialog, "user32.dll", dialog_exports);

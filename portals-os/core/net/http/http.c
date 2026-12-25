@@ -1,7 +1,7 @@
 /*
  * http.c - the HTTP/1.1 client (see http.h).
  */
-#include "http.h"
+#include "conn.h"
 
 const x509_store *(*http_roots)(void);
 
@@ -85,164 +85,19 @@ int http_parse_url(const char *url, http_url *u)
 }
 void http_url_free(http_url *u) { tls_free(u->path); u->path = NULL; }
 
-/* ---- connections ------------------------------------------------------------------------- */
-typedef struct {
-    netsock s;
-    int open, secure;
-    tls_conn *t;
-    tls_config cfg;
-    char host[256];
-    u8 *raw; size_t raw_n;                        /* received, not yet decrypted */
-    u8 plain[TLS_MAX_PLAIN]; size_t p_off, p_n;
-    int eof, tls_err, cert_err;
-    tls_info info; int have_info;
-    u8 *leaf_der; size_t leaf_len;
-} hconn;
-#define RAW_CAP (5 + TLS_MAX_PLAIN + 2048)
-
-static int send_out(hconn *c)
-{
-    size_t n;
-    const u8 *p;
-    while ((p = tls_output(c->t, &n)) && n) {
-        int w = netio_send(c->s, p, (int)n);
-        if (w <= 0) return HTTP_E_SEND;
-        tls_output_done(c->t, (size_t)w);
-    }
-    return 0;
-}
-
-static void conn_close(hconn *c)
-{
-    if (c->open) {
-        if (c->t && tls_handshake_done(c->t)) { tls_close_notify(c->t); send_out(c); }
-        netio_close(c->s);
-    }
-    tls_conn_free(c->t); c->t = NULL;
-    tls_free(c->raw); c->raw = NULL;
-    c->open = 0;
-}
-
-static int conn_open(hconn *c, const http_url *u, const http_opts *o, char *addr, size_t addrmax)
-{
-    memset(c, 0, sizeof *c);
-    int r = netio_connect(u->host, u->port, o->connect_timeout ? o->connect_timeout : 60000, &c->s, addr, addrmax);
-    if (r) return r;
-    c->open = 1;
-    netio_set_timeouts(c->s, o->recv_timeout ? o->recv_timeout : 30000, o->send_timeout ? o->send_timeout : 30000);
-    if (!u->secure) return 0;
-    c->secure = 1;
-    memcpy(c->host, u->host, sizeof c->host);
-    c->cfg.server_name = c->host;
-    c->cfg.alpn = "http/1.1";
-    c->cfg.verify = TLS_VERIFY_NONE;              /* checked below, so the ignore flags can apply */
-    c->cfg.min_version = (u16)o->tls_min; c->cfg.max_version = (u16)o->tls_max;
-    c->t = tls_new(&c->cfg);
-    c->raw = tls_alloc(RAW_CAP);
-    if (!c->t || !c->raw) return HTTP_E_NOMEM;
-    tls_start(c->t);
-    for (;;) {
-        if ((r = send_out(c))) return r;
-        size_t used;
-        int t = tls_feed(c->t, c->raw, c->raw_n, &used);
-        memmove(c->raw, c->raw + used, c->raw_n - used);
-        c->raw_n -= used;
-        if (send_out(c)) return HTTP_E_SEND;
-        if (t < 0) { c->tls_err = t; return HTTP_E_TLS; }
-        if (t == TLS_DONE) break;
-        if (o->cancel && *o->cancel) return HTTP_E_CANCELLED;
-        if (c->raw_n == RAW_CAP) return HTTP_E_TLS;
-        int got = netio_recv(c->s, c->raw + c->raw_n, (int)(RAW_CAP - c->raw_n));
-        if (got <= 0) return got == HTTP_E_TIMEOUT ? got : HTTP_E_TLS;
-        c->raw_n += (size_t)got;
-    }
-    tls_get_info(c->t, &c->info);
-    c->have_info = 1;
-    /* the certificate: chain to the trust anchors, then the name (WinHTTP's order of checks) */
-    x509 *const *peer;
-    int np = tls_peer_certs(c->t, &peer);
-    if (np) { c->leaf_der = peer[0]->der; c->leaf_len = peer[0]->len; }
-    x509_chain ch;
-    x509_verify_chain(http_roots ? http_roots() : NULL, peer, np, NULL, tls_time(), X509_PURPOSE_SERVER, &ch);
-    u32 st = ch.status;
-    if (o->cert_ignore & HTTP_IGNORE_UNKNOWN_CA) st &= ~(X509_TRUST_UNTRUSTED_ROOT | X509_TRUST_PARTIAL_CHAIN);
-    if (o->cert_ignore & HTTP_IGNORE_DATE_INVALID) st &= ~X509_TRUST_NOT_TIME_VALID;
-    if (o->cert_ignore & HTTP_IGNORE_WRONG_USAGE) st &= ~X509_TRUST_NOT_VALID_FOR_USAGE;
-    int e = X509_OK;
-    if (!np) e = X509_E_PARSE;
-    else if (st & X509_TRUST_NOT_SIGNATURE_VALID) e = X509_E_SIGNATURE;
-    else if (st & X509_TRUST_UNTRUSTED_ROOT) e = X509_E_UNTRUSTED;
-    else if (st & X509_TRUST_PARTIAL_CHAIN) e = X509_E_PARTIAL;
-    else if (st & X509_TRUST_NOT_TIME_VALID) e = X509_E_EXPIRED;
-    else if (st & X509_TRUST_INVALID_BASIC_CONSTRAINTS) e = X509_E_BASIC_CONSTRAINTS;
-    else if (st & X509_TRUST_INVALID_NAME_CONSTRAINTS) e = X509_E_NAME_CONSTRAINTS;
-    else if (st & X509_TRUST_NOT_VALID_FOR_USAGE) e = X509_E_USAGE;
-    else if (st & X509_TRUST_INVALID_EXTENSION) e = X509_E_EXTENSION;
-    else if (!(o->cert_ignore & HTTP_IGNORE_CN_INVALID) && !x509_match_host(peer[0], u->host)) e = X509_E_HOSTNAME;
-    c->cert_err = e;
-    return e ? HTTP_E_CERT : 0;
-}
-
-static int conn_write(hconn *c, const void *p, size_t n)
-{
-    if (!c->secure) {
-        const u8 *b = p;
-        while (n) {
-            int w = netio_send(c->s, b, n > 65536 ? 65536 : (int)n);
-            if (w <= 0) return HTTP_E_SEND;
-            b += w; n -= (size_t)w;
-        }
-        return 0;
-    }
-    if (tls_seal(c->t, p, n)) return HTTP_E_SEND;
-    return send_out(c);
-}
-
-/* plaintext from the connection: > 0 bytes, 0 at the end, < 0 error */
-static int conn_read(hconn *c, u8 *buf, size_t n)
-{
-    if (!c->secure) {
-        if (c->eof) return 0;
-        int r = netio_recv(c->s, buf, (int)(n > 65536 ? 65536 : n));
-        if (r == 0) c->eof = 1;
-        return r;
-    }
-    for (;;) {
-        if (c->p_n) {
-            size_t k = n < c->p_n ? n : c->p_n;
-            memcpy(buf, c->plain + c->p_off, k);
-            c->p_off += k; c->p_n -= k;
-            return (int)k;
-        }
-        if (c->eof) return 0;
-        size_t used, pl;
-        u8 *p;
-        int r = tls_open(c->t, c->raw, c->raw_n, &used, &p, &pl);
-        if (r == TLS_DATA || r == TLS_AGAIN) {
-            if (r == TLS_DATA) { memcpy(c->plain, p, pl); c->p_off = 0; c->p_n = pl; }
-            memmove(c->raw, c->raw + used, c->raw_n - used);
-            c->raw_n -= used;
-            send_out(c);                          /* a KeyUpdate answer */
-            continue;
-        }
-        if (r == TLS_CLOSED) { c->eof = 1; return 0; }
-        if (r != TLS_NEED_MORE) { c->tls_err = r; return HTTP_E_TLS; }
-        int got = netio_recv(c->s, c->raw + c->raw_n, (int)(RAW_CAP - c->raw_n));
-        if (got == 0) { c->eof = 1; return 0; }   /* no close_notify: accept (lengths are checked above us) */
-        if (got < 0) return got;
-        c->raw_n += (size_t)got;
-    }
-}
-
 /* ---- requests ------------------------------------------------------------------------------ */
-#define MAX_HEADERS 128
+#define MAX_HEADERS 256
 struct http_req {
     char method[16];
     http_url url;
     char *url_text;
     char *extra;                                  /* the program's header lines */
-    hconn conn;
-    char addr[64];
+    hconn *conn;
+    h2stream *stream;                             /* HTTP/2 */
+    int keep, got_any, reused, h2, wanted_cert;   /* keep: the connection can take another request when the body is read */
+    int tls_err, cert_err, have_info;             /* of the last connection, which may be somebody else's by now */
+    tls_info info;
+    u8 *certs; size_t certs_n;
     /* response */
     int status, redirects;
     char version[16], *reason;
@@ -301,6 +156,17 @@ static int has_header(const char *extra, const char *name)
     return 0;
 }
 
+static void drop_header(char *extra, const char *name)
+{
+    size_t nl = strlen(name);
+    for (char *p = extra; p && *p; ) {
+        char *e = strstr(p, "\r\n");
+        if (!e) return;
+        if (ieqn(p, name, nl) && p[nl] == ':') { memmove(p, e + 2, strlen(e + 2) + 1); continue; }
+        p = e + 2;
+    }
+}
+
 /* read ahead into rbuf */
 static int fill(http_req *r)
 {
@@ -308,9 +174,29 @@ static int fill(http_req *r)
     r->r_off = 0;
     if (r->r_n == RBUF_CAP) return HTTP_E_PROTOCOL;
     if (r->opts.cancel && *r->opts.cancel) return HTTP_E_CANCELLED;
-    int n = conn_read(&r->conn, r->rbuf + r->r_n, RBUF_CAP - r->r_n);
-    if (n > 0) r->r_n += (size_t)n;
+    int n = conn_read(r->conn, r->rbuf + r->r_n, RBUF_CAP - r->r_n);
+    if (n > 0) { r->r_n += (size_t)n; r->got_any = 1; }
     return n;
+}
+/* the response is complete, or nobody wants it any more */
+static void let_go(http_req *r, int complete)
+{
+    hconn *c = r->conn;
+    if (!c) return;
+    if (r->stream) { h2_end(r->stream); r->stream = NULL; }
+    int again = c->h2 ? h2_usable(c->h2) : complete && r->keep && !r->r_n;      /* (what the server sent too much belongs to nobody) */
+    r->conn = NULL;
+    conn_put(c, again && !r->opts.no_reuse);
+}
+/* what programs may still ask when the connection has gone back */
+static void remember(http_req *r)
+{
+    hconn *c = r->conn;
+    tls_free(r->certs); r->certs = NULL; r->certs_n = 0;
+    r->tls_err = c->tls_err; r->cert_err = c->cert_err; r->have_info = c->have_info; r->info = c->info;
+    if (c->certs && (r->certs = tls_alloc(c->certs_n)) != NULL) { memcpy(r->certs, c->certs, c->certs_n); r->certs_n = c->certs_n; }
+    r->h2 = c->h2 != NULL;
+    r->wanted_cert = c->info.cert_requested == 1;
 }
 
 static void reset_response(http_req *r)
@@ -328,8 +214,14 @@ static void reset_response(http_req *r)
 static int read_headers(http_req *r)
 {
     size_t cap = 4096, n = 0;
-    char *h = tls_alloc(cap);
-    if (!h) return HTTP_E_NOMEM;
+    char *h;
+    if (r->stream) {
+        int e = h2_head(r->stream, &h);
+        if (e) return e;
+        n = strlen(h);
+        goto got;
+    }
+    if (!(h = tls_alloc(cap))) return HTTP_E_NOMEM;
     for (;;) {
         if (r->r_n == 0) {
             int f = fill(r);
@@ -353,7 +245,7 @@ static int read_headers(http_req *r)
 got:
     h[n] = 0;
     /* skip 1xx interim responses */
-    if (n > 12 && !memcmp(h, "HTTP/1.", 7) && h[9] == '1') { tls_free(h); return read_headers(r); }
+    if (n > 12 && !memcmp(h, "HTTP/1.", 7) && h[9] == '1') { tls_free(h); return read_headers(r); }      /* (101 never comes: we do not ask for an upgrade) */
     r->raw = h;
     if (n < 12 || memcmp(h, "HTTP/", 5)) return HTTP_E_PROTOCOL;
     r->hcopy = dupn(h, n);
@@ -414,10 +306,16 @@ static int token_in(const char *v, const char *tok)        /* "gzip, deflate" co
 }
 
 /* ---- raw body: Content-Length, chunked or until close ---- */
-static int raw_body(http_req *r, u8 *out, int max)
+static int raw_piece(http_req *r, u8 *out, int max)
 {
     for (;;) {
         if (r->body_done) return 0;
+        if (r->stream) {
+            int k = h2_read(r->stream, out, max);
+            if (!k) r->body_done = 1;
+            return k;
+        }
+        if (!r->conn) return HTTP_E_CLOSED;
         if (!r->chunked) {
             if (r->clen >= 0 && r->left == 0) { r->body_done = 1; return 0; }
             if (!r->r_n) {
@@ -469,19 +367,29 @@ static int raw_body(http_req *r, u8 *out, int max)
     }
 }
 
+static int raw_body(http_req *r, u8 *out, int max)
+{
+    int k = raw_piece(r, out, max);
+    if (r->clen >= 0 && !r->left && !r->stream && !r->chunked) r->body_done = 1;       /* (known with the last byte: do not make the connection wait) */
+    if (r->body_done || k < 0) let_go(r, k >= 0);
+    return k;
+}
 static int pull_body(void *ctx, u8 *buf, int max) { return raw_body(ctx, buf, max); }
 
 static int start_body(http_req *r)
 {
     const char *te = http_header(r, "Transfer-Encoding", 0), *cl = http_header(r, "Content-Length", 0);
     r->no_body = !strcmp(r->method, "HEAD") || r->status == 204 || r->status == 304 || (r->status >= 100 && r->status < 200);
-    if (r->no_body) { r->body_done = 1; return 0; }
-    if (te && token_in(te, "chunked")) r->chunked = 1;
+    const char *cn = http_header(r, "Connection", 0);
+    r->keep = !strcmp(r->version, "HTTP/1.1") ? !(cn && token_in(cn, "close")) : cn && token_in(cn, "keep-alive");
+    if (r->no_body) { r->body_done = 1; let_go(r, 1); return 0; }
+    if (te && r->stream == NULL && token_in(te, "chunked")) r->chunked = 1;
     else if (cl) {
         s64 v = 0;
         for (const char *p = cl; *p; p++) { if (*p < '0' || *p > '9') return HTTP_E_PROTOCOL; v = v * 10 + (*p - '0'); if (v > (1ll << 50)) return HTTP_E_PROTOCOL; }
         r->clen = v; r->left = v;
-    }
+    } else if (!r->stream) r->keep = 0;                           /* it ends with the connection */
+    if (!r->clen) { r->body_done = 1; let_go(r, 1); return 0; }
     const char *ce = http_header(r, "Content-Encoding", 0);
     if (r->opts.decompress && ce) {
         int w = token_in(ce, "gzip") || token_in(ce, "x-gzip") ? ZW_GZIP : token_in(ce, "deflate") ? ZW_AUTO_DEFLATE : -1;
@@ -520,49 +428,105 @@ static char *resolve(const http_req *r, const char *loc)
     return s;
 }
 
+/* HTTP/1.1: the request line and headers; whole: with the URL, as an HTTP proxy wants it. HTTP/2 takes only the fields. */
+static char *make_head(http_req *r, size_t blen, int h2, int whole, size_t *len)
+{
+    char host[300], cred[400] = "";
+    int def = (r->url.secure && r->url.port == 443) || (!r->url.secure && r->url.port == 80), v6 = strchr(r->url.host, ':') != NULL;
+    size_t cap = 2048 + strlen(r->url.path) + (r->extra ? strlen(r->extra) : 0) + strlen(r->url.host), n = 0;
+    char *q = tls_alloc(cap);
+    if (!q) return NULL;
+    if (def) fmt_snprintf(host, sizeof host, "%s%s%s", v6 ? "[" : "", r->url.host, v6 ? "]" : "");
+    else fmt_snprintf(host, sizeof host, "%s%s%s:%u", v6 ? "[" : "", r->url.host, v6 ? "]" : "", r->url.port);
+    if (!h2) {
+        n = (size_t)fmt_snprintf(q, cap, "%s %s%s%s HTTP/1.1\r\n", r->method, whole ? "http://" : "", whole ? host : "", r->url.path);
+        if (!has_header(r->extra, "Host")) n += (size_t)fmt_snprintf(q + n, cap - n, "Host: %s\r\n", host);
+        if (whole && !has_header(r->extra, "Proxy-Authorization")) { proxy_header(&r->opts, cred, sizeof cred); n += (size_t)fmt_snprintf(q + n, cap - n, "%s", cred); tls_wipe(cred, sizeof cred); }
+        if (r->opts.no_reuse && !has_header(r->extra, "Connection")) n += (size_t)fmt_snprintf(q + n, cap - n, "Connection: close\r\n");
+    }
+    if (!has_header(r->extra, "User-Agent") && r->opts.user_agent && *r->opts.user_agent)
+        n += (size_t)fmt_snprintf(q + n, cap - n, "User-Agent: %.200s\r\n", r->opts.user_agent);
+    if (r->opts.decompress && !has_header(r->extra, "Accept-Encoding")) n += (size_t)fmt_snprintf(q + n, cap - n, "Accept-Encoding: gzip, deflate\r\n");
+    if ((blen || !strcmp(r->method, "POST") || !strcmp(r->method, "PUT")) && !has_header(r->extra, "Content-Length"))
+        n += (size_t)fmt_snprintf(q + n, cap - n, "Content-Length: %llu\r\n", (unsigned long long)blen);
+    if (r->extra) { size_t el = strlen(r->extra); memcpy(q + n, r->extra, el); n += el; }
+    if (!h2) { memcpy(q + n, "\r\n", 2); n += 2; }
+    q[n] = 0;
+    *len = n;
+    return q;
+}
+static int send_request(http_req *r, const void *body, size_t blen)
+{
+    hconn *c = r->conn;
+    size_t n;
+    char *q = make_head(r, blen, c->h2 != NULL, c->proxied, &n);
+    if (!q) return HTTP_E_NOMEM;
+    int e;
+    if (c->h2) {
+        /* the authority is the program's Host header, if it has one */
+        char au[300] = "";
+        for (const char *l = r->extra; l && *l; ) {
+            const char *le = strstr(l, "\r\n");
+            size_t k = le ? (size_t)(le - l) : strlen(l), v = 5;
+            if (k > 5 && ieqn(l, "Host:", 5)) { while (v < k && l[v] == ' ') v++; if (k - v < sizeof au) { memcpy(au, l + v, k - v); au[k - v] = 0; } }
+            l = le ? le + 2 : NULL;
+        }
+        if (!au[0]) {
+            int v6 = strchr(r->url.host, ':') != NULL;
+            if (r->url.port == 443) fmt_snprintf(au, sizeof au, "%s%s%s", v6 ? "[" : "", r->url.host, v6 ? "]" : "");
+            else fmt_snprintf(au, sizeof au, "%s%s%s:%u", v6 ? "[" : "", r->url.host, v6 ? "]" : "", r->url.port);
+        }
+        e = h2_request(c->h2, r->method, r->url.scheme, au, r->url.path, q, blen > 0, &r->stream);
+        if (!e && blen) e = h2_body(r->stream, body, blen, 1);
+    } else {
+        e = conn_write(c, q, n);
+        if (!e && blen) e = conn_write(c, body, blen);
+    }
+    tls_wipe(q, n);
+    tls_free(q);
+    return e;
+}
+
 int http_execute(http_req *r, const void *body, size_t blen, const http_opts *o)
 {
-    static const http_opts defaults = { 10, 0, 0, 0, 0, 0, NULL, 0, 0, NULL };
+    static const http_opts defaults = { .max_redirects = 10 };
     r->opts = o ? *o : defaults;
+    r->err = 0;
+    int fresh = 0;
     for (;;) {
+        let_go(r, 0);
         reset_response(r);
-        conn_close(&r->conn);
-        int e = conn_open(&r->conn, &r->url, &r->opts, r->addr, sizeof r->addr);
-        if (e) { r->err = e; return e; }
-        /* the request */
-        size_t cap = 1024 + strlen(r->url.path) + (r->extra ? strlen(r->extra) : 0) + strlen(r->url.host);
-        char *q = tls_alloc(cap);
-        if (!q) return HTTP_E_NOMEM;
-        int def = (r->url.secure && r->url.port == 443) || (!r->url.secure && r->url.port == 80);
-        int v6 = strchr(r->url.host, ':') != NULL;
-        size_t n = (size_t)fmt_snprintf(q, cap, "%s %s HTTP/1.1\r\n", r->method, r->url.path);
-        if (!has_header(r->extra, "Host")) {
-            if (def) n += (size_t)fmt_snprintf(q + n, cap - n, "Host: %s%s%s\r\n", v6 ? "[" : "", r->url.host, v6 ? "]" : "");
-            else n += (size_t)fmt_snprintf(q + n, cap - n, "Host: %s%s%s:%u\r\n", v6 ? "[" : "", r->url.host, v6 ? "]" : "", r->url.port);
+        r->got_any = 0;
+        int e = conn_get(&r->url, &r->opts, fresh, &r->conn, &r->reused), says = e == HTTP_PROXY_SAYS;
+        if (r->conn) remember(r);
+        if (says) e = read_headers(r);
+        else if (!e) {
+            e = send_request(r, body, blen);
+            int sent = e;
+            if (!e || (e == HTTP_E_SEND && !r->stream)) { e = read_headers(r); if (e && sent) e = sent; }    /* (it may have answered without reading everything) */
         }
-        if (!has_header(r->extra, "User-Agent") && r->opts.user_agent && *r->opts.user_agent)
-            n += (size_t)fmt_snprintf(q + n, cap - n, "User-Agent: %.200s\r\n", r->opts.user_agent);
-        if (r->opts.decompress && !has_header(r->extra, "Accept-Encoding")) n += (size_t)fmt_snprintf(q + n, cap - n, "Accept-Encoding: gzip, deflate\r\n");
-        if ((blen || !strcmp(r->method, "POST") || !strcmp(r->method, "PUT")) && !has_header(r->extra, "Content-Length"))
-            n += (size_t)fmt_snprintf(q + n, cap - n, "Content-Length: %llu\r\n", (unsigned long long)blen);
-        if (r->extra) { size_t el = strlen(r->extra); memcpy(q + n, r->extra, el); n += el; }
-        memcpy(q + n, "\r\n", 2); n += 2;
-        e = conn_write(&r->conn, q, n);
-        tls_free(q);
-        if (!e && blen) e = conn_write(&r->conn, body, blen);
-        if (!e) e = read_headers(r);
+        /* a connection that had waited may have ended just now, an HTTP/2 server may be leaving: then once more on a new one. Not when an
+         * answer had begun, and only for what the server cannot have done */
+        if (e && !fresh && r->conn && (e == HTTP_E_AGAIN || (r->reused && !r->got_any && !r->stream && (e == HTTP_E_CLOSED || e == HTTP_E_SEND)))) { fresh = 1; continue; }
+        if (e == HTTP_E_AGAIN) e = HTTP_E_CLOSED;
+        if (!e && says) { r->keep = 0; r->no_body = !strcmp(r->method, "HEAD"); }
         if (!e) e = start_body(r);
-        if (e) { r->err = e; return e; }
+        if (e) { let_go(r, 0); r->err = e; return e; }
+        if (says) return 0;                       /* the proxy's own page, 407 mostly */
+        fresh = 0;
         /* redirects */
         const char *loc = http_header(r, "Location", 0);
         int st = r->status;
         if (loc && (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && r->opts.max_redirects > 0) {
-            if (r->redirects >= r->opts.max_redirects) { r->err = HTTP_E_REDIRECTS; return r->err; }
+            if (r->redirects >= r->opts.max_redirects) { let_go(r, 0); r->err = HTTP_E_REDIRECTS; return r->err; }
             char *next = resolve(r, loc);
             http_url nu;
             if (!next || http_parse_url(next, &nu)) { tls_free(next); return 0; }   /* a bad Location: give the 3xx to the program */
             if (r->url.secure && !nu.secure) { http_url_free(&nu); tls_free(next); return 0; }   /* no HTTPS -> HTTP downgrade (WinHTTP default) */
             if (st == 303 || ((st == 301 || st == 302) && !strcmp(r->method, "POST"))) { strcpy(r->method, "GET"); body = NULL; blen = 0; }
+            u8 sink[4096];                        /* a short page with it: read it, the connection can be used again */
+            for (int k = 0; !r->body_done && k < 16 && (e = raw_body(r, sink, sizeof sink)) > 0; k++) { }
+            if (strcmp(nu.host, r->url.host) || nu.port != r->url.port || nu.secure != r->url.secure) drop_header(r->extra, "Authorization");      /* not for another server */
             http_url_free(&r->url);
             r->url = nu;
             tls_free(r->url_text);
@@ -611,25 +575,28 @@ const char *http_raw_headers(const http_req *r) { return r->raw ? r->raw : ""; }
 s64 http_content_length(const http_req *r) { return r->clen; }
 const char *http_url_string(const http_req *r) { return r->url_text; }
 int http_redirects(const http_req *r) { return r->redirects; }
-int http_cert_error(const http_req *r) { return r->conn.cert_err; }
-int http_tls_error(const http_req *r) { return r->conn.tls_err; }
-const tls_info *http_tls_info(const http_req *r) { return r->conn.have_info ? &r->conn.info : NULL; }
-int http_peer_cert_der(const http_req *r, const u8 **der, size_t *len)
+int http_cert_error(const http_req *r) { return r->cert_err; }
+int http_tls_error(const http_req *r) { return r->tls_err; }
+int http_is_http2(const http_req *r) { return r->h2; }
+int http_reused(const http_req *r) { return r->reused; }
+int http_client_cert_wanted(const http_req *r) { return r->wanted_cert; }
+const tls_info *http_tls_info(const http_req *r) { return r->have_info ? &r->info : NULL; }
+int http_peer_cert_der(const http_req *r, int i, const u8 **der, size_t *len)
 {
-    if (!r->conn.t) return -1;
-    x509 *const *peer;
-    int n = tls_peer_certs(r->conn.t, &peer);
-    if (!n) return -1;
-    *der = peer[0]->der; *len = peer[0]->len;
+    der_t d = { r->certs, r->certs ? r->certs_n : 0 }, v, whole;
+    u8 tag;
+    do if (!d.n || der_read(&d, &tag, &v, &whole)) return -1; while (i--);
+    *der = whole.p; *len = whole.n;
     return 0;
 }
 
 void http_req_free(http_req *r)
 {
     if (!r) return;
+    let_go(r, 0);
     reset_response(r);
-    conn_close(&r->conn);
     http_url_free(&r->url);
+    tls_free(r->certs);
     tls_free(r->url_text); tls_free(r->extra); tls_free(r->rbuf);
     tls_free(r);
 }

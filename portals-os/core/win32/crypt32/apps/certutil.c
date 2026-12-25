@@ -5,6 +5,9 @@
  *                                       to the Root store (registry, HKLM)
  *   certutil -delstore root TEXT        delete Root certificates whose subject contains TEXT
  *   certutil -store root [TEXT]         list (subject, SHA-1), optionally filtered
+ *   certutil -importpfx FILE [PASSWORD] the certificates and private keys of a .pfx file
+ *                                       into the MY store of this user (CA certificates: CA)
+ *   certutil -store my                  MY and CA are this user's, root the machine's
  *   certutil -verify FILE [HOST]        build the chain (CertGetCertificateChain) and apply
  *                                       the SSL policy (CertVerifyCertificateChainPolicy)
  *   certutil -hashfile FILE [SHA1|SHA256|SHA384|SHA512]
@@ -30,6 +33,8 @@ typedef BOOL (WINAPI *s2b_t)(LPCSTR, DWORD, DWORD, BYTE *, DWORD *, DWORD *, DWO
 typedef BOOL (WINAPI *chain_t)(HCERTCHAINENGINE, PCCERT_CONTEXT, LPFILETIME, HCERTSTORE, PCERT_CHAIN_PARA, DWORD, LPVOID, PCCERT_CHAIN_CONTEXT *);
 typedef BOOL (WINAPI *policy_t)(LPCSTR, PCCERT_CHAIN_CONTEXT, PCERT_CHAIN_POLICY_PARA, PCERT_CHAIN_POLICY_STATUS);
 typedef void (WINAPI *freechain_t)(PCCERT_CHAIN_CONTEXT);
+typedef HCERTSTORE (WINAPI *pfx_t)(CRYPT_DATA_BLOB *, LPCWSTR, DWORD);
+typedef BOOL (WINAPI *addctx_t)(HCERTSTORE, PCCERT_CONTEXT, DWORD, PCCERT_CONTEXT *);
 static HMODULE c32;
 #define F(t, n) ((t)GetProcAddress(c32, n))
 
@@ -126,6 +131,34 @@ static int verify_one(const BYTE *der, DWORD n, void *host)
 
 static void narrow(const wchar_t *w, char *s, int max) { WideCharToMultiByte(CP_UTF8, 0, w, -1, s, max, NULL, NULL); }
 
+static int import_pfx(const char *file, const wchar_t *pw)
+{
+    DWORD len;
+    CRYPT_DATA_BLOB b;
+    b.pbData = slurp(file, &len); b.cbData = len;
+    if (!b.pbData) { printf("certutil: cannot read %s\n", file); return 1; }
+    HCERTSTORE f = F(pfx_t, "PFXImportCertStore")(&b, pw, CRYPT_EXPORTABLE);
+    if (!f) { DWORD e = GetLastError(); printf("CertUtil: -importPFX command FAILED: 0x%lx%s\n", e, e == ERROR_INVALID_PASSWORD ? " (the password is not right)" : ""); return 1; }
+    HCERTSTORE my = F(open_store_t, "CertOpenStore")(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"MY");
+    HCERTSTORE ca = F(open_store_t, "CertOpenStore")(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"CA");
+    int keys = 0, rc = !my || !ca;
+    PCCERT_CONTEXT c = NULL;
+    while (!rc && (c = F(enum_t, "CertEnumCertificatesInStore")(f, c))) {
+        char name[256];
+        DWORD n = 0;
+        BOOL key = F(prop_t, "CertGetCertificateContextProperty")(c, CERT_KEY_PROV_INFO_PROP_ID, NULL, &n);
+        F(name_t, "CertGetNameStringA")(c, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, sizeof name);
+        if (!F(addctx_t, "CertAddCertificateContextToStore")(key ? my : ca, c, CERT_STORE_ADD_REPLACE_EXISTING, NULL)) { printf("certutil: cannot add \"%s\" (0x%lx)\n", name, GetLastError()); rc = 1; }
+        else printf("Certificate \"%s\" added to store %s%s.\n", name, key ? "MY" : "CA", key ? ", with its private key" : "");
+        keys += key;
+    }
+    if (my) F(close_t, "CertCloseStore")(my, 0);
+    if (ca) F(close_t, "CertCloseStore")(ca, 0);
+    F(close_t, "CertCloseStore")(f, 0);
+    printf(rc ? "CertUtil: -importPFX command FAILED (%d)\n" : "CertUtil: -importPFX command completed successfully (%d with a key).\n", keys);
+    return rc;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     c32 = LoadLibraryW(L"crypt32.dll");
@@ -135,7 +168,7 @@ int wmain(int argc, wchar_t **argv)
     if (argc >= 4 && (!_stricmp(a[0], "-addstore") || !_stricmp(a[0], "-delstore") || !_stricmp(a[0], "-store")) || (argc >= 3 && !_stricmp(a[0], "-store"))) {
         wchar_t store_name[64];
         MultiByteToWideChar(CP_UTF8, 0, a[1], -1, store_name, 64);
-        HCERTSTORE s = F(open_store_t, "CertOpenStore")(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, store_name);
+        HCERTSTORE s = F(open_store_t, "CertOpenStore")(CERT_STORE_PROV_SYSTEM_W, 0, 0, !_stricmp(a[1], "my") || !_stricmp(a[1], "ca") ? CERT_SYSTEM_STORE_CURRENT_USER : CERT_SYSTEM_STORE_LOCAL_MACHINE, store_name);
         if (!s) { printf("certutil: cannot open store %s\n", a[1]); return 1; }
         int rc = 0;
         if (!_stricmp(a[0], "-addstore")) {
@@ -165,6 +198,7 @@ int wmain(int argc, wchar_t **argv)
         F(close_t, "CertCloseStore")(s, 0);
         return rc;
     }
+    if (argc >= 3 && !_stricmp(a[0], "-importpfx")) return import_pfx(a[1], argc >= 4 ? argv[3] : L"");
     if (argc >= 3 && !_stricmp(a[0], "-verify")) return each_cert(a[1], verify_one, argc >= 4 ? a[2] : NULL) > 0 ? 0 : 1;
     if (argc >= 3 && !_stricmp(a[0], "-hashfile")) {
         typedef LONG (WINAPI *open_alg_t)(void **, const wchar_t *, const wchar_t *, ULONG);
@@ -185,6 +219,6 @@ int wmain(int argc, wchar_t **argv)
         printf("\nCertUtil: -hashfile command completed successfully.\n");
         return 0;
     }
-    printf("usage: certutil -addstore root FILE | -delstore root TEXT | -store root [TEXT] | -verify FILE [HOST] | -hashfile FILE [ALG]\n");
+    printf("usage: certutil -addstore root FILE | -delstore root TEXT | -store root [TEXT] | -importpfx FILE [PASSWORD] | -verify FILE [HOST] | -hashfile FILE [ALG]\n");
     return 2;
 }

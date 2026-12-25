@@ -456,6 +456,8 @@ void ui_fmt_clock(const SYSTEMTIME *st, WCHAR *out, int seconds)
 }
 void ui_fmt_date(const SYSTEMTIME *st, WCHAR *out)
 {
+    WCHAR pic[40];                             /* the user's own picture (Settings: the region's, or one of the three) */
+    if (reg_get_sz(HKEY_CURRENT_USER, INTL_KEY, L"sShortDate", pic, 40) && GetDateFormatW(LOCALE_USER_DEFAULT, 0, st, pic, out, 40)) return;
     if (T.datefmt == 1) wsprintfW(out, L"%02d/%02d/%04d", st->wDay, st->wMonth, st->wYear);
     else if (T.datefmt == 2) wsprintfW(out, L"%d/%d/%04d", st->wMonth, st->wDay, st->wYear);
     else wsprintfW(out, L"%04d-%02d-%02d", st->wYear, st->wMonth, st->wDay);
@@ -647,6 +649,9 @@ void ui_icon(Canvas *c, int id, float x, float y, float size, u32 col, const WCH
         ln(ic, 8.3f, 10, 15.7f, 10, 1.2f, 0xB9853A); ln(ic, 8.3f, 13, 15.7f, 13, 1.2f, 0xB9853A); ln(ic, 8.3f, 16, 13, 16, 1.2f, 0xB9853A);
         for (int i = 0; i < 4; i++) rr(ic, 7.6f + i * 2.6f, 4.2f, 1.1f, 2.8f, 0.5f, 0x7A5A2A);
         break;
+    case IC_DIMENSIONS:                                    /* the portal: rings around a light */
+        ci(ic, 12, 12, 10, 0xE8731A); ci(ic, 12, 12, 8.2f, 0x2B1D14); cv_ring(ic->c, X(12), Y(12), S(6.2f), S(1.3f), 0xF28C38, 255); cv_ring(ic->c, X(12), Y(12), S(3.9f), S(1.2f), 0xF8A662, 255); ci(ic, 12, 12, 1.7f, 0xFFD2A1);
+        break;
     case IC_RUNAPP:
         tile(ic, 0x8E7361, 0x5F4737);
         tr(ic, 9.3f, 7.2f, 17, 12, 9.3f, 16.8f, 0xFFFFFF);
@@ -752,6 +757,8 @@ int ui_icon_for_exe(const WCHAR *n)
     if (!lstrcmpiW(b, L"taskmgr.exe") || !lstrcmpiW(b, L"taskmgr")) return IC_TASKMGR;
     if (!lstrcmpiW(b, L"terminal.exe") || !lstrcmpiW(b, L"console") || !lstrcmpiW(b, L"cmd.exe") || !lstrcmpiW(b, L"cmd")) return IC_TERMINAL;
     if (!lstrcmpiW(b, L"notepad.exe") || !lstrcmpiW(b, L"notepad")) return IC_NOTEPAD;
+    if (!lstrcmpiW(b, L"portals-setup.exe") || !lstrcmpiW(b, L"portals-setup")) return IC_DRIVE;
+    if (!lstrcmpiW(b, L"dimensions.exe") || !lstrcmpiW(b, L"dimensions")) return IC_DIMENSIONS;
     if (!lstrcmpiW(b, L"run.exe") || !lstrcmpiW(b, L"run")) return IC_RUNAPP;
     return IC_APP;
 }
@@ -776,7 +783,7 @@ void ui_app_title(const WCHAR *exe, WCHAR *out, int cch)
     for (const WCHAR *p = exe; *p; p++) if (*p == L'\\' || *p == L'/') b = p + 1;
     static const WCHAR *known[][2] = { { L"files", L"Files" }, { L"settings", L"Settings" }, { L"taskmgr", L"Task Manager" },
                                        { L"terminal", L"Terminal" }, { L"explorer", L"File Explorer" }, { L"cmd", L"Command Prompt" },
-                                       { L"notepad", L"Notepad" }, { L"run", L"Run" } };
+                                       { L"notepad", L"Notepad" }, { L"run", L"Run" }, { L"portals-setup", L"Install Portals" }, { L"dimensions", L"Dimensions" } };
     WCHAR base[64];
     lstrcpynW(base, b, 64);
     int n = lstrlenW(base);

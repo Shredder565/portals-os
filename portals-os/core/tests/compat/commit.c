@@ -4,8 +4,17 @@
 #include <windows.h>
 #include "t.h"
 
+/* A thread's stack grows page by page, and with no memory left the next page is a stack overflow (on Windows too). How much is
+ * left after the loop below (under 64 KB) depends on the machine: have the stack that CreateProcess needs before. */
+static __attribute__((noinline)) void stack_first(void)
+{
+    volatile char a[65536];
+    for (int i = sizeof a - 1; i >= 0; i -= 1024) a[i] = 0;
+}
+
 int main(void)
 {
+    stack_first();
     MEMORYSTATUSEX m = { sizeof m }, m2 = { sizeof m2 };
     CHECK(GlobalMemoryStatusEx(&m) && m.ullAvailPageFile > 0);
     static void *blk[4096];

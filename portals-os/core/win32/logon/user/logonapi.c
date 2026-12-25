@@ -4,9 +4,9 @@
  *
  *   user32    ChangeWindowMessageFilter(Ex) (UIPI: open a window to a message
  *             from lower integrity levels), SendInput (refused into a higher
- *             level's window), SetWindowsHookEx (hooks themselves are not
- *             implemented: ERROR_ACCESS_DENIED across integrity levels, else
- *             ERROR_NOT_SUPPORTED), PortalsGetClipboardIntegrity,
+ *             level's window), SetWindowsHookEx (ERROR_ACCESS_DENIED across
+ *             integrity levels; hooks of the program's own threads:
+ *             gui/user/winmore.c; others ERROR_NOT_SUPPORTED), PortalsGetClipboardIntegrity,
  *             PortalsGetWindowIntegrity. LockWorkStation and ExitWindowsEx
  *             are in gui/user/shellapi.c (SE_SYS_SESSION, SeShutdownPrivilege).
  *   advapi32  InitiateSystemShutdown(Ex)W/A, AbortSystemShutdown: need an
@@ -66,15 +66,17 @@ static void WINAPI keybd_event(BYTE vk, BYTE scan, DWORD flags, ULONG_PTR extra)
     struct { u32 type, pad; u16 vk, scan; u32 flags, time; u64 extra; u64 pad2; } in = { 1, 0, vk, scan, flags, 0, extra, 0 };
     SendInput(1, &in, 40);
 }
+void *hook_install(int type, void *fn, u32 tid);
+BOOL hook_remove(void *id);
+LRESULT hook_call_next(int code, WPARAM wp, LPARAM lp);
 static void *WINAPI SetWindowsHookExW(int id, void *proc, void *mod, DWORD tid)
 {
-    (void)id; (void)proc; (void)mod;
-    /* into another integrity level: refused. Hooks are not implemented otherwise. */
-    set_err(SYS(NtUipi, UI_HOOK, tid) ? 50 : 5);
-    return NULL;
+    (void)mod;
+    if (!SYS(NtUipi, UI_HOOK, tid)) { set_err(5); return NULL; }   /* into another integrity level: refused */
+    return hook_install(id, proc, tid);                            /* gui/user/winmore.c: hooks of this program's threads */
 }
-static BOOL WINAPI UnhookWindowsHookEx(void *h) { (void)h; set_err(6); return FALSE; }
-static LRESULT WINAPI CallNextHookEx(void *h, int code, WPARAM wp, LPARAM lp) { (void)h; (void)code; (void)wp; (void)lp; return 0; }
+static BOOL WINAPI UnhookWindowsHookEx(void *h) { return hook_remove(h); }
+static LRESULT WINAPI CallNextHookEx(void *h, int code, WPARAM wp, LPARAM lp) { (void)h; return hook_call_next(code, wp, lp); }
 static DWORD WINAPI PortalsGetClipboardIntegrity(void) { return (DWORD)SYS(NtUipi, UI_CLIP_IL); }
 static DWORD WINAPI PortalsGetWindowIntegrity(HWND h) { return (DWORD)SYS(NtUipi, UI_WINDOW_IL, h); }
 static const export_t user32x_exports[] = {

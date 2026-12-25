@@ -69,10 +69,62 @@ static DWORD WINAPI NotifyIpInterfaceChange(u32 fam, void *cb, void *ctx, u8 fir
 static DWORD WINAPI CancelMibChangeNotify2(void *h) { (void)h; return 0; }
 static DWORD WINAPI GetBestRoute2(void) { return 50; }
 
+/* MIB_IF_ROW2 (1352 bytes): what programs list interfaces with (Python's socket.if_nameindex) */
+#define ROW2 1352
+static void put_row2(u8 *r, const iphlp_if *f)
+{
+    int lo = (f->flags & 2) != 0, up = lo || (f->flags & 1);
+    wchar *alias = (wchar *)(r + 28), *desc = (wchar *)(r + 542);
+    char t[140];
+    memset(r, 0, ROW2);
+    U64(r, 0) = (u64)(lo ? 24 : 6) << 48 | (u64)f->ifindex << 24;                  /* InterfaceLuid */
+    U32(r, 8) = f->ifindex;
+    U32(r, 12) = 0x504F5254; U32(r, 24) = f->ifindex;                              /* InterfaceGuid: made from the index */
+    for (int i = 0; f->name[i] && i < 256; i++) alias[i] = (u8)f->name[i];
+    fmt_snprintf(t, sizeof t, "%s (%s)", f->driver[0] ? f->driver : "network adapter", f->name);
+    for (int i = 0; t[i]; i++) desc[i] = (u8)t[i];
+    if (!lo) { U32(r, 1056) = 6; memcpy(r + 1060, f->mac, 6); memcpy(r + 1092, f->mac, 6); }
+    U32(r, 1124) = lo ? 0xFFFFFFFF : 1500;
+    U32(r, 1128) = lo ? 24 : 6;                                                    /* Type */
+    U32(r, 1140) = lo ? 0 : 14;                                                    /* PhysicalMediumType: 802.3 */
+    U32(r, 1144) = lo ? 1 : 2;                                                     /* AccessType: loopback, broadcast */
+    U32(r, 1148) = 1;
+    r[1152] = lo ? 0 : 3;                                                          /* HardwareInterface, FilterInterface.. */
+    U32(r, 1156) = up ? 1 : 2;                                                     /* OperStatus */
+    U32(r, 1160) = 1;                                                              /* AdminStatus */
+    U32(r, 1164) = up ? 1 : 2;                                                     /* MediaConnectState */
+    U32(r, 1184) = 1;
+    U64(r, 1192) = U64(r, 1200) = 1000000000ull;                                   /* link speeds */
+}
+static DWORD WINAPI GetIfTable2Ex(int level, void **out)
+{
+    iphlp_if ifs[16];
+    int n = list(ifs);
+    (void)level;
+    if (!out) return 87;
+    u8 *t = proc_alloc(8 + ROW2 * (size_t)n);
+    if (!t) return 8;
+    U64(t, 0) = (u64)n;
+    for (int i = 0; i < n; i++) put_row2(t + 8 + ROW2 * i, &ifs[i]);
+    *out = t;
+    return 0;
+}
+static DWORD WINAPI GetIfTable2(void **out) { return GetIfTable2Ex(0, out); }
+static void WINAPI FreeMibTable(void *t) { proc_free(t); }
+static DWORD WINAPI GetIfEntry2(u8 *row)
+{
+    iphlp_if ifs[16];
+    int n = list(ifs);
+    if (!row) return 87;
+    DWORD x = U32(row, 8) ? U32(row, 8) : (DWORD)(U64(row, 0) >> 24) & 0xFFFFFF;
+    for (int i = 0; i < n; i++) if (ifs[i].ifindex == x) { put_row2(row, &ifs[i]); return 0; }
+    return 2;
+}
+
 #define E(f) { #f, (void *)f }
 static const export_t adapters[] = {
     E(GetAdaptersAddresses), E(if_nametoindex), E(if_indextoname), E(ConvertInterfaceIndexToLuid), E(ConvertInterfaceLuidToIndex), E(ConvertInterfaceLuidToNameW),
     E(NotifyIpInterfaceChange), { "NotifyUnicastIpAddressChange", (void *)NotifyIpInterfaceChange }, { "NotifyRouteChange2", (void *)NotifyIpInterfaceChange },
-    E(CancelMibChangeNotify2), E(GetBestRoute2), { NULL, NULL }
+    E(CancelMibChangeNotify2), E(GetBestRoute2), E(GetIfTable2), E(GetIfTable2Ex), E(GetIfEntry2), E(FreeMibTable), { NULL, NULL }
 };
 USER_DLL(adapters, "iphlpapi.dll", adapters);
