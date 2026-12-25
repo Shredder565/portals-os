@@ -90,7 +90,7 @@ void intel_irq(int vector, void *ctx)
     if (g->dver < 11 && !(de & ~MASTER_IRQ_EN)) return;
     ig_wr(g, DE_MASTER_IRQ, 0);
     g->irqs++;
-    int ours = 0;
+    int ours = g->dver < 11 && intel_gt_irq(g, de);           /* the render engine (intel_gt.c) */
     if (de & DE_PIPE_IRQ(g->pipe)) {
         u32 iir = ig_rd(g, DE_PIPE_IIR(g->pipe));
         if (iir) ig_wr(g, DE_PIPE_IIR(g->pipe), iir);

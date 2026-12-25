@@ -39,14 +39,14 @@ int main(int argc, char **argv) {
         return shared == 0x5555 ? 0 : 1;
     }
     if (argc > 1 && !strcmp(argv[1], "attack")) {
-        AddVectoredExceptionHandler(1, veh);
+        void *handle = AddVectoredExceptionHandler(1, veh);
         int faults = try_access(rd_low) + try_access(wr_dmap) + try_access(rd_kimg) + try_access(do_cli) +
                      try_access(do_hlt) + try_access(do_wrmsr) + try_access(do_mov_cr3);
         printf("attack: %d of 7 attempts faulted; codes", faults);
         for (int i = 0; i < ncodes; i++) printf(" %lx", codes[i]);
         printf("\n");
         fflush(stdout);
-        RemoveVectoredExceptionHandler(veh);
+        RemoveVectoredExceptionHandler(handle);
         if (faults != 7) return 3;
         *(volatile int *)0x200000 = 0xBAD;     /* unhandled: only this process ends */
         return 4;

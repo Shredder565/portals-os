@@ -356,6 +356,7 @@ tcp_pcb *tcp_accept(tcp_pcb *t);                  /* NULL if nobody is waiting *
 int  tcp_connect(tcp_pcb *t, u32 ip, u16 port);   /* starts the handshake */
 int  tcp_connect6(tcp_pcb *t, const ip6_addr *ip, u16 port, u32 scope);
 int  tcp_write(tcp_pcb *t, const void *data, int len);   /* bytes queued (0 if buffer full) or error */
+#define NET_PEEK 0x40000000                      /* in len of tcp_read, udp_recvfrom6, sock_recv*: look, take nothing */
 int  tcp_read(tcp_pcb *t, void *buf, int len);    /* bytes; 0 = peer closed; NET_EAGAIN */
 int  tcp_shutdown(tcp_pcb *t);                    /* send FIN after the queued data */
 void tcp_close(tcp_pcb *t);                       /* shutdown + release (freed when finished) */

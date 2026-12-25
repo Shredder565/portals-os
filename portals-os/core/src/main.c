@@ -21,7 +21,7 @@ static const char *banner =
     " |  __/ (_) | |  | || (_| | \\__ \\\n"
     " |_|   \\___/|_|   \\__\\__,_|_|___/   Core " PORTALS_VERSION "\n"
     "\n"
-    " Milestone 3: our own kernel; small Windows console programs (x64, under 2 MB)\n"
+    " Milestone 3: our own kernel; Windows programs (x64)\n"
     " run as processes in user mode, with threads and exceptions.\n"
     " WARNING: early development. Test in a virtual machine only.\n\n";
 
@@ -56,7 +56,7 @@ static void dir_entry(const char *name, u64 size, void *ctx)
     int *count = ctx;
     size_t n = strlen(name);
     if (n < 4 || stricmp_(name + n - 4, ".exe") != 0) return;
-    kprintf("  %-24s %8llu bytes%s\n", name, size, size > MAX_APP_SIZE ? "  (over 2 MB, will not run)" : "");
+    kprintf("  %-24s %8llu bytes%s\n", name, size, size > RAMDISK_MAX_FILE ? "  (not in the RAM disk)" : "");
     (*count)++;
 }
 
@@ -85,6 +85,7 @@ static void cmd_help(void)
              "  <name> [args]       run a program, e.g. \"hello\" or \"args.exe a b\"\n"
              "  run <name> [args]   same as above\n"
              "  start <name> [args] run a program in the background\n"
+             "  set NAME=VALUE      an environment variable for the programs started here\n"
              "  ps                  list running programs\n"
              "  kill <pid>          end a program\n"
              "  Ctrl+C              end the program running in the foreground\n"
@@ -98,6 +99,7 @@ static void cmd_help(void)
 }
 
 static void run_program(const char *cmdline, int background);
+void shell_setenv(const char *nv);                        /* process.c */
 int net_shell(const char *cmd, const char *args) __attribute__((weak));   /* drivers/net */
 int winfile_shell(const char *cmd, const char *args) __attribute__((weak));   /* fs/win32: dir, cd, type, copy... */
 
@@ -134,6 +136,7 @@ static void shell_exec(char *line)
     }
     else if (!strcmp(cmd, "cls") || !strcmp(cmd, "clear")) con_clear();
     else if (!strcmp(cmd, "echo")) kprintf("%s\n", rest);
+    else if (!strcmp(cmd, "set")) shell_setenv(rest);
     else if (!strcmp(cmd, "reboot")) sys_reset(0);
     else if (!strcmp(cmd, "shutdown") || !strcmp(cmd, "poweroff")) sys_reset(1);
     else if (!strcmp(cmd, "run")) { if (*rest) run_program(rest, 0); else con_puts("usage: run <name> [args]\n"); }
@@ -174,8 +177,9 @@ void shell_run_token(const char *cmdline, int background, struct token *tok)
         u32 r = kwait_multiple(objs, 2, 0, KWAIT_INFINITE);
         if (r == WAIT_OBJECT_0) break;
         kprintf("^C\n");
-        process_terminate(p, 0xC000013A);                  /* STATUS_CONTROL_C_EXIT */
+        process_ctrl_event(p, 0);                          /* its handlers, or the end with STATUS_CONTROL_C_EXIT */
     }
+    con_raw = 0;
     kobj_unref(&p->h);
 }
 static void run_program(const char *cmdline, int background) { shell_run_token(cmdline, background, NULL); }

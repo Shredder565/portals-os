@@ -43,6 +43,62 @@ void cpu_set_rsp0(u64 top)
     *(u64 *)(this_cpu()->tss + 4) = top;
 }
 
+/* ---- extended state (AVX, AVX-512) ----------------------------------------------
+ * What the CPU has and the kernel saves on a thread switch. The first CPU decides (cpu_load);
+ * programs see it in CPUID.OSXSAVE + XGETBV and in KUSER_SHARED_DATA. Only x87, SSE, AVX and
+ * AVX-512 are turned on: whatever is not in XCR0, a program cannot use (it gets #UD). The kernel
+ * itself uses SSE only, so an interrupt saves just the FXSAVE part (arch.S) and the upper halves
+ * stay in the registers. */
+u32 xsave_mask, fpu_size = 512;
+u32 xstate_off[8], xstate_len[8];
+static int xstate_known;
+
+static void cpuidx(u32 leaf, u32 sub, u32 r[4])
+{
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
+}
+
+static void xstate_enable(void)
+{
+    u32 r[4], max;
+    if (!xstate_known) {
+        xstate_known = 1;
+        cpuidx(0, 0, r);
+        max = r[0];
+        cpuidx(1, 0, r);
+        if (max >= 0xD && (r[2] & (1u << 26))) {                    /* XSAVE */
+            int avx = (r[2] >> 28) & 1;
+            cpuidx(0xD, 0, r);
+            u32 can = r[0];
+            if ((can & 3) == 3) {
+                xsave_mask = 3 | (avx ? can & 4 : 0);
+                u32 f[4];
+                cpuidx(7, 0, f);
+                if ((xsave_mask & 4) && (f[1] & (1u << 16)) && (can & 0xE0) == 0xE0) xsave_mask |= 0xE0;   /* AVX-512: all three parts or none */
+            }
+        }
+    }
+    if (!xsave_mask) return;
+    u64 cr4;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 | (1ull << 18)));     /* OSXSAVE: before XSETBV */
+    __asm__ volatile("xsetbv" : : "c"(0), "a"(xsave_mask), "d"(0));
+    if (fpu_size == 512) {                                          /* the size for what XCR0 says now */
+        cpuidx(0xD, 0, r);
+        fpu_size = r[1] < 576 ? 576 : r[1];
+        for (int i = 2; i < 8; i++) if (xsave_mask & (1u << i)) { cpuidx(0xD, (u32)i, r); xstate_len[i] = r[0]; xstate_off[i] = r[1]; }
+    }
+}
+
+/* The state a new thread begins with: everything in its initial configuration. */
+void fpu_init_state(u8 *area)
+{
+    memset(area, 0, fpu_size);
+    *(u16 *)area = 0x37F;                                           /* FCW: exceptions masked, extended precision (our C runtime's math needs it) */
+    *(u32 *)(area + 24) = 0x1F80;                                   /* MXCSR */
+    if (xsave_mask) *(u64 *)(area + 512) = 3;                       /* XSTATE_BV: x87 and SSE from the area, the rest initial */
+}
+
 /* Load this CPU's GDT, TSS, the shared IDT, and turn on what we use. */
 static void cpu_load(int id)
 {
@@ -83,6 +139,7 @@ static void cpu_load(int id)
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0));
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
     __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 | (1ull << 9) | (1ull << 10)));
+    xstate_enable();
     u32 a, b, cc, d;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(cc), "=d"(d) : "a"(0x80000001), "c"(0));
     u64 efer = rdmsr(0xC0000080) | 1;                                /* SCE */
@@ -143,8 +200,8 @@ static void exception(intr_frame *f, u8 *fx)
     __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
     if (f->cs & 3) { exception_from_user(f, cr2, fx); return; }
     if (f->vector == 14 && cr2 >= user_min && cr2 < USER_TOP && current_process()) {
-        int guard;
-        if (uvm_fault(current_process(), cr2, f->error, &guard)) return;
+        int why;
+        if (uvm_fault(current_process(), cr2, f->error, &why)) return;
         /* A system call touched user memory that another thread just freed:
          * end that process (Windows would fail the call), not the kernel. */
         process_t *p = current_process();
@@ -171,6 +228,7 @@ static void exception(intr_frame *f, u8 *fx)
 void isr_dispatch(intr_frame *f, u8 *fx)
 {
     u64 v = f->vector;
+    if (f->cs & 3) { thread_t *t = current_thread(); t->uframe = f; t->ufx = fx; }
     if (v < 32) exception(f, fx);
     else if (v == VEC_TIMER) { lapic_eoi(); timer_tick(); sched_tick(f); }
     else if (v == VEC_RESCHED) { lapic_eoi(); this_cpu()->need_resched = 1; }

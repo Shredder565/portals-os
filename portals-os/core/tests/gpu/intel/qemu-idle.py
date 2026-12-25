@@ -59,6 +59,9 @@ def main():
             check("intelgpu: no Intel GPU driven", shell("intelgpu", r"no Intel GPU driven") is not None)
             check("brightness: no backlight control", shell("brightness", r"no display with a backlight") is not None)
             check("brightness 50: no backlight control", shell("brightness 50", r"no display with a backlight") is not None)
+            check("gpu3d: off by default, no Intel graphics", shell("gpu3d", r"no Intel graphics, switched off \(the default\)") is not None)
+            check("gpu3d on: refused without an Intel GPU", shell("gpu3d on", r"it is not used: no Intel GPU is driven") is not None)
+            check("gpu3d off", shell("gpu3d off", r"gpu3d: off: programs draw in software") is not None)
             check("displays still lists bochs0 as primary", shell("displays", r"bochs0 \(primary\)") is not None)
     finally:
         qemu.kill()

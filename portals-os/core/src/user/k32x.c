@@ -161,7 +161,7 @@ static int WINAPI WideCharToMultiByte(u32 cp, DWORD fl, const wchar *s, int n, c
     (void)fl;
     u32 rc = real_cp(cp);
     if (!s || outn < 0 || (outn && !out) || !cp_known(rc) || n < -1 || n == 0) { set_err(ERROR_INVALID_PARAMETER); return 0; }
-    if (rc == 65001 && (defc || used)) { set_err(ERROR_INVALID_PARAMETER); return 0; }
+    if (cp == 65001 && (defc || used)) { set_err(ERROR_INVALID_PARAMETER); return 0; }
     int len = n < 0 ? (int)wcslen(s) + 1 : n;
     int u = 0;
     int need = cp_wc_to_mb(cp, s, len, NULL, 0, defc, &u);
@@ -280,31 +280,8 @@ static void WINAPI GetSystemInfo(SYSTEM_INFO *si)
     si->revision = (u16)((model << 8) | (r[0] & 15));
 }
 
-static BOOL WINAPI IsProcessorFeaturePresent(DWORD f)
-{
-    u32 a[4], b[4], c[4];
-    cpuid(1, 0, a);
-    cpuid(7, 0, b);
-    cpuid(0x80000001, 0, c);
-    switch (f) {
-    case 1: case 2: case 8: case 9: case 23: return TRUE;  /* FP emulated(no)... cmpxchg8b, RDTSC, PAE, FASTFAIL */
-    case 3: return (a[3] >> 23) & 1;                       /* MMX */
-    case 6: return (a[3] >> 25) & 1;                       /* SSE */
-    case 10: return (a[3] >> 26) & 1;                      /* SSE2 */
-    case 12: return (c[3] >> 20) & 1;                      /* NX */
-    case 13: return a[2] & 1;                              /* SSE3 */
-    case 14: case 15: return (a[2] >> 13) & 1;             /* CMPXCHG16B */
-    case 20: return 0;
-    case 28: return (a[2] >> 30) & 1;                      /* RDRAND */
-    case 32: return (c[3] >> 27) & 1;                      /* RDTSCP */
-    case 36: return (a[2] >> 9) & 1;                       /* SSSE3 */
-    case 37: return (a[2] >> 19) & 1;                      /* SSE4.1 */
-    case 38: return (a[2] >> 20) & 1;                      /* SSE4.2 */
-    case 0: case 7: case 17: case 39: case 40: case 41: case 22: return FALSE;   /* no XSAVE/AVX state yet */
-    }
-    (void)b;
-    return FALSE;
-}
+/* KUSER_SHARED_DATA.ProcessorFeatures: what the CPU has and the kernel supports (src/kuser.c). */
+static BOOL WINAPI IsProcessorFeaturePresent(DWORD f) { return f < 64 ? *(volatile u8 *)(0x7FFE0274ull + f) != 0 : FALSE; }
 
 typedef struct { u32 len, load; u64 total_phys, avail_phys, total_pf, avail_pf, total_virt, avail_virt, avail_ext; } MEMSTATUSEX;
 static BOOL WINAPI GlobalMemoryStatusEx(MEMSTATUSEX *m)
@@ -521,23 +498,6 @@ static BOOL WINAPI GetSystemTimes(u64 *idle, u64 *kern, u64 *user)
     if (user) *user = up - id;
     return TRUE;
 }
-static BOOL WINAPI GetProcessTimes(void *h, u64 *c, u64 *e, u64 *k, u64 *u)
-{
-    u64 boot = filetime_now() - tick_ms() * 10000, cpu = 0, start = 0;
-    u32 pid = h == (void *)~0ull ? (u32)*(u64 *)(teb() + 0x40) : (u32)sys_get_id((u64)h);
-    kproc_info *ki = proc_alloc(128 * sizeof *ki);     /* the process list with CPU times (SYS_PROC_INFO 5) */
-    if (ki) {
-        int n = (int)sys_proc_info(5, ki, 128);
-        for (int i = 0; i < n && i < 128; i++) if (ki[i].pid == pid) { cpu = ki[i].cpu_ms; start = ki[i].start_ms; }
-        proc_free(ki);
-    }
-    if (c) *c = boot + start * 10000;
-    if (e) *e = 0;
-    if (k) *k = 0;
-    if (u) *u = cpu * 10000;
-    return TRUE;
-}
-static BOOL WINAPI GetThreadTimes(void *h, u64 *c, u64 *e, u64 *k, u64 *u) { return GetProcessTimes(h, c, e, k, u); }
 static BOOL WINAPI QueryThreadCycleTime(void *h, u64 *c) { (void)h; *c = rdtsc_(); return TRUE; }
 static BOOL WINAPI QueryProcessCycleTime(void *h, u64 *c) { (void)h; *c = rdtsc_(); return TRUE; }
 static BOOL WINAPI QueryUnbiasedInterruptTime(u64 *t) { *t = tick_ms() * 10000; return TRUE; }
@@ -573,34 +533,6 @@ static BOOL WINAPI HeapQueryInformation(void *h, int cls, void *info, size_t len
 }
 static BOOL WINAPI VirtualLock(void *a, size_t n) { (void)a; (void)n; return TRUE; }
 static BOOL WINAPI VirtualUnlock(void *a, size_t n) { (void)a; (void)n; return TRUE; }
-static void *WINAPI VirtualAllocEx(void *h, void *a, size_t n, u32 t, u32 p)
-{
-    if (h != (void *)~0ull) { set_err(5); return NULL; }
-    u64 r = sys_vm_alloc((u64)a, n, t, p);
-    if (!r) set_err(a ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
-    return (void *)r;
-}
-static BOOL WINAPI VirtualFreeEx(void *h, void *a, size_t n, u32 t)
-{
-    if (h != (void *)~0ull) { set_err(5); return FALSE; }
-    if (sys_vm_free((u64)a, n, t) == ~0ull) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    return TRUE;
-}
-static BOOL WINAPI VirtualProtectEx(void *h, void *a, size_t n, u32 p, u32 *old)
-{
-    if (h != (void *)~0ull) { set_err(5); return FALSE; }
-    u32 o = 0;
-    if (sys_vm_protect((u64)a, n, p, &o) == ~0ull) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (old) *old = o;
-    return TRUE;
-}
-static size_t WINAPI VirtualQueryEx(void *h, const void *a, void *m, size_t len)
-{
-    if (h != (void *)~0ull) { set_err(5); return 0; }
-    if (len < 48) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (sys_vm_query((u64)a, m) == ~0ull) { set_err(ERROR_INVALID_PARAMETER); return 0; }
-    return 48;
-}
 static BOOL WINAPI FlushInstructionCache(void *h, const void *a, size_t n) { (void)h; (void)a; (void)n; return TRUE; }
 static size_t WINAPI GetLargePageMinimum(void) { return 0; }
 static BOOL WINAPI GetNumaHighestNodeNumber(u32 *n) { *n = 0; return TRUE; }
@@ -667,8 +599,14 @@ static BOOL WINAPI FlsFree(DWORD i)
     uunlock(&fls_lock);
     return TRUE;
 }
-static BOOL WINAPI IsThreadAFiber(void) { return FALSE; }
 /* the end of a thread (ldr.c) or of the process: run the callbacks of the values set */
+void fls_free_data(void *data)                             /* a fiber is deleted (pool.c) */
+{
+    u64 *d = data;
+    for (int i = 1; i < FLS_SLOTS; i++)
+        if (fls_used[i] && d[i] && fls_callbacks[i]) { void *v = (void *)d[i]; d[i] = 0; fls_callbacks[i](v); }
+    proc_free(d);
+}
 void fls_thread_exit(void)
 {
     u64 *d = fls_data(0);
@@ -1312,19 +1250,19 @@ const export_t k32x_exports[] = {
     E(FileTimeToSystemTime), E(SystemTimeToFileTime), E(FileTimeToLocalFileTime), E(LocalFileTimeToFileTime),
     E(SystemTimeToTzSpecificLocalTime), E(TzSpecificLocalTimeToSystemTime), E(SetLocalTime),
     E(SetSystemTime), E(SetTimeZoneInformation), E(CompareFileTime), E(GetTimeZoneInformation), E(GetDynamicTimeZoneInformation),
-    E(GetSystemTimes), E(GetProcessTimes), E(GetThreadTimes), E(QueryThreadCycleTime), E(QueryProcessCycleTime),
+    E(GetSystemTimes), E(QueryThreadCycleTime), E(QueryProcessCycleTime),
     E(QueryUnbiasedInterruptTime), E(QueryInterruptTime), E(QueryInterruptTimePrecise), E(GetSystemTimeAdjustment),
     E(LocalReAlloc), E(LocalSize), E(LocalLock), E(LocalUnlock), E(LocalFlags), E(LocalHandle),
     { "GlobalReAlloc", (void *)LocalReAlloc }, { "GlobalSize", (void *)LocalSize }, { "GlobalLock", (void *)LocalLock },
     { "GlobalUnlock", (void *)LocalUnlock }, { "GlobalFlags", (void *)LocalFlags }, { "GlobalHandle", (void *)LocalHandle },
     E(HeapCompact), E(HeapLock), E(HeapUnlock), E(HeapWalk), E(GetProcessHeaps), E(HeapQueryInformation),
-    E(VirtualLock), E(VirtualUnlock), E(VirtualAllocEx), E(VirtualFreeEx), E(VirtualProtectEx), E(VirtualQueryEx),
+    E(VirtualLock), E(VirtualUnlock), 
     E(FlushInstructionCache), E(GetLargePageMinimum), E(GetNumaHighestNodeNumber), E(SetThreadStackGuarantee),
     E(GetCurrentThreadStackLimits),
     { "InitializeSListHead", (void *)RtlInitializeSListHead }, { "InterlockedPushEntrySList", (void *)RtlInterlockedPushEntrySList },
     { "InterlockedPopEntrySList", (void *)RtlInterlockedPopEntrySList }, { "InterlockedFlushSList", (void *)RtlInterlockedFlushSList },
     { "QueryDepthSList", (void *)RtlQueryDepthSList }, { "InterlockedPushListSListEx", (void *)RtlInterlockedPushListSListEx },
-    E(FlsAlloc), E(FlsGetValue), E(FlsSetValue), E(FlsFree), E(IsThreadAFiber),
+    E(FlsAlloc), E(FlsGetValue), E(FlsSetValue), E(FlsFree),
     E(FormatMessageA), E(FormatMessageW),
     E(GetUserDefaultLCID), { "GetSystemDefaultLCID", (void *)GetUserDefaultLCID }, { "GetThreadLocale", (void *)GetUserDefaultLCID },
     E(GetUserDefaultLangID), { "GetSystemDefaultLangID", (void *)GetUserDefaultLangID }, E(GetUserDefaultUILanguage),

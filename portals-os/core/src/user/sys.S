@@ -96,6 +96,13 @@ RtlCaptureContext:
  * RSP and RFLAGS at once. */
     .globl RtlRestoreContext
 RtlRestoreContext:
+    test rdx, rdx
+    jz 1f
+    cmp dword ptr [rdx], 0x80000029     /* STATUS_UNWIND_CONSOLIDATE with a callback: it says where to go on */
+    jne 1f
+    cmp dword ptr [rdx + 0x18], 1
+    jae consolidate_frames
+1:
     fxrstor [rcx + 0x100]
     push 0x23                           /* SS */
     push qword ptr [rcx + 0x98]         /* RSP */
@@ -119,6 +126,72 @@ RtlRestoreContext:
     mov r15, [rcx + 0xF0]
     mov rcx, [rcx + 0x80]
     iretq
+
+/* consolidate_frames(ctx, rec): the end of a C++ throw. The stack was unwound to the frame of ctx, but
+ * the exception object is still alive in the frames below it, so the callback (which runs the catch block)
+ * is called down here. The unwind information makes this frame look as if it had been called from ctx: an
+ * exception out of the catch block goes on from there. rec->ExceptionInformation[0] is
+ * u64 callback(EXCEPTION_RECORD *): the address to continue at, with ctx's registers. */
+    .def consolidate_frames; .scl 3; .type 32; .endef
+    .seh_proc consolidate_frames
+consolidate_frames:
+    .seh_pushframe
+    .seh_stackalloc 0x4D0
+    .seh_savereg rbx, 0x90
+    .seh_savereg rbp, 0xA0
+    .seh_savereg rsi, 0xA8
+    .seh_savereg rdi, 0xB0
+    .seh_savereg r12, 0xD8
+    .seh_savereg r13, 0xE0
+    .seh_savereg r14, 0xE8
+    .seh_savereg r15, 0xF0
+    .seh_savexmm xmm6, 0x200
+    .seh_savexmm xmm7, 0x210
+    .seh_savexmm xmm8, 0x220
+    .seh_savexmm xmm9, 0x230
+    .seh_savexmm xmm10, 0x240
+    .seh_savexmm xmm11, 0x250
+    .seh_savexmm xmm12, 0x260
+    .seh_savexmm xmm13, 0x270
+    .seh_savexmm xmm14, 0x280
+    .seh_savexmm xmm15, 0x290
+    .seh_endprologue
+    sub rsp, 0x4F8                      /* the CONTEXT and a machine frame (RIP, CS, RFLAGS, RSP, SS) */
+    mov rsi, rcx
+    mov rdi, rsp
+    mov ecx, 0x4D0 / 8
+    cld
+    rep movsq
+    mov rax, [rsp + 0xF8]
+    mov [rsp + 0x4D0], rax
+    mov rax, [rsp + 0x98]
+    mov [rsp + 0x4E8], rax
+    mov rcx, rdx
+    call [rdx + 0x20]
+    mov [rsp + 0xF8], rax
+    mov rcx, rsp
+    xor edx, edx
+    call RtlRestoreContext
+    int3
+    .seh_endproc
+
+/* u64 cxx_call_catch(handler, frame, catch_rec *): run a catch block (cxxeh.c). Its exception handler is told
+ * when an exception leaves the block. */
+    .globl cxx_call_catch
+    .def cxx_call_catch; .scl 2; .type 32; .endef
+    .seh_proc cxx_call_catch
+cxx_call_catch:
+    sub rsp, 0x38
+    .seh_stackalloc 0x38
+    .seh_endprologue
+    mov [rsp + 0x28], r8
+    mov rax, rcx
+    call rax                            /* rcx: not used by the block; rdx: the frame of the function */
+    nop
+    add rsp, 0x38
+    ret
+    .seh_handler cxx_catch_left, @unwind, @except
+    .seh_endproc
 
 /* KiUserExceptionDispatcher: the kernel continues a thread here after a CPU
  * exception in user mode, with RSP pointing at the CONTEXT of the faulting

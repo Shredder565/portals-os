@@ -139,6 +139,7 @@ typedef struct { UINT lopnStyle; POINT lopnWidth; COLORREF lopnColor; } LOGPEN;
 #define WS_VISIBLE 0x10000000u
 #define WS_DISABLED 0x08000000u
 #define WS_CLIPSIBLINGS 0x04000000u
+#define WS_EX_TRANSPARENT 0x00000020u
 #define WS_CLIPCHILDREN 0x02000000u
 #define WS_MAXIMIZE 0x01000000u
 #define WS_CAPTION 0x00C00000u
@@ -353,7 +354,7 @@ enum {
     NR_DeleteObject,            /* (h) */
     NR_SelectObject,            /* (hdc, h) */
     NR_GetObject,               /* (h, size, void *out, ansi) */
-    NR_ObjInfo,                 /* (op 0 type 1 current 2 window of a DC, h, kind) */
+    NR_ObjInfo,                 /* (op 0 type 1 current 2 window of a DC 3 get 4 set the rectangle of a region, h, kind, RECT *) */
     NR_DCAttr,                  /* (hdc, op DA_*, a, b, void *out) */
     NR_Clip,                    /* (hdc, op, a, b, RECT *) */
     NR_Draw,                    /* (hdc, op DR_*, const int *args, n, u64 extra) */
@@ -593,6 +594,7 @@ enum { Q_ISWINDOW, Q_ISVISIBLE, Q_ISENABLED, Q_ISICONIC, Q_ISZOOMED, Q_GETPARENT
 /* private window "longs" (GetWindowLongPtr indexes Windows does not use) */
 #define GWLP_PORTALS_FONT  (-0x1000)
 #define GWLP_PORTALS_ICON  (-0x1001)
+#define GWLP_PORTALS_PARENT (-0x1002)     /* NR_SetLong: SetParent (0 = the desktop) -> the old parent */
 
 typedef struct { u32 cbSize, style; WNDPROC lpfnWndProc; int cbClsExtra, cbWndExtra; HINSTANCE hInstance;
                  HICON hIcon; HCURSOR hCursor; HBRUSH hbrBackground; const void *lpszMenuName, *lpszClassName; HICON hIconSm; } WNDCLASSEX_;

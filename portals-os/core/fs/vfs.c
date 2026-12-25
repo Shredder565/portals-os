@@ -461,6 +461,10 @@ int vfs_match(const char *pat, const char *name)
 static int vfs_full_path_nl(const char *cwd, const char *path, char *out, u32 size)
 {
     char tmp[VFS_PATH_MAX * 2];
+    if ((path[0] == '\\' || path[0] == '/') && (!strncmp(path + 1, "\\?\\", 3) || !strncmp(path + 1, "??\\", 3) || !strncmp(path + 1, "\\.\\", 3))) {
+        path += 4;                                                                    /* \\?\C:\x, \??\C:\x (NT), \\.\C:\x */
+        if (!((path[0] | 32) >= 'a' && (path[0] | 32) <= 'z' && path[1] == ':')) return VFS_E_PATH_NOT_FOUND;
+    } else if ((path[0] == '\\' || path[0] == '/') && path[1] == path[0]) return VFS_E_PATH_NOT_FOUND;    /* \\server\share: no network drives */
     int drive = ((path[0] | 32) >= 'a' && (path[0] | 32) <= 'z' && path[1] == ':');
     const char *rest = drive ? path + 2 : path;
     if (strlen(cwd) + strlen(path) + 4 >= sizeof tmp) return VFS_E_FILENAME_TOO_LONG;

@@ -65,6 +65,7 @@ u64 sys_wait(u64 n, const u64 *handles, u64 all, u64 timeout);
 u64 sys_close(u64 h);
 u64 sys_duplicate(u64 sproc, u64 h, u64 dproc, u64 *out, u64 options);
 u64 sys_create_thread(u64 start, u64 param, u64 stack, u64 flags, u32 *tid);
+u64 create_thread(u64 start, u64 param, u64 stack, u64 flags, u32 *tid);   /* for programs: the new thread lets it return first */
 u64 sys_create_process(const char *cmd, const wchar *env, u64 flags, u64 *out4);
 u64 sys_exit_code(u64 h, u32 *code);
 u64 sys_terminate(u64 h, u64 code);
@@ -89,10 +90,7 @@ u64 sys_map_image(const char *path, u64 *out2);
 static inline u8 *teb(void) { u8 *t; __asm__ volatile("mov %%gs:0x30, %0" : "=r"(t)); return t; }
 #define TEB_LAST_ERROR(t) (*(u32 *)((t) + 0x68))
 #define TEB_ERRNO(t)      (*(int *)((t) + 0x1900))
-#define TEB_OUTLEN(t)     (*(int *)((t) + 0x1904))
 #define TEB_STRTOK(t)     (*(char **)((t) + 0x1908))
-#define TEB_OUTBUF(t)     ((char *)((t) + 0x1910))
-#define TEB_OUTBUF_SIZE   240
 #define TEB_TLS_ARRAY     0x1A00
 
 /* ---- the process (one copy per process: portals.dll's data is private) ---- */
@@ -100,14 +98,14 @@ static inline u8 *teb(void) { u8 *t; __asm__ volatile("mov %%gs:0x30, %0" : "=r"
 typedef void (WINAPI *onexit_fn)(void);
 typedef struct process {
     char   name[64];                     /* e.g. "hello.exe" */
-    char   path[192];                    /* e.g. "C:\PORTALS\APPS\hello.exe" */
-    char   cmdline[1024];
-    wchar  cmdlineW[1024];
+    char   path[520];                    /* e.g. "C:\PORTALS\APPS\hello.exe" */
+    char  *cmdline;
+    wchar *cmdlineW;
     int    argc;
-    char  *argv[64];
-    wchar *wargv[64];
-    char   argbuf[1100];
-    wchar  wargbuf[1100];
+    char **argv;
+    wchar **wargv;
+    char  *argbuf;
+    wchar *wargbuf;
     u8    *image;  size_t image_size;
     u8    *peb;
     onexit_fn onexit[MAX_ONEXIT];
@@ -122,6 +120,11 @@ void *proc_alloc(size_t size);           /* the process heap, 16-byte aligned */
 void  proc_free(void *p);
 void *proc_realloc(void *p, size_t size);
 size_t proc_size(void *p);
+int   proc_owns(void *p);                /* does it look like a block of this heap? */
+int   proc_resize(void *p, size_t size); /* in place: 1, or 0 */
+/* The standard handles (fd 0, 1, 2) are in the process parameters, where CreateProcess put them. */
+#define STD_HANDLE(fd) (*(volatile u64 *)(*(u8 **)(cur->peb + 0x20) + 0x20 + 8 * (fd)))
+#define std_handle(fd) STD_HANDLE(fd)
 void  proc_flush_stdout(void);
 void  proc_write(int fd, const char *s, size_t n);
 void  proc_exit(int code) __attribute__((noreturn));
@@ -178,8 +181,10 @@ extern const export_t kernel32_exports[];
 extern const export_t msvcrt_exports[];
 extern const export_t ntdll_exports[];
 const dll_t *find_dll(const char *name);
+#ifndef WS2_ORDINALS_IMPL               /* a weak declaration must not reach the definition (mingw ld) */
 const char *ws2_32_ordinal_name(u16 ordinal) __attribute__((weak));   /* core/net/ws2_32.c */
-#ifndef BUILTIN_ORDINALS_IMPL           /* a weak declaration must not reach the definition (mingw ld) */
+#endif
+#ifndef BUILTIN_ORDINALS_IMPL
 const char *builtin_ordinal_name(const char *dll, u16 ordinal) __attribute__((weak));   /* win32/ole32 (oleaut32 ordinals) */
 #endif
 void *find_export(const dll_t *dll, const char *name);

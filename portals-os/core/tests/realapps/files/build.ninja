@@ -1,0 +1,5 @@
+rule e
+ command = cmd /c echo built $out > $out
+build a.txt: e
+build b.txt: e a.txt
+build c.txt: e a.txt b.txt

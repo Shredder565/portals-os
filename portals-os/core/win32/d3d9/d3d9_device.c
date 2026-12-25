@@ -21,7 +21,7 @@ static LONG g_drv_lock;
 pgl_driver *d3d9_driver(void)
 {
     while (InterlockedExchange(&g_drv_lock, 1)) Sleep(0);
-    if (!g_drv) g_drv = sw_driver_create();
+    if (!g_drv) g_drv = pgl_driver_create();
     InterlockedExchange(&g_drv_lock, 0);
     return g_drv;
 }

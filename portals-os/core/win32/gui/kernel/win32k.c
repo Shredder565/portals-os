@@ -426,6 +426,38 @@ void wnd_invalidate(wnd *w, const rect_t *r, int erase)
     }
 }
 
+/* a child went away from r (its parent's client coordinates) or changed its place in the z-order: what is there now
+ * draws again. With WS_CLIPCHILDREN the parent does not take its children along. */
+static void wnd_expose(wnd *parent, rect_t r)
+{
+    wnd_invalidate(parent, &r, 1);
+    if (!(parent->style & WS_CLIPCHILDREN)) return;
+    for (wnd *c = parent->child; c; c = c->next) {
+        if (!(c->style & WS_VISIBLE)) continue;
+        rect_t cr = r_and(r, mkrect(c->x, c->y, c->x + c->w, c->y + c->h));
+        if (r_empty(&cr)) continue;
+        cr = r_off(cr, -c->x - c->ncl, -c->y - c->nct);
+        wnd_expose(c, cr);
+        c->created |= 2;
+    }
+}
+
+/* SetWindowPos of a child: after = HWND_TOP (0), HWND_BOTTOM (1) or the sibling it goes behind */
+static void child_zorder(wnd *w, HWND after)
+{
+    wnd **head = &w->parent->child, **pp = head, *a = NULL;
+    if (after == (HWND)1) ;
+    else if (after && after != (HWND)-1 && after != (HWND)-2) { a = wnd_get(after); if (!a || a == w || a->parent != w->parent) return; }
+    while (*pp && *pp != w) pp = &(*pp)->next;
+    wnd *before = w->next;
+    if (*pp) *pp = w->next;
+    wnd **at = head;
+    if (after == (HWND)1) while (*at) at = &(*at)->next;
+    else if (a) at = &a->next;
+    w->next = *at; *at = w;
+    if (w->next != before && (w->style & WS_VISIBLE)) wnd_expose(w->parent, mkrect(w->x, w->y, w->x + w->w, w->y + w->h));
+}
+
 static u64 k_Invalidate(int op, HWND h, RECT *ur, BOOL erase)
 {
     rect_t r;
@@ -518,7 +550,7 @@ static u64 k_CreateWindow(const cw_args *ua)
     int msgonly = !(style & WS_CHILD) && a.parent == (HWND)(LONG_PTR)-3;
     if (!(style & WS_CHILD) && !msgonly) {
         if (!(style & WS_POPUP)) style |= WS_CAPTION | WS_CLIPSIBLINGS;    /* overlapped windows always have a caption */
-        gui_enter();
+        if ((style & WS_VISIBLE) || a.cx || a.cy) gui_enter();  /* a hidden window without a size only receives messages (Tcl, libraries): no desktop for it */
     }
     wnd *w = wnd_alloc();
     if (!w) { W32_UNLOCK(); kg_free(title); return 0; }
@@ -641,7 +673,7 @@ void wnd_destroy(wnd *w)
         rect_t r = mkrect(w->x, w->y, w->x + w->w, w->y + w->h);
         wm_window_removed(w);
         destroy_rec(w);
-        wnd_invalidate(p, &r, 1);
+        wnd_expose(p, r);
         return;
     }
     if (w->msgonly) { wm_forget(w); destroy_rec(w); return; }
@@ -702,8 +734,8 @@ void wnd_set_pos(wnd *w, int x, int y, int cx, int cy, int move, int size)
     if (w->parent) {
         rect_t old = mkrect(w->x, w->y, w->x + w->w, w->y + w->h);
         w->x = x; w->y = y; w->w = cx; w->h = cy;
-        wnd_invalidate(w->parent, &old, 1);
-        wnd_invalidate(w, NULL, 1);
+        if (w->style & WS_VISIBLE) wnd_expose(w->parent, old);
+        wnd_expose(w, mkrect(0, 0, client_w(w), client_h(w)));
         w->created |= 2;
     } else {
         wm_dirty_window(w);
@@ -723,15 +755,16 @@ void wnd_show(wnd *w, int cmd)
         wnd_post_sent(w, WM_SHOWWINDOW, FALSE, 0);
         wm_dirty_window(w);
         w->style &= ~WS_VISIBLE;
-        if (w->parent) { rect_t r = mkrect(w->x, w->y, w->x + w->w, w->y + w->h); wnd_invalidate(w->parent, &r, 1); }
+        if (w->parent) wnd_expose(w->parent, mkrect(w->x, w->y, w->x + w->w, w->y + w->h));
         else { if (w == g_active) activate_next(w); wm_window_changed(w); }
         if (g_focus && is_child_of(g_focus, w)) wnd_set_focus(w->parent ? w->parent : NULL);
         return;
     }
     if (!was) wnd_post_sent(w, WM_SHOWWINDOW, TRUE, 0);
+    if (!w->parent && !w->msgonly) gui_enter();
     w->style |= WS_VISIBLE;
     if (w->parent) {
-        if (!was) { wnd_invalidate(w, NULL, 1); w->created |= 2; }
+        if (!was) { wnd_expose(w, mkrect(0, 0, client_w(w), client_h(w))); w->created |= 2; }
         return;
     }
     rect_t wa;
@@ -816,7 +849,8 @@ static u64 k_SetWindowPos(HWND h, HWND after, u64 xy, u64 cxcy, UINT flags)
         wm_paint_nc(w); wnd_invalidate(w, NULL, 1);
     }
     wnd_set_pos(w, x, y, cx, cy, !(flags & SWP_NOMOVE), !(flags & SWP_NOSIZE));
-    if (!(flags & SWP_NOZORDER) && !w->parent) {
+    if (!(flags & SWP_NOZORDER) && w->parent) child_zorder(w, after);
+    else if (!(flags & SWP_NOZORDER)) {
         if (after == (HWND)-1) w->exstyle |= WS_EX_TOPMOST;
         else if (after == (HWND)-2) w->exstyle &= ~WS_EX_TOPMOST;
         if (after != (HWND)1) wm_raise(w);
@@ -874,6 +908,7 @@ static u64 k_Focus(int op, HWND h)
         break;
     case FOC_GETFOCUS: r = g_focus ? g_focus->hwnd : NULL; break;
     case FOC_SETACTIVE: case FOC_FOREGROUND: case FOC_BRINGTOTOP:
+        if (op == FOC_BRINGTOTOP && w && w->parent) child_zorder(w, NULL);
         r = g_active ? g_active->hwnd : NULL;
         if (w) wnd_activate(w, WA_ACTIVE);
         if (op != FOC_SETACTIVE) r = (HWND)(ULONG_PTR)(w != NULL);
@@ -1210,8 +1245,41 @@ static u64 k_GetLong(HWND h, int i, int size)
     return (u64)r;
 }
 
+/* SetParent: a window moves into another one (np), or out onto the desktop (NULL). Its position stays the same
+ * numbers, now relative to the new parent. */
+static int set_parent(wnd *w, wnd *np)
+{
+    if (np == w->parent) return 1;
+    if (np && (np == w || is_child_of(np, w))) return 0;
+    if (w->parent) {
+        rect_t r = mkrect(w->x, w->y, w->x + w->w, w->y + w->h);
+        for (wnd **pp = &w->parent->child; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
+        wnd_expose(w->parent, r);
+    } else if (!w->msgonly) {
+        if (w == g_active) g_active = NULL;
+        shell_window_gone(w);
+        wm_window_removed(w);
+        memset(&w->surf, 0, sizeof w->surf);
+    }
+    w->parent = np; w->next = NULL; w->znext = NULL;
+    if (np) { w->owner_wnd = NULL; w->msgonly = 0; }
+    nc_metrics(w->style, w->exstyle, np != NULL, &w->ncl, &w->nct, &w->ncr, &w->ncb);
+    if (np) { w->next = np->child; np->child = w; }
+    else { if (w->style & WS_VISIBLE) gui_enter(); wm_window_added(w); }
+    if (w->style & WS_VISIBLE) wnd_invalidate(w, NULL, 1);
+    return 1;
+}
+
 static u64 k_SetLong(HWND h, int i, LONG_PTR v, int size, int unicode)
 {
+    if (i == GWLP_PORTALS_PARENT) {
+        W32_LOCK();
+        wnd *w = wnd_get(h), *np = v ? wnd_get((HWND)v) : NULL, *old = w ? w->parent : NULL;
+        u64 r = 0;
+        if (w && (np || !v) && uipi_allows(w, UIPI_CHANGE) && set_parent(w, np)) r = old ? (u64)old->hwnd : (u64)DESKTOP_HWND;
+        W32_UNLOCK();
+        return r;
+    }
     W32_LOCK();
     wnd *w = wnd_get(h);
     if (!w || !uipi_allows(w, UIPI_CHANGE)) { W32_UNLOCK(); return 0; }
@@ -1569,6 +1637,7 @@ void win32k_thread_exit(u32 tid, u32 pid, int last)
     user_thread_exit(tid, pid, last);
     if (last) share_process_gone(pid);      /* share.c: the present buffers its windows left mapped */
     W32_UNLOCK();
+    if (last) share_free_gone();
     gui_maybe_leave();
 }
 

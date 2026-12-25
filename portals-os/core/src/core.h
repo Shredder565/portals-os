@@ -15,7 +15,7 @@ typedef __builtin_va_list  va_list;
 
 #define PORTALS_VERSION  "0.3.0"
 #define PORTALS_MILESTONE 3
-#define MAX_APP_SIZE     (2u * 1024 * 1024)    /* size rule for programs */
+#define RAMDISK_MAX_FILE (2u * 1024 * 1024)    /* bigger files are not copied into the RAM disk at boot (ramdisk.c) */
 #define MAX_CPUS         16
 
 /* ---- what boot.c collects from the firmware before ExitBootServices ---- */
@@ -47,10 +47,15 @@ void con_set_attr(u8 attr);
 u8   con_get_attr(void);
 void con_get_size(int *cols, int *rows, int *x, int *y);
 int  con_screen_released(void);              /* a GUI owns the screen (kapi.h con_release_screen) */
+extern u32 con_raw;                          /* how the foreground program reads the console */
+#define CON_RAW_KEYS   1                     /* it reads single keys: no line editing or echo */
+#define CON_RAW_CTRL_C 2                     /* Ctrl+C is a key like the others */
+int  con_read_raw(u8 *out, int max, int peek);
 void con_input_push(u8 c);                   /* from interrupt handlers */
 int  con_readkey(void);                      /* blocks; -1 if the thread is being terminated */
 int  con_readline(char *buf, int size);      /* returns the length, -1 if terminated */
 extern kevent_t con_ctrl_c;                  /* set when Ctrl+C is typed */
+extern kevent_t con_in_ready;                /* signalled while typed input waits */
 extern const unsigned char font8x16[95][16];
 
 /* ---- cpu.c ---- */
@@ -59,6 +64,7 @@ typedef struct {                             /* what arch.S saves on an interrup
     u64 vector, error, rip, cs, rflags, rsp, ss;
 } intr_frame;
 #define VEC_SYSCALL 0x100                    /* frame->vector of a system call */
+#define VEC_SYSCALL_CTX 0x101                /* ... whose registers were all set (SetThreadContext) */
 #define USER_CS 0x2B
 #define USER_SS 0x23
 
@@ -70,6 +76,7 @@ typedef struct percpu {                      /* GS base in kernel mode */
     struct thread *current;                  /* 0x18 */
     u32 id, apic_id;                         /* 0x20 */
     struct thread *idle;
+    volatile u64 tlb_done;                   /* the newest TLB request it answered (smp.c) */
     struct thread *prev_dead;                /* a thread that exited; freed after the switch */
     int need_resched;
     u8 *tss;
@@ -125,6 +132,7 @@ typedef struct vad {                         /* one VirtualAlloc / image / stack
     u64 base, size;
     u32 type;                                /* MEM_IMAGE / MEM_PRIVATE */
     u32 alloc_prot;
+    int closing;                             /* being released: gone for everyone, but its addresses are not free yet */
 } vad_t;
 u64 *as_create(void);                        /* new PML4 sharing the kernel half */
 void  as_destroy(struct process *p);
@@ -133,7 +141,13 @@ u64   uvm_alloc(struct process *p, u64 addr, u64 size, u32 type, u32 prot, u32 m
 int   uvm_free(struct process *p, u64 addr, u64 size, u32 type);
 int   uvm_protect(struct process *p, u64 addr, u64 size, u32 prot, u32 *old);
 int   uvm_query(struct process *p, u64 addr, void *mbi);
-int   uvm_fault(struct process *p, u64 addr, u64 err, int *guard);   /* 1 = handled */
+int   uvm_fault(struct process *p, u64 addr, u64 err, int *why);   /* 1 = handled; 0: *why = UVM_F_* */
+#define UVM_F_ACCESS 0                       /* not allowed, or nothing there */
+#define UVM_F_GUARD  1                       /* a guard page was touched (it is a normal page now) */
+#define UVM_F_IO     2                       /* the page's file could not be read */
+#define UVM_F_MEMORY 3                       /* no memory left for the page */
+u64   uvm_commit_limit(void);                /* pages programs may commit in all */
+u64   uvm_commit_avail(void);                /* ... and how many more now */
 int   uvm_owner_range(struct process *p, u64 addr, u64 *base, u64 *size);
 #define MEM_COMMIT  0x1000
 #define MEM_RESERVE 0x2000
@@ -141,6 +155,7 @@ int   uvm_owner_range(struct process *p, u64 addr, u64 *base, u64 *size);
 #define MEM_RELEASE 0x8000
 #define MEM_PRIVATE 0x20000
 #define MEM_IMAGE   0x1000000
+#define MEM_STACK_  0x20001                  /* uvm_alloc: MEM_PRIVATE, charged page by page when it is touched */
 int strncpy_from_user(char *dst, const char *usrc, size_t max);
 
 /* ---- acpi.c ---- */
@@ -256,6 +271,8 @@ extern char ap_trampoline_start[], ap_trampoline_end[];
 #define OBJ_PROCESS   4
 #define OBJ_THREAD    5
 #define OBJ_EXT       6                      /* objects of other kernel parts (files...): see kobj_ext */
+#define OBJ_TIMER     7                      /* waitable timers (kio.c) */
+#define OBJ_PORT      8                      /* I/O completion ports (kio.c): signalled while packets wait */
 typedef struct kwaiter {
     struct kwaiter *next, **pprev;
     struct thread *thread;
@@ -266,11 +283,28 @@ typedef struct kobj {
     kwaiter *waiters;
     int signaled;
 } kobj;
-typedef struct kmutex { kobj h; struct thread *owner; u32 count; int abandoned; } kmutex;
+typedef struct kmutex { kobj h; struct thread *owner; u32 count; int abandoned; struct kmutex *next_owned; } kmutex;
 /* An object another part of the kernel puts into handle tables (fs/win32:
  * open files). obj_init(&o->h, OBJ_EXT) and set destroy, which runs (in
  * thread context, may block) when the last reference goes. */
-typedef struct kobj_ext { kobj h; void (*destroy)(struct kobj_ext *o); } kobj_ext;
+struct kport;
+struct io_ops;
+typedef struct kobj_ext {
+    kobj h;
+    void (*destroy)(struct kobj_ext *o);
+    /* reading and writing through handles (kio.c); obj_init clears these */
+    const struct io_ops *io;                 /* NULL: ReadFile/WriteFile do not work on it */
+    int   async;                             /* opened with FILE_FLAG_OVERLAPPED */
+    struct kport *port; u64 port_key;        /* its completion port (CreateIoCompletionPort) */
+    u32   port_modes;                        /* FILE_SKIP_* (SetFileCompletionNotificationModes) */
+} kobj_ext;
+/* A lock for code that may block while it holds it (file I/O, page faults); first come, first
+ * served. Thread context only; not recursive. */
+typedef struct klock { struct thread *owner; kwaiter *first, *last; } klock_t;
+void klock(klock_t *l);
+void kunlock(klock_t *l);
+/* A queued user-mode APC (QueueUserAPC, completion routines, timers): runs when the thread waits alertably. */
+typedef struct kapc { struct kapc *next; u64 fn, arg[3]; } kapc_t;
 typedef struct ksem   { kobj h; s32 count, max; } ksem;
 
 typedef struct thread {
@@ -282,15 +316,17 @@ typedef struct thread {
     int    prio;                             /* 0..31, normal 8 */
     int    quantum;
     int    suspend;                          /* suspend count */
+    int    net_nowait;                       /* socket calls of this thread do not wait now (drivers/net/sockobj.c) */
     u64    ksp;                              /* saved kernel stack pointer */
     u8    *kstack; size_t kstack_pages; u64 kstack_top;
-    u8    *fpu;                              /* 512-byte fxsave area, 16-aligned */
-    u8     fpu_buf[512 + 16];
+    u8    *fpu;                              /* saved FPU/SSE/AVX state: fpu_size bytes, 64-aligned (cpu.c) */
+    void  *fpu_mem;
     u64    teb;                              /* user GS base */
     u64    stack_base, stack_size;           /* user stack region */
     u64    wake_time;                        /* 0 = no timeout */
     int    wait_result;
     int    terminating;                      /* TerminateThread/Process asked to end */
+    int    as_left;                          /* it is ending and done with its process's address space: never load it again */
     u32    exit_code;
     int    cpu;                              /* last CPU it ran on */
     struct thread *next_run;                 /* run queue link */
@@ -298,7 +334,14 @@ typedef struct thread {
     struct thread *next_in_proc;
     u64    futex_addr;                       /* WaitOnAddress */
     struct thread *next_futex;
-    intr_frame *uframe;                      /* user registers while in the kernel */
+    intr_frame *uframe;                      /* user registers while in the kernel (always at the top of kstack) */
+    u8    *ufx;                              /* the user's FXSAVE image of an interrupted thread, NULL in a system call */
+    int    at_boundary;                      /* it is suspended on its way back to user mode: its context can be read and set */
+    int    alerted, alert_wait;              /* NtAlertThreadByThreadId */
+    u64    start_ms, end_ms;
+    int    alertable;                        /* waiting so that an APC ends the wait */
+    kapc_t *apcs;                            /* queued user APCs, oldest first (sched_lock) */
+    kmutex *mutexes;                         /* mutexes it owns (sched_lock) */
     int    in_exception;                     /* nested fault guard */
     u64    fault_vector, fault_rip, fault_addr; u32 fault_code;
     void (*kfn)(void *);                     /* kernel thread body */
@@ -330,6 +373,11 @@ extern spinlock_t sched_lock;
 #define WAIT_TIMEOUT   0x102
 #define WAIT_FAILED    0xFFFFFFFF
 #define WAIT_KILLED    0x101                 /* internal: thread is being terminated */
+#define WAIT_APC       0xC0                  /* WAIT_IO_COMPLETION: a queued APC ended an alertable wait */
+int  thread_queue_apc(struct thread *t, u64 fn, u64 a, u64 b, u64 c);   /* 0, -1: it is ending or no memory */
+int  thread_take_apc(u64 out[4]);            /* the calling thread's next APC: 1, or 0 if none */
+void kmutex_own(kmutex *m);                  /* a new mutex that begins owned by the calling thread */
+void mutex_unown(kmutex *m);                 /* off its owner's list (sched_lock held) */
 u32  kwait_multiple(kobj **objs, int n, int wait_all, u64 timeout_ms);
 void kobj_signal(kobj *o);                   /* wake waiters after a state change (irqs off) */
 void kobj_ref(kobj *o);
@@ -337,10 +385,16 @@ void kobj_unref(kobj *o);
 void obj_init(kobj *o, int type);
 void futex_wait(u64 addr, u64 timeout_ms, int *result);
 int  futex_wake(struct process *p, u64 addr, int all);
+int  kmutex_release(kmutex *m);
+int  ksem_release(ksem *s, s32 n, s32 *prev);
 void wake_timeouts(void);
 
 /* ---- process.c ---- */
-#define MAX_HANDLES 256
+#define HANDLES_PER_CHUNK 256
+#define HANDLE_CHUNKS     256                /* 65536 handles per process at most */
+typedef struct hent { kobj *o; u32 access; u32 flags; } hent;    /* flags: HANDLE_FLAG_* */
+#define HF_INHERIT 1
+#define HF_PROTECT 2                         /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
 typedef struct process {
     kobj   h;                                /* waitable: signalled when it ends */
     u32    pid;
@@ -348,25 +402,31 @@ typedef struct process {
     char   path[260];                        /* full path of the .exe, e.g. C:\PORTALS\APPS\hello.exe */
     u64   *pml4;
     vad_t *vads;
+    struct image_view *images;               /* mapped programs and DLLs (image.c) */
     u64    image_base, image_size, entry;
     u64    ulib_base;                        /* portals.dll */
     u64    peb;
     u64    user_thread_start, user_exc_dispatch, user_exc_return;   /* set by portals.dll at startup */
-    kobj  *handles[MAX_HANDLES];
+    hent  *hchunk[HANDLE_CHUNKS];            /* the handle table, allocated in pieces */
+    u32    n_handles, hfree;                 /* open handles; no free entry below hfree */
+    struct job_core *job; struct process *job_next;   /* its job (kio.c) */
     thread_t *threads;
     int    n_threads;
+    int    leaving;                          /* threads off the list that still clean up in this address space (process_thread_exited) */
+    struct thread *last_waits;               /* the last thread, waiting for leaving == 0 (sched_lock) */
     int    exiting;
     u32    exit_code;
     struct process *next;
     struct process *parent;
     u32    parent_pid;                       /* the process that created it (0: the kernel) */
-    u64    start_ms;
+    u64    start_ms, end_ms, cpu_ms;         /* cpu_ms: of the threads that ended */
     int    foreground;
+    u64    stack_reserve;                    /* of threads that do not say (the program's SizeOfStackReserve) */
+    u64    user_ctrl_event;                  /* portals.dll's console control dispatcher (SetConsoleCtrlHandler), 0 */
     spinlock_t lock;
     char   cwd[260];                         /* current directory (fs/win32), inherited by children */
     struct token *token;                     /* primary access token (se.c) */
     u8    *sd; u32 sdlen;                    /* security descriptor of the process object */
-    u32    hacc[MAX_HANDLES];                /* access granted to each handle */
 } process_t;
 extern process_t *all_procs;
 process_t *current_process(void);
@@ -378,7 +438,27 @@ process_t *process_create(const char *cmdline, const wchar *env, int suspended, 
  * The token reference is taken over. *err = 740 if the program asks for an administrator and the token is not elevated. */
 struct token;
 process_t *process_create_ex(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err, struct token *tok);
+/* Everything CreateProcess can say. Strings are kernel copies; NULL / 0 where there is none. */
+typedef struct proc_args {
+    const char *cmdline;                     /* UTF-8; the program is its first word unless app is set */
+    const char *app;                         /* the program's path */
+    const wchar *wcmd; size_t wcmd_len;      /* the command line as given (else cmdline is converted) */
+    const wchar *env; size_t env_len;        /* UTF-16 block, units with both final zeros */
+    const char *cwd;
+    int    suspended, inherit;               /* CREATE_SUSPENDED, bInheritHandles */
+    int    use_std;                          /* std[] is set (STARTF_USESTDHANDLES) */
+    u64    std[3];
+    const u64 *hlist; u32 n_hlist;           /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST: only these are inherited */
+    const u8 *crt; u32 crt_len;              /* STARTUPINFO.lpReserved2: the C runtime's open files */
+    u32    si_flags, show, create_flags;
+    const wchar *title; size_t title_len;
+    struct token *tok;
+    process_t *creator;                      /* whose handles are inherited (NULL: none) */
+    struct job_core *job;                    /* start in this job (a reference is not taken over) */
+} proc_args;
+process_t *process_create_full(const proc_args *a, thread_t **main_thread, u32 *err);
 void process_terminate(process_t *p, u32 code);
+int  process_ctrl_event(process_t *p, u32 event);   /* Ctrl+C...: 1 = its handlers run in a new thread, 0 = it was ended */
 void process_thread_exited(thread_t *t);
 process_t *process_by_pid(u32 pid);
 u64  handle_add(process_t *p, kobj *o);      /* 0 if the table is full; full access */
@@ -386,6 +466,8 @@ u64  handle_add_access(process_t *p, kobj *o, u32 access);   /* with the access 
 u32  handle_access(process_t *p, u64 h);     /* granted access of a handle (all for pseudo handles) */
 kobj *handle_get(process_t *p, u64 h, int type);   /* type 0 = any; adds no reference */
 int  handle_close(process_t *p, u64 h);
+int  handle_flags(process_t *p, u64 h, u32 mask, u32 set, u32 *old);   /* 0, or -1: no such handle */
+int  handle_dup_at(process_t *dst, u64 h, kobj *o, u32 access, u32 flags);   /* the same value in another process: 0 or -1 */
 void handles_close_all(process_t *p);
 void process_list(void);                     /* shell "ps" */
 /* A snapshot of the processes for task managers (toolhelp, NtQuerySystemInformation(SystemProcessInformation),
@@ -402,6 +484,18 @@ void syscall_init(void);
 void exception_from_user(intr_frame *f, u64 cr2, u8 *fx);
 extern const u8 ulib_image[];
 extern const u8 ulib_image_end[];
+
+/* ---- kio.c, pipe.c, job.c: what a process and a thread leave behind ---- */
+void kio_thread_exit(thread_t *t, int last);
+void job_process_exit(process_t *p, u32 code);
+int  job_add_process(struct job_core *j, process_t *p);
+void kio_tick(void);                         /* timer interrupt, CPU 0: waitable timers */
+
+/* ---- cpu.c: extended state ---- */
+extern u32 xsave_mask;                       /* XCR0 (x87, SSE, AVX, AVX-512), 0 = no XSAVE: FXSAVE */
+extern u32 fpu_size;                         /* bytes switch_context saves */
+extern u32 xstate_off[8], xstate_len[8];     /* where each component is (standard format) */
+void fpu_init_state(u8 *area);
 
 /* ---- main.c ---- */
 void sys_reset(int shutdown) __attribute__((noreturn));

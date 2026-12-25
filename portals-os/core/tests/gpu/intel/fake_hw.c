@@ -170,10 +170,22 @@ static int foreign(void) { return S->foreign_storm; }
 
 static u32 pipe_pending(void) { return regs[R_PIPE_IIR(fpipe()) / 4] & regs[R_PIPE_IER(fpipe()) / 4]; }
 
+static void maybe_irq(void);
+/* the render engine (fake_gt.c), linked only into the tests of intel_gt.c; without it any access to its registers is a violation */
+int  fake_gt_owns(u32 reg) __attribute__((weak));
+u32  fake_gt_rd(u32 reg) __attribute__((weak));
+void fake_gt_wr(u32 reg, u32 v) __attribute__((weak));
+int  fake_gt_irq(void) __attribute__((weak));
+void fake_gt_tick(u64 now) __attribute__((weak));
+static int gt_irq(void) { return fake_gt_irq && fake_gt_irq(); }
+void fake_violation(const char *what, u32 v) { violation("%s %x", what, v); }
+void fake_maybe_irq(void) { maybe_irq(); }
+u8 *fake_gtt_ptr(u64 a) { return gtt_ptr(a); }
+
 static int irq_condition(void)
 {
     u32 pend = pipe_pending();
-    if (S->dver < 11) return (regs[R_DE_MASTER / 4] & 0x80000000u) && (pend || foreign());
+    if (S->dver < 11) return (regs[R_DE_MASTER / 4] & 0x80000000u) && (pend || foreign() || gt_irq());
     return (regs[R_GFX_MSTR / 4] & 0x80000000u) && (((regs[R_DE_MASTER / 4] & 0x80000000u) && pend) || foreign());
 }
 
@@ -238,6 +250,7 @@ static void vblank(void)
 void fake_advance_us(u64 us)
 {
     u64 target = now_us + us;
+    if (fake_gt_tick) fake_gt_tick(target);
     while (next_vbl <= target) {
         now_us = next_vbl;
         next_vbl += VBLANK_US;
@@ -352,11 +365,13 @@ u32 fake_mmio_rd(u32 reg)
     fake_mmio_reads++;
     if (S->expect == 3) violation("MMIO read %x on hardware the driver must refuse", reg);
     fake_advance_us(1);
+    if (fake_gt_owns && fake_gt_owns(reg)) return fake_gt_rd(reg);
     if (reg >= REGS_SIZE || (reg & 3)) { violation("MMIO read of bad offset %x", reg); return 0; }
     int p = fpipe();
     if (reg == R_DE_MASTER) {
         u32 v = regs[reg / 4] & 0x80000000u;
         if (pipe_pending()) v |= 1u << (16 + p);
+        if (S->dver < 11 && gt_irq()) v |= 1;
         if (S->dver < 11 && foreign()) v |= 1;                              /* a GT interrupt we do not handle */
         return v;
     }
@@ -383,6 +398,7 @@ static int surface_flushed(u32 surf, u64 bytes)
 void fake_mmio_wr(u32 reg, u32 v)
 {
     fake_mmio_writes++;
+    if (fake_gt_owns && fake_gt_owns(reg)) { fake_advance_us(1); fake_gt_wr(reg, v); return; }
     if (S->expect >= 2) violation("MMIO write %x = %x on hardware the driver must leave alone", reg, v);
     else if (S->expect == 1 && !(reg == R_GMBUS0 || reg == R_GMBUS1 || reg == R_DSPCLK_GATE || (reg >= R_AUX_CTL(0) && reg < R_AUX_CTL(9)) ||
                                  reg == R_BLC2 || reg == R_BLC_DUTY))
@@ -653,7 +669,9 @@ u64 page_alloc(size_t pages)
     if (p) memset(p, 0, pages * 4096);
     return (u64)(uintptr_t)p;
 }
-void page_free(u64 phys, size_t pages) { (void)pages; free((void *)(uintptr_t)phys); }
+int  vm_owns(unsigned long long a) __attribute__((weak));
+void vm_page_free(unsigned long long a, unsigned long long n) __attribute__((weak));
+void page_free(u64 phys, size_t pages) { if (vm_owns && vm_owns(phys)) vm_page_free(phys, pages); else free((void *)(uintptr_t)phys); }
 void *kmalloc(size_t n) { return malloc(n); }
 void *kzalloc(size_t n) { return calloc(1, n); }
 void kfree(void *p) { free(p); }
@@ -676,7 +694,27 @@ void udelay(u64 us) { fake_advance_us(us); }
 void kevent_init(kevent_t *e, int manual, int sig) { memset(e, 0, sizeof *e); e->type = 1; e->manual_reset = manual; e->signaled = sig; }
 void kevent_set(kevent_t *e) { e->signaled = 1; }
 void kevent_reset(kevent_t *e) { e->signaled = 0; }
-int kevent_wait(kevent_t *e, u64 t) { (void)t; if (e->signaled) { e->signaled = 0; return 0; } return 1; }
+int kevent_wait(kevent_t *e, u64 t)
+{
+    for (u64 i = 0; i < t * 20 && !e->signaled && S; i++) fake_advance_us(50);
+    if (e->signaled) { if (!e->manual_reset) e->signaled = 0; return 0; }
+    return 1;
+}
+/* what intel_gt.c needs besides (the tests of the display part never open the GPU); fake_gt.c has the working ones */
+__attribute__((weak)) int  ksyscall_register(u32 nr, ksyscall_fn fn) { (void)nr; (void)fn; return 0; }
+__attribute__((weak)) int  kapi_on_thread_exit(kapi_thread_exit_fn fn) { (void)fn; return 0; }
+__attribute__((weak)) void *current_process(void) { return NULL; }
+__attribute__((weak)) u32  current_pid(void) { return 1; }
+__attribute__((weak)) u64  page_alloc_any(size_t n) { return page_alloc(n); }
+__attribute__((weak)) size_t mm_total_pages(void) { return 1u << 20; }
+__attribute__((weak)) u64  uvm_alloc(void *p, u64 a, u64 s, u32 t, u32 pr, u32 m) { (void)p; (void)a; (void)s; (void)t; (void)pr; (void)m; return 0; }
+__attribute__((weak)) int  uvm_free(void *p, u64 a, u64 s, u32 t) { (void)p; (void)a; (void)s; (void)t; return 0; }
+__attribute__((weak)) int  uvm_view_set(void *p, u64 v, u64 f, int fl) { (void)p; (void)v; (void)f; (void)fl; return -1; }
+__attribute__((weak)) int  cm_kget(const char *p, const char *v, u32 *t, void *b, u32 *s) { (void)p; (void)v; (void)t; (void)b; (void)s; return -1; }
+__attribute__((weak)) int  cm_kset(const char *p, const char *v, u32 t, const void *d, u32 s) { (void)p; (void)v; (void)t; (void)d; (void)s; return 0; }
+__attribute__((weak)) int  share_find(u32 pid, u64 uva, u64 bytes, u64 *phys) { (void)pid; (void)uva; (void)bytes; (void)phys; return 0; }
+__attribute__((weak)) int  user_ok(const void *a, size_t n, int w) { (void)a; (void)n; (void)w; return 1; }
+__attribute__((weak)) int  copy_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static int nthreads;
 int kthread_create(const char *name, void (*fn)(void *), void *arg) { (void)name; (void)fn; (void)arg; return ++nthreads; }
 int fake_threads(void) { return nthreads; }

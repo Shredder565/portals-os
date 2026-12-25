@@ -54,8 +54,11 @@ static const struct { u32 st, err; } st_map[] = {
     { 0xC0000034, 2 }, { 0xC00000E3, 6 }, { 0xC0000353, 0x3D }, { 0xC0000225, 1168 }, { 0xC0000184, 4317 },
     { 0xC0000008, 6 }, { 0xC0000037, 6 }, { 0xC0000039, 161 }, { 0xC000003B, 161 }, { 0xC0000040, 8 },
     { 0xC0000044, 1453 }, { 0xC0000046, 288 }, { 0xC0000047, 298 }, { 0xC000004B, 1 }, { 0xC0000061, 1314 },
-    { 0xC00000AC, 1 }, { 0xC00000AE, 231 }, { 0xC00000B0, 233 }, { 0xC00000B1, 232 }, { 0xC00000BF, 51 },
-    { 0xC00000C9, 59 }, { 0xC00000CC, 67 }, { 0xC0000207, 1238 }, { 0xC0000236, 1225 }, { 0xC000020C, 64 },
+    { 0xC00000AB, 231 }, { 0xC00000AC, 231 }, { 0xC00000AD, 230 }, { 0xC00000AE, 231 }, { 0xC00000AF, 1 }, { 0xC00000B0, 233 },
+    { 0xC00000B1, 232 }, { 0xC00000B2, 535 }, { 0xC00000B3, 536 }, { 0xC00000B4, 230 }, { 0xC000000E, 55 }, { 0x8000000D, 299 }, { 0xC0000019, 487 }, { 0xC000001F, 87 }, { 0xC0000021, 5 },
+    { 0xC000002D, 487 }, { 0xC000004E, 87 }, { 0xC0000054, 33 }, { 0xC0000055, 33 }, { 0xC000007E, 158 }, { 0xC000007C, 1008 }, { 0xC0000103, 267 }, { 0xC00000A2, 19 }, { 0xC00000D4, 17 },
+    { 0xC0000100, 203 }, { 0xC000012D, 1455 }, { 0xC0000185, 1117 }, { 0xC0000206, 1784 }, { 0xC0000275, 4390 }, { 0xC000010A, 5 }, { 0xC0000121, 5 }, { 0xC00000EF, 1 }, { 0xC00000F0, 87 }, { 0xC00000F1, 87 }, { 0xC00000F2, 87 }, { 0xC00000BF, 51 },
+    { 0xC00000C9, 59 }, { 0xC00000CC, 67 }, { 0xC0000207, 1238 }, { 0xC0000236, 1225 }, { 0xC000020C, 64 }, { 0xC000020D, 64 }, { 0xC000023C, 1231 }, { 0xC000023D, 1232 }, { 0xC0000238, 1230 }, { 0xC0000141, 487 },
     { 0xC00002B5, 0 }, { 0xC0000409, 1282 }, { 0x40000000, 1 }, { 0xC000012F, 193 }, { 0xC0000130, 193 },
     { 0xC0000131, 193 }, { 0xC0000133, 1460 }, { 0xC00000FD, 1001 }, { 0xC0000194, 1131 },
 };
@@ -721,35 +724,26 @@ static NTSTATUS WINAPI RtlUnicodeStringToInteger(const USTR *u, u32 base, u32 *v
     return RtlCharToInteger(tmp, base, v);
 }
 
-/* ==== heaps (one process heap; other heaps share it) ============================ */
+/* ==== heaps (kernel32.c) ============================ */
 #define HEAP_ZERO_MEMORY 0x08
 #define HEAP_REALLOC_IN_PLACE_ONLY 0x10
-static void *WINAPI RtlAllocateHeap(void *heap, u32 flags, u64 n)
-{
-    (void)heap;
-    void *p = proc_alloc(n ? n : 1);
-    if (p && (flags & HEAP_ZERO_MEMORY)) memset(p, 0, n);
-    return p;
-}
-static u8 WINAPI RtlFreeHeap(void *heap, u32 flags, void *p) { (void)heap; (void)flags; proc_free(p); return 1; }
-static void *WINAPI RtlReAllocateHeap(void *heap, u32 flags, void *p, u64 n)
-{
-    (void)heap;
-    if (!p) return NULL;
-    u64 old = proc_size(p);
-    if (flags & HEAP_REALLOC_IN_PLACE_ONLY) return n <= old ? p : NULL;
-    void *q = proc_realloc(p, n ? n : 1);
-    if (q && (flags & HEAP_ZERO_MEMORY) && n > old) memset((u8 *)q + old, 0, n - old);
-    return q;
-}
-static u64 WINAPI RtlSizeHeap(void *heap, u32 flags, void *p) { (void)heap; (void)flags; return p ? proc_size(p) : ~0ull; }
+typedef void *(WINAPI *ha_fn)(void *, u32, u64);
+typedef void *(WINAPI *hr_fn)(void *, u32, void *, u64);
+typedef int (WINAPI *hf_fn)(void *, u32, void *);
+typedef u64 (WINAPI *hs_fn)(void *, u32, void *);
+static void *WINAPI RtlAllocateHeap(void *heap, u32 flags, u64 n) { K32(HeapAlloc, ha_fn); return HeapAlloc_p(heap, flags, n); }
+static u8 WINAPI RtlFreeHeap(void *heap, u32 flags, void *p) { K32(HeapFree, hf_fn); return (u8)HeapFree_p(heap, flags, p); }
+static void *WINAPI RtlReAllocateHeap(void *heap, u32 flags, void *p, u64 n) { K32(HeapReAlloc, hr_fn); return p ? HeapReAlloc_p(heap, flags, p, n) : NULL; }
+static u64 WINAPI RtlSizeHeap(void *heap, u32 flags, void *p) { K32(HeapSize, hs_fn); return p ? HeapSize_p(heap, flags, p) : ~0ull; }
 static void *WINAPI RtlCreateHeap(u32 flags, void *base, u64 reserve, u64 commit, void *lock, void *params)
 {
-    (void)flags; (void)base; (void)reserve; (void)commit; (void)lock; (void)params;
-    return (void *)0x48454150;
+    (void)base; (void)commit; (void)lock; (void)params;
+    typedef void *(WINAPI *hc_fn)(u32, u64, u64);
+    K32(HeapCreate, hc_fn);
+    return HeapCreate_p(flags, 0, flags & 2 ? 0 : reserve);
 }
-static void *WINAPI RtlDestroyHeap(void *h) { (void)h; return NULL; }
-static u8 WINAPI RtlValidateHeap(void *h, u32 f, void *p) { (void)h; (void)f; (void)p; return 1; }
+static void *WINAPI RtlDestroyHeap(void *h) { typedef int (WINAPI *hd_fn)(void *); K32(HeapDestroy, hd_fn); return HeapDestroy_p(h) ? NULL : h; }
+static u8 WINAPI RtlValidateHeap(void *h, u32 f, void *p) { K32(HeapValidate, hf_fn); return (u8)HeapValidate_p(h, f, p); }
 static u64 WINAPI RtlCompactHeap(void *h, u32 f) { (void)h; (void)f; return 0x10000; }
 static u32 WINAPI RtlGetProcessHeaps(u32 n, void **heaps) { if (n) heaps[0] = (void *)0x48454150; return 1; }
 static NTSTATUS WINAPI RtlSetHeapInformation(void *h, u32 c, void *i, u64 l) { (void)h; (void)c; (void)i; (void)l; return 0; }

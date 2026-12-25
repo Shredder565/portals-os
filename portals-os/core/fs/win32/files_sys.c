@@ -27,7 +27,7 @@
  * Notification handles are waitable objects that become signalled.
  * ReadFile/WriteFile tell section.c, so mapped views of a file stay coherent.
  */
-#include "core.h"
+#include "kio.h"
 #include "../fs.h"
 #include "files_abi.h"
 
@@ -59,6 +59,8 @@
 int  uvm_write(process_t *p, u64 va, const void *src, u64 n);              /* src/mm.c */
 void mmsec_before_read(const char *path);                                  /* section.c */
 void mmsec_after_write(const char *path, u64 off, const void *buf, u32 len);
+int  image_file_busy(const char *path);                                    /* src/image.c: a program or DLL runs from this file */
+void image_file_renamed(const char *from, const char *to);
 struct watch;
 
 typedef struct wf_obj {
@@ -76,6 +78,7 @@ typedef struct wf_obj {
 } wf_obj;
 
 static void watch_drop(wf_obj *o);
+static const io_ops wf_ops;
 /* src/se.c: may the calling program do this? (0 or ERROR_ACCESS_DENIED; kernel callers always may) */
 u32 se_file_access(const char *full, u32 wf_access, u32 disp, u32 flags) __attribute__((weak));
 u32 se_file_op(const char *full, int op) __attribute__((weak));
@@ -89,6 +92,12 @@ void se_file_renamed(const char *from, const char *to) __attribute__((weak));
 
 static wf_obj *open_list;
 static sg_lock_t list_lk;
+
+/* ---- byte range locks (LockFileEx). The owner is the open file; closing it lets go of them. Under list_lk. ---- */
+#define ERROR_LOCK_VIOLATION 33
+#define ERROR_NOT_LOCKED 158
+typedef struct flock { struct flock *next; wf_obj *o; u64 a, z; int excl; } flock;    /* the bytes a..z, z included */
+static flock *volatile flocks;
 static char shell_cwd[260] = "C:\\";
 
 const char *winfile_shell_cwd(void) { return shell_cwd; }
@@ -164,6 +173,7 @@ static void wf_destroy(kobj_ext *x)
     int del = 0;
     sg_lock(&list_lk);
     for (wf_obj **pp = &open_list; *pp; pp = &(*pp)->next) if (*pp == o) { *pp = o->next; break; }
+    for (flock **pp = (flock **)&flocks; *pp; ) if ((*pp)->o == o) { flock *l = *pp; *pp = l->next; kfree(l); } else pp = &(*pp)->next;
     if (o->flags & WF_F_DELETE_ON_CLOSE) {
         del = 1;                                            /* the last handle of that file deletes it */
         for (wf_obj *q = open_list; q; q = q->next)
@@ -233,6 +243,35 @@ static int is_open_path(const char *path)
     return r;
 }
 
+/* Some open handle of path does not share deleting (and renaming) it. */
+static int delete_blocked(const char *path)
+{
+    sg_lock(&list_lk);
+    int r = 0;
+    for (wf_obj *q = open_list; q && !r; q = q->next)
+        if (q->kind != K_FIND && q->kind != K_CHANGE && !(q->share & FILE_SHARE_DELETE) && same_path(q->path, path)) r = 1;
+    sg_unlock(&list_lk);
+    return r;
+}
+/* The file (or folder with everything open in it) has a new name. */
+static void open_renamed(const char *from, const char *to)
+{
+    size_t fl = strlen(from);
+    sg_lock(&list_lk);
+    for (wf_obj *q = open_list; q; q = q->next) {
+        size_t ql = strlen(q->path);
+        if (ql < fl) continue;
+        char c = q->path[fl];
+        q->path[fl] = 0;
+        int same = (!c || c == '\\') && same_path(q->path, from);
+        q->path[fl] = c;
+        if (!same) continue;
+        char *n = kmalloc(strlen(to) + ql - fl + 1);
+        if (n) { strcpy(n, to); strcat(n, q->path + fl); kfree(q->path); q->path = n; }
+    }
+    sg_unlock(&list_lk);
+}
+
 /* Open (kernel side, also for the shell): returns 0 / 183 and the object. */
 static u32 open_obj(const char *full, u32 access, u32 share, u32 disp, u32 fa, wf_obj **out)
 {
@@ -243,6 +282,8 @@ static u32 open_obj(const char *full, u32 access, u32 share, u32 disp, u32 fa, w
     if (isdir && !(fa & WF_F_BACKUP)) return ERROR_ACCESS_DENIED;          /* like Windows without BACKUP_SEMANTICS */
     if (isdir && (access & (WF_A_WRITE | WF_A_APPEND)) && disp != VFS_OPEN_EXISTING && disp != VFS_OPEN_ALWAYS) return ERROR_ACCESS_DENIED;
     if (fa & WF_F_DELETE_ON_CLOSE) access |= WF_A_DELETE;
+    if (exists && !isdir && ((access & (WF_A_WRITE | WF_A_APPEND)) || disp == VFS_CREATE_ALWAYS || disp == VFS_TRUNCATE_EXISTING) &&
+        image_file_busy(full)) return ERROR_SHARING_VIOLATION;              /* a running program: its pages come from the file */
     sg_lock(&list_lk);
     if (share_conflict(full, access, share)) { sg_unlock(&list_lk); return ERROR_SHARING_VIOLATION; }
     int vacc = isdir ? VFS_READ : ((access & WF_A_READ) || !(access & (WF_A_WRITE | WF_A_APPEND)) ? VFS_READ : 0) |
@@ -256,6 +297,7 @@ static u32 open_obj(const char *full, u32 access, u32 share, u32 disp, u32 fa, w
     if (e && e != VFS_E_ALREADY_EXISTS) { sg_unlock(&list_lk); return (u32)e; }
     wf_obj *o = wf_new(isdir ? K_DIR : K_FILE, full);
     if (!o) { vfs_close(f); sg_unlock(&list_lk); return ERROR_NOT_ENOUGH_MEMORY; }
+    o->x.io = &wf_ops; o->x.async = (fa & 0x40000000u) != 0;       /* FILE_FLAG_OVERLAPPED */
     o->f = f; o->access = access; o->share = share; o->flags = fa & (WF_F_DELETE_ON_CLOSE | WF_F_BACKUP);
     o->next = open_list; open_list = o;
     sg_unlock(&list_lk);
@@ -271,7 +313,7 @@ static u32 copy_file(const char *from, const char *to, int fail_if_exists)
     int e = vfs_stat(from, &si);
     if (e) return (u32)e;
     if (si.attr & VFS_ATTR_DIRECTORY) return ERROR_ACCESS_DENIED;
-    if (is_open_path(to)) return ERROR_SHARING_VIOLATION;
+    if (is_open_path(to) || image_file_busy(to)) return ERROR_SHARING_VIOLATION;
     sg_lock(&list_lk);
     int busy = share_conflict(from, WF_A_READ, FILE_SHARE_READ);
     sg_unlock(&list_lk);
@@ -323,33 +365,83 @@ static u64 sys_open(ARGS)
     return e;
 }
 
-/* ReadFile / WriteFile: (h, buf, len, u32 *done, offset or ~0) */
-static u64 rw(ARGS, int write)
+/* Read or write at `at` (~0: the file position) between the file and the calling program's memory. */
+static u32 lock_op(wf_obj *o, u32 op, u64 a, u64 len)
 {
-    (void)a6;
+    if (len && a + len - 1 < a) return ERROR_INVALID_PARAMETER;
+    u64 z = a + len - 1;
+    u32 e = 0;
+    flock *n = NULL;
+    if (op != WF_LK_UNLOCK && !(n = kmalloc(sizeof *n))) return ERROR_NOT_ENOUGH_MEMORY;
+    sg_lock(&list_lk);
+    if (op == WF_LK_UNLOCK) {
+        /* the exact range; if it is locked both ways, the exclusive lock goes first */
+        flock **hit = NULL;
+        for (flock **pp = (flock **)&flocks; *pp; pp = &(*pp)->next)
+            if ((*pp)->o == o && (*pp)->a == a && (*pp)->z == z && (!hit || ((*pp)->excl && !(*hit)->excl))) hit = pp;
+        if (hit) { n = *hit; *hit = n->next; } else e = ERROR_NOT_LOCKED;
+        sg_unlock(&list_lk);
+        kfree(n);
+        return e;
+    }
+    int excl = op == WF_LK_LOCK_EXCLUSIVE;
+    if (len) for (flock *l = flocks; l && !e; l = l->next)
+        if (l->z + 1 != l->a && l->a <= z && l->z >= a && (excl || (l->excl && l->o != o)) && same_path(l->o->path, o->path)) e = ERROR_LOCK_VIOLATION;
+    if (!e) { *n = (flock){ flocks, o, a, z, excl }; flocks = n; n = NULL; }
+    sg_unlock(&list_lk);
+    kfree(n);
+    return e;
+}
+static u64 sys_lock(ARGS)
+{
+    (void)a5; (void)a6;
     wf_obj *o = wf_get(a1, K_FILE);
     if (!o) return ERROR_INVALID_HANDLE;
-    u32 e = 0, total = 0, len = (u32)a3;
+    u32 e = a2 > WF_LK_UNLOCK ? ERROR_INVALID_PARAMETER : lock_op(o, (u32)a2, a3, a4);
+    wf_put(o);
+    return e;
+}
+/* Reading: another's exclusive lock is in the way; writing: any lock of another, a shared one of our own. */
+static u32 lock_check(wf_obj *o, u64 a, u32 len, int write)
+{
+    if (!flocks || !len) return 0;
+    u32 e = 0;
+    sg_lock(&list_lk);
+    for (flock *l = flocks; l && !e; l = l->next)
+        if (l->z + 1 != l->a && l->a <= a + len - 1 && l->z >= a && (l->o == o ? write && !l->excl : write || l->excl) && same_path(l->o->path, o->path)) e = ERROR_LOCK_VIOLATION;
+    if (e && write) for (flock *l = flocks; l; l = l->next) if (l->o == o && l->excl && l->a <= a && l->z >= a + len - 1) e = 0;   /* its own exclusive lock covers it */
+    sg_unlock(&list_lk);
+    return e;
+}
+
+static u32 file_rw(wf_obj *o, u64 ubuf, u32 len, u64 at_, int write, u32 *done)
+{
+    u32 e = 0, total = 0;
     if (o->kind == K_DIR) e = ERROR_ACCESS_DENIED;
     else if (write ? !(o->access & (WF_A_WRITE | WF_A_APPEND)) : !(o->access & WF_A_READ)) e = ERROR_ACCESS_DENIED;
     u8 *buf = e || !len ? NULL : kmalloc(len < 65536 ? len : 65536);
     if (!e && len && !buf) e = ERROR_NOT_ENOUGH_MEMORY;
     if (!e) {
         sg_lock(&o->lk);
-        if (a5 != ~0ull) e = (u32)vfs_seek(o->f, (long long)a5, VFS_SEEK_SET, NULL);     /* OVERLAPPED offset */
-        else if (write && (o->access & WF_A_APPEND) && !(o->access & WF_A_WRITE)) e = (u32)vfs_seek(o->f, 0, VFS_SEEK_END, NULL);
+        if (at_ != ~0ull) e = (u32)vfs_seek(o->f, (long long)at_, VFS_SEEK_SET, NULL);     /* OVERLAPPED offset */
+        if (write && (o->access & WF_A_APPEND) && !(o->access & WF_A_WRITE)) e = (u32)vfs_seek(o->f, 0, VFS_SEEK_END, NULL);
+        if (!e && flocks) {
+            u64 at = 0;
+            vfs_seek(o->f, 0, VFS_SEEK_CUR, &at);
+            e = lock_check(o, at, len, write);
+        }
         if (!e && !write) mmsec_before_read(o->path);              /* mapped views' changes first */
         while (!e && total < len) {
             u32 n = len - total < 65536 ? len - total : 65536, got = 0;
             if (write) {
                 u64 at = 0;
-                if (copy_from_user(buf, (const u8 *)a2 + total, n)) { e = ERROR_NOACCESS; break; }
+                if (copy_from_user(buf, (const u8 *)ubuf + total, n)) { e = ERROR_NOACCESS; break; }
                 vfs_seek(o->f, 0, VFS_SEEK_CUR, &at);
                 e = (u32)vfs_write(o->f, buf, n, &got);
                 if (got) mmsec_after_write(o->path, at, buf, got);      /* pages of mapped views see it */
             } else {
                 e = (u32)vfs_read(o->f, buf, n, &got);
-                if (!e && got && copy_to_user((u8 *)a2 + total, buf, got)) { e = ERROR_NOACCESS; break; }
+                if (!e && got && copy_to_user((u8 *)ubuf + total, buf, got)) { e = ERROR_NOACCESS; break; }
             }
             total += got;
             if (got < n) break;                                  /* end of file (or disk full: e set) */
@@ -357,6 +449,31 @@ static u64 rw(ARGS, int write)
         sg_unlock(&o->lk);
     }
     kfree(buf);
+    *done = total;
+    return e;
+}
+
+/* ReadFile / WriteFile through src/kio.c: always finished at once. */
+static u32 wf_io(kobj_ext *x, kirp *q)
+{
+    wf_obj *o = (wf_obj *)x;
+    u32 done = 0;
+    if (q->op > KIO_WRITE) return ST_ILLEGAL_FUNCTION;
+    u32 e = file_rw(o, q->buf, q->len, q->off, q->op == KIO_WRITE, &done);
+    q->info = done;
+    if (e) return kio_from_win32(e);
+    return q->op == KIO_READ && !done && q->len ? ST_END_OF_FILE : 0;
+}
+static u32 wf_cancel(kobj_ext *x, process_t *p, u64 iosb, u32 tid);
+static const io_ops wf_ops = { wf_io, wf_cancel, 0 };
+
+/* the older calls: (h, buf, len, u32 *done, offset or ~0) */
+static u64 rw(ARGS, int write)
+{
+    (void)a6;
+    wf_obj *o = wf_get(a1, K_FILE);
+    if (!o) return ERROR_INVALID_HANDLE;
+    u32 total = 0, e = file_rw(o, a2, (u32)a3, a5, write, &total);
     wf_put(o);
     if (a4 && copy_to_user((void *)a4, &total, 4)) return ERROR_NOACCESS;
     return e;
@@ -553,7 +670,18 @@ static u64 path_op(u64 upath, int op)
     u64 e = full ? user_path(upath, full) : ERROR_NOT_ENOUGH_MEMORY;
     if (!e && se_file_op) e = se_file_op(full, op);
     if (!e) {
-        if (op != 0 && is_open_path(full)) e = ERROR_SHARING_VIOLATION;
+        if (op == 2 && image_file_busy(full)) e = ERROR_ACCESS_DENIED;      /* like Windows for a running program */
+        else if (op == 2 && is_open_path(full) && !delete_blocked(full)) {       /* opened with FILE_SHARE_DELETE: it goes with the last handle */
+            vfs_info vi;
+            if ((e = (u64)vfs_stat(full, &vi)) == 0 && (vi.attr & (VFS_ATTR_READONLY | VFS_ATTR_DIRECTORY))) e = ERROR_ACCESS_DENIED;
+            if (!e) {
+                sg_lock(&list_lk);
+                for (wf_obj *q = open_list; q; q = q->next) if (q->kind == K_FILE && same_path(q->path, full)) q->flags |= WF_F_DELETE_ON_CLOSE;
+                sg_unlock(&list_lk);
+            }
+            kfree(full);
+            return e;
+        } else if (op != 0 && is_open_path(full)) e = ERROR_SHARING_VIOLATION;
         else if (op == 0) e = (u64)vfs_mkdir(full);
         else if (op == 1) {
             e = (u64)vfs_rmdir(full);
@@ -580,7 +708,7 @@ static u64 sys_rename(ARGS)
         if (!e && se_file_op) e = se_file_op(from, 3);
         if (!e && se_file_access) e = se_file_access(to, WF_A_WRITE, VFS_OPEN_ALWAYS, 0);
     }
-    if (!e && (is_open_path(from) || (!same_path(from, to) && is_open_path(to)))) e = ERROR_SHARING_VIOLATION;
+    if (!e && (delete_blocked(from) || (!same_path(from, to) && is_open_path(to)))) e = ERROR_SHARING_VIOLATION;
     if (!e) {
         e = (u64)vfs_rename(from, to, (a3 & MOVEFILE_REPLACE_EXISTING) != 0);
         if (e == VFS_E_NOT_SAME_DEVICE && (a3 & MOVEFILE_COPY_ALLOWED)) {      /* another drive: copy + delete */
@@ -589,9 +717,50 @@ static u64 sys_rename(ARGS)
             else if (!(e = copy_file(from, to, !(a3 & MOVEFILE_REPLACE_EXISTING)))) e = (u64)vfs_delete(from);
         }
         if (e == VFS_E_FILE_EXISTS) e = VFS_E_ALREADY_EXISTS;
+        if (!e) { open_renamed(from, to); image_file_renamed(from, to); }
         if (!e && se_file_renamed) se_file_renamed(from, to);
     }
     kfree(from); kfree(to);
+    return e;
+}
+
+/* SetFileInformationByHandle: (h, on) */
+static u64 sys_set_delete(ARGS)
+{
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    wf_obj *o = wf_get(a1, K_FILE);
+    if (!o) return ERROR_INVALID_HANDLE;
+    vfs_info vi;
+    u32 e = 0;
+    if (!(o->access & WF_A_DELETE)) e = ERROR_ACCESS_DENIED;
+    else if (a2 && !vfs_fstat(o->f, &vi) && (vi.attr & VFS_ATTR_READONLY)) e = ERROR_ACCESS_DENIED;
+    else if (a2 && image_file_busy(o->path)) e = ERROR_ACCESS_DENIED;
+    else if (a2 && o->kind == K_DIR) {                            /* only an empty folder */
+        vfs_dir *d;
+        if (!vfs_opendir(o->path, &d)) { if (!vfs_readdir(d, &vi)) e = VFS_E_DIR_NOT_EMPTY; vfs_closedir(d); }
+    }
+    if (!e && se_file_op) e = se_file_op(o->path, o->kind == K_DIR ? 1 : 2);
+    if (!e) { if (a2) o->flags |= WF_F_DELETE_ON_CLOSE; else o->flags &= ~WF_F_DELETE_ON_CLOSE; }
+    wf_put(o);
+    return e;
+}
+/* (h, new path, replace) */
+static u64 sys_rename_h(ARGS)
+{
+    (void)a4; (void)a5; (void)a6;
+    wf_obj *o = wf_get(a1, K_FILE);
+    if (!o) return ERROR_INVALID_HANDLE;
+    char *to = kmalloc(VFS_PATH_MAX), *from = kmalloc(VFS_PATH_MAX);
+    u64 e = to && from ? user_path(a2, to) : ERROR_NOT_ENOUGH_MEMORY;
+    if (!e) strcpy(from, o->path);
+    if (!e && !(o->access & WF_A_DELETE)) e = ERROR_ACCESS_DENIED;
+    if (!e && se_file_rename) e = se_file_rename(from, to);
+    if (!e && !same_path(from, to) && is_open_path(to)) e = ERROR_ACCESS_DENIED;
+    if (!e) e = (u64)vfs_rename(from, to, a3 != 0);
+    if (e == VFS_E_FILE_EXISTS) e = VFS_E_ALREADY_EXISTS;
+    if (!e) { open_renamed(from, to); image_file_renamed(from, to); if (se_file_renamed) se_file_renamed(from, to); }
+    kfree(to); kfree(from);
+    wf_put(o);
     return e;
 }
 
@@ -766,6 +935,7 @@ static void watch_complete(watch_t *w, u32 status)
     u64 io[2] = { status, n };                                 /* OVERLAPPED.Internal, InternalHigh */
     uvm_write(w->ap, w->aovl, io, 16);
     if (w->aev) { kevent_set(w->aev); kobj_unref((kobj *)w->aev); }
+    if (w->o->x.port) kport_post(w->o->x.port, w->o->x.port_key, w->aovl, status, n);
     kobj_unref(&w->ap->h);
     w->ap = NULL; w->aev = NULL; w->apending = 0;
 }
@@ -942,6 +1112,19 @@ static u64 sys_watch_cancel(ARGS)
     return 0;
 }
 
+/* CancelIo(Ex) through src/kio.c: only a pending ReadDirectoryChangesW can be cancelled, everything else is done at once. */
+static u32 wf_cancel(kobj_ext *x, process_t *p, u64 iosb, u32 tid)
+{
+    wf_obj *o = (wf_obj *)x;
+    u32 n = 0;
+    (void)tid;
+    if (!o->w) return 0;
+    u64 f = spin_lock_irqsave(&watch_lk);
+    if (o->w->apending && o->w->ap == p && (!iosb || iosb == o->w->aovl)) { watch_complete(o->w, STATUS_CANCELLED); n = 1; }
+    spin_unlock_irqrestore(&watch_lk, f);
+    return n;
+}
+
 /* FindFirstChangeNotification: (path, subtree, filter, u64 *handle) */
 static u64 sys_change_first(ARGS)
 {
@@ -991,11 +1174,10 @@ u32 winfile_handle_path(u64 h, char *path, u32 size, u32 *access)
 }
 
 /* ---- programs from the disks (process.c) ---------------------------------------------- */
-/* Find prog (as typed: "hello", "args.exe", "D:\TOOLS\X.EXE", "sub\x") and
- * read it: 0 = found (*data kmalloc'd), 2 = not found, 8 = over 2 MB. */
-int winfile_find_program(const char *cwd, const char *prog, char *full, u32 fullsize, u8 **data, u64 *size)
+/* Find prog (as typed: "hello", "args.exe", "D:\TOOLS\X.EXE", "sub\x"): 0 = found (its full path
+ * in full), 2 = not found, 5 = the caller may not execute it. image.c maps it. */
+int winfile_find_program(const char *cwd, const char *prog, char *full, u32 fullsize)
 {
-    *data = NULL;
     if (!vfs_drives()) return 2;                              /* no disks: the RAM disk */
     char name[264], cand[VFS_PATH_MAX];
     size_t n = strlen(prog);
@@ -1013,52 +1195,34 @@ int winfile_find_program(const char *cwd, const char *prog, char *full, u32 full
         if (strlen(cand) >= fullsize) continue;
         strcpy(full, cand);
         if (se_file_execute && se_file_execute(cand)) return 5;    /* no FILE_EXECUTE for the caller: access denied */
-        if (vi.size > MAX_APP_SIZE) return 8;
-        vfs_file *f;
-        if (vfs_open(cand, VFS_READ, VFS_OPEN_EXISTING, 0, &f)) continue;
-        u8 *buf = kmalloc(vi.size + 1);
-        u32 got = 0;
-        int e = buf ? vfs_read(f, buf, (u32)vi.size, &got) : VFS_E_NO_MEMORY;
-        vfs_close(f);
-        if (e || got != vi.size) { kfree(buf); continue; }
-        *data = buf;
-        *size = vi.size;
         return 0;
     }
     return 2;
 }
 
-/* A whole file into kernel memory (process.c's DLL loader): 0 = ok (*buf
- * kmalloc'd), 2/3 = not found (no drives: 3), 8 = bigger than max or no memory. */
-int kfile_read_all(const char *path, u8 **buf, u64 *size, u64 max)
+/* CreateProcess's lpCurrentDirectory: it must be a folder. */
+u32 winfile_check_dir(const char *in, char *full, u32 size)
 {
-    *buf = NULL;
+    vfs_info *vi = kmalloc(sizeof *vi);
+    u32 e = vi ? (u32)vfs_full_path(cwd_of(), in, full, size) : ERROR_NOT_ENOUGH_MEMORY;
+    if (!e) e = (u32)vfs_stat(full, vi);
+    if (!e && !(vi->attr & VFS_ATTR_DIRECTORY)) e = ERROR_DIRECTORY;
+    kfree(vi);
+    return e;
+}
+
+/* The full path of a DLL file to map (process.c): 0, 2 = not found, 3 = no drives, 5 = the caller may not execute it. */
+int winfile_image_path(const char *path, char *full, u32 fullsize)
+{
     if (!vfs_drives()) return 3;
-    char *full = kmalloc(VFS_PATH_MAX);
-    if (!full) return 8;
-    int e = vfs_full_path(cwd_of(), path, full, VFS_PATH_MAX);
-    vfs_file *f = NULL;
-    vfs_info vi;
-    if (!e && se_file_execute && !vfs_stat(full, &vi) && !(vi.attr & VFS_ATTR_DIRECTORY) && se_file_execute(full)) { kfree(full); return 5; }   /* a DLL the caller may not execute */
-    if (!e) e = vfs_open(full, VFS_READ, VFS_OPEN_EXISTING, 0, &f);
-    kfree(full);
-    if (e) return e == VFS_E_ACCESS_DENIED ? 2 : e;            /* a directory */
-    vfs_fstat(f, &vi);
-    u8 *b = vi.size <= max ? kmalloc(vi.size + 1) : NULL;
-    u64 got = 0;
-    e = b ? 0 : 8;
-    while (!e && got < vi.size) {
-        u32 n, want = vi.size - got > 0x100000 ? 0x100000 : (u32)(vi.size - got);
-        if ((e = vfs_read(f, b + got, want, &n)) || !n) break;
-        got += n;
-    }
-    vfs_close(f);
-    if (!e && got != vi.size) e = 30;                           /* ERROR_READ_FAULT */
-    if (e) { kfree(b); return e; }
-    b[got] = 0;
-    *buf = b;
-    *size = got;
-    return 0;
+    vfs_info *vi = kmalloc(sizeof *vi);
+    if (!vi) return 8;
+    int e = vfs_full_path(cwd_of(), path, full, fullsize);
+    if (!e) e = vfs_stat(full, vi);
+    if (!e && (vi->attr & VFS_ATTR_DIRECTORY)) e = 2;
+    if (!e && se_file_execute && se_file_execute(full)) e = 5;
+    kfree(vi);
+    return e;
 }
 
 /* ---- the shell's commands -------------------------------------------------------------- */
@@ -1122,7 +1286,7 @@ static void sh_dir(const char *args)
         kprintf("%04u-%02u-%02u  %02u:%02u  ", 1980 + (date >> 9), (date >> 5) & 15, date & 31, time >> 11, (time >> 5) & 63);
         if (vi.attr & VFS_ATTR_DIRECTORY) { kprintf("<DIR>         %s\n", vi.name); dirs++; }
         else {
-            kprintf("%12llu  %s%s\n", vi.size, vi.name, vi.size > MAX_APP_SIZE && vfs_match("*.exe", vi.name) ? "  (over 2 MB, will not run)" : "");
+            kprintf("%12llu  %s%s\n", vi.size, vi.name, "");
             files++; bytes += vi.size;
         }
     }
@@ -1277,7 +1441,7 @@ static int files_init(void)
         { WF_SET_CWD, sys_set_cwd }, { WF_DRIVES, sys_drives }, { WF_VOLUME, sys_volume },
         { WF_HANDLE_KIND, sys_handle_kind }, { WF_GET_PATH, sys_get_path },
         { WF_WATCH_READ, sys_watch_read }, { WF_WATCH_ASYNC, sys_watch_async }, { WF_WATCH_CANCEL, sys_watch_cancel },
-        { WF_CHANGE_FIRST, sys_change_first }, { WF_CHANGE_NEXT, sys_change_next },
+        { WF_CHANGE_FIRST, sys_change_first }, { WF_SET_DELETE, sys_set_delete }, { WF_LOCK, sys_lock }, { WF_RENAME_H, sys_rename_h }, { WF_CHANGE_NEXT, sys_change_next },
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof tab / sizeof tab[0]; i++) if (ksyscall_register(tab[i].nr, tab[i].fn)) bad++;

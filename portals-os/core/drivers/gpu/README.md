@@ -299,4 +299,11 @@ sequencing (PP_ON/OFF delays from the VBT), power wells (PWR_WELL_CTL, AUX
 wells for Type-C ports) and the DMC firmware for DC states, DDB allocation +
 watermark computation from memory latencies (pcode), hot-plug (SDE/HPD
 interrupts), more than one pipe, the VBT parser (OpRegion), PSR/FBC. Then
-stage 4 (blitter) and 5 (3D).
+stage 4 (blitter). Stage 5 (3D) has begun:
+
+**Stage 5, 3D (Gen9 only; off by default, never run on hardware).** The render
+engine of Skylake .. Comet Lake draws OpenGL and Direct3D programs after `gpu3d on`:
+`intel/intel_gt.c` (execlists, per-process page tables, buffers, fences, reset) and
+the user-mode backend `win32/opengl/src/gen9_*.c`. How it works, what was tested and
+how, a confidence table and what to try on a real PC: **`intel/README.md`**. Tests:
+`tests/gpu/gen9/run.sh` and the second half of `tests/gpu/intel/run-host.sh`.

@@ -148,12 +148,75 @@ static void newline(void)
     dirty = 1;                       /* redraw the changed cells when this write ends */
 }
 
-static int esc_state;                /* 0 normal, 1 after ESC, 2 inside "ESC [" */
+static int esc_state;                /* 0 normal, 1 after ESC, 2 inside "ESC [", 3 one more byte (a character set), 4 a string up to BEL or ESC */
+static int esc_par[8], esc_n, esc_priv, save_x, save_y;
+
+static void blank_cells(int from, int to)
+{
+    if (from < 0) from = 0;
+    if (to > rows * cols) to = rows * cols;
+    for (int i = from; i < to; i++) text[i] = (u16)(' ' | attr << 8);
+    dirty = 1;
+}
+/* The control sequences programs use most: colours, the cursor, erasing (console programs of Windows
+ * expect them once they turn ENABLE_VIRTUAL_TERMINAL_PROCESSING on). */
+static void fb_csi(u32 f)
+{
+    static const u8 pc[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };           /* ANSI -> PC colour order */
+    int a = esc_par[0], one = a ? a : 1;
+    switch (f) {
+    case 'm':
+        for (int i = 0; i <= esc_n; i++) {
+            int p = esc_par[i];
+            if (p == 0) attr = 7;
+            else if (p == 1) attr |= 8;
+            else if (p == 22) attr &= (u8)~8;
+            else if (p == 7) attr = (u8)(attr >> 4 | attr << 4);
+            else if (p >= 30 && p <= 37) attr = (u8)((attr & 0xF8) | pc[p - 30]);
+            else if (p == 39) attr = (u8)((attr & 0xF0) | 7);
+            else if (p >= 40 && p <= 47) attr = (u8)((attr & 0x0F) | pc[p - 40] << 4);
+            else if (p == 49) attr &= 0x0F;
+            else if (p >= 90 && p <= 97) attr = (u8)((attr & 0xF0) | 8 | pc[p - 90]);
+            else if (p >= 100 && p <= 107) attr = (u8)((attr & 0x0F) | (8 | pc[p - 100]) << 4);
+            else if (p == 38 || p == 48) i += esc_par[i + 1 < 8 ? i + 1 : 7] == 2 ? 4 : 2;     /* 256 colours, RGB: left as it is */
+        }
+        break;
+    case 'H': case 'f': cy = one - 1; cx = (esc_n >= 1 && esc_par[1] ? esc_par[1] : 1) - 1; break;
+    case 'A': cy -= one; break;
+    case 'B': cy += one; break;
+    case 'C': cx += one; break;
+    case 'D': cx -= one; break;
+    case 'G': cx = one - 1; break;
+    case 'd': cy = one - 1; break;
+    case 's': save_x = cx; save_y = cy; break;
+    case 'u': cx = save_x; cy = save_y; break;
+    case 'J': blank_cells(a ? 0 : cy * cols + cx, a == 1 ? cy * cols + cx + 1 : rows * cols); break;
+    case 'K': blank_cells(cy * cols + (a ? 0 : cx), a == 1 ? cy * cols + cx + 1 : (cy + 1) * cols); break;
+    }
+    if (cx < 0) cx = 0;
+    if (cx >= cols) cx = cols - 1;
+    if (cy < 0) cy = 0;
+    if (cy >= rows) cy = rows - 1;
+}
 
 static void fb_putc(u32 c)
 {
-    if (esc_state == 1) { esc_state = (c == '[') ? 2 : 0; return; }
-    if (esc_state == 2) { if (c >= 0x40 && c <= 0x7E) esc_state = 0; return; }   /* skip ANSI sequences */
+    if (esc_state == 1) {
+        esc_state = c == '[' ? 2 : c == ']' ? 4 : c == '(' || c == ')' ? 3 : 0;
+        if (c == '[') { memset(esc_par, 0, sizeof esc_par); esc_n = esc_priv = 0; }
+        else if (c == '7') { save_x = cx; save_y = cy; }
+        else if (c == '8') { cx = save_x; cy = save_y; }
+        return;
+    }
+    if (esc_state == 2) {
+        if (c >= '0' && c <= '9') { if (esc_par[esc_n] < 10000) esc_par[esc_n] = esc_par[esc_n] * 10 + (int)(c - '0'); }
+        else if (c == ';') { if (esc_n < 7) esc_n++; }
+        else if (c >= '<' && c <= '?') esc_priv = 1;
+        else if (c >= 0x40 && c <= 0x7E) { esc_state = 0; if (!esc_priv) fb_csi(c); }
+        return;
+    }
+    if (esc_state == 3) { esc_state = 0; return; }
+    if (esc_state == 4) { if (c == 7) esc_state = 0; else if (c == 0x1B) esc_state = 3; return; }
     switch (c) {
     case '\n': newline(); return;
     case '\r': cx = 0; return;
@@ -241,6 +304,7 @@ static void show_cursor(int on)
 static volatile u8 inq[256];
 static volatile u32 inq_head, inq_tail;
 static kevent_t input_ready;                 /* auto-reset: a key arrived */
+kevent_t con_in_ready;                       /* manual-reset: signalled while the queue holds something (waiting for the input handle) */
 static spinlock_t inq_lock = SPINLOCK_INIT;
 kevent_t con_ctrl_c;                         /* Ctrl+C typed (the shell ends the foreground program) */
 static int input_init;
@@ -250,16 +314,33 @@ static void init_input(void)
     if (input_init) return;
     kevent_init(&input_ready, 0, 0);
     kevent_init(&con_ctrl_c, 0, 0);
+    kevent_init(&con_in_ready, 1, 0);
     input_init = 1;
+}
+
+u32 con_raw;                                 /* CON_RAW_*, set by the program that reads keys itself (SetConsoleMode) */
+
+/* What was typed, without waiting and without echo (ReadConsoleInput, ReadFile without line input). */
+int con_read_raw(u8 *out, int max, int peek)
+{
+    int n = 0;
+    init_input();
+    u64 f = spin_lock_irqsave(&inq_lock);
+    u32 t = inq_tail;
+    while (n < max && t != inq_head) out[n++] = inq[t++ % sizeof inq];
+    if (!peek) { inq_tail = t; if (t == inq_head) kevent_reset(&con_in_ready); }
+    spin_unlock_irqrestore(&inq_lock, f);
+    return n;
 }
 
 void con_input_push(u8 c)
 {
     init_input();
-    if (c == 3) { kevent_set(&con_ctrl_c); return; }     /* Ctrl+C is a signal, not a character */
+    if (c == 3 && !(con_raw & CON_RAW_CTRL_C)) { kevent_set(&con_ctrl_c); return; }     /* Ctrl+C is a signal, not a character */
     u64 f = spin_lock_irqsave(&inq_lock);
     if (inq_head - inq_tail < sizeof inq) inq[inq_head++ % sizeof inq] = c;
     spin_unlock_irqrestore(&inq_lock, f);
+    kevent_set(&con_in_ready);
     kevent_set(&input_ready);
 }
 
@@ -274,6 +355,7 @@ int con_readkey(void)
         u64 f = spin_lock_irqsave(&inq_lock);
         if (inq_tail != inq_head) {
             int c = inq[inq_tail++ % sizeof inq];
+            if (inq_tail == inq_head) kevent_reset(&con_in_ready);
             spin_unlock_irqrestore(&inq_lock, f);
             show_cursor(0);
             return c;

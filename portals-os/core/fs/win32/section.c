@@ -41,6 +41,8 @@
 #define UVM_VIEW_W       1
 #define UVM_VIEW_PRIVATE 2
 int uvm_view_set(process_t *p, u64 va, u64 frame, int flags);         /* src/mm.c */
+u64 page_alloc_user(void);
+u32 image_reclaim(u32 want);                                          /* src/image.c */
 int uvm_view_harvest(process_t *p, u64 va, u64 n, u8 *dirty);
 u32 winfile_handle_path(u64 h, char *path, u32 size, u32 *access);   /* files_sys.c */
 /* src/se.c: named sections have a security descriptor (lpSecurityAttributes, or the creator + SYSTEM +
@@ -117,7 +119,8 @@ static u64 seg_page(segment_t *s, u64 pg)
 {
     if (pg >= s->npages) return 0;
     if (s->pages[pg]) return s->pages[pg];
-    u64 f = page_alloc_any(1);                                  /* zeroed */
+    u64 f = page_alloc_user();                                  /* zeroed */
+    if (!f && image_reclaim(256)) f = page_alloc_user();
     if (!f) return 0;
     if (s->f) {
         vfs_info vi;
@@ -217,11 +220,12 @@ int mmview_fault(process_t *p, u64 addr, int write)
         u64 pg = (addr - v->base + v->off) / PG;
         u64 frame = pg < v->seg->npages ? seg_page(v->seg, pg) : 0;
         if (frame && write && v->copy) {                        /* copy-on-write: a page of its own */
-            u64 own = page_alloc_any(1);
+            u64 own = page_alloc_user();
+            if (!own && image_reclaim(256)) own = page_alloc_user();
             if (own) {
                 memcpy(phys_to_virt(own), phys_to_virt(frame), PG);
-                ok = uvm_view_set(p, addr, own, UVM_VIEW_PRIVATE) == 0;
-                if (!ok) page_free(own, 1);
+                if (uvm_view_set(p, addr, own, UVM_VIEW_PRIVATE)) page_free(own, 1);   /* (another thread was first) */
+                ok = 1;                                         /* look at the page again */
             }
         } else if (frame) ok = uvm_view_set(p, addr, frame, v->write ? UVM_VIEW_W : 0) == 0;
     }

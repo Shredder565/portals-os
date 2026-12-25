@@ -74,7 +74,7 @@ void f_set_err(u32 e);
     { "SetFileApisToANSI", (void *)k32f_SetFileApisToANSI }, { "SetFileApisToOEM", (void *)k32f_SetFileApisToANSI }, \
     { "SetFileAttributesA", (void *)k32f_SetFileAttributesA }, { "SetFileAttributesW", (void *)k32f_SetFileAttributesW }, \
     { "SetFilePointer", (void *)k32f_SetFilePointer }, { "SetFilePointerEx", (void *)k32f_SetFilePointerEx }, \
-    { "SetFileTime", (void *)k32f_SetFileTime }, { "UnlockFile", (void *)k32f_LockFile }, \
+    { "SetFileTime", (void *)k32f_SetFileTime }, { "UnlockFile", (void *)k32f_UnlockFile }, \
     { "UnlockFileEx", (void *)k32f_UnlockFileEx }, { "WriteFile", (void *)k32f_WriteFile },
 
 /* declarations of everything in the table */
@@ -119,6 +119,7 @@ F(u32, GetTempPathW, u32, wchar *)
 F(int, GetVolumeInformationA, const char *, char *, u32, u32 *, u32 *, u32 *, char *, u32)
 F(int, GetVolumeInformationW, const wchar *, wchar *, u32, u32 *, u32 *, u32 *, wchar *, u32)
 F(int, LockFile, HANDLE_, u32, u32, u32, u32)
+F(int, UnlockFile, HANDLE_, u32, u32, u32, u32)
 F(int, LockFileEx, HANDLE_, u32, u32, u32, u32, void *)
 F(int, UnlockFileEx, HANDLE_, u32, u32, u32, void *)
 F(int, MoveFileA, const char *, const char *)

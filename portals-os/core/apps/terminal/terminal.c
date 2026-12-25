@@ -73,10 +73,30 @@ static void put_char(WCHAR ch)
 }
 
 /* ---- the VT parser ------------------------------------------------------------- */
-static int st, np, params[8], priv, u8left;
+static int st, np, params[16], priv, u8left;
+static int alt_on, alt_top, alt_total, alt_x, alt_y;          /* the alternate screen (editors, pagers): what it covers */
+static int rgn_t, rgn_b;                                   /* scrolling region: lines rgn_t..rgn_b - 1; rgn_b 0 = all */
 static unsigned u8cp;
 static char osc[128];
 static int nosc;
+static BYTE near16(int r, int g, int b)                    /* the closest of the 16 colours */
+{
+    int mx = r > g ? r : g;
+    if (b > mx) mx = b;
+    int mn = r < g ? r : g;
+    if (b < mn) mn = b;
+    if (mx - mn < 40) return mx < 48 ? 0 : mx < 110 ? 8 : mx < 200 ? 7 : 15;
+    int t = (mx + mn) / 2, c = (r > t ? 1 : 0) | (g > t ? 2 : 0) | (b > t ? 4 : 0);
+    return (BYTE)(mx > 170 ? c + 8 : c);
+}
+static BYTE near256(int n)
+{
+    if (n < 16) return (BYTE)n;
+    if (n >= 232) { int v = 8 + (n - 232) * 10; return near16(v, v, v); }
+    static const BYTE lv[6] = { 0, 95, 135, 175, 215, 255 };
+    n -= 16;
+    return near16(lv[n / 36 % 6], lv[n / 6 % 6], lv[n % 6]);
+}
 static void sgr(void)
 {
     for (int i = 0; i <= np; i++) {
@@ -92,11 +112,37 @@ static void sgr(void)
         else if (p >= 100 && p <= 107) cur_bg = (BYTE)(p - 100 + 8);
         else if (p == 39) cur_fg = 16;
         else if (p == 49) cur_bg = 16;
-        else if ((p == 38 || p == 48) && i + 2 <= np && params[i + 1] == 5) { if (params[i + 2] < 16) { if (p == 38) cur_fg = (BYTE)params[i + 2]; else cur_bg = (BYTE)params[i + 2]; } i += 2; }
+        else if ((p == 38 || p == 48) && i + 2 <= np && params[i + 1] == 5) { BYTE c = near256(params[i + 2] & 255); if (p == 38) cur_fg = c; else cur_bg = c; i += 2; }
+        else if ((p == 38 || p == 48) && i + 4 <= np && params[i + 1] == 2) { BYTE c = near16(params[i + 2], params[i + 3], params[i + 4]); if (p == 38) cur_fg = c; else cur_bg = c; i += 4; }
     }
+}
+/* move the lines from..end-1 of the screen by n (> 0: down, blank lines come in at from; < 0: up) */
+static void shift_lines(int from, int end, int n)
+{
+    int h = end - from, k = n < 0 ? -n : n;
+    if (h <= 0) return;
+    while (total < top + end) { blank_line(total); total++; }
+    if (k > h) k = h;
+    if (n > 0) for (int y = end - 1; y >= from + k; y--) CopyMemory(line_at(top + y), line_at(top + y - k), sizeof(Cell) * MAXCOLS);
+    else for (int y = from; y < end - k; y++) CopyMemory(line_at(top + y), line_at(top + y + k), sizeof(Cell) * MAXCOLS);
+    for (int y = 0; y < k; y++) blank_line(top + (n > 0 ? from + y : end - 1 - y));
+}
+static void alt_screen(int on)
+{
+    if (on == alt_on) return;
+    alt_on = on;
+    if (on) {
+        alt_top = top; alt_total = total; alt_x = cx; alt_y = cy;
+        top = total;
+        for (int y = 0; y < rows; y++) blank_line(top + y);
+        total = top + rows;
+        cx = cy = 0;
+    } else { top = alt_top; total = alt_total; cx = alt_x; cy = alt_y; }
+    rgn_t = rgn_b = 0;
 }
 static void csi(char f)
 {
+    int bot = rgn_b && rgn_b <= rows ? rgn_b : rows;
     int a = params[0], b = np >= 1 ? params[1] : 0;
     switch (f) {
     case 'm': sgr(); break;
@@ -119,7 +165,26 @@ static void csi(char f)
         break;
     case 's': saved_x = cx; saved_y = cy; break;
     case 'u': cx = saved_x; cy = saved_y; break;
-    case 'h': case 'l': if (priv && a == 25) cursor_on = f == 'h'; break;
+    case 'L': if (cy < bot) shift_lines(cy, bot, a ? a : 1); break;
+    case 'M': if (cy < bot) shift_lines(cy, bot, -(a ? a : 1)); break;
+    case 'S': shift_lines(rgn_t, bot, -(a ? a : 1)); break;
+    case 'T': shift_lines(rgn_t, bot, a ? a : 1); break;
+    case '@': case 'P': case 'X': {
+        Cell *c = line_at(top + cy);
+        int k = a ? a : 1, w = cols - cx;
+        if (k > w) k = w;
+        if (f == '@') { MoveMemory(c + cx + k, c + cx, sizeof(Cell) * (SIZE_T)(w - k)); clear_cells(c + cx, k); }
+        else if (f == 'P') { MoveMemory(c + cx, c + cx + k, sizeof(Cell) * (SIZE_T)(w - k)); clear_cells(c + cols - k, k); }
+        else clear_cells(c + cx, k);
+        break;
+    }
+    case 'r': if (!priv) { rgn_t = a ? a - 1 : 0; rgn_b = b ? b : 0; if (rgn_t >= (rgn_b ? rgn_b : rows)) rgn_t = rgn_b = 0; cx = cy = 0; } break;
+    case 'h': case 'l':
+        if (priv) for (int i = 0; i <= np; i++) {
+            if (params[i] == 25) cursor_on = f == 'h';
+            else if (params[i] == 1049 || params[i] == 47 || params[i] == 1047) alt_screen(f == 'h');
+        }
+        break;
     }
     if (cx < 0) cx = 0;
     if (cx > cols - 1) cx = cols - 1;
@@ -136,12 +201,14 @@ static void feed(const BYTE *p, int n)
             else if (c == ']') { st = 3; nosc = 0; }
             else if (c == '7') { saved_x = cx; saved_y = cy; st = 0; }
             else if (c == '8') { cx = saved_x; cy = saved_y; st = 0; }
+            else if (c == 'M') { if (cy > rgn_t) cy--; else shift_lines(rgn_t, rgn_b && rgn_b <= rows ? rgn_b : rows, 1); st = 0; }       /* reverse index */
+            else if (c == '(' || c == ')') st = 4;         /* a character set: one more byte */
             else st = 0;
             continue;
         }
         if (st == 2) {
             if (c >= '0' && c <= '9') params[np] = params[np] * 10 + (c - '0');
-            else if (c == ';') { if (np < 7) np++; }
+            else if (c == ';') { if (np < 15) np++; }
             else if (c == '?') priv = 1;
             else if (c >= 0x40 && c <= 0x7E) { csi((char)c); st = 0; }
             continue;
@@ -160,7 +227,7 @@ static void feed(const BYTE *p, int n)
             u8left = 0;
         }
         if (c == 0x1B) st = 1;
-        else if (c == '\n') { cx = 0; newline(); }
+        else if (c == '\n') { cx = 0; if (rgn_b && rgn_b < rows && cy == rgn_b - 1) shift_lines(rgn_t, rgn_b, -1); else newline(); }
         else if (c == '\r') cx = 0;
         else if (c == '\b') { if (cx > 0) cx--; }
         else if (c == '\t') { do put_char(L' '); while (cx % 8 && cx < cols); }
@@ -328,6 +395,20 @@ static int cell_at(int mx, int my)
     return ln * MAXCOLS + x;
 }
 
+/* A program that reads single keys (SetConsoleMode without line input): they go to it as they are typed. */
+static int raw_mode(void) { return conhost && session ? (int)(conhost(CH_WAITING, session, 0, 0, 0) >> 1) & 3 : 0; }
+static void send_key(const char *s) { conhost(CH_INPUT, session, (ULONGLONG)s, (ULONGLONG)lstrlenA(s), 0); }
+static int raw_key(WPARAM vk)
+{
+    static const struct { BYTE vk; const char *seq; } t[] = {
+        { VK_UP, "\x1b[A" }, { VK_DOWN, "\x1b[B" }, { VK_RIGHT, "\x1b[C" }, { VK_LEFT, "\x1b[D" }, { VK_HOME, "\x1b[H" }, { VK_END, "\x1b[F" },
+        { VK_INSERT, "\x1b[2~" }, { VK_DELETE, "\x1b[3~" }, { VK_PRIOR, "\x1b[5~" }, { VK_NEXT, "\x1b[6~" },
+        { VK_F1, "\x1bOP" }, { VK_F2, "\x1bOQ" }, { VK_F3, "\x1bOR" }, { VK_F4, "\x1bOS" }, { VK_F5, "\x1b[15~" }, { VK_F6, "\x1b[17~" },
+        { VK_F7, "\x1b[18~" }, { VK_F8, "\x1b[19~" }, { VK_F9, "\x1b[20~" }, { VK_F10, "\x1b[21~" }, { VK_F11, "\x1b[23~" }, { VK_F12, "\x1b[24~" } };
+    for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) if (t[i].vk == vk) { send_key(t[i].seq); return 1; }
+    return 0;
+}
+
 /* ---- the session's threads ------------------------------------------------------------ */
 #define WM_OUTPUT (WM_APP + 1)
 #define WM_CHILDEXIT (WM_APP + 2)
@@ -397,6 +478,17 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_CHAR:
         if (wait_key) { DestroyWindow(h); return 0; }
+        {
+            int rm = raw_mode();
+            if (rm & 1 && !(w == 3 && (sel_on || !(rm & 2)))) {
+                WCHAR wc = (WCHAR)w;
+                char u[8];
+                int n = WideCharToMultiByte(CP_UTF8, 0, &wc, 1, u, 7, NULL, NULL);
+                if (n > 0) { conhost(CH_INPUT, session, (ULONGLONG)u, (ULONGLONG)n, 0); }
+                sel_on = 0; view = 0;
+                return 0;
+            }
+        }
         if (w == 3) {                                      /* Ctrl+C: copy a selection, else end the program in front */
             if (sel_on) { copy_selection(); redraw(); return 0; }
             out_text("^C\r\n");
@@ -416,6 +508,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_KEYDOWN:
         if (wait_key && w != VK_SHIFT && w != VK_CONTROL && w != VK_MENU) { DestroyWindow(h); return 0; }
+        if (!done && !(GetKeyState(VK_SHIFT) & 0x8000) && raw_mode() & 1 && raw_key(w)) return 0;
         if (w == VK_UP || w == VK_DOWN) {
             int lo = nhist > 32 ? nhist - 32 : 0;
             if (w == VK_UP && hpos > lo) hpos--; else if (w == VK_DOWN && hpos < nhist) hpos++; else return 0;

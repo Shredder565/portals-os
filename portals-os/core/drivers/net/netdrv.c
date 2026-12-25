@@ -64,9 +64,11 @@ void netdrv_pm(netif *nif, pci_dev_t *pci, void (*stop)(netif *nif), int (*start
 
 void netdrv_irq(int vector, void *ctx) { (void)vector; (void)ctx; ng_wake(); }
 
+void sockobj_init(void);                                /* sockobj.c */
 static int net_driver_init(void)
 {
     net_init();
+    sockobj_init();
     net_syscalls_register();                            /* ws2_32.dll talks to us through these */
     return 0;
 }

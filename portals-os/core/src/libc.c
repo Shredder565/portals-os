@@ -11,32 +11,69 @@
 #include "core.h"
 #endif
 
-void *memcpy(void *d, const void *s, size_t n)
-{
-    void *r = d;
-    __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
-    return r;
-}
+typedef long long v16 __attribute__((vector_size(16), aligned(1), may_alias));
+typedef unsigned long long u64_ __attribute__((aligned(1), may_alias));
+typedef unsigned int u32_ __attribute__((aligned(1), may_alias));
 
+/* memmove is memcpy: every size is read completely (or in an order that cannot overtake the
+ * copy) before it is written, so overlapping blocks are fine in both. */
 void *memmove(void *d, const void *s, size_t n)
 {
-    u8 *dp = d; const u8 *sp = s;
-    if (dp == sp || n == 0) return d;
-    if (dp < sp) { while (n--) *dp++ = *sp++; }
-    else { dp += n; sp += n; while (n--) *--dp = *--sp; }
+    u8 *dp = d;
+    const u8 *sp = s;
+    if (n <= 16) {
+        if (n >= 8) { u64_ a = *(u64_ *)sp, b = *(u64_ *)(sp + n - 8); *(u64_ *)dp = a; *(u64_ *)(dp + n - 8) = b; }
+        else if (n >= 4) { u32_ a = *(u32_ *)sp, b = *(u32_ *)(sp + n - 4); *(u32_ *)dp = a; *(u32_ *)(dp + n - 4) = b; }
+        else if (n) { u8 a = sp[0], b = sp[n / 2], c = sp[n - 1]; dp[0] = a; dp[n / 2] = b; dp[n - 1] = c; }
+        return d;
+    }
+    if ((size_t)(dp - sp) >= n) {                      /* dp is before sp, or beyond its end: upwards */
+        v16 last = *(v16 *)(sp + n - 16);
+        u8 *end = dp + n;
+        for (; n >= 64; n -= 64, dp += 64, sp += 64) {
+            v16 a = ((v16 *)sp)[0], b = ((v16 *)sp)[1], c = ((v16 *)sp)[2], e = ((v16 *)sp)[3];
+            ((v16 *)dp)[0] = a; ((v16 *)dp)[1] = b; ((v16 *)dp)[2] = c; ((v16 *)dp)[3] = e;
+        }
+        for (; n > 16; n -= 16, dp += 16, sp += 16) *(v16 *)dp = *(v16 *)sp;
+        *(v16 *)(end - 16) = last;
+    } else {
+        v16 first = *(v16 *)sp;
+        dp += n; sp += n;
+        for (; n >= 64; n -= 64) {
+            dp -= 64; sp -= 64;
+            v16 a = ((v16 *)sp)[0], b = ((v16 *)sp)[1], c = ((v16 *)sp)[2], e = ((v16 *)sp)[3];
+            ((v16 *)dp)[3] = e; ((v16 *)dp)[2] = c; ((v16 *)dp)[1] = b; ((v16 *)dp)[0] = a;
+        }
+        for (; n > 16; n -= 16) { dp -= 16; sp -= 16; *(v16 *)dp = *(v16 *)sp; }
+        *(v16 *)d = first;
+    }
     return d;
 }
 
+void *memcpy(void *d, const void *s, size_t n) { return memmove(d, s, n); }
+
 void *memset(void *d, int c, size_t n)
 {
-    void *r = d;
-    __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
-    return r;
+    u8 *p = d;
+    u64 v = (u8)c * 0x0101010101010101ull;
+    if (n < 16) {
+        if (n >= 8) { *(u64_ *)p = v; *(u64_ *)(p + n - 8) = v; }
+        else if (n >= 4) { *(u32_ *)p = (u32)v; *(u32_ *)(p + n - 4) = (u32)v; }
+        else if (n) { p[0] = p[n / 2] = p[n - 1] = (u8)c; }
+        return d;
+    }
+    v16 x = { (long long)v, (long long)v };
+    u8 *end = p + n;
+    for (; n >= 64; n -= 64, p += 64) { ((v16 *)p)[0] = x; ((v16 *)p)[1] = x; ((v16 *)p)[2] = x; ((v16 *)p)[3] = x; }
+    for (; n > 16; n -= 16, p += 16) *(v16 *)p = x;
+    *(v16 *)(end - 16) = x;
+    return d;
 }
 
 int memcmp(const void *a, const void *b, size_t n)
 {
     const u8 *x = a, *y = b;
+    for (; n >= 8 && *(const u64_ *)x == *(const u64_ *)y; n -= 8) { x += 8; y += 8; }
     for (; n; n--, x++, y++)
         if (*x != *y) return *x < *y ? -1 : 1;
     return 0;

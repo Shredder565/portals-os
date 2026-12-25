@@ -12,10 +12,10 @@
  *   SetConsoleTitleW, GetConsoleTitleW
  *   SetConsoleCursorPosition, SetConsoleCursorInfo, GetConsoleCursorInfo,
  *   FillConsoleOutputCharacterW/A, FillConsoleOutputAttribute,
- *   ScrollConsoleScreenBufferW (no-op), FlushConsoleInputBuffer,
- *   GetNumberOfConsoleInputEvents, GenerateConsoleCtrlEvent, GetConsoleProcessList:
- *                       VT sequences into the session's output (a session's
- *                       host understands them); on the kernel console they fail
+ *   ScrollConsoleScreenBuffer, WriteConsoleOutput:
+ *                       VT sequences into the output (the session's host and the
+ *                       kernel console, src/console.c, understand them)
+ *   GenerateConsoleCtrlEvent, GetConsoleProcessList
  *   PortalsConhost      private: the system call itself, for console hosts
  */
 #include "../../../src/user/user.h"
@@ -77,7 +77,6 @@ typedef struct { short X, Y; } COORD_;
 static BOOL WINAPI SetConsoleCursorPosition(HANDLE h, COORD_ c)
 {
     (void)h;
-    if (!in_session()) { set_err(50); return 0; }
     char s[32];
     fmt_snprintf(s, sizeof s, "\x1b[%d;%dH", c.Y + 1, c.X + 1);
     vt(s);
@@ -87,7 +86,7 @@ typedef struct { DWORD dwSize; BOOL bVisible; } CCI_;
 static BOOL WINAPI SetConsoleCursorInfo(HANDLE h, const CCI_ *c)
 {
     (void)h;
-    if (!c || !in_session()) { set_err(50); return 0; }
+    if (!c) { set_err(87); return 0; }
     vt(c->bVisible ? "\x1b[?25h" : "\x1b[?25l");
     return 1;
 }
@@ -95,7 +94,6 @@ static BOOL WINAPI GetConsoleCursorInfo(HANDLE h, CCI_ *c) { (void)h; if (!c) re
 static BOOL fill(wchar ch, DWORD n, COORD_ at, DWORD *done)
 {
     if (done) *done = 0;
-    if (!in_session()) { set_err(50); return 0; }
     char s[64], u[8];
     fmt_snprintf(s, sizeof s, "\x1b" "7\x1b[%d;%dH", at.Y + 1, at.X + 1);       /* save the cursor, go there */
     vt(s);
@@ -108,18 +106,73 @@ static BOOL fill(wchar ch, DWORD n, COORD_ at, DWORD *done)
 }
 static BOOL WINAPI FillConsoleOutputCharacterW(HANDLE h, wchar ch, DWORD n, COORD_ at, DWORD *done) { (void)h; return fill(ch, n, at, done); }
 static BOOL WINAPI FillConsoleOutputCharacterA(HANDLE h, char ch, DWORD n, COORD_ at, DWORD *done) { (void)h; return fill((wchar)(u8)ch, n, at, done); }
-static BOOL WINAPI FillConsoleOutputAttribute(HANDLE h, u16 attr, DWORD n, COORD_ at, DWORD *done) { (void)h; (void)attr; (void)at; if (done) *done = n; return in_session(); }
-static BOOL WINAPI FlushConsoleInputBuffer(HANDLE h) { (void)h; return 1; }
-static BOOL WINAPI GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n) { (void)h; if (n) *n = 0; return 1; }
-static BOOL WINAPI GenerateConsoleCtrlEvent(DWORD ev, DWORD group) { (void)ev; (void)group; set_err(50); return 0; }
+static BOOL WINAPI FillConsoleOutputAttribute(HANDLE h, u16 attr, DWORD n, COORD_ at, DWORD *done) { (void)h; (void)attr; (void)at; if (done) *done = n; return 1; }
+static BOOL WINAPI GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
+{
+    if (ev > 1) { set_err(87); return 0; }
+    if (NtConhost((u64)CH_EVENT, (u64)ev, (u64)group, 0, 0)) return 1;
+    set_err(87);
+    return 0;
+}
 static DWORD WINAPI GetConsoleProcessList(DWORD *list, DWORD n) { if (list && n) list[0] = (DWORD)*(u64 *)(teb() + 0x40); return 1; }
+
+/* CHAR_INFO rectangles (no attributes yet): the text of each line, the cursor stays where it was */
+typedef struct { u16 ch, attr; } CHARINFO;
+typedef struct { short l, t, r, b; } SRECT;
+static BOOL put_rect(const CHARINFO *ci, COORD_ size, COORD_ from, SRECT *at, int wide)
+{
+    if (!ci || !at || size.X <= 0) { set_err(87); return 0; }
+    vt("\x1b" "7");
+    for (int y = at->t, sy = from.Y; y <= at->b && sy < size.Y; y++, sy++) {
+        char s[32], line[1024];
+        int n = 0;
+        fmt_snprintf(s, sizeof s, "\x1b[%d;%dH", y + 1, at->l + 1);
+        vt(s);
+        for (int x = at->l, sx = from.X; x <= at->r && sx < size.X && n < 1020; x++, sx++) {
+            wchar w = ci[sy * size.X + sx].ch;
+            if (!wide) line[n++] = (char)w;
+            else n += (int)utf16_to_utf8(&w, 1, line + n, 4);
+        }
+        sys_write(1, line, (u64)n);
+    }
+    vt("\x1b" "8");
+    return 1;
+}
+static BOOL WINAPI WriteConsoleOutputW(HANDLE h, const CHARINFO *ci, COORD_ size, COORD_ from, SRECT *at) { (void)h; return put_rect(ci, size, from, at, 1); }
+static BOOL WINAPI WriteConsoleOutputA(HANDLE h, const CHARINFO *ci, COORD_ size, COORD_ from, SRECT *at) { (void)h; return put_rect(ci, size, from, at, 0); }
+static BOOL WINAPI WriteConsoleOutputCharacterW(HANDLE h, const wchar *s, DWORD n, COORD_ at, DWORD *done)
+{
+    (void)h;
+    char b[32], u[4];
+    if (done) *done = 0;
+    fmt_snprintf(b, sizeof b, "\x1b" "7\x1b[%d;%dH", at.Y + 1, at.X + 1);
+    vt(b);
+    for (DWORD i = 0; i < n; ) { size_t k = s[i] >= 0xD800 && s[i] < 0xDC00 && i + 1 < n ? 2 : 1; sys_write(1, u, utf16_to_utf8(s + i, k, u, 4)); i += (DWORD)k; }
+    vt("\x1b" "8");
+    if (done) *done = n;
+    return 1;
+}
+/* whole lines up or down: what programs do with it (the lines that stay blank get the fill character's place) */
+static BOOL WINAPI ScrollConsoleScreenBufferW(HANDLE h, const SRECT *r, const SRECT *clip, COORD_ to, const CHARINFO *f)
+{
+    (void)h; (void)clip; (void)f;
+    if (!r) { set_err(87); return 0; }
+    int d = to.Y - r->t, top = d < 0 ? to.Y : r->t, bot = d < 0 ? r->b : r->b + d;
+    if (to.X != r->l) { set_err(50); return 0; }
+    if (!d) return 1;
+    char s[80];
+    fmt_snprintf(s, sizeof s, "\x1b" "7\x1b[%d;%dr\x1b[%d%c\x1b[r\x1b" "8", top + 1, bot + 1, d < 0 ? -d : d, d < 0 ? 'S' : 'T');
+    vt(s);
+    return 1;
+}
 
 #define E(n) { #n, (void *)n }
 static const export_t conapi_exports[] = {
     E(AllocConsole), E(AttachConsole), E(FillConsoleOutputAttribute), E(FillConsoleOutputCharacterA), E(FillConsoleOutputCharacterW),
-    E(FlushConsoleInputBuffer), E(FreeConsole), E(GenerateConsoleCtrlEvent), E(GetConsoleCursorInfo), E(GetConsoleProcessList),
-    E(GetConsoleTitleW), E(GetConsoleWindow), E(GetNumberOfConsoleInputEvents), E(PortalsConhost), E(SetConsoleCursorInfo),
-    E(SetConsoleCursorPosition), E(SetConsoleTitleW),
+    E(FreeConsole), E(GenerateConsoleCtrlEvent), E(GetConsoleCursorInfo), E(GetConsoleProcessList),
+    E(GetConsoleTitleW), E(GetConsoleWindow), E(PortalsConhost), E(SetConsoleCursorInfo),
+    E(SetConsoleCursorPosition), E(SetConsoleTitleW), E(WriteConsoleOutputA), E(WriteConsoleOutputW), E(WriteConsoleOutputCharacterW),
+    E(ScrollConsoleScreenBufferW), { "ScrollConsoleScreenBufferA", (void *)ScrollConsoleScreenBufferW },
     { NULL, NULL }
 };
 USER_DLL(conapi, "kernel32.dll", conapi_exports);

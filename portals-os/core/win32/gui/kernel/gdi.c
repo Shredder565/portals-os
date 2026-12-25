@@ -13,7 +13,7 @@
  */
 #include "gui.h"
 
-enum { OBJ_PEN = 1, OBJ_BRUSH = 2, OBJ_DC = 3, OBJ_FONT = 6, OBJ_BITMAP = 7, OBJ_REGION = 8, OBJ_MEMDC = 10 };
+enum { OBJ_PEN = 1, OBJ_BRUSH = 2, OBJ_DC = 3, OBJ_PALETTE = 5, OBJ_FONT = 6, OBJ_BITMAP = 7, OBJ_REGION = 8, OBJ_MEMDC = 10 };
 
 typedef struct dcs dcs;
 typedef struct {
@@ -115,6 +115,7 @@ static void stock_init(void)
         a2w(fixed ? "Courier New" : i == 12 ? "Arial" : i == 13 ? "System" : "MS Shell Dlg", o->font.lf.lfFaceName, 32);
         if (i == 13) a2w("Segoe UI", o->font.f.face, 32);
     }
+    stock[15] = gnew(OBJ_PALETTE, &o); o->stock = 1; o->pid = 0;                                /* DEFAULT_PALETTE */
     stock[18] = gnew(OBJ_BRUSH, &o); o->brush.style = 9; o->stock = 1; o->pid = 0;              /* DC_BRUSH */
     stock[19] = gnew(OBJ_PEN, &o); o->pen.style = 9; o->pen.width = 1; o->stock = 1; o->pid = 0; /* DC_PEN */
     for (int i = 0; i < 31; i++) { sysbrush[i] = gnew(OBJ_BRUSH, &o); o->brush.color = syscol[i]; o->stock = 1; o->pid = 0; }
@@ -143,8 +144,74 @@ u32 gdi_brush_color(HBRUSH b, int *is_null)
 /* ==== resolving a DC to pixels =========================================== */
 extern surf_t *wm_screen_surface(void);
 
-/* surface, clip (surface coords) and logical origin (surface coords) */
-static int resolve(dcs *d, surf_t **s, rect_t *clip, int *ox, int *oy)
+/* Windows above a window in the same surface (its children with WS_CLIPCHILDREN, windows before it with
+ * WS_CLIPSIBLINGS) are not drawn over. The drawing code clips to one rectangle, so what cannot be cut off
+ * the rectangle is kept here by resolve() and put back by touched(). All of it runs under w32_lock. */
+#define MAXCOVER 64
+static struct { surf_t *s; int n; rect_t r[MAXCOVER]; u32 *px, *at[MAXCOVER]; size_t cap; } cover;
+
+static void cover_add(rect_t *clip, wnd *o)
+{
+    if (!(o->style & WS_VISIBLE) || o->destroying || cover.n < 0) return;
+    if (o->exstyle & WS_EX_TRANSPARENT) return;
+    int x, y;
+    wnd_origin_in_top(o, &x, &y);
+    rect_t r = r_and(mkrect(x, y, x + o->w, y + o->h), *clip);
+    if (r_empty(&r)) return;
+    if (r.l == clip->l && r.r == clip->r && r.t == clip->t) { clip->t = r.b; return; }
+    if (r.l == clip->l && r.r == clip->r && r.b == clip->b) { clip->b = r.t; return; }
+    if (r.t == clip->t && r.b == clip->b && r.l == clip->l) { clip->l = r.r; return; }
+    if (r.t == clip->t && r.b == clip->b && r.r == clip->r) { clip->r = r.l; return; }
+    if (cover.n < MAXCOVER) cover.r[cover.n++] = r;
+}
+
+static void cover_find(wnd *w, surf_t *s, rect_t *clip)
+{
+    cover.n = 0; cover.s = s;
+    if (w->style & WS_CLIPCHILDREN) for (wnd *c = w->child; c; c = c->next) cover_add(clip, c);
+    for (wnd *p = w; p->parent; p = p->parent)
+        if (p->style & WS_CLIPSIBLINGS) for (wnd *c = p->parent->child; c && c != p; c = c->next) cover_add(clip, c);
+    *clip = r_and(*clip, mkrect(0, 0, s->w, s->h));
+    if (!cover.n) return;
+    size_t need = 0;
+    int k = 0;
+    for (int i = 0; i < cover.n; i++) {                    /* the clip may have become smaller meanwhile */
+        rect_t r = r_and(cover.r[i], *clip);
+        if (r_empty(&r)) continue;
+        cover.r[k++] = r;
+        need += (size_t)(r.r - r.l) * (size_t)(r.b - r.t);
+    }
+    cover.n = k;
+    if (need > cover.cap) {
+        kg_free(cover.px);
+        cover.cap = 0;
+        cover.px = kg_alloc(need * 4);
+        if (!cover.px) { cover.n = 0; return; }
+        cover.cap = need;
+    }
+    u32 *o = cover.px;
+    for (int i = 0; i < cover.n; i++) {
+        rect_t r = cover.r[i];
+        size_t n = (size_t)(r.r - r.l);
+        cover.at[i] = o;
+        for (int y = r.t; y < r.b; y++, o += n) memcpy(o, &SPX(s, r.l, y), n * 4);
+    }
+}
+
+static void cover_restore(surf_t *s, rect_t t)
+{
+    if (cover.s != s) return;
+    t = mkrect(t.l - 16, t.t - 16, t.r + 16, t.b + 16);        /* glyphs may stick out of their box */
+    for (int i = 0; i < cover.n; i++) {
+        rect_t r = cover.r[i], a = r_and(r, t);
+        if (r_empty(&a)) continue;
+        for (int y = a.t; y < a.b; y++)
+            memcpy(&SPX(s, a.l, y), cover.at[i] + (size_t)(y - r.t) * (size_t)(r.r - r.l) + (a.l - r.l), (size_t)(a.r - a.l) * 4);
+    }
+}
+
+/* surface, clip (surface coords) and logical origin (surface coords); dst: the DC will be drawn on */
+static int resolve_for(dcs *d, surf_t **s, rect_t *clip, int *ox, int *oy, int dst)
 {
     if (!d) return 0;
     if (d->kind == 0) {
@@ -182,8 +249,14 @@ static int resolve(dcs *d, surf_t **s, rect_t *clip, int *ox, int *oy)
     *ox += d->vpx; *oy += d->vpy;
     if (d->has_uclip) *clip = r_and(*clip, r_off(d->uclip, *ox, *oy));
     *clip = r_and(*clip, mkrect(0, 0, (*s)->w, (*s)->h));
+    if (dst) {
+        cover.n = 0;
+        if (d->kind == 0 && !r_empty(clip)) cover_find(wnd_get(d->hwnd), *s, clip);
+    }
     return 1;
 }
+static int resolve(dcs *d, surf_t **s, rect_t *clip, int *ox, int *oy) { return resolve_for(d, s, clip, ox, oy, 1); }
+static int resolve_src(dcs *d, surf_t **s, rect_t *clip, int *ox, int *oy) { return resolve_for(d, s, clip, ox, oy, 0); }
 
 int gdi_dc_target(HDC h, surf_t **s, rect_t *clip, int *ox, int *oy) { return resolve(dc_of(h), s, clip, ox, oy); }
 
@@ -193,13 +266,15 @@ static void touched(dcs *d, rect_t r, rect_t clip)
     wnd *w = wnd_get(d->hwnd);
     if (!w) return;
     r = r_and(r, clip);
-    if (!r_empty(&r)) wm_dirty_surface(wnd_top(w), r);
+    if (r_empty(&r)) return;
+    cover_restore(&wnd_top(w)->surf, r);
+    wm_dirty_surface(wnd_top(w), r);
 }
 void gdi_dc_touched(HDC h, rect_t r)
 {
     dcs *d = dc_of(h);
     surf_t *s; rect_t clip; int ox, oy;
-    if (resolve(d, &s, &clip, &ox, &oy)) touched(d, r, clip);
+    if (resolve_src(d, &s, &clip, &ox, &oy)) touched(d, r, clip);
 }
 
 /* ==== creating DCs ======================================================= */
@@ -784,7 +859,7 @@ static COLORREF WINAPI SetPixel(HDC hdc, int x, int y, COLORREF c)
 static COLORREF WINAPI GetPixel(HDC hdc, int x, int y)
 {
     dcs *d = dc_of(hdc); surf_t *s; rect_t clip; int ox, oy;
-    if (!resolve(d, &s, &clip, &ox, &oy)) return 0xFFFFFFFF;
+    if (!resolve_src(d, &s, &clip, &ox, &oy)) return 0xFFFFFFFF;
     x += ox; y += oy;
     if (x < 0 || y < 0 || x >= s->w || y >= s->h) return 0xFFFFFFFF;
     return px2cref(SPX(s, x, y));
@@ -850,7 +925,7 @@ static BOOL WINAPI BitBlt(HDC hdc, int x, int y, int w, int h, HDC src, int sx, 
     brush_info(d, d->brush, &pat);
     if (!src || rop == 0x00F00021 || rop == 0x42 || rop == 0x00FF0062 || rop == 0x00550009 || rop == 0x005A0049) return PatBlt(hdc, x, y, w, h, rop);
     dcs *sd = dc_of(src); surf_t *ss; rect_t sclip; int sox, soy;
-    if (!resolve(sd, &ss, &sclip, &sox, &soy)) return FALSE;
+    if (!resolve_src(sd, &ss, &sclip, &sox, &soy)) return FALSE;
     return blit(d, s, clip, x + ox, y + oy, w, h, ss, sx + sox, sy + soy, rop, pat);
 }
 
@@ -859,7 +934,7 @@ static BOOL WINAPI StretchBlt(HDC hdc, int x, int y, int w, int h, HDC src, int 
     if (w == sw && h == sh) return BitBlt(hdc, x, y, w, h, src, sx, sy, rop);
     DC_PREP(hdc);
     dcs *sd = dc_of(src); surf_t *ss; rect_t sclip; int sox, soy;
-    if (!resolve(sd, &ss, &sclip, &sox, &soy)) return FALSE;
+    if (!resolve_src(sd, &ss, &sclip, &sox, &soy)) return FALSE;
     rect_t dr = mkrect(x + ox, y + oy, x + ox + w, y + oy + h);
     g_stretch(s, clip, dr, ss, mkrect(sx + sox, sy + soy, sx + sox + sw, sy + soy + sh));
     touched(d, mkrect(rmin(dr.l, dr.r), rmin(dr.t, dr.b), rmax(dr.l, dr.r), rmax(dr.t, dr.b)), clip);
@@ -1256,10 +1331,21 @@ static u64 k_GetObject(HGDIOBJ h, int size, void *out, int ansi)
     }
     return (u64)r;
 }
-static u64 k_ObjInfo(int op, HGDIOBJ h, UINT kind)
+static u64 k_ObjInfo(int op, HGDIOBJ h, UINT kind, void *rp)
 {
     W32_LOCK();
     u64 r;
+    if (op == 3 || op == 4) {                               /* a region's rectangle: read it, change it; kind = RECT * is in the last argument */
+        W32_UNLOCK();
+        rect_t rc;
+        if (op == 4 && (!UOK((u64)rp, sizeof rc, 0) || copy_from_user(&rc, rp, sizeof rc))) return 0;
+        W32_LOCK();
+        gobj *o = gget(h, OBJ_REGION);
+        if (o && op == 4) o->rgn = rc;
+        if (o) rc = o->rgn;
+        W32_UNLOCK();
+        return o && (op == 4 || !copy_to_user(rp, &rc, sizeof rc));
+    }
     if (op == 2) { dcs *d = dc_of((HDC)h); r = (d && d->kind == 0) ? (u64)d->hwnd : 0; }      /* WindowFromDC (opengl32: the window of a DC) */
     else r = op == 0 ? (u64)GetObjectType(h) : (u64)GetCurrentObject((HDC)h, kind);
     W32_UNLOCK();

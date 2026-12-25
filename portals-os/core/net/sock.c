@@ -15,6 +15,10 @@ typedef struct {
 
 static sock_t socks[SOCK_MAX];
 
+/* the thread asks for an attempt that must not wait (drivers/net/sockobj.c: overlapped requests) */
+int ng_nowait(void) __attribute__((weak));
+#define NONBLOCK(k) ((k)->nonblock || (ng_nowait && ng_nowait()))
+
 static sock_t *get(int s) { return (s >= 0 && s < SOCK_MAX && socks[s].used == 1) ? &socks[s] : NULL; }
 int sock_valid(int s) { return get(s) != NULL; }
 void *sock_owner(int s) { sock_t *k = get(s); return k ? k->owner : NULL; }
@@ -132,7 +136,7 @@ int sock_listen(int s, int backlog)
 static int wait_for(sock_t *k, int (*ready)(sock_t *), int timeout_ms)
 {
     if (ready(k)) return 0;
-    if (k->nonblock) return NET_EAGAIN;
+    if (NONBLOCK(k)) return NET_EAGAIN;
     u64 start = ng_now_ms();
     while (!ready(k)) {
         if (timeout_ms && ng_now_ms() - start >= (u64)timeout_ms) return NET_ETIMEDOUT;
@@ -198,7 +202,7 @@ int sock_connect_sa(int s, const net_sockaddr *a)
     r = tcp_connect6(k->tcp, &ip, a->port, a->scope);
     if (r) return r;
     k->connecting = 1;
-    if (k->nonblock) return NET_EINPROGRESS;
+    if (NONBLOCK(k)) return NET_EINPROGRESS;
     wait_for(k, connect_done, 0);                               /* SYN retries end it (about 2 min) */
     k->connecting = 0;
     if (k->tcp->state == TCP_CLOSED) return k->tcp->err ? k->tcp->err : NET_ECONNREFUSED;
@@ -212,7 +216,7 @@ int sock_send(int s, const void *buf, int len)
     sock_t *k = get(s);
     if (!k || len < 0) return NET_EINVAL;
     if (k->udp) return udp_sendto6(k->udp, buf, len, NULL, 0, 0);
-    if (k->tcp->state == TCP_SYN_SENT && !k->nonblock) wait_for(k, connect_done, 0);
+    if (k->tcp->state == TCP_SYN_SENT && !NONBLOCK(k)) wait_for(k, connect_done, 0);
     int done = 0;
     while (done < len) {
         int r = tcp_write(k->tcp, (const u8 *)buf + done, len - done);
@@ -376,6 +380,17 @@ int sock_error(int s)
     if (!k) return NET_EINVAL;
     return k->tcp ? k->tcp->err : k->udp->err;
 }
+
+/* 0 new, 1 listening, 2 connecting, 3 connected, 4 closed or failed */
+int sock_state(int s)
+{
+    sock_t *k = get(s);
+    if (!k) return 4;
+    if (!k->tcp) return k->udp->rport ? 3 : 0;
+    int st = k->tcp->state;
+    return st == TCP_LISTEN ? 1 : st == TCP_SYN_SENT ? 2 : st == TCP_CLOSED ? (k->connecting || k->tcp->err || k->tcp->rport ? 4 : 0) : st < TCP_ESTABLISHED ? 2 : 3;
+}
+void sock_set_owner(int s, void *owner) { sock_t *k = get(s); if (k) k->owner = owner; }
 
 int sock_type(int s) { sock_t *k = get(s); return k ? k->type : NET_EINVAL; }
 

@@ -126,5 +126,6 @@ struct pgl_driver {
 };
 
 pgl_driver *sw_driver_create(void);          /* the software rasteriser */
+pgl_driver *pgl_driver_create(void);         /* what front ends call: the graphics card if it is usable and switched on (gen9_sys.c), else software */
 
 #endif

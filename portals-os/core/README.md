@@ -4,9 +4,11 @@
 > **In early development and not meant to be used.** Test it in a virtual machine only.
 
 Portals Core is the start of Portals' own operating system. It is **not Linux** and does
-not use any existing kernel: it is written from scratch in freestanding C. The first
-goal is deliberately small: **boot on a UEFI PC and run small Windows programs**
-(64-bit `.exe` files under 2 MB), implementing the Windows API they call ourselves.
+not use any existing kernel: it is written from scratch in freestanding C. It boots on
+a UEFI PC and **runs ordinary 64-bit Windows programs**, small ones of our own and real
+ones of others (Python, Node.js, SQLite, esbuild, 7-Zip...: see
+[COMPATIBILITY.md](COMPATIBILITY.md) for what works and what does not), implementing the
+Windows API they call ourselves.
 
 ## Milestones 3 and 4 (this directory): processes, threads, user mode, real DLLs
 
@@ -25,13 +27,28 @@ memory map, `ExitBootServices`). After that the machine is ours.
   RAM and a window for device memory (`map_mmio`, uncached or write-combining); one
   address space per process (4-level page tables, kernel half shared). User memory is
   committed lazily (demand-zero pages), with real `VirtualAlloc` reserve/commit/
-  decommit/release, `VirtualProtect` (incl. `PAGE_GUARD`) and `VirtualQuery`.
+  decommit/release, `VirtualProtect` (incl. `PAGE_GUARD`) and `VirtualQuery`. What is
+  committed is counted against the RAM there is (there is no page file), so running out
+  of memory is an error (`ERROR_COMMITMENT_LIMIT`), never a crash.
+- **Programs and DLLs** (`image.c`): an image is mapped from its file, a page at a time as
+  it is touched, at any size (a 91 MB `node.exe` runs on a 256 MB machine). Read-only pages
+  are shared by all processes that use the file and can be dropped and read again when
+  memory is short; written pages become private copies; relocations are applied per page;
+  sections keep their read/write/execute rights. A file in use cannot be written or
+  deleted (it can be renamed), a cut-off or damaged one is refused before it starts.
 - **Scheduler** (`sched.c`): kernel and user threads, each with its own kernel stack
-  and FPU/SSE state (`fxsave`); 32 priority levels like Windows, round robin with a
+  (32 KB) and FPU/SSE/AVX state (`xsave`, with the components the CPU has; `fxsave` on
+  CPUs without it; CPUID, XCR0 and `KUSER_SHARED_DATA` promise the same); 32 priority levels like Windows, round robin with a
   20 ms quantum on the APIC timer; preemption whenever a CPU returns to user mode.
 - **Objects and waiting** (`object.c`): events, mutexes (with abandonment),
   semaphores, processes and threads are waitable; `WaitForSingleObject` /
   `WaitForMultipleObjects` (any/all, timeouts); a futex for `WaitOnAddress`.
+- **Asynchronous I/O** (`kio.c`, `pipe.c`, `job.c`): overlapped requests on files, pipes
+  and sockets with events, completion routines (user APCs, alertable waits) and I/O
+  completion ports; anonymous and named pipes (byte and message mode); waitable timers;
+  job objects; `GetThreadContext` / `SetThreadContext`; `CreateProcess` with inherited
+  handles, redirection, handle lists, environment and current folder. System calls
+  0x1F00.. (`kio_abi.h`).
 - **Processes** (`process.c`): a Windows-style handle table per process
   (`CloseHandle`, `DuplicateHandle`), the PE loader (program at its preferred
   `ImageBase`, relocated only if that is taken), PEB with process parameters
@@ -188,8 +205,15 @@ mapped at `0x7FF000000000`. It is the Portals version of ntdll + kernel32 + msvc
   locks, condition variables, `InitOnceExecuteOnce`, `WaitOnAddress` (all in user mode
   on the kernel futex); TLS (`TlsAlloc`... and the static TLS directory); memory;
   environment (inherited by child processes); console; time.
-- `msvcrt.c`: the C runtime subset (about 200 names), now thread-aware (`errno` and
-  `strtok` per thread, real `_lock`/`_unlock`, `_beginthreadex`).
+- `msvcrt.c`, `ucrt.c`, `ucrt2.c`, `crtfile.c`: the C runtime, thread-aware (`errno` and
+  `strtok` per thread, real `_lock`/`_unlock`, `_beginthreadex`), with `_spawn`, `system`,
+  `_popen`, `_pipe`, redirectable standard streams.
+- `kio.c`, `proc.c`, `ntfile.c`, `pool.c`, `conin.c`: pipes, overlapped I/O, completion
+  ports, jobs, CreateProcess, the file and section half of the NT API, the thread pool,
+  timer queues, fibers, console input (lines, single keys, Ctrl+C handlers).
+- `vcruntime.c`: our own vcruntime140.dll: C++ exceptions of Microsoft's compiler (both table
+  formats, `__CxxFrameHandler3` and `4`), `dynamic_cast`. A program that brings Microsoft's
+  DLL uses that one. There is no msvcp140.dll (the C++ library): programs need to bring it.
 - `sys.S`: the system call stubs (`mov r10, rcx; mov eax, NR; syscall`).
 
 A program that faults (invalid instruction, NULL pointer, writing to its own code,
@@ -593,17 +617,19 @@ What it does **not** do yet (honestly):
 - DLLs: COM has no type libraries and no NDR proxies (out-of-process servers and marshalling
   work for IDispatch and hand-written proxies; see `win32/ole32/README.md`), no side-by-side
   manifests; the registry cannot load real Windows `regf` hives,
-  and `RegLoadKey`/`RegSaveKey` are refused;
-  only one process heap (`HeapCreate` returns it). Missing imports of a program from a
+  and `RegLoadKey`/`RegSaveKey` are refused. Missing imports of a program from a
   built-in DLL (or a DLL that is not found at start) become stubs that stop the
   program when called.
-- Files: no file locking (`LockFile` always succeeds), no overlapped (asynchronous)
-  I/O except `ReadDirectoryChangesW`, no I/O completion routines or ports, no pipes or
-  `NUL`/`CON` devices except `CONIN$`/`CONOUT$`. NTFS: no replay of Windows' journal, no compressed/
+- Files: overlapped file reads, writes and locks are finished before the
+  call returns; byte range locks (`LockFileEx`) end with the last handle of an open, not with the
+  process that shares it; no hard or symbolic links are made; the current folder and a program's own path are limited to 259 characters,
+  other paths to 1023 bytes. NTFS: no replay of Windows' journal, no compressed/
   encrypted/sparse writes, no attribute lists, no new security descriptors (new files reuse
   the folder's security id), no 8.3 names for new files.
-- No AVX state (the kernel saves SSE with `fxsave`; XSAVE is not enabled, so programs
-  see no AVX). One console shared by all programs (input goes to whoever reads).
+- After an exception that a handler continues, the upper halves of the AVX registers are
+  those the handler left. Sockets: pending operations are looked at about
+  every millisecond. Time zones have no daylight saving time; there is one locale (en-US) and
+  its code page is UTF-8.
 - If the firmware loads Portals above 4 GB (machines with much RAM), user space starts
   above it and programs whose preferred base is lower are relocated.
 
@@ -629,9 +655,24 @@ time in ring 0.
 
 ## Size rule
 
-Target programs **under 2 MB** first. The loader refuses anything bigger. Small programs
-use a small part of the Windows API, so each one we make run teaches us exactly what to
-implement next.
+There is no limit on the size of programs any more: the loader used to refuse files over
+2 MB, now it maps them on demand (`src/image.c`), and 100 MB are as good as 100 KB. **Our
+own** desktop programs (`apps/`) stay under 2 MB each; `build.sh` checks that.
+
+## Real programs
+
+[COMPATIBILITY.md](COMPATIBILITY.md) lists the programs of others that were tried, with
+versions and results. `tests/realapps/run.sh` downloads them on demand (pinned versions and
+SHA-256 from PyPI, npm and conda-forge), runs them in QEMU and checks what they print; they
+never become part of the repository or an image. `tests/compat/` has our own small programs
+for each family of functions they need (pipes, completion ports, jobs, thread pools, fibers,
+contexts, AVX state, sockets as handles, window clipping, Microsoft C++ exceptions, `cmd`
+scripts); they run
+in every `test.sh`.
+
+To see why a program does not work, type `set PORTALS_TRACE=1` in the kernel's shell before
+starting it: every call to one of our DLLs is written to the console with its arguments
+(2: the C runtime too, 3: also locks and heaps).
 
 ## Layout
 
@@ -647,7 +688,10 @@ implement next.
 | `src/mm.c` | Page allocator, kernel page tables, address spaces, user memory, kernel heap |
 | `src/sched.c` | Threads, scheduler, spinlocks |
 | `src/object.c` | Waitable objects, `kwait_multiple`, futex, sleep |
-| `src/process.c` | Processes, handle tables, PE loader, PEB/TEB, process end |
+| `src/process.c` | Processes, handle tables, PEB/TEB, process end |
+| `src/image.c` | Programs and DLLs mapped from their files on demand |
+| `src/kio.c`, `src/pipe.c`, `src/job.c`, `src/kio_abi.h` | Asynchronous I/O, completion ports, timers, APCs, pipes, jobs, thread contexts, CreateProcess |
+| `drivers/net/sockobj.c`, `net/sockobj.h` | Sockets as handles: overlapped operations, WSAEventSelect, AFD polling |
 | `src/syscall.c` | System call table, user-mode CPU exceptions |
 | `src/kuser.c` | KUSER_SHARED_DATA (0x7FFE0000): versions, CPUs, clocks updated by the timer |
 | `src/cm.c`, `src/cm_abi.h` | The registry: keys, values, hive files in `C:\PORTALS\CONFIG`, notifications, `reg` shell command; its system calls |
@@ -668,6 +712,7 @@ implement next.
 | `win32/mmdevapi/`, `win32/dsound/`, `win32/mf/` | Sound + media milestone 2: MMDevAPI/WASAPI (+ avrt), DirectSound, a Media Foundation subset with our own MP3, baseline JPEG, H.264 (Baseline/Main/High 4:2:0, progressive) and AAC-LC decoders and AVI/WAV/MP4 parsers: see `win32/mmdevapi/README.md` and `win32/mf/README.md`; tests in `tests/media/` |
 | `win32/xaudio2/`, `win32/xinput/` | XAudio2 (2_9, 2_8, 2_7 through COM) with the reverb and volume meter effects, X3DAudio; XInput (no pad driver: every slot is "not connected"): `win32/xaudio2/README.md` |
 | `win32/usp10/` | Uniscribe on the kernel's text layout (bidirectional algorithm, OpenType shaping for Arabic, Hebrew and marks: `win32/gui/README.md`, "Complex text") |
+| `drivers/gpu/intel/intel_gt.c`, `win32/gpu3d/`, `win32/opengl/src/gen9_*.c` | 3D on Intel Gen9 graphics (Skylake .. Comet Lake): kernel submission, system call, the driver and shader compiler; `gpu3d on`, off by default, **untested on hardware** (`drivers/gpu/intel/README.md`). `tests/gpu/gen9/` |
 | `net/wifi/`, `drivers/net/wifi/`, `win32/wlanapi/` | Wi-Fi: the 802.11 station stack and supplicant; the kernel service (`wifi` command, saved networks), the virtual test adapter and the Intel driver (`iwl/`, untested on hardware); wlanapi.dll. `tests/net/wifi/` |
 | `drivers/storage/` | virtio-blk, AHCI, NVMe, partitions, the block cache (`bcache.c`) |
 | `drivers/gpu/` | Display drivers: virtio-gpu (2D, cursor, EDID, hot-plug), Bochs/QEMU std VGA + VirtualBox (DISPI), VMware SVGA II; see its README (and the real-GPU plan) |
@@ -751,8 +796,8 @@ qemu-system-x86_64 -machine q35 -m 256M \
   -drive format=raw,file=out/portals-core.img -serial stdio
 ```
 
-To add your own program, copy it into the image (it must be a 64-bit console `.exe`
-under 2 MB):
+To add your own program, copy it into the image (a 64-bit `.exe`; big ones are better kept
+on a second disk, see `tests/realapps/run.py`):
 
 ```sh
 mcopy -i out/portals-core.img@@1M myprog.exe ::/PORTALS/APPS/

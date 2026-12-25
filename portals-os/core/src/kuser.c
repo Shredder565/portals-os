@@ -51,6 +51,7 @@
 #define KU_XSTATE_ENABLED  0x3D8
 #define KU_XSTATE_VOLATILE 0x3E0
 #define KU_XSTATE_SIZE     0x3E8
+#define KU_XSTATE_FEATURES 0x3F0
 
 #define U8(o)  (*(volatile u8 *)(kuser_page + (o)))
 #define U16(o) (*(volatile u16 *)(kuser_page + (o)))
@@ -120,7 +121,14 @@ void kuser_init(void)
     U8(KU_FEATURES + 8) = 1;                       /* PF_RDTSC_INSTRUCTION_AVAILABLE */
     U8(KU_FEATURES + 9) = 1;                       /* PF_PAE_ENABLED */
     U8(KU_FEATURES + 23) = 1;                      /* PF_FASTFAIL_AVAILABLE */
-    /* no XSAVE / AVX state yet (the kernel saves SSE with fxsave): PF 17, 39, 40, 41 stay 0 */
+    /* extended state: only what the kernel saves on a thread switch (cpu.c xsave_mask) */
+    u32 b7[4];
+    cpuid(0, b7);
+    if (b7[0] >= 7) cpuid(7, b7); else b7[1] = 0;
+    U8(KU_FEATURES + 17) = xsave_mask != 0;        /* PF_XSAVE_ENABLED */
+    U8(KU_FEATURES + 39) = (xsave_mask & 4) != 0;                                  /* PF_AVX */
+    U8(KU_FEATURES + 40) = (xsave_mask & 4) && (b7[1] & (1u << 5));                /* PF_AVX2 */
+    U8(KU_FEATURES + 41) = (xsave_mask & 0xE0) == 0xE0;                            /* PF_AVX512F */
 
     U32(KU_BOOT_ID) = 1;
     U32(KU_SUITE_MASK) = 0x100;                    /* VER_SUITE_SINGLEUSERTS */
@@ -136,9 +144,13 @@ void kuser_init(void)
     U16(KU_UNPARKED_CPUS) = (u16)n_cpus;
     U32(KU_ACTIVE_CPUS) = (u32)n_cpus;
     U8(KU_ACTIVE_GROUPS) = 1;
-    U64(KU_XSTATE_ENABLED) = 3;                    /* x87 + SSE */
-    U64(KU_XSTATE_VOLATILE) = 3;
-    U32(KU_XSTATE_SIZE) = 512 + 64;
+    U64(KU_XSTATE_ENABLED) = xsave_mask ? xsave_mask : 3;                          /* x87 + SSE (+ AVX ...) */
+    U64(KU_XSTATE_VOLATILE) = xsave_mask ? xsave_mask : 3;
+    U32(KU_XSTATE_SIZE) = xsave_mask ? fpu_size : 512 + 64;
+    for (u32 i = 0; i < 8; i++) {                  /* XSTATE_CONFIGURATION.Features[]: offset, size */
+        u32 off = i == 0 ? 0 : i == 1 ? 160 : xstate_off[i], len = i == 0 ? 160 : i == 1 ? 256 : xstate_len[i];
+        U32(KU_XSTATE_FEATURES + 8 * i) = off; U32(KU_XSTATE_FEATURES + 8 * i + 4) = len;
+    }
     kuser_tick();
     kprintf("[portals] KUSER_SHARED_DATA at 0x7FFE0000 (page 0x%llx%s): Windows 10.0.22631, %d CPU(s)\n",
             virt_to_phys(kuser_page), boot.kuser_phys ? ", its own address" : "", n_cpus);

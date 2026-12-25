@@ -30,7 +30,7 @@
  *   socket(AF_INET[6], t, p)   sock_socket_af(af, SOCK_STREAM | SOCK_DGRAM)
  *   bind / listen / accept     sock_bind / sock_listen / sock_accept
  *   connect                    sock_connect
- *   send / recv                sock_send / sock_recv (flags: MSG_PEEK unsupported)
+ *   send / recv                sock_send / sock_recv (MSG_PEEK: len | NET_PEEK)
  *   sendto / recvfrom          sock_sendto / sock_recvfrom
  *   shutdown / closesocket     sock_shutdown / sock_close
  *   select (+ __WSAFDIsSet)    sock_poll (read / write / except sets)
@@ -52,7 +52,7 @@
 
 #define SOCK_STREAM 1
 #define SOCK_DGRAM  2
-#define SOCK_MAX    64
+#define SOCK_MAX    256
 
 #define SOCK_POLL_READ   1          /* data, EOF, error, or a connection to accept */
 #define SOCK_POLL_WRITE  2          /* connected and room to send */
@@ -95,6 +95,8 @@ int  sock_getname(int s, int peer, u32 *ip, u16 *port);
 int  sock_nread(int s);                                  /* bytes ready to read */
 int  sock_error(int s);                                  /* pending error, cleared */
 int  sock_type(int s);
+int  sock_state(int s);                                  /* 0 new, 1 listening, 2 connecting, 3 connected, 4 closed or failed */
+void sock_set_owner(int s, void *owner);
 int  sock_poll(const int *sds, int *events, int n, int timeout_ms);   /* events in: wanted; out: ready */
 int  sock_valid(int s);
 void *sock_owner(int s);

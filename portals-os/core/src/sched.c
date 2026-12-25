@@ -1,8 +1,8 @@
 /*
  * sched.c - threads and the scheduler.
  *
- * Every thread has its own kernel stack (16 KB + a guard page) and its own
- * FPU/SSE save area. Kernel threads (the shell, idle, drivers' threads) run
+ * Every thread has its own kernel stack (32 KB + a guard page) and its own
+ * save area for the FPU, SSE and AVX registers (XSAVE; cpu.c). Kernel threads (the shell, idle, drivers' threads) run
  * only in ring 0; user threads belong to a process and run in ring 3.
  *
  * Scheduling: 32 priority levels like Windows (normal = 8). The highest
@@ -21,14 +21,13 @@
 #include "core.h"
 
 #define QUANTUM_MS 20
-#define KSTACK_PAGES 4
+#define KSTACK_PAGES 8               /* a page fault may go through a file system down to a disk driver */
 
 spinlock_t sched_lock = SPINLOCK_INIT;
 thread_t *all_threads;
 static thread_t *runq_head[32], *runq_tail[32];
 static u32 ready_mask;
 static u32 next_tid = 4;
-static u8 fpu_template[512] __attribute__((aligned(16)));
 int sched_running;
 static void unlink_thread(thread_t *t);
 void thread_free(thread_t *t);
@@ -134,7 +133,7 @@ void schedule(void)
     c->kstack_top = next->kstack_top;
     cpu_set_rsp0(next->kstack_top);
     wrmsr(MSR_KERNEL_GS_BASE, next->teb);
-    as_switch(next->proc ? next->proc->pml4 : kernel_pml4);
+    as_switch(next->proc && !next->as_left ? next->proc->pml4 : kernel_pml4);
     switch_context(&prev->ksp, next->ksp, prev->fpu, next->fpu);
     after_switch();
 }
@@ -147,7 +146,7 @@ void sched_tick(intr_frame *f)
     (void)f;
     c->ticks++;
     if (!t) return;
-    if (c->id == 0) wake_timeouts();
+    if (c->id == 0) { wake_timeouts(); kio_tick(); }
     if (t != c->idle) {
         t->cpu_ms++;
         if (--t->quantum <= 0) c->need_resched = 1;
@@ -164,9 +163,17 @@ void user_return_work(intr_frame *f)
         if (t->terminating) sched_exit_current();
         u64 fl = spin_lock_irqsave(&sched_lock);
         if (t->suspend > 0 && !t->terminating) {
+            /* its user context is complete now: Get/SetThreadContext (kio.c) may use it. The FPU part of a
+             * system call is what the registers hold; an interrupted thread's is on its stack (ufx). */
+            u8 *keep = t->ufx, fx[512 + 16], *save = (u8 *)(((u64)fx + 15) & ~15ull);
+            if (!keep) { __asm__ volatile("fxsave %0" : "=m"(*(u8 (*)[512])save)); t->ufx = save; }
+            t->at_boundary = 1;
             t->state = T_SUSPENDED;
             schedule();
+            t->at_boundary = 0;
+            t->ufx = keep;
             spin_unlock_irqrestore(&sched_lock, fl);
+            if (!keep) __asm__ volatile("fxrstor %0" : : "m"(*(u8 (*)[512])save));
             continue;
         }
         if (this_cpu()->need_resched) {
@@ -216,6 +223,15 @@ void kthread_yield(void)
 }
 
 /* ---- creating and ending threads ------------------------------------------ */
+static int fpu_alloc(thread_t *t)
+{
+    t->fpu_mem = kmalloc(fpu_size + 64);
+    if (!t->fpu_mem) return -1;
+    t->fpu = (u8 *)(((u64)t->fpu_mem + 63) & ~63ull);
+    fpu_init_state(t->fpu);
+    return 0;
+}
+
 thread_t *thread_alloc(const char *name, process_t *p)
 {
     thread_t *t = kzalloc(sizeof *t);
@@ -224,8 +240,7 @@ thread_t *thread_alloc(const char *name, process_t *p)
     t->kstack = kstack_alloc(KSTACK_PAGES, &t->kstack_top);
     if (!t->kstack) { kfree(t); return NULL; }
     t->kstack_pages = KSTACK_PAGES;
-    t->fpu = (u8 *)(((u64)t->fpu_buf + 15) & ~15ull);
-    memcpy(t->fpu, fpu_template, 512);
+    if (fpu_alloc(t)) { kstack_free(t->kstack, KSTACK_PAGES); kfree(t); return NULL; }
     strncpy(t->name, name, sizeof t->name - 1);
     t->proc = p;
     t->prio = 8;
@@ -267,6 +282,8 @@ void thread_free(thread_t *t)
 {
     if (t->kstack) kstack_free(t->kstack, t->kstack_pages);
     if (t->proc) kobj_unref(&t->proc->h);
+    while (t->apcs) { kapc_t *a = t->apcs; t->apcs = a->next; kfree(a); }
+    kfree(t->fpu_mem);
     kfree(t);
 }
 
@@ -283,18 +300,14 @@ void thread_first_run(void)
         t->kfn(t->karg);
         sched_exit_current();
     }
-    /* user thread: enter ring 3 through a frame on the kernel stack */
+    /* user thread: enter ring 3 through the frame thread_create_user made at the top of the kernel stack */
     intr_frame *f = (intr_frame *)(t->kstack_top - sizeof(intr_frame));
-    memset(f, 0, sizeof *f);
-    f->rip = t->user_start;
-    f->rsp = t->user_rsp;                         /* set up by process.c */
-    f->rcx = t->user_arg;
-    f->rdx = t->user_rdx;
-    f->cs = USER_CS;
-    f->ss = USER_SS;
-    f->rflags = 0x202;
+    u8 fxb[512 + 16], *fx = (u8 *)(((u64)fxb + 15) & ~15ull);
+    memcpy(fx, t->fpu, 512);                             /* its FPU state: new, or from SetThreadContext */
+    t->ufx = fx;
     cli();
     user_return_work(f);
+    __asm__ volatile("fxrstor %0" : : "m"(*(u8 (*)[512])fx));
     enter_frame(f);
 }
 
@@ -364,8 +377,7 @@ static void make_idle(percpu_t *c, const char *name)
     if (!t) panic("out of memory for the idle thread");
     obj_init(&t->h, OBJ_THREAD);
     strncpy(t->name, name, sizeof t->name - 1);
-    t->fpu = (u8 *)(((u64)t->fpu_buf + 15) & ~15ull);
-    memcpy(t->fpu, fpu_template, 512);
+    if (fpu_alloc(t)) panic("out of memory for the idle thread");
     t->state = T_RUNNING;
     t->tid = 0;
     t->kfn = idle_loop;
@@ -382,7 +394,6 @@ void sched_init(void)
     __asm__ volatile("fninit");
     u32 mxcsr = 0x1F80;
     __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr));
-    __asm__ volatile("fxsave %0" : "=m"(fpu_template));
     make_idle(&cpus[0], "idle0");
     sched_running = 1;
 }

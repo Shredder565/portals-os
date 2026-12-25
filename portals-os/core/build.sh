@@ -73,6 +73,7 @@ CFLAGS=(-std=gnu11 -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib
         -fno-stack-protector -fno-stack-check -mno-stack-arg-probe -mno-red-zone
         -fno-asynchronous-unwind-tables -fno-tree-loop-distribute-patterns
         -fno-strict-aliasing -fno-math-errno -Isrc)
+[ -z "${KHEAP_JUNK:-}" ] || CFLAGS+=(-DKHEAP_JUNK)      # for tests: see kmalloc in src/mm.c
 LDFLAGS=(-nostdlib -Wl,--subsystem,10 -e efi_main -Wl,--dynamicbase -s -Wl,-Map,$OUT/core.map)
 
 echo "== building core"
@@ -100,11 +101,7 @@ for src in tests/apps/*.c tests/apps/*.cpp tests/net/apps/*.c tests/win32/*.c; d
         *.cpp) "$CXX" -O2 -s -static -o "$OUT/apps/$name.exe" "$src" ;;   # C++ runtime linked in
         *)     "$CC" -O2 -s -o "$OUT/apps/$name.exe" "$src" -lws2_32 ;;
     esac
-    size=$(stat -c %s "$OUT/apps/$name.exe")
-    if [ "$size" -ge $((2 * 1024 * 1024)) ]; then
-        echo "   $name.exe is $size bytes: over the 2 MB limit"; exit 1
-    fi
-    echo "   $name.exe: $size bytes"
+    echo "   $name.exe: $(stat -c %s "$OUT/apps/$name.exe") bytes"
 done
 
 # ---- 3a. tools that belong to the win32 DLLs (win32/*/apps): e.g. regsvr32 --
@@ -152,6 +149,30 @@ else
     "$CC" -O2 -s -D_UCRT -D__MSVCRT_VERSION__=0xE00 -nodefaultlibs -o "$OUT/apps/ucrtapp.exe" $D/ucrtapp.c \
         -lmingw32 -lmingwex -lucrt -lgcc -lucrt -lkernel32
 fi
+# ---- 3b'. what real Windows programs rely on (tests/compat): pipes and completion ports, jobs, thread contexts,
+# thread pools, fibers, AVX state, sockets as handles, the command interpreter ...
+echo "== building the compatibility tests"
+for src in tests/compat/*.c; do
+    name=$(basename "${src%.c}")
+    "$CC" -O2 -s -o "$OUT/apps/$name.exe" "$src" -lgdi32 -lws2_32 -lmswsock -lpsapi -lsynchronization
+    echo "   $name.exe: $(stat -c %s "$OUT/apps/$name.exe") bytes"
+done
+cp tests/compat/cmdtest.cmd "$OUT/apps/"
+# C++ exceptions the way Microsoft's compiler does them need clang and lld-link (optional: without them the test is left out)
+rm -f "$OUT/apps/msvceh.exe"
+CLANGXX=${CLANGXX:-clang++}; LLDLINK=${LLDLINK:-lld-link}
+if command -v "$CLANGXX" >/dev/null && command -v "$LLDLINK" >/dev/null; then
+    MO="$OUT/obj/msvceh"; mkdir -p "$MO"
+    msvc_lib() { local dll=$1; shift; { echo "LIBRARY $dll.dll"; echo EXPORTS; printf '%s\n' "$@"; } > "$MO/$dll.def"; "$DLLTOOL" -d "$MO/$dll.def" -l "$MO/$dll.lib"; }
+    msvc_lib vcruntime140 _CxxThrowException __CxxFrameHandler3 __C_specific_handler __RTDynamicCast __RTCastToVoid __std_terminate memcpy memset _purecall
+    msvc_lib ucrtbase printf strcmp malloc free
+    msvc_lib kernel32 ExitProcess RaiseException
+    if "$CLANGXX" --target=x86_64-pc-windows-msvc -O1 -fcxx-exceptions -fexceptions -fms-extensions -fno-builtin -fno-threadsafe-statics -c tests/compat/msvceh.cpp -o "$MO/msvceh.obj" &&
+       "$LLDLINK" /nologo /entry:start /subsystem:console /nodefaultlib /out:"$OUT/apps/msvceh.exe" "$MO/msvceh.obj" "$MO/vcruntime140.lib" "$MO/ucrtbase.lib" "$MO/kernel32.lib"; then
+        echo "   msvceh.exe: $(stat -c %s "$OUT/apps/msvceh.exe") bytes"
+    else rm -f "$OUT/apps/msvceh.exe"; echo "   msvceh.exe: left out"; fi
+fi
+
 # ---- 3c. OpenGL (win32/opengl): opengl32.dll and glu32.dll in C:\PORTALS\SYSTEM ----
 # An ordinary mingw-w64 DLL (imports kernel32/user32/gdi32/msvcrt of portals.dll):
 # the GL front end, the GLSL compiler and the software rasteriser; gdi32's
@@ -174,7 +195,8 @@ else echo "   ! win32/opengl does not compile right now; left out ($(grep -m1 -o
 # rasteriser with its JIT). Each DLL links its own copy of that pipeline for now.
 D3DO="$OUT/obj/d3d"; mkdir -p "$D3DO"
 PGLCORE=(win32/opengl/src/sw_drv.c win32/opengl/src/sw_exec.c win32/opengl/src/sw_jit.c win32/opengl/src/sw_tex.c win32/opengl/src/glsl_pp.c
-         win32/opengl/src/glsl_parse.c win32/opengl/src/glsl_gen.c win32/opengl/src/ir_build.c win32/opengl/src/pgl_util.c win32/opengl/src/plat_win32.c)
+         win32/opengl/src/glsl_parse.c win32/opengl/src/glsl_gen.c win32/opengl/src/ir_build.c win32/opengl/src/pgl_util.c win32/opengl/src/plat_win32.c
+         win32/opengl/src/gen9_sys.c win32/opengl/src/gen9_drv.c win32/opengl/src/gen9_comp.c win32/opengl/src/gen9_tile.c)
 D3DFLAGS=(-std=gnu11 -O3 -msse2 -fno-math-errno -fno-strict-aliasing -fno-trapping-math -Wall -Wno-clobbered -Wno-attributes -Iwin32/opengl/src -Iwin32/d3d9 -Iwin32/d3d11 -Iwin32/dxgi)
 d3d_dll() {     # NAME SOURCES... -- LIBS...
     local name=$1; shift
@@ -209,7 +231,7 @@ for p in explorer settings taskmgr notepad terminal run; do
     dest="$OUT/apps/$p.exe"; [ "$p" = explorer ] && dest="$OUT/system/$p.exe"
     "$CC" "${APFLAGS[@]}" -mwindows -o "$dest" apps/$p/*.c apps/common/*.c "${APLIBS[@]}"
     size=$(stat -c %s "$dest")
-    [ "$size" -lt $((2 * 1024 * 1024)) ] || { echo "   $p.exe is $size bytes: over the 2 MB limit"; exit 1; }
+    [ "$size" -lt $((2 * 1024 * 1024)) ] || { echo "   $p.exe is $size bytes: our own desktop programs stay under 2 MB (README: Size rule)"; exit 1; }
     echo "   $p.exe: $size bytes"
 done
 "$CC" -O2 -s -Wall -Wextra -o "$OUT/apps/cmd.exe" apps/terminal/cmd/cmd.c
@@ -221,11 +243,12 @@ make_fat() {
     local img=$1 startup=$2
     shift 2
     rm -f "$img"
-    truncate -s 32M "$img"
-    mformat -i "$img" -T 65536 -h 64 -s 32 -v PORTALS ::
+    truncate -s 48M "$img"
+    mformat -i "$img" -T 98304 -h 64 -s 32 -v PORTALS ::
     mmd -i "$img" ::/EFI ::/EFI/BOOT ::/PORTALS ::/PORTALS/APPS ::/PORTALS/SYSTEM
     mcopy -i "$img" "$OUT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
     mcopy -i "$img" "$OUT"/apps/*.exe ::/PORTALS/APPS/
+    if ls "$OUT"/apps/*.cmd >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/apps/*.cmd ::/PORTALS/APPS/; fi
     if ls "$OUT"/apps/*.dll >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/apps/*.dll ::/PORTALS/APPS/; fi
     if ls "$OUT"/system/*.dll >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/system/*.dll ::/PORTALS/SYSTEM/; fi
     if ls "$OUT"/system/*.exe >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/system/*.exe ::/PORTALS/SYSTEM/; fi   # explorer.exe
@@ -246,9 +269,16 @@ python3 tools/mkgpt.py "$OUT/portals-core.img" "$OUT/esp.img"
 echo "   $OUT/portals-core.img: $(stat -c %s "$OUT/portals-core.img") bytes"
 
 # Test variant: runs every test program, then powers off (used by test.sh).
-# big.exe (2.5 MB of zeros) checks that files over 2 MB are refused.
-head -c $((2560 * 1024)) /dev/zero > "$OUT/big.exe"
-make_fat "$OUT/esp-test.img" tests/STARTUP-TEST.TXT "$OUT/big.exe"
+# Big programs (tests/bigapps): big.exe is a program of over 4 MB with two DLLs of over
+# 2 MB (the same one twice: one of them is relocated); bigcut.exe is big.exe cut off in
+# the middle of a section and bignull.exe 2.5 MB of zeros: both must be refused.
+echo "== building the big test programs"
+"$CC" -O2 -s -o "$OUT/big.exe" tests/bigapps/big.c
+for r in bigdll bigdll2; do "$CC" -O2 -s -shared -Wl,--image-base=0x7D0000000 -o "$OUT/$r.dll" tests/bigapps/bigdll.c; done
+[ "$(stat -c %s "$OUT/big.exe")" -gt $((4 * 1024 * 1024)) ] && [ "$(stat -c %s "$OUT/bigdll.dll")" -gt $((2 * 1024 * 1024)) ] || { echo "   big.exe or bigdll.dll is not big"; exit 1; }
+head -c $((2560 * 1024)) "$OUT/big.exe" > "$OUT/bigcut.exe"
+head -c $((2560 * 1024)) /dev/zero > "$OUT/bignull.exe"
+make_fat "$OUT/esp-test.img" tests/STARTUP-TEST.TXT "$OUT"/big*.exe "$OUT"/bigdll*.dll
 python3 tools/mkgpt.py "$OUT/portals-core-test.img" "$OUT/esp-test.img"
 # Files variant (test.sh, with a FAT32 data disk as D:): file tests, then shutdown.
 make_fat "$OUT/esp-files.img" tests/STARTUP-FILES.TXT
@@ -269,5 +299,5 @@ if command -v xorriso >/dev/null; then
 else
     echo "   (xorriso not installed: skipping the ISO)"
 fi
-rm -f "$OUT/esp.img" "$OUT/esp-test.img" "$OUT/esp-files.img" "$OUT/esp-reg.img" "$OUT/big.exe"
+rm -f "$OUT/esp.img" "$OUT/esp-test.img" "$OUT/esp-files.img" "$OUT/esp-reg.img" "$OUT"/big*.exe "$OUT"/bigdll*.dll
 echo "== done"

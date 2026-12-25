@@ -519,7 +519,10 @@ static int role_user(void)
     HHOOK hk = SetWindowsHookExA(WH_GETMESSAGE, (HOOKPROC)hold_proc, NULL, htid);
     check("UIPI: SetWindowsHookEx into its thread", !hk && GetLastError() == ERROR_ACCESS_DENIED, "%lu", GetLastError());
     check("UIPI: a harmless notification still passes (WM_NULL)", PostMessageA(w, WM_NULL, 0, 0), "%lu", GetLastError());
-    check("UIPI: the message the window opted in passes (ChangeWindowMessageFilterEx)", PostMessageA(w, WM_USER + 2, 7, 0), "%lu", GetLastError());
+    BOOL passed = PostMessageA(w, WM_USER + 2, 7, 0);
+    DWORD perr = GetLastError();
+    Sleep(300);                                            /* both programs print unbuffered: the holder's line first, not mixed with ours */
+    check("UIPI: the message the window opted in passes (ChangeWindowMessageFilterEx)", passed, "%lu", perr);
     BOOL (WINAPI *filt)(HWND, UINT, DWORD, void *) = (void *)GetProcAddress(u32m, "ChangeWindowMessageFilterEx");
     check("UIPI: only the window's owner changes its filter", filt && !filt(w, WM_USER + 1, 1, NULL), "");
     return result("user");

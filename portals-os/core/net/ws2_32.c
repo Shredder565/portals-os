@@ -8,7 +8,8 @@
  * this file only translates Winsock types and errors.
  *   - AF_INET and AF_INET6 (sockaddr_in6, IPV6_V6ONLY on by default as on
  *     Windows; off: v4-mapped addresses reach IPv4 peers).
- *   - SOCKET = kernel socket number + 0x100 (never 0, never INVALID_SOCKET).
+ *   - SOCKET = a handle (sockobj.h), as on Windows; overlapped calls and
+ *     WSA events are in win32/ws2_32/user/ws2ext.c.
  *   - Errors go to the thread's last error (TEB LastErrorValue, gs:[0x68]),
  *     which WSAGetLastError and GetLastError both read, as on Windows.
  *   - getaddrinfo (AF_UNSPEC / AF_INET / AF_INET6, A + AAAA, RFC 6724
@@ -31,6 +32,7 @@ typedef unsigned long long u64;
 typedef long long s64;
 typedef struct { const char *name; void *addr; } export_t;
 #else
+#define WS2_ORDINALS_IMPL
 #include "../src/user/user.h"                             /* export_t, USER_DLL, teb() */
 #endif
 typedef u64 SOCKET;
@@ -41,7 +43,7 @@ typedef unsigned short wchar;
 #define INVALID_SOCKET (~(SOCKET)0)
 #define SOCKET_ERROR   (-1)
 #define SOCK_BASE      0x100
-#define SOCK_COUNT     64
+#define SOCK_COUNT     256
 #define AF_UNSPEC      0
 #define AF_INET        2
 #define AF_INET6       23
@@ -152,7 +154,14 @@ static int wsa_error(s64 err)                            /* negative errno -> WS
 static int fail(s64 r) { set_err(wsa_error(r)); return SOCKET_ERROR; }
 static u16 swap16(u16 v) { return (u16)(v << 8 | v >> 8); }
 static u32 swap32(u32 v) { return v >> 24 | (v >> 8 & 0xFF00) | (v << 8 & 0xFF0000) | v << 24; }
+#ifdef WS2_HOST
 static s64 sd(SOCKET s) { return (s >= SOCK_BASE && s < SOCK_BASE + SOCK_COUNT) ? (s64)(s - SOCK_BASE) : -1; }
+#else
+/* a SOCKET is a handle (sockobj.h); the kernel's calls take it as it is */
+#include "sockobj.h"
+USER_SYSCALL(ws2_sockobj, 0x1840);
+static s64 sd(SOCKET s) { return s >= SOCK_COUNT && s < 0x80000000u && ws2_sockobj((u64)SO_IS, s) == 1 ? (s64)s : -1; }
+#endif
 #define GET_SD(s) s64 k_ = sd(s); if (k_ < 0) { set_err(WSAENOTSOCK); return SOCKET_ERROR; }
 static void bcopy_(void *d, const void *s, int n) { u8 *a = d; const u8 *b = s; while (n-- > 0) *a++ = *b++; }
 static void bzero_(void *d, int n) { u8 *a = d; while (n-- > 0) *a++ = 0; }
@@ -351,9 +360,15 @@ static SOCKET WSAAPI ws_socket(int af, int type, int proto)
     (void)proto;
     if (af != AF_INET && af != AF_INET6) { set_err(WSAEAFNOSUPPORT); return INVALID_SOCKET; }
     if (type != 1 && type != 2) { set_err(WSAESOCKTNOSUPPORT); return INVALID_SOCKET; }
+#ifdef WS2_HOST
     s64 r = sys(NET_SYS_SOCKET, (u64)type, (u64)af, 0, 0);
     if (r < 0) { fail(r); return INVALID_SOCKET; }
     return (SOCKET)r + SOCK_BASE;
+#else
+    s64 r = (s64)ws2_sockobj((u64)SO_OPEN, (u64)type, (u64)af);
+    if (r < 0) { fail(r); return INVALID_SOCKET; }
+    return (SOCKET)r;
+#endif
 }
 
 static int WSAAPI ws_closesocket(SOCKET s) { GET_SD(s); s64 r = sys(NET_SYS_CLOSE, (u64)k_, 0, 0, 0); return r < 0 ? fail(r) : 0; }
@@ -386,7 +401,11 @@ static SOCKET WSAAPI ws_accept(SOCKET s, void *addr, int *len)
     s64 r = sys(NET_SYS_ACCEPT_SA, (u64)k, (u64)&a, 0, 0);
     if (r < 0) { fail(r); return INVALID_SOCKET; }
     write_addr(addr, len, &a);
+#ifdef WS2_HOST
     return (SOCKET)r + SOCK_BASE;
+#else
+    return (SOCKET)r;
+#endif
 }
 
 static int WSAAPI ws_connect(SOCKET s, const void *name, int len)
@@ -408,10 +427,19 @@ static int WSAAPI ws_send(SOCKET s, const char *buf, int len, int flags)
 
 static int WSAAPI ws_recv(SOCKET s, char *buf, int len, int flags)
 {
-    (void)flags;                                          /* MSG_PEEK / MSG_WAITALL: not yet */
     GET_SD(s);
-    s64 r = sys(NET_SYS_RECVFROM, (u64)k_, (u64)buf, (u64)(len < 0 ? 0 : len), 0);
-    return r < 0 ? fail(r) : (int)r;
+    if (len < 0) len = 0;
+    if (flags & 2) {                                      /* MSG_PEEK */
+        s64 r = sys(NET_SYS_RECVFROM, (u64)k_, (u64)buf, (u64)len | 1ull << 62, 0);
+        return r < 0 ? fail(r) : (int)r;
+    }
+    int done = 0;
+    for (;;) {
+        s64 r = sys(NET_SYS_RECVFROM, (u64)k_, (u64)buf + (u64)done, (u64)(len - done), 0);
+        if (r < 0) return done ? done : fail(r);
+        done += (int)r;
+        if (!(flags & 8) || !r || done >= len) return done;   /* MSG_WAITALL: until the buffer is full */
+    }
 }
 
 static int WSAAPI ws_sendto(SOCKET s, const char *buf, int len, int flags, const void *to, int tolen)
@@ -426,11 +454,10 @@ static int WSAAPI ws_sendto(SOCKET s, const char *buf, int len, int flags, const
 
 static int WSAAPI ws_recvfrom(SOCKET s, char *buf, int len, int flags, void *from, int *fromlen)
 {
-    (void)flags;
     GET_SD(s);
     net_sysaddr a;
     bzero_(&a, sizeof a);
-    s64 r = sys(NET_SYS_RECVFROM_SA, (u64)k_, (u64)buf, (u64)(len < 0 ? 0 : len), (u64)&a);
+    s64 r = sys(NET_SYS_RECVFROM_SA, (u64)k_, (u64)buf, (u64)(len < 0 ? 0 : len) | (u64)(flags >> 1 & 1) << 62, (u64)&a);
     if (r < 0) return fail(r);
     if (a.family) write_addr(from, fromlen, &a);
     return (int)r;
@@ -497,10 +524,10 @@ static int WSAAPI ws_select(int nfds, fd_set *rd, fd_set *wr, fd_set *ex, const 
     (void)nfds;
     u32 arr[2 * SOCK_COUNT];
     int n = 0;
-    fd_set *sets[3] = { rd, wr, ex };
+    fd_set *sets[3] = { rd, wr, ex };                     /* (fd_array may be longer: FD_SETSIZE is the program's) */
     for (int k = 0; k < 3; k++) {
         if (!sets[k]) continue;
-        for (u32 i = 0; i < sets[k]->fd_count && i < 64; i++) {
+        for (u32 i = 0; i < sets[k]->fd_count && i < SOCK_COUNT; i++) {
             s64 s = sd(sets[k]->fd_array[i]);
             if (s < 0) { set_err(WSAENOTSOCK); return SOCKET_ERROR; }
             int j = 0;
@@ -907,7 +934,8 @@ static const struct { u16 ordinal; const char *name; } ordinals[] = {
     { 11, "inet_addr" }, { 12, "inet_ntoa" }, { 13, "listen" }, { 14, "ntohl" }, { 15, "ntohs" },
     { 16, "recv" }, { 17, "recvfrom" }, { 18, "select" }, { 19, "send" }, { 20, "sendto" },
     { 21, "setsockopt" }, { 22, "shutdown" }, { 23, "socket" }, { 52, "gethostbyname" },
-    { 57, "gethostname" }, { 111, "WSAGetLastError" }, { 112, "WSASetLastError" },
+    { 51, "gethostbyaddr" }, { 53, "getprotobyname" }, { 54, "getprotobynumber" }, { 55, "getservbyname" }, { 56, "getservbyport" },
+    { 57, "gethostname" }, { 101, "WSAAsyncSelect" }, { 111, "WSAGetLastError" }, { 112, "WSASetLastError" },
     { 115, "WSAStartup" }, { 116, "WSACleanup" }, { 151, "__WSAFDIsSet" }, { 0, NULL_ }
 };
 

@@ -28,7 +28,7 @@ if [ "${D3D_QEMU_ONLY:-0}" != 1 ]; then
     "$H/sm3test" || rc=1
     "$H/dxbctest" || rc=1
     # our DLLs, as build.sh builds them (same sources and flags)
-    PGLCORE=(sw_drv sw_exec sw_jit sw_tex glsl_pp glsl_parse glsl_gen ir_build pgl_util plat_win32)
+    PGLCORE=(sw_drv sw_exec sw_jit sw_tex glsl_pp glsl_parse glsl_gen ir_build pgl_util plat_win32 gen9_sys gen9_drv gen9_comp gen9_tile)
     DF=(-std=gnu11 -O3 -msse2 -fno-math-errno -fno-strict-aliasing -fno-trapping-math -Wall -Wno-clobbered -Wno-attributes -I"$core/win32/opengl/src" -I"$core/win32/d3d9" -I"$core/win32/d3d11")
     csrc=(); for f in "${PGLCORE[@]}"; do csrc+=("$core/win32/opengl/src/$f.c"); done
     if "$CC" "${DF[@]}" -shared -static-libgcc -s -o "$H/dll/d3d9.dll" "$core"/win32/d3d9/*.c "${csrc[@]}" "$core/win32/d3d9/d3d9.def" -Wl,--out-implib,"$H/dll/libd3d9.a" -lgdi32 -luser32 -ldxguid -luuid 2>"$H/dll.log" &&

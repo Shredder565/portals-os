@@ -397,6 +397,14 @@ static u64 tls_index_used;
 static u8 *thread_tebs[MAX_THREADS];                       /* live threads (for TLS of DLLs loaded later) */
 static int n_threads;
 
+static int teb_alive(u8 *t);
+void ldr_each_thread(void (*fn)(u8 *teb, void *ctx), void *ctx)
+{
+    ldr_lock();
+    for (int i = 0; i < n_threads; i++) if (thread_tebs[i] && teb_alive(thread_tebs[i])) fn(thread_tebs[i], ctx);
+    ldr_unlock();
+}
+
 static tls_dir *tls_of(ldr_mod *m)
 {
     if (m->builtin || m->is_data) return NULL;
@@ -493,6 +501,77 @@ static char user_dirs[8][264];                             /* AddDllDirectory */
 static u32 default_search;                                 /* SetDefaultDllDirectories */
 
 static ldr_mod *load_dll(const char *name, int static_load, u32 flags, const char *dll_dir_hint, u32 *err);
+/* ---- a trace of the calls to the built-in DLLs, for finding out why a program does not work ------
+ * With PORTALS_TRACE=1 in its environment ("set PORTALS_TRACE=1" in the kernel's shell), every
+ * call of a program or its DLLs to one of our functions is written to the console: the name, four
+ * arguments (text where they point to some) and the last error at that moment. The C runtime
+ * is left out unless PORTALS_TRACE=2, locks, heaps and the like unless it is 3. */
+int ldr_tracing;                                           /* 0, 1 or 2 */
+#define tracing ldr_tracing
+typedef struct { void *real; const char *name; } trace_ent;
+void trace_common(void);
+__asm__(".text\n.globl trace_common\ntrace_common:\n"
+        " push %rcx\n push %rdx\n push %r8\n push %r9\n push %r10\n sub $0x80, %rsp\n"
+        " movdqu %xmm0, 0x20(%rsp)\n movdqu %xmm1, 0x30(%rsp)\n movdqu %xmm2, 0x40(%rsp)\n movdqu %xmm3, 0x50(%rsp)\n movq %rax, 0x60(%rsp)\n"
+        " mov %r10, %rcx\n lea 0x80(%rsp), %rdx\n call trace_log\n"
+        " movdqu 0x20(%rsp), %xmm0\n movdqu 0x30(%rsp), %xmm1\n movdqu 0x40(%rsp), %xmm2\n movdqu 0x50(%rsp), %xmm3\n movq 0x60(%rsp), %rax\n"
+        " add $0x80, %rsp\n pop %r10\n pop %r9\n pop %r8\n pop %rdx\n pop %rcx\n jmp *(%r10)\n");
+static int trace_text(u64 a, char *o, size_t n, int wide)
+{
+    u8 mbi[48];
+    o[0] = 0;
+    if (a < 0x10000 || a >> 47 || sys_vm_query(a, mbi) == ~0ull || *(u32 *)(mbi + 32) != 0x1000 || (*(u32 *)(mbi + 36) & 0x101)) return 0;
+    u64 left = *(u64 *)mbi + *(u64 *)(mbi + 24) - a;
+    size_t k = 0;
+    for (size_t i = 0; i < n - 1 && (i + 1) * (wide ? 2 : 1) <= left; i++) {
+        u32 c = wide ? ((const wchar *)a)[i] : ((const u8 *)a)[i];
+        if (!c) break;
+        if (c < 32 && c != 10 && c != 13 && c != 9) { k = 0; break; }
+        o[k++] = c < 32 || c > 126 ? '.' : (char)c;
+    }
+    o[k] = 0;
+    return k >= 2;
+}
+__attribute__((used)) void trace_log(const trace_ent *e, const u64 *saved)
+{
+    u32 err = TEB_LAST_ERROR(teb());
+    char t[4][64];
+    u64 a[4] = { saved[4], saved[3], saved[2], saved[1] };
+    char line[420];
+    size_t o = (size_t)fmt_snprintf(line, sizeof line, "[trace %x] %s(", (u32)*(u64 *)(teb() + 0x48), e->name);
+    for (int i = 0; i < 4 && o < 380; i++) {
+        const char *q = trace_text(a[i], t[i], sizeof t[i], 0) ? "" : trace_text(a[i], t[i], sizeof t[i], 1) ? "L" : NULL;
+        o += (size_t)(q ? fmt_snprintf(line + o, sizeof line - o, "%s%s\"%s\"", i ? ", " : "", q, t[i]) : fmt_snprintf(line + o, sizeof line - o, "%s%llx", i ? ", " : "", a[i]));
+    }
+    if (o > sizeof line - 40) o = sizeof line - 40;
+    o += (size_t)fmt_snprintf(line + o, sizeof line - o, ") from %llx err=%u\n", saved[5], err);
+    con_write(line, o < sizeof line ? o : sizeof line - 1);
+    TEB_LAST_ERROR(teb()) = err;
+}
+static void *trace_thunk(ldr_mod *dep, const char *name, void *addr)
+{
+    static u8 *page;
+    static u32 used;
+    const char *d = dep->builtin->name;
+    if (tracing < 2 && (!strncmp(d, "ucrt", 4) || !strncmp(d, "msvc", 4) || !strncmp(d, "vcrun", 5) || !strncmp(d, "api-ms-win-crt", 14))) return addr;
+    if (!strncmp(d, "ucrt", 4) || !strncmp(d, "msvc", 4)) { u8 mbi[48]; sys_vm_query((u64)addr, mbi); if (!(*(u32 *)(mbi + 36) & 0xF0)) return addr; }     /* a variable */
+    /* what would drown the rest (all of it with 3) */
+    static const char *const noisy[] = { "CriticalSection", "Heap", "Fls", "Tls", "LastError", "SRWLock", "MultiByte", "WideChar", "QueryPerf", "SystemTime", "ConditionVar", "GetTickCount", "SwitchToThread", "GetCurrent", NULL };
+    for (int i = 0; tracing < 3 && noisy[i]; i++) if (strstr(name, noisy[i])) return addr;
+    trace_ent *e = proc_alloc(sizeof *e);
+    char *n = proc_alloc(strlen(name) + 1);
+    if (!e || !n) return addr;
+    e->real = addr; e->name = strcpy(n, name);
+    if (!page || used + 32 > 65536) { page = (u8 *)sys_vm_alloc(0, 65536, 0x3000, 0x40); used = 0; if (!page) return addr; }
+    u8 *c = page + used, *r = c;
+    used += 32;
+    *c++ = 0x49; *c++ = 0xBA; memcpy(c, &e, 8); c += 8;     /* mov r10, e */
+    void *tc = (void *)trace_common;
+    *c++ = 0x49; *c++ = 0xBB; memcpy(c, &tc, 8); c += 8;    /* mov r11, trace_common */
+    *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                  /* jmp r11 */
+    return r;
+}
+
 static void *get_export(ldr_mod *m, const char *name, u32 ord, int depth, u32 *err);
 static void release(ldr_mod *m);
 int ldr_init_module(ldr_mod *m);
@@ -619,6 +698,7 @@ static int snap_imports(ldr_mod *m, int lenient)
                 fname = (const char *)(m->base + (u32)lookup[i] + 2);
                 if (dep) addr = get_export(dep, fname, *(u16 *)(m->base + (u32)lookup[i]) | 0x80000000u, 0, &e2);
             }
+            if (addr && tracing && dep->builtin && !(lookup[i] >> 63)) addr = trace_thunk(dep, fname, addr);
             if (!addr) {
                 if (dep && !dep->builtin && !lenient) {
                     if ((uintptr_t)fname < 0x10000) kprintf("[portals] %s: %s has no ordinal %u\n", m->name_a, dllname, (unsigned)(uintptr_t)fname);
@@ -744,13 +824,14 @@ static ldr_mod *load_dll(const char *name, int static_load, u32 flags, const cha
         m = find_loaded_name(l);
         if (m) { if (!m->builtin && !m->is_exe) m->refs++; return m; }
         const dll_t *d = find_dll(l);
+        if (d && !strncmp(l, "vcruntime", 9) && (m = search_and_map(b, static_load, flags, hint, err))) d = NULL;     /* the program's own copy goes first */
         if (d) {
             m = builtin_module(d);
             if (!m) *err = ERROR_NOT_ENOUGH_MEMORY;
             return m;
         }
         if (mapped) strcpy(b, l);                          /* an API set resolved to a DLL file */
-        m = search_and_map(b, static_load, flags, hint, err);
+        if (!m) m = search_and_map(b, static_load, flags, hint, err);
     } else {
         char full[264];
         absolute(nm, full, sizeof full);
@@ -906,6 +987,9 @@ static void register_thread(u8 *t)
  * initialise them. Returns 0, or an NTSTATUS to end the process with. */
 u32 ldr_process_init(u8 *image, u8 *peb)
 {
+    extern const char *env_get(const char *name);
+    const char *tr = env_get("PORTALS_TRACE");
+    tracing = tr && *tr >= '1' ? *tr - '0' : 0;
     ldr = proc_alloc(sizeof *ldr);
     if (!ldr) return 0xC0000017;
     memset(ldr, 0, sizeof *ldr);
@@ -959,6 +1043,7 @@ void ldr_thread_attach(void)
 }
 
 void fls_thread_exit(void);                                /* k32x.c */
+void tls_thread_exit(void);                                /* kernel32.c */
 void ldr_thread_detach(void)
 {
     if (!ldr) return;
@@ -974,6 +1059,7 @@ void ldr_thread_detach(void)
     FOR_MODS(m) tls_block_free(t, m);
     for (int i = 0; i < n_threads; i++) if (thread_tebs[i] == t) thread_tebs[i] = NULL;
     ldr_unlock();
+    tls_thread_exit();
 }
 
 /* ExitProcess: TLS callbacks and DllMain(DLL_PROCESS_DETACH), newest first. */
@@ -1064,7 +1150,11 @@ void *WINAPI GetProcAddress(void *h, const char *name)
     u32 err = ERROR_PROC_NOT_FOUND;
     if (!m || m->is_data) err = ERROR_MOD_NOT_FOUND;
     else if ((uintptr_t)name < 0x10000) r = get_export(m, NULL, (u32)(uintptr_t)name, 0, &err);
-    else r = get_export(m, name, 0, 0, &err);
+    else {
+        r = get_export(m, name, 0, 0, &err);
+        if (r && tracing && m && m->builtin) r = trace_thunk(m, name, r);
+        else if (tracing && !r) kprintf("[trace] GetProcAddress %s: not found\n", name);
+    }
     ldr_unlock();
     if (!r) set_err(err);
     return r;

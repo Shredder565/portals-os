@@ -107,9 +107,9 @@ class Run:
         p = self.ser.wait_for(until, timeout, mark)
         if p < 0:
             return None, time.time() - t0
-        out = self.ser.text()[p:].split("\n")[0].strip()
         prog = line.split()[0]
         self.ser.wait_for("[portals] %s.exe exited" % prog, 30, mark)
+        out = self.ser.text()[p:].split("\n")[0].strip()          # (after the end: the line may have arrived in pieces)
         return out, time.time() - t0
 
     def run(self):

@@ -171,12 +171,35 @@ LRESULT send_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 static int sent_depth;
+/* A message the kernel (or another thread) sent. Changes of place, size and visibility come as WM_MOVE, WM_SIZE and
+ * WM_SHOWWINDOW; Windows announces them with WM_WINDOWPOSCHANGED as well, and some programs only look at that one. */
+typedef struct { HWND hwnd, after; int x, y, cx, cy; UINT flags; } WINDOWPOS_;
+static void pos_changed(HWND h, UINT what)
+{
+    RECT r;
+    WINDOWPOS_ p = { h, NULL, 0, 0, 0, 0, what | 0x0014 };                   /* SWP_NOZORDER | SWP_NOACTIVATE */
+    if (!SYS(NtGetRect, h, 1, &r)) return;
+    HWND par = (HWND)SYS(NtQuery, Q_GETPARENT, h);
+    if (par && ((LONG)SYS(NtGetLong, h, (u64)(s64)-16, 4) & WS_CHILD)) SYS(NtMapPoints, 0, par, &r, 2);
+    p.x = r.left; p.y = r.top; p.cx = r.right - r.left; p.cy = r.bottom - r.top;
+    send_msg(h, 0x0047, 0, (LPARAM)&p);
+}
+static void deliver(const MSG *m)
+{
+    /* (not for hidden windows: the first WM_SIZE and WM_MOVE of a new window come without it) */
+    int seen = (m->message == WM_SIZE || m->message == WM_MOVE) && ((LONG)SYS(NtGetLong, m->hwnd, (u64)(s64)-16, 4) & WS_VISIBLE);
+    if (!seen) { }
+    else if (m->message == WM_SIZE) pos_changed(m->hwnd, 0x0002);                 /* SWP_NOMOVE */
+    else if (m->message == WM_MOVE) pos_changed(m->hwnd, 0x0001);            /* SWP_NOSIZE */
+    send_msg(m->hwnd, m->message, m->wParam, m->lParam);
+    if (m->message == WM_SHOWWINDOW) pos_changed(m->hwnd, 0x0003 | (m->wParam ? 0x0040 : 0x0080));      /* SWP_SHOWWINDOW, SWP_HIDEWINDOW */
+}
 void deliver_sent(void)
 {
     if (sent_depth > 32) return;
     sent_depth++;
     MSG m;
-    while (SYS(NtGetMessage, &m, 0, 0, 0, GMF_SENT_ONLY | GMF_REMOVE, 0) == GM_SENT) send_msg(m.hwnd, m.message, m.wParam, m.lParam);
+    while (SYS(NtGetMessage, &m, 0, 0, 0, GMF_SENT_ONLY | GMF_REMOVE, 0) == GM_SENT) deliver(&m);
     sent_depth--;
 }
 
@@ -633,7 +656,7 @@ BOOL WINAPI GetMessageW(MSG *m, HWND h, UINT lo, UINT hi)
     for (;;) {
         m->message = WM_QUIT; m->wParam = 0; m->hwnd = NULL;
         u64 r = SYS(NtGetMessage, m, h, lo, hi, GMF_REMOVE | GMF_WAIT, 0);
-        if (r == GM_SENT) { send_msg(m->hwnd, m->message, m->wParam, m->lParam); continue; }
+        if (r == GM_SENT) { deliver(m); continue; }
         if (r == GM_MSG) { clip_fix_message(m); return m->message != WM_QUIT; }
         m->message = WM_QUIT;
         return FALSE;                               /* GM_QUIT (or the thread is being ended) */
@@ -647,7 +670,7 @@ static BOOL WINAPI PeekMessageW(MSG *m, HWND h, UINT lo, UINT hi, UINT flags)
     if (tick_ms() - last_flush > 50) { proc_flush_stdout(); last_flush = tick_ms(); }
     for (;;) {
         u64 r = SYS(NtGetMessage, m, h, lo, hi, (flags & PM_REMOVE) ? GMF_REMOVE : 0, 0);
-        if (r == GM_SENT) { send_msg(m->hwnd, m->message, m->wParam, m->lParam); continue; }
+        if (r == GM_SENT) { deliver(m); continue; }
         if (r == GM_MSG && (flags & PM_REMOVE)) clip_fix_message(m);
         return r != GM_NONE;
     }
@@ -658,7 +681,7 @@ static BOOL WINAPI WaitMessage(void)
     MSG m;
     for (;;) {
         u64 r = SYS(NtGetMessage, &m, 0, 0, 0, GMF_NOWAIT_INPUT, 0);
-        if (r == GM_SENT) { send_msg(m.hwnd, m.message, m.wParam, m.lParam); continue; }
+        if (r == GM_SENT) { deliver(&m); continue; }
         return TRUE;
     }
 }
@@ -680,7 +703,7 @@ static DWORD WINAPI MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DWORD
         }
         u64 slice = n ? 10 : left;                            /* with handles: look at both every 10 ms */
         u64 r = SYS(NtGetMessage, &m, 0, 0, 0, GMF_NOWAIT_INPUT, slice ? slice : 0);
-        if (r == GM_SENT) { send_msg(m.hwnd, m.message, m.wParam, m.lParam); continue; }
+        if (r == GM_SENT) { deliver(&m); continue; }
         if (r != GM_NONE) return n;                           /* WAIT_OBJECT_0 + nCount: input */
     }
 }

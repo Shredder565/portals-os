@@ -169,8 +169,6 @@ static DWORD image_name(HANDLE h, wchar *buf, DWORD n, int base)
     buf[i] = 0;
     return i;
 }
-static DWORD WINAPI K32GetModuleBaseNameW(HANDLE h, void *mod, wchar *buf, DWORD n) { (void)mod; return image_name(h, buf, n, 1); }
-static DWORD WINAPI K32GetModuleFileNameExW(HANDLE h, void *mod, wchar *buf, DWORD n) { (void)mod; return image_name(h, buf, n, 0); }
 static DWORD WINAPI K32GetProcessImageFileNameW(HANDLE h, wchar *buf, DWORD n) { return image_name(h, buf, n, 0); }
 static DWORD name_a(HANDLE h, char *buf, DWORD n, int base)
 {
@@ -180,8 +178,6 @@ static DWORD name_a(HANDLE h, char *buf, DWORD n, int base)
     buf[k] = 0;
     return (DWORD)k;
 }
-static DWORD WINAPI K32GetModuleBaseNameA(HANDLE h, void *mod, char *buf, DWORD n) { (void)mod; return name_a(h, buf, n, 1); }
-static DWORD WINAPI K32GetModuleFileNameExA(HANDLE h, void *mod, char *buf, DWORD n) { (void)mod; return name_a(h, buf, n, 0); }
 static DWORD WINAPI K32GetProcessImageFileNameA(HANDLE h, char *buf, DWORD n) { return name_a(h, buf, n, 0); }
 static BOOL WINAPI QueryFullProcessImageNameW(HANDLE h, DWORD flags, wchar *buf, DWORD *n)
 {
@@ -218,17 +214,17 @@ static BOOL WINAPI K32GetPerformanceInfo(PERFINFO_ *p, DWORD cb)
 
 #define E(n) { #n, (void *)n }
 static const export_t psapi_k32[] = {
-    E(CreateToolhelp32Snapshot), E(K32EnumProcesses), E(K32GetModuleBaseNameA), E(K32GetModuleBaseNameW), E(K32GetModuleFileNameExA),
-    E(K32GetModuleFileNameExW), E(K32GetPerformanceInfo), E(K32GetProcessImageFileNameA), E(K32GetProcessImageFileNameW),
+    E(CreateToolhelp32Snapshot), E(K32EnumProcesses),
+    E(K32GetPerformanceInfo), E(K32GetProcessImageFileNameA), E(K32GetProcessImageFileNameW),
     E(K32GetProcessMemoryInfo), E(Module32FirstW), E(Module32NextW), E(Process32First), E(Process32FirstW), E(Process32Next),
     E(Process32NextW), E(QueryFullProcessImageNameA), E(QueryFullProcessImageNameW),
     { NULL, NULL }
 };
 USER_DLL(psapi_k32, "kernel32.dll", psapi_k32);
 static const export_t psapi_exports[] = {
-    { "EnumProcesses", (void *)K32EnumProcesses }, { "GetModuleBaseNameA", (void *)K32GetModuleBaseNameA },
-    { "GetModuleBaseNameW", (void *)K32GetModuleBaseNameW }, { "GetModuleFileNameExA", (void *)K32GetModuleFileNameExA },
-    { "GetModuleFileNameExW", (void *)K32GetModuleFileNameExW }, { "GetPerformanceInfo", (void *)K32GetPerformanceInfo },
+    { "EnumProcesses", (void *)K32EnumProcesses },
+   
+    { "GetPerformanceInfo", (void *)K32GetPerformanceInfo },
     { "GetProcessImageFileNameA", (void *)K32GetProcessImageFileNameA }, { "GetProcessImageFileNameW", (void *)K32GetProcessImageFileNameW },
     { "GetProcessMemoryInfo", (void *)K32GetProcessMemoryInfo },
     { NULL, NULL }

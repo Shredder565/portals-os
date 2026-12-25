@@ -20,34 +20,51 @@
 #define VEC_TLB 0x33
 
 static volatile int ap_ready;
-static volatile u32 tlb_acks;
+static volatile u64 tlb_seq;                   /* the newest request */
 
 void sched_start_ap(void);
 
 static void tlb_ipi(int v, void *ctx)
 {
     (void)v; (void)ctx;
+    u64 seq = __atomic_load_n(&tlb_seq, __ATOMIC_SEQ_CST);      /* read before the flush: it covers everything up to here */
     __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
-    __atomic_add_fetch(&tlb_acks, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&this_cpu()->tlb_done, seq, __ATOMIC_SEQ_CST);
 }
 
 /* Flush the TLB of every other CPU that may run process p (p NULL: all).
- * Call without spinlocks held and with interrupts on. */
+ * Call without spinlocks held and with interrupts on. One at a time: a CPU
+ * that waits for its turn still answers the others' requests. There is no
+ * giving up: the pages are reused afterwards, and a CPU that still has the
+ * old translation would read and write someone else's memory. (There was a
+ * limit of a second once. A virtual machine whose host stops it for that
+ * long ran into it, and late answers counted for the next request.) */
 void tlb_shootdown(process_t *p)
 {
+    static volatile u32 busy;
     if (n_cpus < 2) return;
+    while (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) while (busy) cpu_relax();
     percpu_t *me = this_cpu();
-    u32 want = 0;
-    tlb_acks = 0;
+    u64 seq = __atomic_add_fetch(&tlb_seq, 1, __ATOMIC_SEQ_CST);
+    u32 asked = 0;
     for (int i = 0; i < n_cpus; i++) {
         percpu_t *c = &cpus[i];
         if (!c->online || c == me) continue;
         thread_t *t = c->current;
         if (p && (!t || t->proc != p)) continue;
-        want++;
+        asked |= 1u << i;
         lapic_send_ipi(c->apic_id, 0x4000 | VEC_TLB);
     }
-    for (u64 end = rdtsc_() + g_tsc_hz / 10; tlb_acks < want && rdtsc_() < end; ) cpu_relax();
+    for (int i = 0; i < n_cpus; i++) {
+        if (!(asked & 1u << i)) continue;
+        for (u64 spins = 1; cpus[i].tlb_done < seq; spins++) {
+            extern int panicking;
+            if (panicking || !cpus[i].online) break;                       /* stopped for good, or parked (it flushes when it comes back) */
+            if (!(spins & 0xFFFFFF)) lapic_send_ipi(cpus[i].apic_id, 0x4000 | VEC_TLB);     /* lost? ask again */
+            cpu_relax();
+        }
+    }
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
 }
 
 /* 64-bit entry of an application processor (from the trampoline). */

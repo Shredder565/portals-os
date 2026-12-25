@@ -4,9 +4,13 @@
  * _write, _lseek, _close...), _stat, _findfirst, remove, rename, _mkdir,
  * _getcwd... on the Win32 file API in files.c.
  *
- * Descriptors 0, 1, 2 are the console and stay with msvcrt.c (so do the
- * stdin/stdout/stderr streams of its _iob); msvcrt.c passes every other
- * FILE * and descriptor here. Text mode works like Microsoft's runtime:
+ * Descriptors 0, 1, 2 are the standard handles the program was started with:
+ * the console, a file or a pipe (more descriptors may be inherited from a
+ * parent's C runtime: STARTUPINFO.lpReserved2). stdin, stdout and stderr are
+ * streams on them; the program sees them as the FILEs in msvcrt.c's _iob.
+ * stdout to the console is written at the end of each line (or before the
+ * program waits, reads or ends); to a file or pipe when the buffer is full;
+ * stderr at once. Text mode works like Microsoft's runtime:
  * "\n" is written as "\r\n" and "\r\n" reads back as "\n" (a Ctrl+Z ends
  * a text file); binary mode ("b", _O_BINARY) passes bytes unchanged.
  * Streams keep their buffer in the file's own bytes, so ftell/fseek are
@@ -44,8 +48,9 @@ typedef void *HANDLE;
 #define INVALID ((HANDLE)~0ull)
 
 static void set_errno(int e) { TEB_ERRNO(teb()) = e; }
-static int errno_of(u32 w)
+static int errno_of(u32 w)                                    /* also makes it GetLastError(), which programs look at too */
 {
+    if (w) TEB_LAST_ERROR(teb()) = w;
     switch (w) {
     case 2: case 3: case 15: case 18: case 123: case 161: return ENOENT;
     case 5: case 19: case 32: case 33: return EACCES;
@@ -78,22 +83,28 @@ static int narrow(const wchar *w, char *out, size_t size)
 #define FD_APPEND 2
 #define FD_TEXT   4
 #define FD_EOF    8
+#define FD_DEV    16                                            /* the console or a pipe: no position */
+#define FD_CON    32                                            /* the console: "\n" is enough for it */
+#define FD_NOINH  64
 typedef struct { HANDLE h; int flags; } fd_t;
 static fd_t fds[MAX_FD];
 static ulock_t fd_lock;
 
+static int dev_flags(HANDLE h) { u32 t = k32f_GetFileType(h); return t == 2 ? FD_DEV | (f_is_console(h) ? FD_CON : 0) : t == 3 ? FD_DEV : 0; }
+
 static int fd_new(HANDLE h, int flags)
 {
+    flags |= dev_flags(h);
     ulock(&fd_lock);
     int fd = -1;
-    for (int i = 3; i < MAX_FD; i++) if (!(fds[i].flags & FD_OPEN)) { fds[i].h = h; fds[i].flags = flags | FD_OPEN; fd = i; break; }
+    for (int i = 0; i < MAX_FD; i++) if (!(fds[i].flags & FD_OPEN)) { fds[i].h = h; fds[i].flags = flags | FD_OPEN; fd = i; break; }
     uunlock(&fd_lock);
     if (fd < 0) set_errno(EMFILE);
     return fd;
 }
 static fd_t *fd_get(int fd)
 {
-    if (fd < 3 || fd >= MAX_FD || !(fds[fd].flags & FD_OPEN)) { set_errno(EBADF); return NULL; }
+    if (fd < 0 || fd >= MAX_FD || !(fds[fd].flags & FD_OPEN)) { set_errno(EBADF); return NULL; }
     return &fds[fd];
 }
 void *crtf_get_osfhandle(int fd) { fd_t *d = fd_get(fd); return d ? d->h : INVALID; }
@@ -101,7 +112,7 @@ void *crtf_get_osfhandle(int fd) { fd_t *d = fd_get(fd); return d ? d->h : INVAL
 static int raw_write(fd_t *d, const void *buf, u32 n)
 {
     u32 done = 0;
-    if (d->flags & FD_APPEND) k32f_SetFilePointerEx(d->h, 0, NULL, 2);
+    if ((d->flags & (FD_APPEND | FD_DEV)) == FD_APPEND) k32f_SetFilePointerEx(d->h, 0, NULL, 2);
     if (!k32f_WriteFile(d->h, buf, n, &done, NULL)) return fail_w();
     if (done < n) { set_errno(ENOSPC); return done ? (int)done : -1; }
     return (int)done;
@@ -109,18 +120,21 @@ static int raw_write(fd_t *d, const void *buf, u32 n)
 static int raw_read(fd_t *d, void *buf, u32 n)
 {
     u32 got = 0;
-    if (!k32f_ReadFile(d->h, buf, n, &got, NULL)) return fail_w();
+    if (d->flags & FD_CON) crtf_flush_console();
+    if (!k32f_ReadFile(d->h, buf, n, &got, NULL)) return TEB_LAST_ERROR(teb()) == 109 ? 0 : fail_w();    /* ERROR_BROKEN_PIPE: the end */
     return (int)got;
 }
 static s64 raw_seek(fd_t *d, s64 off, int whence)
 {
     s64 pos;
     if (whence < 0 || whence > 2) { set_errno(EINVAL); return -1; }
+    if (d->flags & FD_DEV) { set_errno(29); return -1; }        /* ESPIPE */
     if (!k32f_SetFilePointerEx(d->h, off, &pos, (u32)whence)) return fail_w();
     d->flags &= ~FD_EOF;
     return pos;
 }
 
+static void std_text(int fd, int text);
 int WINAPI crtf__sopen(const char *path, int oflag, int shflag, int pmode)
 {
     if (!path) { set_errno(EINVAL); return -1; }
@@ -153,23 +167,91 @@ int WINAPI crtf__open_osfhandle(s64 h, int flags) { return fd_new((HANDLE)h, (fl
 
 int WINAPI crtf__close(int fd)
 {
-    if (fd >= 0 && fd < 3) return 0;                            /* the console stays */
     fd_t *d = fd_get(fd);
     if (!d) return -1;
     HANDLE h = d->h;
     ulock(&fd_lock);
     d->flags = 0; d->h = NULL;
     uunlock(&fd_lock);
-    if (sys_close((u64)h) == ~0ull) { set_errno(EBADF); return -1; }
+    if (fd < 3 && std_handle(fd) == (u64)h) STD_HANDLE(fd) = 0;
+    if (!f_is_console(h) && sys_close((u64)h) == ~0ull) { set_errno(EBADF); return -1; }
     return 0;
 }
 
+u64 sys_dup_simple(u64 h, int inherit);                         /* kio.c */
+int WINAPI crtf__dup2(int from, int to)
+{
+    fd_t *d = fd_get(from);
+    if (!d || to < 0 || to >= MAX_FD) { set_errno(EBADF); return -1; }
+    if (from == to) return 0;
+    HANDLE h = f_is_console(d->h) ? d->h : (HANDLE)sys_dup_simple((u64)d->h, 1);
+    if (!h) { set_errno(EMFILE); return -1; }
+    if (to == 1 || to == 2) crtf_flushall();
+    if (fds[to].flags & FD_OPEN) crtf__close(to);
+    ulock(&fd_lock);
+    fds[to].h = h; fds[to].flags = d->flags & ~(FD_EOF | FD_NOINH);
+    uunlock(&fd_lock);
+    if (to < 3) STD_HANDLE(to) = (u64)h;                        /* the runtime keeps the standard handles in step */
+    return 0;
+}
+int WINAPI crtf__dup(int fd)
+{
+    fd_t *d = fd_get(fd);
+    if (!d) return -1;
+    HANDLE h = f_is_console(d->h) ? d->h : (HANDLE)sys_dup_simple((u64)d->h, 1);
+    if (!h) { set_errno(EMFILE); return -1; }
+    return fd_new(h, d->flags & (FD_TEXT | FD_APPEND));
+}
+u32 kio_pipe_pair(u64 out[2], u32 size, int inherit);
+int WINAPI crtf__pipe(int *out, unsigned size, int mode)
+{
+    u64 h[2];
+    if (!out || kio_pipe_pair(h, size, !(mode & O_NOINHERIT))) { set_errno(EMFILE); return -1; }
+    int text = (mode & O_TEXT) || !(mode & O_BINARY) ? FD_TEXT : 0;
+    out[0] = fd_new((HANDLE)h[0], text); out[1] = fd_new((HANDLE)h[1], text);
+    return out[0] < 0 || out[1] < 0 ? -1 : 0;
+}
+int WINAPI crtf__setmode(int fd, int mode)
+{
+    fd_t *d = fd_get(fd);
+    if (!d) return -1;
+    int old = d->flags & FD_TEXT ? O_TEXT : O_BINARY;
+    if (mode != O_BINARY && mode != O_TEXT && mode != 0x10000 && mode != 0x20000 && mode != 0x40000) { set_errno(EINVAL); return -1; }   /* _O_WTEXT, _O_U16TEXT, _O_U8TEXT: our text is UTF-8 */
+    if (mode == O_BINARY) d->flags &= ~FD_TEXT; else d->flags |= FD_TEXT;
+    std_text(fd, mode != O_BINARY);
+    return old;
+}
+int WINAPI crtf__isatty(int fd) { fd_t *d = fd_get(fd); return d ? (d->flags & FD_CON ? 0x40 : 0) : 0; }
+
+/* STARTUPINFO.lpReserved2 for a child: count, flags, handles (the format of Microsoft's runtime). */
+u32 crtf_pack(u8 *out, u32 max)
+{
+    int n = 3;
+    for (int i = 3; i < MAX_FD; i++) if ((fds[i].flags & (FD_OPEN | FD_NOINH)) == FD_OPEN) n = i + 1;
+    u32 size = 4 + (u32)n * 9;
+    if (size > max) return 0;
+    memset(out, 0, size);
+    *(u32 *)out = (u32)n;
+    for (int i = 0; i < n; i++) {
+        int f = fds[i].flags;
+        u64 h = (u64)INVALID;
+        if ((f & (FD_OPEN | FD_NOINH)) == FD_OPEN) {
+            out[4 + i] = (u8)(1 | (f & FD_CON ? 0x40 : f & FD_DEV ? 8 : 0) | (f & FD_APPEND ? 0x20 : 0) | (f & FD_TEXT ? 0x80 : 0));
+            h = (u64)fds[i].h;
+        }
+        memcpy(out + 4 + n + 8 * i, &h, 8);
+    }
+    return size;
+}
+
 /* Text mode: "\n" goes out as "\r\n"; returns the bytes of buf written. */
+#define CRLF(d) (((d)->flags & (FD_TEXT | FD_CON)) == FD_TEXT)
 int crtf_write(int fd, const void *buf, unsigned n)
 {
     fd_t *d = fd_get(fd);
     if (!d) return -1;
-    if (!(d->flags & FD_TEXT)) return raw_write(d, buf, n);
+    if (fd == 1 || fd == 2) crtf_flush_console();
+    if (!CRLF(d)) return raw_write(d, buf, n);
     const char *s = buf;
     char out[1024];
     unsigned i = 0;
@@ -194,11 +276,11 @@ int crtf_read(int fd, void *buf, unsigned n)
     char *b = buf;
     int o = 0;
     for (int i = 0; i < got; i++) {
-        if (b[i] == 0x1A) { d->flags |= FD_EOF; raw_seek(d, i - got, 1); d->flags |= FD_EOF; break; }
+        if (b[i] == 0x1A) { if (!(d->flags & FD_DEV)) raw_seek(d, i - got, 1); d->flags |= FD_EOF; break; }
         if (b[i] == '\r') {
             char nx;
             if (i + 1 < got) { if (b[i + 1] == '\n') continue; }
-            else if (raw_read(d, &nx, 1) == 1) {                  /* a '\r' at the end: look at the next byte */
+            else if (!(d->flags & FD_DEV) && raw_read(d, &nx, 1) == 1) {                  /* a '\r' at the end: look at the next byte */
                 if (nx == '\n') { b[o++] = '\n'; break; }
                 raw_seek(d, -1, 1);
             }
@@ -262,16 +344,41 @@ typedef struct stream {
     int pos, len, size;
     int ungot;                        /* ungetc() character or -1 */
     int eof, err, text, unbuffered;
-    ulock_t lock;
+    ulock_t lock;                     /* recursive: _lock_file */
+    u32 owner; int depth;
     char *buf;
     struct stream *next;
 } stream;
 _Static_assert(__builtin_offsetof(stream, crit) == 0x30, "_FILEX lock at 0x30");
 static stream *streams;
 static ulock_t streams_lock;
+static stream std[3];                                           /* what _iob[0..2] stand for */
+static char std_buf[3][BUFSZ];
+static u8 *iob_base;                                            /* msvcrt.c's _iob: 48 bytes per FILE */
 
-int crtf_is(void *f) { return f && ((stream *)f)->magic == SMAGIC; }
-static stream *S(void *f) { if (!crtf_is(f)) { set_errno(EBADF); return NULL; } return f; }
+static stream *S(void *f)
+{
+    u64 o = (u64)((u8 *)f - iob_base);
+    stream *s = o < 3 * 48 ? &std[o / 48] : f;
+    if (!s || s->magic != SMAGIC) { set_errno(EBADF); return NULL; }
+    return s;
+}
+static void std_text(int fd, int text) { if (fd >= 0 && fd < 3 && std[fd].file == fd) std[fd].text = text; }
+static int s_is_con(stream *s) { return s->file >= 0 && s->file < MAX_FD && (fds[s->file].flags & FD_CON); }
+
+static void s_lock(stream *s)
+{
+    u32 me = current_tid_u();
+    if (s->owner == me) { s->depth++; return; }
+    ulock(&s->lock);
+    s->owner = me; s->depth = 1;
+}
+static void s_unlock(stream *s)
+{
+    if (--s->depth) return;
+    s->owner = 0;
+    uunlock(&s->lock);
+}
 
 static int s_flush_write(stream *s)
 {
@@ -290,6 +397,7 @@ static void s_drop_read(stream *s)
 {
     if (s->mode != 1) return;
     fd_t *d = fd_get(s->file);
+    if (d && (d->flags & FD_DEV)) return;                       /* what a pipe or the console gave cannot go back: keep it */
     s64 back = (s64)(s->len - s->pos) + (s->ungot >= 0 ? 1 : 0);
     if (d && back) raw_seek(d, -back, 1);
     s->pos = s->len = 0; s->ungot = -1; s->mode = 0;
@@ -324,23 +432,61 @@ static int s_getc(stream *s)
 }
 static int s_putraw(stream *s, char c)
 {
-    if (s->mode == 1) s_drop_read(s);
+    if (s->mode == 1) { s_drop_read(s); s->pos = s->len = 0; }
     s->mode = 2;
     s->buf[s->len++] = c;
     if (s->len >= s->size) return s_flush_write(s);
     return 0;
 }
+/* The end of an output call (the lock held): what must not stay in the buffer? */
+static void s_after_write(stream *s, int nl)
+{
+    if (s->unbuffered || (nl && s_is_con(s))) s_flush_write(s);
+}
 static int s_putc(stream *s, int c)
 {
-    if (s->text && c == '\n' && s_putraw(s, '\r')) return EOF;
+    if (s->text && c == '\n' && !s_is_con(s) && s_putraw(s, '\r')) return EOF;
     if (s_putraw(s, (char)c)) return EOF;
     return (u8)c;
 }
 
 static void WINAPI flush_at_exit(void) { crtf_flushall(); }
-void crtf_init(void)
+void crtf_init(void *iob)
 {
+    iob_base = iob;
+    u8 *pp = *(u8 **)(cur->peb + 0x20);
+    u16 rl = *(u16 *)(pp + 0xE0);                               /* RuntimeData: a parent's descriptors */
+    u8 *rd = *(u8 **)(pp + 0xE8);
+    u32 n = rd && rl >= 4 ? *(u32 *)rd : 0;
+    if (n && n <= MAX_FD && rl >= 4 + 9 * n)
+        for (u32 i = 0; i < n; i++) {
+            u64 h;
+            memcpy(&h, rd + 4 + n + 8 * i, 8);
+            u8 f = rd[4 + i];
+            if (!(f & 1) || h == ~0ull || !h || (i < 3 && h != std_handle(i))) continue;
+            fds[i].h = (HANDLE)h;
+            fds[i].flags = FD_OPEN | (f & 0x20 ? FD_APPEND : 0) | (f & 0x80 ? FD_TEXT : 0) | dev_flags((HANDLE)h);
+        }
+    for (int i = 0; i < 3; i++) {
+        u64 h = std_handle(i);
+        if (!(fds[i].flags & FD_OPEN) && h && h != ~0ull) { fds[i].h = (HANDLE)h; fds[i].flags = FD_OPEN | FD_TEXT | dev_flags((HANDLE)h); }
+        stream *s = &std[i];
+        s->magic = SMAGIC; s->file = fds[i].flags & FD_OPEN ? i : -2; s->flag = i ? 2 : 1;
+        s->buf = s->base = std_buf[i]; s->size = s->bufsiz = BUFSZ; s->ungot = -1; s->text = 1; s->unbuffered = i == 2;
+        s->next = streams; streams = s;
+    }
+    TEB_LAST_ERROR(teb()) = 0;
     if (cur->n_onexit < MAX_ONEXIT) cur->onexit[cur->n_onexit++] = flush_at_exit;   /* first registered: runs last */
+}
+/* stdout's unfinished line, if stdout is the console (before the program waits, reads, or writes past the C runtime) */
+void crtf_flush_console(void)
+{
+    stream *s = &std[1];
+    if (s->magic != SMAGIC || s->mode != 2 || !s->len || !s_is_con(s)) return;
+    if (s->lock.v && s->owner == current_tid_u()) return;       /* (we are inside an output call) */
+    s_lock(s);
+    s_flush_write(s);
+    s_unlock(s);
 }
 
 static stream *s_new(int fd, int flags, int text)
@@ -437,16 +583,16 @@ int crtf_fflush(void *f)
 {
     stream *s = S(f);
     if (!s) return EOF;
-    ulock(&s->lock);
+    s_lock(s);
     int r = s_flush_write(s);
     s_drop_read(s);
-    uunlock(&s->lock);
+    s_unlock(s);
     return r;
 }
 void crtf_flushall(void)
 {
     ulock(&streams_lock);
-    for (stream *s = streams; s; s = s->next) { ulock(&s->lock); s_flush_write(s); uunlock(&s->lock); }
+    for (stream *s = streams; s; s = s->next) { s_lock(s); s_flush_write(s); s_unlock(s); }
     uunlock(&streams_lock);
 }
 
@@ -454,10 +600,15 @@ int crtf_fclose(void *f)
 {
     stream *s = S(f);
     if (!s) return EOF;
-    ulock(&s->lock);
-    int r = s_flush_write(s);
-    s->magic = 0;
-    uunlock(&s->lock);
+    s_lock(s);
+    int r = s_flush_write(s), is_std = s >= std && s < std + 3;
+    s->magic = is_std ? SMAGIC : 0;
+    s_unlock(s);
+    if (is_std) {                                               /* fclose(stdout): the FILE stays, without a file */
+        if (s->file >= 0 && crtf__close(s->file)) r = EOF;
+        s->file = -2;
+        return r;
+    }
     ulock(&streams_lock);
     for (stream **pp = &streams; *pp; pp = &(*pp)->next) if (*pp == s) { *pp = s->next; break; }
     uunlock(&streams_lock);
@@ -469,8 +620,51 @@ int crtf_fclose(void *f)
 
 void *WINAPI crtf_freopen(const char *name, const char *mode, void *f)
 {
-    if (crtf_is(f)) crtf_fclose(f);
-    return crtf_fopen(name, mode);
+    stream *s = S(f);
+    int sflag, o = s && name && mode ? parse_mode(mode, &sflag) : -1;
+    if (o < 0) { set_errno(EINVAL); return NULL; }
+    int fd = s->file, std_ = s >= std && s < std + 3;
+    crtf_fflush(f);
+    if (fd >= 0) crtf__close(fd);
+    int n = crtf__sopen(name, o, 0x40, 0x180);
+    if (n < 0) { if (!std_) { s->file = -2; crtf_fclose(f); } else s->file = -2; return NULL; }
+    if (fd >= 0 && n != fd) { crtf__dup2(n, fd); crtf__close(n); n = fd; }          /* the same descriptor as before */
+    else if (fd >= 0 && fd < 3) STD_HANDLE(fd) = (u64)fds[fd].h;
+    s_lock(s);
+    s->file = n; s->flag = sflag; s->text = (fds[n].flags & FD_TEXT) != 0; s->mode = 0; s->pos = s->len = 0; s->ungot = -1; s->eof = s->err = 0;
+    s_unlock(s);
+    return f;
+}
+void *WINAPI crtf__wfreopen(const wchar *name, const wchar *mode, void *f)
+{
+    char p[1024], m[16];
+    return narrow(name, p, sizeof p) || narrow(mode, m, sizeof m) ? NULL : crtf_freopen(p, m, f);
+}
+int WINAPI crtf_freopen_s(void **out, const char *name, const char *mode, void *f) { *out = crtf_freopen(name, mode, f); return *out ? 0 : TEB_ERRNO(teb()); }
+int WINAPI crtf__fileno(void *f) { stream *s = S(f); return s ? s->file : -1; }
+void WINAPI crtf__lock_file(void *f) { stream *s = S(f); if (s) s_lock(s); }
+void WINAPI crtf__unlock_file(void *f) { stream *s = S(f); if (s) s_unlock(s); }
+int WINAPI crtf__fclose_nolock(void *f) { return crtf_fclose(f); }
+/* The C++ runtime's filebuf reads through these; a count of 0 says that nothing is buffered there. */
+int WINAPI crtf__get_stream_buffer_pointers(void *f, char ***base, char ***ptr, int **cnt)
+{
+    stream *s = S(f);
+    if (!s) return EINVAL;
+    if (base) *base = &s->base;
+    if (ptr) *ptr = &s->ptr;
+    if (cnt) *cnt = &s->cnt;
+    return 0;
+}
+int WINAPI crtf__fcloseall(void)
+{
+    int n = 0;
+    for (;;) {
+        stream *s = streams;
+        while (s && s >= std && s < std + 3) s = s->next;
+        if (!s) return n;
+        crtf_fclose(s);
+        n++;
+    }
 }
 
 size_t crtf_fwrite(const void *p, size_t sz, size_t n, void *f)
@@ -479,7 +673,7 @@ size_t crtf_fwrite(const void *p, size_t sz, size_t n, void *f)
     if (!s || !sz || !n) return 0;
     size_t total = sz * n, done = 0;
     const char *b = p;
-    ulock(&s->lock);
+    s_lock(s);
     if (!s->text && total >= (size_t)s->size) {                 /* big binary block: straight to the file */
         if (s->mode == 1) s_drop_read(s);
         if (!s_flush_write(s)) {
@@ -493,10 +687,11 @@ size_t crtf_fwrite(const void *p, size_t sz, size_t n, void *f)
             }
         }
     } else {
-        for (; done < total; done++) if (s_putc(s, (u8)b[done]) == EOF) { s->err = 1; break; }
-        if (s->unbuffered) s_flush_write(s);
+        int nl = 0;
+        for (; done < total; done++) { if (b[done] == '\n') nl = 1; if (s_putc(s, (u8)b[done]) == EOF) { s->err = 1; break; } }
+        s_after_write(s, nl);
     }
-    uunlock(&s->lock);
+    s_unlock(s);
     return done / sz;
 }
 
@@ -506,7 +701,7 @@ size_t WINAPI crtf_fread(void *p, size_t sz, size_t n, void *f)
     if (!s || !sz || !n) return 0;
     size_t total = sz * n, done = 0;
     char *b = p;
-    ulock(&s->lock);
+    s_lock(s);
     if (!s->text) {
         if (s->ungot >= 0 && done < total) { b[done++] = (char)s->ungot; s->ungot = -1; }
         if (s->mode == 2) s_flush_write(s);
@@ -532,7 +727,7 @@ size_t WINAPI crtf_fread(void *p, size_t sz, size_t n, void *f)
         if (c == EOF) break;
         b[done++] = (char)c;
     }
-    uunlock(&s->lock);
+    s_unlock(s);
     return done / sz;
 }
 
@@ -540,9 +735,9 @@ int crtf_fgetc(void *f)
 {
     stream *s = S(f);
     if (!s) return EOF;
-    ulock(&s->lock);
+    s_lock(s);
     int c = s_getc(s);
-    uunlock(&s->lock);
+    s_unlock(s);
     return c;
 }
 
@@ -550,10 +745,10 @@ int WINAPI crtf_ungetc(int c, void *f)
 {
     stream *s = S(f);
     if (!s || c == EOF) return EOF;
-    ulock(&s->lock);
+    s_lock(s);
     int r = EOF;
     if (s->ungot < 0) { if (s->mode == 2) s_flush_write(s); s->ungot = (u8)c; s->eof = 0; r = (u8)c; if (!s->mode) s->mode = 1; }
-    uunlock(&s->lock);
+    s_unlock(s);
     return r;
 }
 
@@ -585,9 +780,9 @@ s64 WINAPI crtf__ftelli64(void *f)
 {
     stream *s = S(f);
     if (!s) return -1;
-    ulock(&s->lock);
+    s_lock(s);
     s64 r = s_tell(s);
-    uunlock(&s->lock);
+    s_unlock(s);
     return r;
 }
 long WINAPI crtf_ftell(void *f) { s64 r = crtf__ftelli64(f); if (r > 0x7FFFFFFF) { set_errno(EINVAL); return -1; } return (long)r; }
@@ -596,7 +791,7 @@ int WINAPI crtf__fseeki64(void *f, s64 off, int whence)
 {
     stream *s = S(f);
     if (!s || whence < 0 || whence > 2) { set_errno(EINVAL); return -1; }
-    ulock(&s->lock);
+    s_lock(s);
     int r = 0;
     if (whence == 1) { s64 p = s_tell(s); if (p < 0) r = -1; else { off += p; whence = 0; } }
     if (!r && s_flush_write(s)) r = -1;
@@ -605,7 +800,7 @@ int WINAPI crtf__fseeki64(void *f, s64 off, int whence)
         fd_t *d = fd_get(s->file);
         if (!d || raw_seek(d, off, whence) < 0) r = -1;
     }
-    uunlock(&s->lock);
+    s_unlock(s);
     return r;
 }
 int WINAPI crtf_fseek(void *f, long off, int whence) { return crtf__fseeki64(f, off, whence); }
@@ -614,10 +809,11 @@ int WINAPI crtf_fgetpos(void *f, s64 *pos) { s64 p = crtf__ftelli64(f); if (p < 
 int WINAPI crtf_fsetpos(void *f, const s64 *pos) { return crtf__fseeki64(f, *pos, 0); }
 
 /* fprintf and friends on our streams */
-typedef struct { stream *s; char b[256]; int n; } psink;
+typedef struct { stream *s; int nl; } psink;
 static void psink_out(void *ctx, char c)
 {
     psink *k = ctx;
+    if (c == '\n') k->nl = 1;
     if (s_putc(k->s, (u8)c) == EOF) k->s->err = 1;
 }
 int crtf_vfprintf(void *f, const char *fmt, va_list ap, int exp3)
@@ -625,14 +821,14 @@ int crtf_vfprintf(void *f, const char *fmt, va_list ap, int exp3)
     stream *s = S(f);
     if (!s) return -1;
     psink k;
-    k.s = s; k.n = 0;
-    ulock(&s->lock);
+    k.s = s; k.nl = 0;
+    s_lock(s);
     fmt_exp_digits = exp3 ? 3 : 2;
     int r = fmt_vformat(psink_out, &k, fmt, ap);
     fmt_exp_digits = 2;
-    if (s->unbuffered) s_flush_write(s);
+    s_after_write(s, k.nl);
     int err = s->err;
-    uunlock(&s->lock);
+    s_unlock(s);
     return err ? -1 : r;
 }
 
@@ -757,9 +953,9 @@ static int do_fstat(int fd, void *out, int v)
 {
     st_all a;
     memset(&a, 0, sizeof a);
-    if (fd >= 0 && fd < 3) { a.mode = 0x2000 | 0666; a.nlink = 1; st_out(&a, out, v); return 0; }   /* _S_IFCHR */
     fd_t *d = fd_get(fd);
     if (!d) return -1;
+    if (d->flags & FD_DEV) { a.mode = (d->flags & FD_CON ? 0x2000 : 0x1000) | 0666; a.nlink = 1; a.dev = a.rdev = (u32)fd; st_out(&a, out, v); return 0; }   /* _S_IFCHR, _S_IFIFO */
     f_info i;
     u32 e = f_fstat(d->h, &i);
     if (e) { set_errno(errno_of(e)); return -1; }
@@ -851,6 +1047,9 @@ const export_t crtfile_exports[] = {
     X(_waccess), X(_wchdir), X(_wfopen), X(_wfopen_s), X(_wmkdir), X(_wopen), X(_wremove), X(_wrename), X(_wrmdir),
     X(_wstat), X(_wstat64), X(_wstati64), X(_wunlink), X(clearerr), X(fgetpos), X(fopen_s), X(fread), X(freopen),
     X(fseek), X(fsetpos), X(ftell), X(remove), X(rename), X(rewind), X(tmpfile), X(ungetc), X(_get_errno),
+    X(_dup), X(_dup2), X(_pipe), X(_setmode), X(_isatty), X(_fileno), X(_wfreopen), X(freopen_s), X(_lock_file), X(_unlock_file),
+    X(_fclose_nolock), X(_get_stream_buffer_pointers), X(_fcloseall), { "isatty", (void *)crtf__isatty }, { "setmode", (void *)crtf__setmode },
+    { "fileno", (void *)crtf__fileno }, { "dup", (void *)crtf__dup }, { "dup2", (void *)crtf__dup2 }, { "_fflush_nolock", (void *)crtf_fflush },
     { "unlink", (void *)crtf__unlink }, { "access", (void *)crtf__access }, { "mkdir", (void *)crtf__mkdir },
     { "rmdir", (void *)crtf__rmdir }, { "chdir", (void *)crtf__chdir }, { "getcwd", (void *)crtf__getcwd },
     { "open", (void *)crtf__open }, { "close", (void *)crtf__close }, { "lseek", (void *)crtf__lseek },

@@ -504,7 +504,7 @@ HRESULT d3d11_device_create(IUnknown *adapter, UINT flags, D3D_FEATURE_LEVEL lev
     d3d11_device *d = pgl_zalloc(sizeof *d);
     d->vtbl = &device_vtbl; d->ctx.vtbl = &context_vtbl; d->ctx.dev = d; d->dxgi.vtbl = dxgi_device_vtbl; d->dxgi.dev = d;
     d->ref = 1; d->level = level; d->flags = flags;
-    d->drv = sw_driver_create();
+    d->drv = pgl_driver_create();
     if (!d->drv) { free(d); return E_OUTOFMEMORY; }
     InitializeCriticalSection(&d->lock);
     d->adapter = adapter;

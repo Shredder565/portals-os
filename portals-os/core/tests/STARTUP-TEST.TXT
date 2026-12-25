@@ -46,5 +46,18 @@ ucrtapp alpha "two words"
 ntapi
 kuser
 cppdll
+pipeio
+procs
+waits
+avx
+winapi
+filelock
+sockaio
+msvceh
+commit
+cmd /c C:\PORTALS\APPS\cmdtest.cmd one "two words"
 big
+bigcut
+bignull
 mem
+winclip

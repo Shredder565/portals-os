@@ -311,7 +311,8 @@ static int manifest_admin(const u8 *exe, u64 size)
     }
 }
 
-u32 se_process_setup(process_t *p, token_t *tok, const u8 *exe, u64 size)
+/* manifest: the program's RT_MANIFEST resource (image.c), NULL if it has none */
+u32 se_process_setup(process_t *p, token_t *tok, const u8 *manifest, u64 size)
 {
     if (!se_ready) { se_token_drop(tok); return 0; }
     if (!tok) {
@@ -320,7 +321,7 @@ u32 se_process_setup(process_t *p, token_t *tok, const u8 *exe, u64 size)
         if (tok) tok->type = 1;
     }
     if (!tok) return 8;
-    if (!tok_elevated(tok) && exe && manifest_admin(exe, size)) { se_token_drop(tok); return ERROR_ELEVATION_REQUIRED; }
+    if (!tok_elevated(tok) && manifest && manifest_admin(manifest, size)) { se_token_drop(tok); return ERROR_ELEVATION_REQUIRED; }
     p->token = tok;
     u8 sd[512];
     u32 len = default_sd(tok, 1, sd, sizeof sd);
@@ -975,7 +976,7 @@ static u64 sys_named(u64 optype, u64 uname, u64 a, u64 b, u64 usd, u64 uout)
     u32 sdlen = 0;
     if (op == SEN_CREATE) {
         if (type == SEN_EVENT) { kevent_t *e = kmalloc(sizeof *e); if (e) { kevent_init(e, (int)a, b != 0); fresh = (kobj *)e; } }
-        else if (type == SEN_MUTEX) { kmutex *m = kzalloc(sizeof *m); if (m) { obj_init(&m->h, OBJ_MUTEX); if (a) { m->owner = current_thread(); m->count = 1; } fresh = &m->h; } }
+        else if (type == SEN_MUTEX) { kmutex *m = kzalloc(sizeof *m); if (m) { obj_init(&m->h, OBJ_MUTEX); if (a) kmutex_own(m); fresh = &m->h; } }
         else if ((s32)b > 0 && (s32)a >= 0 && (s32)a <= (s32)b) { ksem *s = kzalloc(sizeof *s); if (s) { obj_init(&s->h, OBJ_SEMAPHORE); s->count = (s32)a; s->max = (s32)b; fresh = &s->h; } }
         else return ERROR_INVALID_PARAMETER;
         if (!fresh) return 8;

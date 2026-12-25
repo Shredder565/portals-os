@@ -6,8 +6,9 @@
 `opengl32.dll` (and a small `glu32.dll`) of our own: WGL, the OpenGL 1.x fixed
 function pipeline, GLSL shaders (GL 2.1 and the 3.3 core profile subset
 below) with our own GLSL compiler, on a multi-threaded tile rasteriser. It is
-software today, but the pipeline sits behind a driver interface (`src/drv.h`)
-that a GPU backend can implement instead.
+software by default; the pipeline sits behind a driver interface (`src/drv.h`),
+and a first GPU backend implements it for Intel Gen9 graphics (off by default,
+never run on real hardware: `../../drivers/gpu/intel/README.md`).
 
 The same pipeline (`src/`: shader IR, driver interface, software backend) is
 what `d3d9.dll` (`../d3d9/README.md`) and `d3d11.dll` + `dxgi.dll`
@@ -22,6 +23,8 @@ what `d3d9.dll` (`../d3d9/README.md`) and `d3d11.dll` + `dxgi.dll`
 | `src/ir.h` | **The shader IR** (what a backend receives) |
 | `src/drv.h` | **The driver interface** |
 | `src/sw_drv.c`, `sw_exec.c`, `sw_jit.c`, `sw_tex.c`, `sw.h` | **The software backend**: vertex processing, clipping, binning, tile rasteriser with hierarchical depth, IR interpreter, x86-64 JIT, texture sampling |
+| `src/gen9_drv.c`, `gen9_comp.c`, `gen9_eu.h`, `gen9_tile.c`, `gen9.h` | **the Intel Gen9 backend**: command batches, the IR -> EU compiler, tiling |
+| `src/gen9_sys.c` | `pgl_driver_create()`: the graphics card if the kernel offers it (`gpu3d on`), else software |
 | `src/ir_build.c`, `ir_build.h` | building IR and linked programs without the GLSL compiler (the Direct3D byte-code translators) |
 | `src/winchain.h` | a window's colour buffers and how a frame reaches the compositor (shared window surfaces), for wgl.c, d3d9.dll and d3d11.dll |
 | `src/dxt.h` | S3TC / DXT / BC1-3 block decoding (d3d9.dll, d3d11.dll) |
@@ -200,8 +203,9 @@ devices, reference counts).
 ### What a hardware backend must implement
 
 No emulated GPU with 3D is available where this is developed (virgl needs a
-host render node, Intel Gen is not emulated), so there is no hardware backend
-yet and none was written blind. The interface is the contract; after this
+host render node, Intel Gen is not emulated). The Gen9 backend was therefore
+written against an interpreter of its own output (`tests/gpu/gen9`); it needed
+nothing the interface does not have. The interface is the contract; after this
 milestone it carries everything three front ends need - OpenGL 1.x-3.3,
 Direct3D 9 (fixed function and shader models 1-3) and Direct3D 11 (shader
 models 4-5) all reach a backend as the same five things:
@@ -449,8 +453,7 @@ to submit a command stream; the backend translates IR to TGSI text and
 ## Next
 
 * GPU backends behind `drv.h` ("What a hardware backend must implement"):
-  virgl (above), Intel Gen (after the display driver's stage 3: GEM-like
-  buffers, batch buffers, execlists), NVIDIA. For them: native instancing in
+  virgl (above), Intel Gen11 / Gen12 after Gen9 has run on a real PC, NVIDIA. For them: native instancing in
   `pgl_draw` (a per-instance stream flag and an instance count), per-target
   blend state, more image formats (float / sRGB / integer), 3D and array
   textures, multisampling.

@@ -7,8 +7,9 @@
  * firmware's file system protocol (if the boot volume cannot be read or has
  * no \PORTALS\APPS, as when GRUB starts us from a live ISO: from a FAT
  * volume on the same device, else any volume, that has it - find_volume).
- * Files over the 2 MB program limit are listed (so "dir" and the size check
- * still work) but not copied.
+ * Files over 2 MB (RAMDISK_MAX_FILE) are listed but not copied: they run from
+ * the disk (every program does when a storage driver found it; the copies are
+ * for machines whose disk we cannot drive).
  * After boot the files are read-only memory: fs_find() returns them.
  */
 #include "core.h"
@@ -38,7 +39,7 @@ static void add_file(EFI_FILE_PROTOCOL *f, const char *path, u64 size)
     strncpy(r->name, path, sizeof r->name - 1);
     r->size = size;
     r->data = NULL;
-    if (size <= MAX_APP_SIZE) {
+    if (size <= RAMDISK_MAX_FILE) {
         void *buf;
         if (EFI_ERROR(bs->AllocatePool(EfiLoaderData, size + 1, &buf))) return;
         UINTN got = size;

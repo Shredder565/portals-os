@@ -31,8 +31,20 @@
  * it may read the file; it installs the page with uvm_view_set(). Dirty
  * pages are found by the PTE dirty bits (uvm_view_harvest). mmview_exit()
  * drops a dying process's views before its page tables go.
+ *
+ * Programs and DLLs (image.c) are mapped the same way: a VAD of type
+ * MEM_IMAGE, SW_VIEW pages that image_fault() brings in, and private copies
+ * where the process writes.
+ *
+ * Commit accounting: there is no page file, so a committed page must fit
+ * into RAM. `unbacked` counts the committed private pages of all processes
+ * that have no frame yet; a commit that would make them more than the free
+ * memory (and what image.c could give back, less a reserve for the kernel)
+ * fails, so touching committed memory normally does not. Thread stacks are
+ * reserved whole and charged page by page, as they grow (SW_LAZY).
  */
 #include "core.h"
+#include "image.h"
 
 /* ---- physical page allocator ------------------------------------------- */
 static u8    *bitmap;
@@ -112,6 +124,20 @@ void page_free(u64 addr, size_t pages)
     spin_unlock_irqrestore(&pg_lock, f);
 }
 
+/* ---- memory for programs ---- */
+#define KERNEL_RESERVE 1024                        /* pages programs cannot have: page tables, stacks, I/O buffers */
+static volatile s64 unbacked;                      /* committed private pages without a frame (all processes) */
+
+u64 page_alloc_user(void) { return free_count > KERNEL_RESERVE / 2 ? page_alloc_any(1) : 0; }
+int image_low_memory(void) { return free_count < (total_count / 32 > 2 * KERNEL_RESERVE ? total_count / 32 : 2 * KERNEL_RESERVE); }
+u64 uvm_commit_avail(void)
+{
+    s64 a = (s64)(free_count + image_cached_pages()) - KERNEL_RESERVE - unbacked;
+    return a > 0 ? (u64)a : 0;
+}
+u64 uvm_commit_limit(void) { return total_count > KERNEL_RESERVE ? total_count - KERNEL_RESERVE : 0; }
+static void charge(s64 n) { __atomic_add_fetch(&unbacked, n, __ATOMIC_RELAXED); }
+
 size_t mm_free_pages(void) { return free_count; }
 size_t mm_total_pages(void) { return total_count; }
 
@@ -136,6 +162,8 @@ static int usable_later(u32 t) { return t == EfiBootServicesCode || t == EfiBoot
 #define SW_NOACCESS (1ull << 52)         /* PAGE_NOACCESS */
 #define SW_VIEW     (1ull << 53)         /* page of a mapped view: the frame is the section's */
 #define SW_WANTW    (1ull << 54)         /* view page that may become writable (PTE_W comes on a write fault) */
+#define SW_LAZY     (1ull << 55)         /* committed but not charged yet: a stack page nobody touched */
+#define PTE_A       0x020ull
 #define PTE_D       0x040ull
 #define MEM_MAPPED  0x40000
 #define UVM_FREE_VIEW 0x80000000u        /* uvm_free flag: section.c unmapping a view */
@@ -160,6 +188,7 @@ static void kuser_pd_mirror(u64 va, u64 pde);
  * A 2 MB page on the way is split into 4 KB pages with the same rights. */
 static u64 *walk(u64 *pml4, u64 va, int create, u64 upper)
 {
+    if (!pml4) return NULL;                            /* the process is gone */
     u64 *t = pml4;
     for (int level = 39; level >= 21; level -= 9) {
         u64 *e = &t[(va >> level) & 511];
@@ -429,6 +458,13 @@ void as_destroy(process_t *p)
     u64 *pml4 = p->pml4;
     if (!pml4) return;
     if (mmview_exit) mmview_exit(p);                   /* views write back and let go of their sections */
+    image_exit(p);
+    /* Another process may be looking at this one through a handle (under p->lock): from here on it finds nothing. */
+    u64 pf = spin_lock_irqsave(&p->lock);
+    vad_t *vads = p->vads;
+    p->pml4 = NULL;
+    p->vads = NULL;
+    spin_unlock_irqrestore(&p->lock, pf);
     for (int i = 0; i < 256; i++) {
         if (!(pml4[i] & PTE_P)) continue;
         u64 *pdpt = tab(pml4[i]);
@@ -438,8 +474,13 @@ void as_destroy(process_t *p)
             for (int k = 0; k < 512; k++) {
                 if (!(pd[k] & PTE_P)) continue;
                 u64 *pt = tab(pd[k]);
-                for (int l = 0; l < 512; l++)
-                    if ((pt[l] & (PTE_P | SW_FRAME)) && !(pt[l] & SW_VIEW)) page_free(pt[l] & ADDR_MASK, 1);
+                s64 none = 0;
+                for (int l = 0; l < 512; l++) {
+                    if (pt[l] & SW_VIEW) continue;
+                    if (pt[l] & (PTE_P | SW_FRAME)) page_free(pt[l] & ADDR_MASK, 1);
+                    else if ((pt[l] & (SW_COMMIT | SW_LAZY)) == SW_COMMIT) none++;
+                }
+                charge(-none);
                 page_free((u64)pt, 1);
             }
             page_free((u64)pd, 1);
@@ -447,13 +488,11 @@ void as_destroy(process_t *p)
         page_free((u64)pdpt, 1);
     }
     page_free((u64)pml4, 1);
-    p->pml4 = NULL;
-    while (p->vads) { vad_t *v = p->vads; p->vads = v->next; kfree(v); }
+    while (vads) { vad_t *v = vads; vads = v->next; kfree(v); }
 }
 
 /* Memory of a process for task managers: pages present in its page tables
- * (working set) and pages of its private regions (commit charge, reserved
- * included). Called with the process list locked, so the tables are there. */
+ * (working set) and its committed private pages (commit charge). Called with the process list locked, so the tables are there. */
 void uvm_usage(process_t *p, u64 *ws_pages, u64 *commit_pages)
 {
     u64 ws = 0, commit = 0;
@@ -468,11 +507,13 @@ void uvm_usage(process_t *p, u64 *ws_pages, u64 *commit_pages)
             for (int k = 0; k < 512; k++) {
                 if (!(pd[k] & PTE_P)) continue;
                 u64 *pt = tab(pd[k]);
-                for (int l = 0; l < 512; l++) if (pt[l] & PTE_P) ws++;
+                for (int l = 0; l < 512; l++) {
+                    if (pt[l] & PTE_P) ws++;
+                    if ((pt[l] & SW_COMMIT) && !(pt[l] & (SW_VIEW | SW_LAZY))) commit++;
+                }
             }
         }
     }
-    for (vad_t *v = p->vads; v; v = v->next) if (v->type == MEM_PRIVATE) commit += v->size >> 12;
     spin_unlock_irqrestore(&p->lock, f);
     *ws_pages = ws; *commit_pages = commit;
 }
@@ -494,12 +535,13 @@ static int prot_bits(u32 prot, u64 *bits)
     return 0;
 }
 
-static u32 pte_prot(u64 e)
+static u32 pte_prot(u64 e, u32 type)
 {
     if (!(e & SW_COMMIT)) return 0;
     if (e & SW_NOACCESS) return 0x01;
     int exec = nx_bit && !(e & nx_bit), w = !!(e & (PTE_W | SW_WANTW));
     u32 p = exec ? (w ? 0x40 : 0x20) : (w ? 0x04 : 0x02);
+    if (w && type == MEM_IMAGE && (e & SW_VIEW)) p <<= 1;          /* not written yet: PAGE_(EXECUTE_)WRITECOPY */
     return p | ((e & SW_GUARD) ? 0x100 : 0);
 }
 
@@ -512,9 +554,24 @@ static u64 make_pte(u64 frame, u64 bits)
     return e;
 }
 
+/* walk() for scans: NULL and the next address where something may be if the
+ * tables for va are missing (reserved regions can be very large). */
+static u64 *walk_scan(u64 *pml4, u64 va, u64 *next)
+{
+    if (!pml4) { *next = USER_TOP; return NULL; }      /* the process is gone */
+    u64 *t = pml4;
+    for (int level = 39; level >= 21; level -= 9) {
+        u64 e = t[(va >> level) & 511];
+        if (!(e & PTE_P)) { *next = ((va >> level) + 1) << level; return NULL; }
+        t = tab(e);
+    }
+    *next = va + PAGE_SIZE;
+    return &t[(va >> 12) & 511];
+}
+
 static vad_t *vad_find(process_t *p, u64 a)
 {
-    for (vad_t *v = p->vads; v; v = v->next) if (a >= v->base && a < v->base + v->size) return v;
+    for (vad_t *v = p->vads; v; v = v->next) if (!v->closing && a >= v->base && a < v->base + v->size) return v;
     return NULL;
 }
 
@@ -544,16 +601,19 @@ static u64 find_gap(process_t *p, u64 size)
     return a + size <= USER_TOP ? a : 0;
 }
 
+/* Commit [a, end) with these rights (or change them); pages keep their contents. The pages must
+ * have been charged. Fails only if there is no memory for page tables. */
 static int commit(process_t *p, u64 a, u64 end, u64 bits)
 {
     int cur = (process_t *)current_process() == p;
     for (; a < end; a += PAGE_SIZE) {
         u64 *e = walk(p->pml4, a, 1, PTE_P | PTE_W | PTE_U);
         if (!e) return -1;
-        u64 frame = (*e & SW_FRAME) ? (*e & ADDR_MASK) : 0, view = (*e | bits) & SW_VIEW;
-        *e = make_pte(frame, bits);
-        if (view) {                                    /* writes to a view page go through mmview_fault */
-            *e |= SW_VIEW;
+        u64 frame = (*e & SW_FRAME) ? (*e & ADDR_MASK) : 0, view = (*e & SW_COMMIT) ? *e & SW_VIEW : bits & SW_VIEW;
+        u64 lazy = (*e & SW_COMMIT) ? *e & SW_LAZY : bits & SW_LAZY, dirty = *e & PTE_D;
+        *e = make_pte(frame, bits & ~(SW_VIEW | SW_LAZY)) | lazy;
+        if (view) {                                    /* writes to a view page go through view_fault */
+            *e |= SW_VIEW | dirty;
             if (bits & PTE_W) *e |= SW_WANTW;
             *e &= ~PTE_W;
         }
@@ -562,27 +622,61 @@ static int commit(process_t *p, u64 a, u64 end, u64 bits)
     return 0;
 }
 
+/* How many pages of [a, end) are not committed yet. */
+static u64 uncommitted(process_t *p, u64 a, u64 end)
+{
+    u64 n = 0, next;
+    for (; a < end; a = next) {
+        u64 *e = walk_scan(p->pml4, a, &next);
+        if (next > end) next = end;
+        if (!e || !(*e & SW_COMMIT)) n += (next - a) / PAGE_SIZE;
+    }
+    return n;
+}
+
+typedef struct { u64 head; } frame_list;
+static int decommit(process_t *p, u64 a, u64 end, frame_list *fl);
+
 u64 uvm_alloc(process_t *p, u64 addr, u64 size, u32 type, u32 prot, u32 memtype)
 {
     u64 bits;
-    if (!size || size > (64ull << 30) || prot_bits(prot, &bits) < 0) return 0;
-    if (memtype == MEM_MAPPED) bits |= SW_VIEW;
-    u64 f = spin_lock_irqsave(&p->lock);
-    u64 r = 0;
+    if (!size || size > USER_TOP || addr > USER_TOP || prot_bits(prot, &bits) < 0) return 0;
+    int lazy = memtype == MEM_STACK_, view = memtype == MEM_MAPPED || memtype == MEM_IMAGE;
+    if (lazy) { memtype = MEM_PRIVATE; bits |= SW_LAZY; }
+    if (view) bits |= SW_VIEW;
+    u64 r = 0, need = 0, f = spin_lock_irqsave(&p->lock);
+    if (!p->pml4) { spin_unlock_irqrestore(&p->lock, f); return 0; }     /* the process is gone */
     if (addr && !(type & MEM_RESERVE)) {                 /* commit inside a reserved region */
         vad_t *v = vad_find(p, addr);
         u64 a = addr & ~4095ull, end = (addr + size + 4095) & ~4095ull;
-        if (v && end <= v->base + v->size && commit(p, a, end, bits) == 0) r = a;
+        if (v && end <= v->base + v->size) {
+            int charged = !lazy && v->type == MEM_PRIVATE;
+            if (charged) need = uncommitted(p, a, end);
+            if (need <= uvm_commit_avail()) {
+                charge((s64)need);
+                if (commit(p, a, end, bits) == 0) r = a;
+                else if (charged) charge(-(s64)uncommitted(p, a, end));     /* no page tables for the rest */
+            }
+        }
     } else {
         u64 base = addr & ~0xFFFFull;
         u64 end = (addr + size + 4095) & ~4095ull;
         if (!addr) { end = (size + 4095) & ~4095ull; base = find_gap(p, end); end += base; }
-        vad_t *v = kmalloc(sizeof *v);
+        if ((type & MEM_COMMIT) && !lazy && !view) need = (end - base) / PAGE_SIZE;
+        vad_t *v = need <= uvm_commit_avail() ? kzalloc(sizeof *v) : NULL;
         if (base && v && range_free(p, base, end - base)) {
-            v->base = base; v->size = end - base; v->type = memtype; v->alloc_prot = prot;
+            v->base = base; v->size = end - base; v->type = memtype; v->alloc_prot = memtype == MEM_IMAGE ? 0x80 : prot;
             vad_insert(p, v);
             r = base;
-            if ((type & MEM_COMMIT) && commit(p, base, end, bits) < 0) r = 0;
+            charge((s64)need);
+            if ((type & MEM_COMMIT) && commit(p, base, end, bits) < 0) {    /* no memory for the page tables: take it back */
+                frame_list none = { 0 };
+                if (need) charge(-(s64)uncommitted(p, base, end));
+                decommit(p, base, end, &none);
+                for (vad_t **pp = &p->vads; *pp; pp = &(*pp)->next) if (*pp == v) { *pp = v->next; break; }
+                kfree(v);
+                r = 0;
+            }
         } else kfree(v);
     }
     spin_unlock_irqrestore(&p->lock, f);
@@ -591,8 +685,6 @@ u64 uvm_alloc(process_t *p, u64 addr, u64 size, u32 type, u32 prot, u32 memtype)
 
 /* Pages taken out of an address space are freed only after the other
  * CPUs have dropped them from their TLBs (smp.c tlb_shootdown). */
-typedef struct { u64 head; } frame_list;
-void tlb_shootdown(process_t *p);
 static void defer_free(frame_list *l, u64 frame) { *(u64 *)phys_to_virt(frame) = l->head; l->head = frame; }
 static void free_deferred(frame_list *l)
 {
@@ -604,28 +696,39 @@ static void free_deferred(frame_list *l)
 static int decommit(process_t *p, u64 a, u64 end, frame_list *fl)
 {
     int cur = current_process() == p, views = 0;
-    for (; a < end; a += PAGE_SIZE) {
-        u64 *e = walk(p->pml4, a, 0, 0);
-        if (!e) continue;
+    s64 none = 0;
+    for (u64 next; a < end; a = next) {
+        u64 *e = walk_scan(p->pml4, a, &next);
+        if (!e || !*e) continue;
         if (*e & SW_VIEW) { if (*e & PTE_P) views++; }
         else if (*e & (PTE_P | SW_FRAME)) defer_free(fl, *e & ADDR_MASK);
+        else if ((*e & (SW_COMMIT | SW_LAZY)) == SW_COMMIT) none++;
         *e = 0;
         if (cur) invlpg(a);
     }
+    charge(-none);
     return views;
 }
 
 int uvm_free(process_t *p, u64 addr, u64 size, u32 type)
 {
     frame_list fl = { 0 };
+    struct image_view *iv = NULL;
     u64 f = spin_lock_irqsave(&p->lock);
-    int r = -1, views = 0;
+    int r = -1, views = 0, release = 0;
     vad_t *v = vad_find(p, addr);
+    if (v && v->type == MEM_IMAGE) {                                       /* a program or DLL: whole, or not at all */
+        int whole = (type & MEM_RELEASE) && addr == v->base && !size;
+        spin_unlock_irqrestore(&p->lock, f);
+        if (!whole) return -1;
+        iv = image_view_take(p, addr);
+        f = spin_lock_irqsave(&p->lock);
+        v = iv ? vad_find(p, addr) : NULL;
+    }
     if (v && v->type == MEM_MAPPED && !(type & UVM_FREE_VIEW)) v = NULL;   /* views go with UnmapViewOfFile */
     if (v && (type & MEM_RELEASE) && addr == v->base && !size) {
         views = decommit(p, v->base, v->base + v->size, &fl);
-        for (vad_t **pp = &p->vads; *pp; pp = &(*pp)->next) if (*pp == v) { *pp = v->next; break; }
-        kfree(v);
+        v->closing = release = 1;                                    /* the addresses are free when no CPU knows the old pages any more */
         r = 0;
     } else if (v && (type & MEM_DECOMMIT)) {
         u64 end = size ? (addr + size + 4095) & ~4095ull : v->base + v->size;
@@ -633,6 +736,14 @@ int uvm_free(process_t *p, u64 addr, u64 size, u32 type)
     }
     spin_unlock_irqrestore(&p->lock, f);
     if (fl.head || views) { tlb_shootdown(p); free_deferred(&fl); }
+    if (release) {
+        f = spin_lock_irqsave(&p->lock);
+        vad_t *done = NULL;
+        for (vad_t **pp = &p->vads; *pp; pp = &(*pp)->next) if (*pp == v) { *pp = v->next; done = v; break; }     /* (or the process ended meanwhile) */
+        spin_unlock_irqrestore(&p->lock, f);
+        kfree(done);
+    }
+    image_view_put(iv);
     return r;
 }
 
@@ -649,7 +760,7 @@ int uvm_protect(process_t *p, u64 addr, u64 size, u32 prot, u32 *old)
         for (u64 x = a; x < end; x += PAGE_SIZE) {         /* all pages must be committed */
             u64 *e = walk(p->pml4, x, 0, 0);
             if (!e || !(*e & SW_COMMIT)) { r = -1; break; }
-            if (x == a && old) *old = pte_prot(*e);
+            if (x == a && old) *old = pte_prot(*e, v->type);
         }
         if (r == 0) commit(p, a, end, bits);
     }
@@ -684,12 +795,13 @@ int uvm_query(process_t *p, u64 addr, void *out)
         m->Type = v->type;
         u64 *e = walk(p->pml4, a, 0, 0);
         u64 first = e ? *e : 0;
-        u32 prot = pte_prot(first);
-        u64 x = a + PAGE_SIZE;
-        for (; x < v->base + v->size; x += PAGE_SIZE) {
-            u64 *e2 = walk(p->pml4, x, 0, 0);
-            if (pte_prot(e2 ? *e2 : 0) != prot) break;
+        u32 prot = pte_prot(first, v->type);
+        u64 x = a, next;
+        for (; x < v->base + v->size; x = next) {
+            u64 *e2 = walk_scan(p->pml4, x, &next);
+            if (pte_prot(e2 ? *e2 : 0, v->type) != prot) break;
         }
+        if (x > v->base + v->size) x = v->base + v->size;
         m->RegionSize = x - a;
         m->State = prot ? 0x1000 : 0x2000;                 /* MEM_COMMIT / MEM_RESERVE */
         m->Protect = prot;
@@ -706,36 +818,56 @@ int uvm_owner_range(process_t *p, u64 addr, u64 *base, u64 *size)
     return 1;
 }
 
-/* A view page needs mmview_fault (it may sleep: lock dropped, interrupts on). */
-static int view_fault(process_t *p, u64 addr, int write)
+/* A view page needs image_fault or mmview_fault (they may sleep: lock dropped, interrupts on).
+ * 1 = look at the page again; 0: *why. */
+static int view_fault(process_t *p, u64 addr, int write, int *why)
 {
-    if (!mmview_fault) return 0;
     u64 fl = irq_save();
     sti();
-    int r = mmview_fault(p, addr & ~4095ull, write);
+    int r = image_fault(p, addr & ~4095ull, write);
+    if (r == IMG_E_NOT_MINE) r = mmview_fault && mmview_fault(p, addr & ~4095ull, write) ? 0 : IMG_E_NOT_MINE;
     irq_restore(fl);
-    return r;
+    *why = r == IMG_E_IO ? UVM_F_IO : r == IMG_E_MEM ? UVM_F_MEMORY : UVM_F_ACCESS;
+    return r == 0;
 }
 
-/* Install a view page (section.c): the section's frame (shared; writable if
- * UVM_VIEW_W) or a private copy (UVM_VIEW_PRIVATE, copy-on-write). -1 if
- * the page is no longer part of a view. */
-#define UVM_VIEW_W       1
-#define UVM_VIEW_PRIVATE 2
+/* Install a view page (section.c, image.c; thread context, no spinlock held): the section's frame
+ * (shared; writable if UVM_VIEW_W) or a private copy (UVM_VIEW_PRIVATE: writable if the view's
+ * rights say so). UVM_VIEW_NEW: only if nothing is there. -1 if the page is no view page (any more). */
 int uvm_view_set(process_t *p, u64 va, u64 frame, int flags)
 {
+    va &= ~4095ull;
     u64 f = spin_lock_irqsave(&p->lock);
     u64 *e = walk(p->pml4, va, 0, 0);
-    int r = -1;
-    if (e && (*e & SW_VIEW) && (*e & SW_COMMIT)) {
-        u64 keep = *e & (PTE_U | nx_bit | SW_COMMIT | SW_WANTW);
-        if (flags & UVM_VIEW_PRIVATE) *e = (keep & ~SW_WANTW) | frame | SW_FRAME | PTE_P | PTE_W;
-        else *e = keep | SW_VIEW | frame | SW_FRAME | PTE_P | ((flags & UVM_VIEW_W) ? PTE_W : 0);
+    int r = -1, flush = 0;
+    if (e && (*e & SW_VIEW) && (*e & SW_COMMIT) && !((flags & UVM_VIEW_NEW) && (*e & (PTE_P | SW_NOACCESS | SW_GUARD)))) {
+        u64 keep = *e & (PTE_U | nx_bit | SW_COMMIT | SW_WANTW | SW_NOACCESS | SW_GUARD), was = *e;
+        u64 here = keep & (SW_NOACCESS | SW_GUARD) ? 0 : PTE_P;
+        if (flags & UVM_VIEW_PRIVATE) *e = (keep & ~SW_WANTW) | frame | SW_FRAME | here | (keep & SW_WANTW ? PTE_W : 0);
+        else *e = keep | SW_VIEW | frame | SW_FRAME | here | ((flags & UVM_VIEW_W) ? PTE_W : 0);
         if (current_process() == p) invlpg(va);
+        flush = (was & PTE_P) && (was & ADDR_MASK) != frame;    /* the process's other threads must not go on reading the old page */
         r = 0;
     }
     spin_unlock_irqrestore(&p->lock, f);
+    if (flush) tlb_shootdown(p);
     return r;
+}
+
+/* Take a shared frame out of a process (image.c gives it back; it flushes the TLBs afterwards). */
+int uvm_view_evict(process_t *p, u64 va, u64 frame, int force)
+{
+    int used = 0;
+    u64 f = spin_lock_irqsave(&p->lock);
+    u64 *e = p->pml4 ? walk(p->pml4, va, 0, 0) : NULL;
+    if (e && (*e & SW_VIEW) && (*e & SW_FRAME) && (*e & ADDR_MASK) == frame) {
+        used = (*e & (PTE_P | PTE_A)) == (PTE_P | PTE_A);
+        if (used && !force) *e &= ~PTE_A;
+        else *e &= ~(PTE_P | PTE_A | PTE_D | PTE_W | SW_FRAME | ADDR_MASK);
+        if (current_process() == p) invlpg(va);
+    }
+    spin_unlock_irqrestore(&p->lock, f);
+    return used;
 }
 
 /* Which view pages [va, va + n pages) were written since last time (PTE
@@ -758,45 +890,69 @@ int uvm_view_harvest(process_t *p, u64 va, u64 n, u8 *dirty)
     return found;
 }
 
-/* A page fault in user space: demand-zero pages, guard pages, view pages. */
-int uvm_fault(process_t *p, u64 addr, u64 err, int *guard)
+/* Give a committed private page its (zeroed) frame; p->lock held. 0 = no memory. */
+static int back_page(u64 *e)
 {
-    *guard = 0;
+    if (*e & SW_FRAME) return 1;
+    if ((*e & SW_LAZY) && !uvm_commit_avail()) return 0;       /* what others committed comes first */
+    u64 pg = page_alloc_user();
+    if (!pg) return 0;
+    if (!(*e & SW_LAZY)) charge(-1);
+    *e = (*e & ~SW_LAZY) | pg | SW_FRAME;
+    return 1;
+}
+/* No memory: take some back from the image caches (thread context, no locks). */
+static int make_room(int tries)
+{
+    if (tries >= 3) return 0;
+    u64 fl = irq_save();
+    sti();
+    u32 n = image_reclaim(256);
+    irq_restore(fl);
+    return n != 0;
+}
+
+/* A page fault in user space: demand-zero pages, guard pages, view pages. */
+int uvm_fault(process_t *p, u64 addr, u64 err, int *why)
+{
+    *why = UVM_F_ACCESS;
     if (addr < user_min || addr >= USER_TOP) return 0;
-    u64 f = spin_lock_irqsave(&p->lock);
-    int r = 0;
-    u64 *e = walk(p->pml4, addr, 0, 0);
-    if (e && (*e & PTE_P) && (!(err & 2) || (*e & PTE_W)) && !((err & 0x10) && (*e & nx_bit))) {
-        /* already resolved (another thread faulted on the same page first, or a stale TLB entry) */
-        invlpg(addr & ~4095ull);
-        spin_unlock_irqrestore(&p->lock, f);
-        return 1;
-    }
-    if (e && (*e & SW_VIEW) && (*e & SW_COMMIT) && !(*e & SW_NOACCESS) && (!(*e & PTE_P) || (err & 2))) {
-        spin_unlock_irqrestore(&p->lock, f);
-        return view_fault(p, addr, (err & 2) != 0);
-    }
-    if (e && (*e & SW_COMMIT) && !(*e & PTE_P)) {
-        if (*e & SW_GUARD) {                               /* one-shot: becomes a normal page */
+    for (int tries = 0; ; tries++) {
+        u64 f = spin_lock_irqsave(&p->lock);
+        int r = 0, room = 1;
+        u64 *e = walk(p->pml4, addr, 0, 0);
+        if (e && (*e & PTE_P) && (!(err & 2) || (*e & PTE_W)) && !((err & 0x10) && (*e & nx_bit))) {
+            /* already resolved (another thread faulted on the same page first, or a stale TLB entry) */
+            invlpg(addr & ~4095ull);
+            spin_unlock_irqrestore(&p->lock, f);
+            return 1;
+        }
+        if (e && (*e & SW_COMMIT) && !(*e & (PTE_P | SW_NOACCESS)) && (*e & SW_GUARD)) {     /* one-shot: becomes a normal page */
             *e &= ~SW_GUARD;
-            *guard = 1;
+            if (*e & SW_FRAME) *e |= PTE_P;
+            *why = UVM_F_GUARD;
+            spin_unlock_irqrestore(&p->lock, f);
+            return 0;
         }
-        if (!(*e & SW_NOACCESS)) {
-            if (!(*e & SW_FRAME)) {
-                u64 pg = page_alloc_any(1);
-                if (pg) *e |= pg | SW_FRAME;
-            }
-            if (*e & SW_FRAME) { *e |= PTE_P; r = !*guard; }
+        if (e && (*e & SW_VIEW) && (*e & SW_COMMIT) && !(*e & SW_NOACCESS) && !((err & 0x10) && (*e & nx_bit)) &&
+            (!(*e & PTE_P) || (err & 2)) && (!(err & 2) || (*e & SW_WANTW))) {
+            spin_unlock_irqrestore(&p->lock, f);
+            return view_fault(p, addr, (err & 2) != 0, why);
         }
-        invlpg(addr & ~4095ull);
+        if (e && (*e & SW_COMMIT) && !(*e & (PTE_P | SW_NOACCESS | SW_VIEW))) {
+            room = back_page(e);
+            if (room) { *e |= PTE_P; r = 1; }
+            invlpg(addr & ~4095ull);
+        }
+        spin_unlock_irqrestore(&p->lock, f);
+        if (room) return r;
+        if (!make_room(tries)) { *why = UVM_F_MEMORY; return 0; }
     }
-    (void)err;
-    spin_unlock_irqrestore(&p->lock, f);
-    return r;
 }
 
 /* Write into another (or this) process's memory through the direct map,
- * allocating pages as needed. src NULL writes zeros. Ignores page rights. */
+ * allocating pages as needed. src NULL writes zeros. Ignores page rights
+ * (but never changes a frame that is shared with others read-only). */
 int uvm_write(process_t *p, u64 va, const void *src, u64 n)
 {
     u64 f = spin_lock_irqsave(&p->lock);
@@ -804,11 +960,9 @@ int uvm_write(process_t *p, u64 va, const void *src, u64 n)
     while (n) {
         u64 off = va & 4095, chunk = 4096 - off < n ? 4096 - off : n;
         u64 *e = walk(p->pml4, va, 0, 0);
-        if (!e || !(*e & SW_COMMIT)) { r = -1; break; }
+        if (!e || !(*e & SW_COMMIT) || ((*e & SW_VIEW) && !(*e & PTE_W))) { r = -1; break; }
         if (!(*e & SW_FRAME)) {
-            u64 pg = page_alloc_any(1);
-            if (!pg) { r = -1; break; }
-            *e |= pg | SW_FRAME;
+            if (!back_page(e)) { r = -1; break; }
             if (!(*e & (SW_NOACCESS | SW_GUARD))) *e |= PTE_P;
         }
         u8 *dst = (u8 *)phys_to_virt(*e & ADDR_MASK) + off;
@@ -820,6 +974,31 @@ int uvm_write(process_t *p, u64 va, const void *src, u64 n)
     return r;
 }
 
+/* ReadProcessMemory / WriteProcessMemory: copy between the calling process's memory (a kernel
+ * buffer, here) and p's at va, page rights as the hardware would see them. 0 or -1. */
+int uvm_copy(process_t *p, u64 va, void *buf, u64 n, int write)
+{
+    if (va < user_min || va + n > USER_TOP || va + n < va) return -1;
+    while (n) {
+        u64 off = va & 4095, chunk = 4096 - off < n ? 4096 - off : n;
+        int why, ok = 0;
+        for (int tries = 0; tries < 8 && !ok; tries++) {
+            u64 f = spin_lock_irqsave(&p->lock);
+            u64 *e = p->pml4 ? walk(p->pml4, va, 0, 0) : NULL;
+            if (e && (*e & PTE_P) && (!write || (*e & PTE_W))) {
+                u8 *k = (u8 *)phys_to_virt(*e & ADDR_MASK) + off;
+                if (write) { memcpy(k, buf, chunk); *e |= PTE_D; } else memcpy(buf, k, chunk);
+                ok = 1;
+            }
+            spin_unlock_irqrestore(&p->lock, f);
+            if (!ok && !uvm_fault(p, va, write ? 2 : 0, &why)) return -1;
+        }
+        if (!ok) return -1;
+        va += chunk; buf = (u8 *)buf + chunk; n -= chunk;
+    }
+    return 0;
+}
+
 /* ---- checked access to user memory (current process) ---------------------- */
 int user_ok(const void *uaddr, size_t len, int write)
 {
@@ -827,25 +1006,28 @@ int user_ok(const void *uaddr, size_t len, int write)
     u64 a = (u64)uaddr;
     if (!p || a < user_min || a + len > USER_TOP || a + len < a) return 0;
     if (!len) return 1;
+    int tries = 0, why;
     u64 f = spin_lock_irqsave(&p->lock);
     int ok = 1;
     for (u64 x = a & ~4095ull; x < a + len && ok; x += PAGE_SIZE) {
         u64 *e = walk(p->pml4, x, 0, 0);
-        if (!e || !(*e & (PTE_P | SW_COMMIT))) { ok = 0; break; }
-        if ((*e & SW_VIEW) && !(*e & SW_NOACCESS) && (!(*e & PTE_P) || (write && !(*e & PTE_W)))) {
+        if (!e || !(*e & SW_COMMIT) || (*e & (SW_NOACCESS | SW_GUARD))) { ok = 0; break; }
+        if ((*e & SW_VIEW) && (!(*e & PTE_P) || (write && !(*e & PTE_W)))) {
+            if (write && !(*e & SW_WANTW)) { ok = 0; break; }
             spin_unlock_irqrestore(&p->lock, f);           /* a mapped view: the section brings the page */
-            ok = view_fault(p, x, write);
+            ok = view_fault(p, x, write, &why);
             f = spin_lock_irqsave(&p->lock);
             if (ok) x -= PAGE_SIZE;                        /* look at it again */
             continue;
         }
         if (write && !(*e & PTE_W)) { ok = 0; break; }
         if (!(*e & PTE_P)) {
-            if (*e & (SW_NOACCESS | SW_GUARD)) { ok = 0; break; }
-            if (!(*e & SW_FRAME)) {
-                u64 pg = page_alloc_any(1);
-                if (!pg) { ok = 0; break; }
-                *e |= pg | SW_FRAME;
+            if (!back_page(e)) {
+                spin_unlock_irqrestore(&p->lock, f);
+                ok = make_room(tries++);
+                f = spin_lock_irqsave(&p->lock);
+                x -= PAGE_SIZE;
+                continue;
             }
             *e |= PTE_P;
             invlpg(x);
@@ -895,7 +1077,7 @@ typedef struct hblock {
 #define MAGIC_USED 0x55534544u
 #define MAGIC_BIG  0x42494721u
 #define ARENA      (1024 * 1024)
-#define BIG_LIMIT  (256 * 1024)
+#define BIG_LIMIT  (32 * 1024)        /* from here on: whole pages of their own, which go back when they are freed */
 
 static hblock *free_list;
 static spinlock_t heap_lock = SPINLOCK_INIT;
@@ -917,6 +1099,17 @@ static void insert_free(hblock *b)
     }
 }
 
+/* KHEAP_JUNK=1 ./build.sh: new memory is full of 0xA5, so that a field somebody forgot to set shows up
+ * in the tests and not one day on somebody's computer. */
+static inline void junk(void *p, size_t n)
+{
+#ifdef KHEAP_JUNK
+    memset(p, 0xA5, n);
+#else
+    (void)p; (void)n;
+#endif
+}
+
 void *kmalloc(size_t size)
 {
     if (size > (1ull << 36)) return NULL;
@@ -925,6 +1118,7 @@ void *kmalloc(size_t size)
         hblock *b = (hblock *)page_alloc(pages);
         if (!b) return NULL;
         b->size = pages; b->magic = MAGIC_BIG;
+        junk(b + 1, size);
         return b + 1;
     }
     u64 f = spin_lock_irqsave(&heap_lock);
@@ -954,6 +1148,7 @@ void *kmalloc(size_t size)
         }
     }
     spin_unlock_irqrestore(&heap_lock, f);
+    if (r) junk(r, size);
     return r;
 }
 

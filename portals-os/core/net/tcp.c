@@ -355,20 +355,22 @@ int tcp_write(tcp_pcb *t, const void *data, int len)
 
 int tcp_read(tcp_pcb *t, void *buf, int len)
 {
+    int peek = (len & NET_PEEK) != 0;
+    len &= ~NET_PEEK;
     NET_LOCK();
     int r;
     if (t->rbuf_len) {
-        u32 n = min32((u32)len, t->rbuf_len);
+        u32 n = min32((u32)len, t->rbuf_len), head = t->rbuf_head;
         for (u32 i = 0; i < n; ) {
-            u32 chunk = min32(n - i, t->rbuf_size - t->rbuf_head);
-            memcpy((u8 *)buf + i, t->rbuf + t->rbuf_head, chunk);
-            t->rbuf_head = (t->rbuf_head + chunk) % t->rbuf_size;
-            t->rbuf_len -= chunk;
+            u32 chunk = min32(n - i, t->rbuf_size - head);
+            memcpy((u8 *)buf + i, t->rbuf + head, chunk);
+            head = (head + chunk) % t->rbuf_size;
             i += chunk;
         }
+        if (!peek) { t->rbuf_head = head; t->rbuf_len -= n; }
         r = (int)n;
         /* The window opened enough to tell the peer (avoids a stall when it was full). */
-        if (t->state >= TCP_ESTABLISHED && !t->fin_rcvd &&
+        if (!peek && t->state >= TCP_ESTABLISHED && !t->fin_rcvd &&
             (t->rcv_nxt + rcv_window(t)) - t->rcv_adv >= 2u * t->mss)
             send_ack(t);
     } else if (t->fin_rcvd) r = 0;

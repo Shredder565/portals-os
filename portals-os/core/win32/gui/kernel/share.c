@@ -88,6 +88,33 @@ int share_compose(wnd *w, surf_t *src, rect_t *client)
     return 1;
 }
 
+/* The graphics card draws straight into these buffers when it renders (drivers/gpu/intel/intel_gt.c maps them into the
+ * process's GPU page tables): share_find tells it whose they are, intel_gt_forget takes them out of the GPU's hands before
+ * the pages are freed (it waits for a running batch). */
+void intel_gt_forget(u64 phys) __attribute__((weak));
+static sbuf *gone;                /* out of every list; share_free_gone gives the pages back */
+void share_free_gone(void)       /* without the lock: the GPU driver may have to sleep */
+{
+    for (;;) {
+        W32_LOCK();
+        sbuf *b = gone;
+        if (b) gone = b->next;
+        W32_UNLOCK();
+        if (!b) return;
+        if (intel_gt_forget) intel_gt_forget(b->phys);
+        page_free(b->phys, (size_t)b->pages);
+        kg_free(b);
+    }
+}
+int share_find(u32 pid, u64 uva, u64 bytes, u64 *phys)
+{
+    int r = 0;
+    W32_LOCK();
+    for (sbuf *b = bufs; b; b = b->next) if (b->pid == pid && b->uva == uva && uva && bytes <= b->pages * PG) { *phys = b->phys; r = 1; }
+    W32_UNLOCK();
+    return r;
+}
+
 /* take a buffer out of its window's slot (the frame it shows stays in the window's surface) */
 static void detach(sbuf *b)
 {
@@ -122,8 +149,7 @@ void share_process_gone(u32 pid)
         if (b->pid != pid) { pp = &b->next; continue; }
         detach(b);
         *pp = b->next;
-        page_free(b->phys, (size_t)b->pages);
-        kg_free(b);
+        b->next = gone; gone = b;                       /* freed by win32k_thread_exit after the lock */
     }
 }
 
@@ -139,12 +165,12 @@ static u64 k_Surface(int op, HWND hwnd, u64 a, u64 b, u64 c)
             detach(sb);
             *pp = sb->next;
             uvm_free(current_process(), sb->uva, 0, 0x8000u | UVM_FREE_VIEW_);    /* MEM_RELEASE: the PTEs go, every CPU drops them from its TLB */
-            page_free(sb->phys, (size_t)sb->pages);
-            kg_free(sb);
+            sb->next = gone; gone = sb;
             r = 1;
             break;
         }
         W32_UNLOCK();
+        share_free_gone();
         return r;
     }
     if (op == SF_STATS) { r = a ? st_copies : st_flips; W32_UNLOCK(); return r; }

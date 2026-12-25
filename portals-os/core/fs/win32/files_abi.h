@@ -47,6 +47,12 @@
 #define WF_WATCH_CANCEL 0x191A  /* (dir h): CancelIo - a pending read ends with STATUS_CANCELLED */
 #define WF_CHANGE_FIRST 0x191B  /* (path, subtree, filter, u64 *handle): a waitable change handle */
 #define WF_CHANGE_NEXT  0x191C  /* (h): re-arm (stays signalled if more changes came) */
+#define WF_SET_DELETE   0x191D  /* (h, on): the file goes when its last handle is closed (FILE_DISPOSITION_INFO) */
+#define WF_RENAME_H     0x191E  /* (h, new path, replace): FILE_RENAME_INFO */
+#define WF_LOCK         0x191F  /* (h, WF_LK_*, start, length): LockFileEx / UnlockFileEx -> 0, 33 taken, 158 not locked */
+#define WF_LK_LOCK 0
+#define WF_LK_LOCK_EXCLUSIVE 1
+#define WF_LK_UNLOCK 2
 /* sections and views (fs/win32/section.c) */
 #define WF_SECTION_CREATE 0x1920 /* (file h or 0, PAGE_* | SEC_*, size, name or 0, u64 *h) -> 0 / 183 existed */
 #define WF_SECTION_OPEN   0x1921 /* (name, access, u64 *h) */

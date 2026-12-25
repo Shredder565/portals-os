@@ -1,0 +1,12 @@
+const fs=require('fs'),os=require('os'),path=require('path'),cp=require('child_process'),zlib=require('zlib'),crypto=require('crypto'),http=require('http');
+console.log(process.platform,os.release(),os.cpus().length,process.cwd());
+fs.writeFileSync('C:\\n.txt','hello '.repeat(1000)); console.log(fs.statSync('C:\\n.txt').size, fs.readdirSync('D:\\w').length);
+console.log(zlib.gunzipSync(zlib.gzipSync(fs.readFileSync('C:\\n.txt'))).length, crypto.createHash('sha256').update('abc').digest('hex'));
+console.log(cp.execSync('echo from cmd').toString().trim());
+const {Worker,isMainThread}=require('worker_threads');
+const w=new Worker('require("worker_threads").parentPort.postMessage([1,2,3].reduce((a,b)=>a+b))',{eval:true}); w.on('message',m=>console.log('worker',m));
+const s=http.createServer((q,r)=>r.end('served '+q.url)); s.listen(0,'127.0.0.1',()=>{ http.get({port:s.address().port,path:'/x'},r=>{ r.on('data',d=>console.log(String(d))); r.on('end',()=>s.close()); }); });
+fs.promises.readFile('D:\\w\\a.py','utf8').then(t=>console.log('async',t.length));
+setTimeout(()=>console.log('timer'),50); process.on('exit',c=>console.log('exit',c));
+let t=Date.now(),x=0; for(let i=0;i<3e7;i++) x+=i%7; console.log('jit',x,(Date.now()-t)<20000);
+console.log(new Intl.DateTimeFormat('de-DE',{dateStyle:'long',timeZone:'Europe/Berlin'}).format(new Date(0)));

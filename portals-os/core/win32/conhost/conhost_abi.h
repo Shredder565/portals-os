@@ -28,5 +28,7 @@ enum { CH_CREATE,       /* (cols, rows) -> session id (> 0), 0 on failure: the c
        CH_TITLE,        /* (set, wchar *buf, n): the caller's session title (SetConsoleTitle); the host reads its own with (2, buf, n, id) */
        CH_CURSOR,       /* (id, set, x | y << 16, bytes of output processed so far): the host reports the cursor for GetConsoleScreenBufferInfo,
                            which waits until the host is up to date with what the program wrote */
-       CH_WAITING };    /* (id) -> 1 if a program is blocked reading input */
+       CH_WAITING,      /* (id) -> bit 0: a program is blocked reading a line; bit 1: a program reads single keys (send them at once, no
+                           editing or echo: VT sequences for the arrows...); bit 2: Ctrl+C is one of them */
+       CH_EVENT };      /* (event, pid or 0): GenerateConsoleCtrlEvent - the handlers of the caller's session's programs, or of one, run */
 #endif

@@ -1,17 +1,19 @@
 /*
  * crtfile.h - the C runtime's files (crtfile.c): fopen/fread/fwrite/fseek
  * streams, _open/_read/_write/_lseek descriptors, _stat, _findfirst,
- * remove, rename... on the Win32 file API (files.c). msvcrt.c keeps
- * stdin/stdout/stderr (its _iob) and hands every other FILE * and every
- * descriptor >= 3 to the functions here; crtfile_exports lists the names
- * msvcrt.c does not have at all.
+ * remove, rename... on the Win32 file API (files.c). msvcrt.c has the _iob
+ * array that programs take the addresses of stdin/stdout/stderr from; what
+ * is behind them is here too. crtfile_exports lists the names msvcrt.c does
+ * not have at all.
  */
 #ifndef PORTALS_USER_CRTFILE_H
 #define PORTALS_USER_CRTFILE_H
 #include "user.h"
 
-void   crtf_init(void);                         /* from crt_init: flush the streams at exit */
-int    crtf_is(void *f);                        /* one of our streams? */
+void   crtf_init(void *iob);                    /* from crt_init: descriptors, stdin/stdout/stderr */
+void   crtf_flush_console(void);
+u32    crtf_pack(u8 *out, u32 max);             /* the descriptors a child inherits (lpReserved2) */
+int    WINAPI crtf__close(int fd);
 void  *crtf_fopen(const char *name, const char *mode);
 int    crtf_fclose(void *f);
 size_t crtf_fwrite(const void *p, size_t sz, size_t n, void *f);

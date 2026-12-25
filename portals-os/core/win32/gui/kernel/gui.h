@@ -210,6 +210,7 @@ void wm_dirty_surface(wnd *top, rect_t r);   /* r in top-level surface coords */
 int  share_compose(wnd *w, surf_t *src, rect_t *client);   /* 1: compose w's client area (screen rect *client) from *src */
 void share_window_gone(wnd *w);
 void share_process_gone(u32 pid);
+void share_free_gone(void);       /* after W32_UNLOCK: frees what share_process_gone took out */
 void share_syscalls_register(void);
 void wm_window_added(wnd *w);
 void wm_window_removed(wnd *w);

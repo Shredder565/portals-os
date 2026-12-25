@@ -77,8 +77,12 @@ def main():
             time.sleep(1.0)
             return out
 
+        before_signin = 0
+
         def wait(pattern, t=60):
-            nonlocal pos
+            nonlocal pos, before_signin
+            if "signed in" in pattern:
+                before_signin = pos
             m, pos = ser.wait_re(pattern, left(t), pos)
             return m
 
@@ -87,6 +91,8 @@ def main():
                 d.key("shift-" + ch.lower() if ch.isalpha() and ch.isupper() else {"-": "minus", " ": "spc"}.get(ch, ch))
 
         def shell_line(t=90):
+            nonlocal pos
+            pos = before_signin                    # on a fast machine the shell's line can come before "... signed in"
             m = wait(r"LGSHELL user=(\S+) il=(\S+) elevated=(\d) sid=(\S+) profile=(\S+) desktop=(\S+) temp=(\S+) hkcu_before=(\S+) hkcu_now=(\S+) others=(\d+) denied=(\d+) file=(\d) clip=(\S+) set=(\d)", t)
             return m.groups() if m else None
 

@@ -123,16 +123,20 @@ int udp_recvfrom6(udp_pcb *u, void *buf, int len, ip6_addr *src, u16 *sport, u32
     NET_LOCK();
     udp_dgram *d = u->q;
     if (!d) { NET_UNLOCK(); return NET_EAGAIN; }
-    u->q = d->next;
-    if (!u->q) u->qtail = NULL;
-    u->qbytes -= d->len;
-    NET_UNLOCK();
+    int peek = (len & NET_PEEK) != 0;
+    len &= ~NET_PEEK;
     int n = d->len < len ? d->len : len;                  /* the rest of a long datagram is lost */
     memcpy(buf, d->data, (size_t)n);
+    if (!peek) {
+        u->q = d->next;
+        if (!u->q) u->qtail = NULL;
+        u->qbytes -= d->len;
+    }
     if (src) *src = d->src;
     if (sport) *sport = d->sport;
     if (scope) *scope = d->scope;
-    kfree(d);
+    NET_UNLOCK();
+    if (!peek) kfree(d);
     return n;
 }
 

@@ -59,10 +59,17 @@ static u64 sys_create_thread(u64 start, u64 param, u64 stack, u64 flags, u64 tid
     (void)a6;
     process_t *p = P();
     if (!p->user_thread_start) return 0;
-    thread_t *t = thread_create_user(p, p->user_thread_start, start, param, stack ? stack : 1024 * 1024, (flags & 4) != 0);
+    thread_t *t = thread_create_user(p, p->user_thread_start, start, param, stack ? stack : p->stack_reserve, 1);
     if (!t) return 0;
+    kobj_ref(&t->h);
     u64 h = handle_add(p, &t->h);
     if (tidp) { u32 tid = t->tid; copy_to_user((void *)tidp, &tid, 4); }
+    if (!(flags & 4)) {                                    /* it starts when its handle and id are there, as the last thing */
+        u64 fl = spin_lock_irqsave(&sched_lock);
+        if (t->suspend > 0 && --t->suspend == 0 && t->state == T_SUSPENDED) sched_ready(t);
+        spin_unlock_irqrestore(&sched_lock, fl);
+    }
+    kobj_unref(&t->h);
     return h;
 }
 
@@ -152,7 +159,10 @@ static u64 sys_suspend(u64 h, u64 resume, u64 a3, u64 a4, u64 a5, u64 a6)
     u64 prev = (u64)t->suspend;
     if (resume) {
         if (t->suspend > 0 && --t->suspend == 0 && t->state == T_SUSPENDED) sched_ready(t);
-    } else t->suspend++;
+    } else {
+        t->suspend++;
+        if (t->state == T_RUNNING && t->cpu != (int)this_cpu()->id) lapic_send_ipi(cpus[t->cpu].apic_id, VEC_RESCHED);   /* it stops now, not at its next tick */
+    }
     spin_unlock_irqrestore(&sched_lock, fl);
     kobj_unref(&t->h);
     return prev;                                           /* a self-suspend happens on the way out */
@@ -192,6 +202,7 @@ static u64 sys_set_entries(u64 tstart, u64 edisp, u64 eret, u64 a4, u64 a5, u64 
 int conhost_write(const char *buf, u64 n) __attribute__((weak));
 int conhost_readline(char *buf, int size, int *len) __attribute__((weak));
 int conhost_console(u64 op, u64 arg, int v[4], u64 *ret) __attribute__((weak));
+int conhost_raw(u64 op, u64 arg, u8 *buf, u64 *ret) __attribute__((weak));
 static u64 sys_write(u64 fd, u64 buf, u64 len, u64 a4, u64 a5, u64 a6)
 {
     (void)fd; (void)a4; (void)a5; (void)a6;
@@ -224,6 +235,17 @@ static u64 sys_console(u64 op, u64 arg, u64 out, u64 a4, u64 a5, u64 a6)
     (void)a4; (void)a5; (void)a6;
     int cv[4];
     u64 cr = 0;
+    if (op == 4) {                                         /* typed bytes without waiting: arg = max, bit 32 = leave them in the queue */
+        u8 b[256];
+        u32 max = (u32)arg > sizeof b ? sizeof b : (u32)arg;
+        if (!conhost_raw || !conhost_raw(op, max | (arg >> 32) << 32, b, &cr)) cr = (u64)con_read_raw(b, (int)max, (arg >> 32) != 0);
+        return cr && copy_to_user((void *)out, b, cr) < 0 ? 0 : cr;
+    }
+    if (op == 5) {                                         /* CON_RAW_* */
+        if (!conhost_raw || !conhost_raw(op, arg & 3, NULL, &cr)) con_raw = (u32)arg & 3;
+        return 0;
+    }
+    if (op == 6) { P()->user_ctrl_event = arg; return 0; }
     if (conhost_console && conhost_console(op, arg, cv, &cr)) {
         if (op == 2) return copy_to_user((void *)out, cv, sizeof cv) < 0 ? ERR : 0;
         return cr;
@@ -360,7 +382,7 @@ static u64 sys_create_mutex(u64 owned, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
     kmutex *m = kzalloc(sizeof *m);
     if (!m) return 0;
     obj_init(&m->h, OBJ_MUTEX);
-    if (owned) { m->owner = current_thread(); m->count = 1; }
+    if (owned) kmutex_own(m);
     return new_handle(&m->h);
 }
 static u64 sys_release_mutex(u64 h, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
@@ -484,11 +506,14 @@ void exception_from_user(intr_frame *f, u64 cr2, u8 *fx)
     EXCEPTION_RECORD_ rec;
     memset(&rec, 0, sizeof rec);
     if (f->vector == 14) {
-        int guard;
-        if (uvm_fault(p, cr2, f->error, &guard)) return;        /* demand-zero page: retry */
-        if (guard) code = (cr2 >= t->stack_base && cr2 < t->stack_base + t->stack_size) ? STATUS_STACK_OVERFLOW : STATUS_GUARD_PAGE_VIOLATION;
-        else code = STATUS_ACCESS_VIOLATION;
-        rec.NumberParameters = 2;
+        int why;
+        if (uvm_fault(p, cr2, f->error, &why)) return;          /* the page is there now: retry */
+        if (why == UVM_F_GUARD) code = (cr2 >= t->stack_base && cr2 < t->stack_base + t->stack_size) ? STATUS_STACK_OVERFLOW : STATUS_GUARD_PAGE_VIOLATION;
+        else if (why == UVM_F_MEMORY)                           /* a stack cannot grow: like Windows, that is a stack overflow */
+            code = (cr2 >= t->stack_base && cr2 < t->stack_base + t->stack_size) ? STATUS_STACK_OVERFLOW : STATUS_COMMITMENT_LIMIT;
+        else code = why == UVM_F_IO ? STATUS_IN_PAGE_ERROR : STATUS_ACCESS_VIOLATION;
+        rec.NumberParameters = why == UVM_F_IO ? 3 : 2;
+        rec.ExceptionInformation[2] = why == UVM_F_IO ? 0xC0000185u : 0;     /* STATUS_IO_DEVICE_ERROR */
         rec.ExceptionInformation[0] = (f->error & 0x10) ? 8 : (f->error & 2) ? 1 : 0;
         rec.ExceptionInformation[1] = cr2;
     } else {
@@ -573,13 +598,14 @@ void syscall_dispatch(intr_frame *f)
 {
     thread_t *t = current_thread();
     t->uframe = f;
+    t->ufx = NULL;
     u64 nr = f->rax & 0xFFFFFFFF, a5 = 0, a6 = 0;
     u64 stk[2];
     if (copy_from_user(stk, (void *)(f->rsp + 0x28), 16) == 0) { a5 = stk[0]; a6 = stk[1]; }
     sys_fn fn = NULL;
     if (nr < SYS_COUNT) fn = table[nr];
     else if (nr >= 0x1000 && nr < 0x2000) fn = (sys_fn)ext_table[nr - 0x1000];
-    if (fn) f->rax = fn(f->r10, f->rdx, f->r8, f->r9, a5, a6);
-    else f->rax = (u64)-1;
+    u64 r = fn ? fn(f->r10, f->rdx, f->r8, f->r9, a5, a6) : (u64)-1;
+    if (f->vector == VEC_SYSCALL) f->rax = r;               /* (not if SetThreadContext gave it new registers meanwhile) */
     user_return_work(f);
 }

@@ -23,14 +23,17 @@ int copy_to_user(void *udst, const void *src, size_t n);
 #define ADDR(ip, port) ((u64)(ip) << 16 | (port))
 
 /* the socket, if it exists and belongs to the calling process */
-static int own(u64 s) { return s < SOCK_MAX && sock_valid((int)s) && sock_owner((int)s) == OWNER ? (int)s : NET_EINVAL; }
+int sockobj_sd(u64 h) __attribute__((weak));               /* drivers/net/sockobj.c: sockets as handles */
+s64 sockobj_wrap(int sd) __attribute__((weak));
+int sockobj_close(u64 h) __attribute__((weak));
+static int own(u64 s) { if (s >= SOCK_MAX && sockobj_sd) return sockobj_sd(s); return s < SOCK_MAX && sock_valid((int)s) && sock_owner((int)s) == OWNER ? (int)s : NET_EINVAL; }
 
 static u64 sys_socket(u64 type, u64 af, u64 c, u64 d) { (void)c; (void)d; return (u64)(s64)sock_socket_af(af ? (int)af : NET_AF_INET, (int)type, OWNER); }
 static u64 sys_bind(u64 s, u64 addr, u64 c, u64 d) { (void)c; (void)d; return (u64)(s64)sock_bind(own(s), (u32)(addr >> 16), (u16)addr); }
 static u64 sys_listen(u64 s, u64 backlog, u64 c, u64 d) { (void)c; (void)d; return (u64)(s64)sock_listen(own(s), (int)backlog); }
 static u64 sys_connect(u64 s, u64 addr, u64 c, u64 d) { (void)c; (void)d; return (u64)(s64)sock_connect(own(s), (u32)(addr >> 16), (u16)addr); }
 static u64 sys_shutdown(u64 s, u64 how, u64 c, u64 d) { (void)c; (void)d; return (u64)(s64)sock_shutdown(own(s), (int)how); }
-static u64 sys_close(u64 s, u64 b, u64 c, u64 d) { (void)b; (void)c; (void)d; return (u64)(s64)sock_close(own(s)); }
+static u64 sys_close(u64 s, u64 b, u64 c, u64 d) { (void)b; (void)c; (void)d; return (u64)(s64)(s >= SOCK_MAX && sockobj_close ? sockobj_close(s) : sock_close(own(s))); }
 
 static u64 sys_accept(u64 s, u64 uaddr, u64 c, u64 d)
 {
@@ -39,6 +42,7 @@ static u64 sys_accept(u64 s, u64 uaddr, u64 c, u64 d)
     int n = sock_accept(own(s), &ip, &port);
     u64 a = ADDR(ip, port);
     if (n >= 0 && uaddr && copy_to_user((void *)uaddr, &a, 8)) { sock_close(n); return (u64)(s64)NET_EINVAL; }
+    if (n >= 0 && s >= SOCK_MAX && sockobj_wrap) return (u64)sockobj_wrap(n);
     return (u64)(s64)n;
 }
 
@@ -74,7 +78,9 @@ static u64 sys_recvfrom(u64 s, u64 ubuf, u64 len, u64 uaddr)
     u32 ip = 0; u16 port = 0;
     u8 *bounce = kmalloc(CHUNK);
     if (!bounce) return (u64)(s64)NET_ENOMEM;
-    int n = sock_recvfrom(own(s), bounce, (int)(len < CHUNK ? len : CHUNK), &ip, &port);
+    int peek = len >> 62 & 1 ? NET_PEEK : 0;              /* bit 62: MSG_PEEK */
+    len &= ~(1ull << 62);
+    int n = sock_recvfrom(own(s), bounce, (int)(len < CHUNK ? len : CHUNK) | peek, &ip, &port);
     u64 a = ADDR(ip, port);
     if (n >= 0 && (copy_to_user((void *)ubuf, bounce, (size_t)n) || (uaddr && copy_to_user((void *)uaddr, &a, 8))))
         n = NET_EINVAL;
@@ -124,6 +130,7 @@ static u64 sys_accept_sa(u64 s, u64 uaddr, u64 c, u64 d)
     net_sockaddr a;
     int n = sock_accept_sa(own(s), &a);
     if (n >= 0 && addr_out(uaddr, &a)) { sock_close(n); return (u64)(s64)NET_EINVAL; }
+    if (n >= 0 && s >= SOCK_MAX && sockobj_wrap) return (u64)sockobj_wrap(n);
     return (u64)(s64)n;
 }
 
@@ -148,7 +155,9 @@ static u64 sys_recvfrom_sa(u64 s, u64 ubuf, u64 len, u64 uaddr)
     u8 *bounce = kmalloc(CHUNK);
     if (!bounce) return (u64)(s64)NET_ENOMEM;
     memset(&a, 0, sizeof a);
-    int n = sock_recvfrom_sa(own(s), bounce, (int)(len < CHUNK ? len : CHUNK), &a);
+    int peek = len >> 62 & 1 ? NET_PEEK : 0;
+    len &= ~(1ull << 62);
+    int n = sock_recvfrom_sa(own(s), bounce, (int)(len < CHUNK ? len : CHUNK) | peek, &a);
     if (n >= 0 && (copy_to_user((void *)ubuf, bounce, (size_t)n) || (uaddr && addr_out(uaddr, &a)))) n = NET_EINVAL;
     kfree(bounce);
     return (u64)(s64)n;
@@ -215,7 +224,7 @@ static u64 sys_poll(u64 uarr, u64 n, u64 timeout, u64 d)
     u32 arr[2 * SOCK_MAX];
     int sds[SOCK_MAX] = { 0 }, ev[SOCK_MAX] = { 0 };
     if (n > SOCK_MAX || copy_from_user(arr, (void *)uarr, n * 8)) return (u64)(s64)NET_EINVAL;
-    for (u64 i = 0; i < n; i++) { sds[i] = (int)arr[2 * i]; ev[i] = (int)arr[2 * i + 1]; }
+    for (u64 i = 0; i < n; i++) { sds[i] = arr[2 * i] >= SOCK_MAX ? own(arr[2 * i]) : (int)arr[2 * i]; ev[i] = (int)arr[2 * i + 1]; }
     int r = sock_poll(sds, ev, (int)n, (int)(s64)timeout);
     for (u64 i = 0; i < n; i++) arr[2 * i + 1] = (u32)ev[i];
     if (r >= 0 && copy_to_user((void *)uarr, arr, n * 8)) return (u64)(s64)NET_EINVAL;

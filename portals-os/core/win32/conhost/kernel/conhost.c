@@ -25,6 +25,9 @@
 /* not in kapi.h: ending a session's programs on Ctrl+C (src/process.c) */
 void *process_by_pid(u32 pid);
 void  process_terminate(void *p, u32 code);
+int   process_ctrl_event(void *p, u32 event);
+u32   process_parent_pid(void *p);
+extern kevent_t con_in_ready;
 void  kobj_unref(void *o);
 extern void (*process_created_hook)(u32 creator_pid, u32 pid);
 
@@ -38,6 +41,8 @@ typedef struct {
     u8 *out; u32 oh, ot;                   /* output ring: head (write), tail (read) */
     u8 in[IN_CAP]; u32 ih, it; int lines;  /* input ring */
     kevent_t out_ev, space_ev, in_ev;
+    kevent_t ready;                        /* manual-reset: input waits (waiting for the console input handle) */
+    u32 raw, raw_pid;                      /* CON_RAW_* of the program that reads keys itself */
     int cols, rows, cx, cy, waiting;
     u32 cur_seq;                           /* how many bytes of output the host had processed when it last reported the cursor */
     u8 attr;
@@ -72,7 +77,7 @@ static void created(u32 creator, u32 pid)
 static void close_session(session *s)
 {
     s->closed = 1;
-    kevent_set(&s->out_ev); kevent_set(&s->space_ev); kevent_set(&s->in_ev);
+    kevent_set(&s->out_ev); kevent_set(&s->space_ev); kevent_set(&s->in_ev); kevent_set(&s->ready);
 }
 
 static void thread_exit(u32 tid, u32 pid, int last)
@@ -89,7 +94,7 @@ static void thread_exit(u32 tid, u32 pid, int last)
             for (int k = 0; k < MAXATT; k++) if (att[k].s == s) { att[k].s = NULL; att[k].pid = 0; }
             kfree(s->out); s->out = NULL;
             s->used = 0;
-        } else kevent_set(&s->out_ev);          /* the host looks again (a program ended) */
+        } else { if (s->raw_pid == pid) s->raw = s->raw_pid = 0; kevent_set(&s->out_ev); }          /* the host looks again (a program ended) */
     }
     spin_unlock(&lk);
 }
@@ -135,6 +140,7 @@ int conhost_readline(char *buf, int size, int *len)
                 if (c != '\r' && n < size - 1) buf[n++] = (char)c;
             }
             buf[n] = 0;
+            if (s->it == s->ih) kevent_reset(&s->ready);
             s->waiting = 0;
             spin_unlock(&lk);
             *len = n;
@@ -146,6 +152,32 @@ int conhost_readline(char *buf, int size, int *len)
         if (kevent_wait(&s->in_ev, 1000) < 0) { buf[0] = 0; *len = -1; return 1; }
     }
 }
+
+/* single keys (SetConsoleMode without line input): see sys_console 4 and 5 */
+int conhost_raw(u64 op, u64 arg, u8 *buf, u64 *ret)
+{
+    session *s = mine();
+    if (!s) return 0;
+    *ret = 0;
+    spin_lock(&lk);
+    if (s->used && !s->closed) {
+        if (op == 5) { s->raw = (u32)arg; s->raw_pid = arg ? current_pid() : 0; kevent_set(&s->out_ev); }      /* the host asks (CH_WAITING) */
+        else {
+            u32 t = s->it, n = 0, max = (u32)arg;
+            while (n < max && t != s->ih) buf[n++] = s->in[t++ % IN_CAP];
+            if (!(arg >> 32)) {
+                for (u32 i = 0; i < n; i++) if (buf[i] == '\n' && s->lines > 0) s->lines--;
+                s->it = t;
+                if (t == s->ih) kevent_reset(&s->ready);
+            }
+            *ret = n;
+        }
+    }
+    spin_unlock(&lk);
+    return 1;
+}
+/* what a wait for the console's input handle waits for (src/kio.c) */
+kevent_t *conhost_input_event(void) { session *s = mine(); return s ? &s->ready : &con_in_ready; }
 
 int conhost_console(u64 op, u64 arg, int v[4], u64 *ret)
 {
@@ -187,6 +219,17 @@ int conhost_console(u64 op, u64 arg, int v[4], u64 *ret)
     return 1;
 }
 
+/* one program (a process group in Windows): it must share the caller's console */
+static int may_signal(u32 target, void *p)
+{
+    u32 pid = current_pid();
+    if (target == pid) return 1;
+    spin_lock(&lk);
+    session *a = of_pid(pid), *b = of_pid(target);
+    spin_unlock(&lk);
+    return a == b && (a || process_parent_pid(p) == pid);
+}
+
 /* ---- the system call -------------------------------------------------------------- */
 static u64 k_conhost(u64 op, u64 a, u64 b, u64 c, u64 d)
 {
@@ -202,7 +245,7 @@ static u64 k_conhost(u64 op, u64 a, u64 b, u64 c, u64 d)
             memset(s, 0, sizeof *s);
             s->used = 1; s->id = next_id++; s->host_pid = pid; s->out = ring; ring = NULL;
             s->cols = a ? (int)a : 80; s->rows = b ? (int)b : 25; s->attr = 7;
-            kevent_init(&s->out_ev, 0, 0); kevent_init(&s->space_ev, 0, 0); kevent_init(&s->in_ev, 0, 0);
+            kevent_init(&s->out_ev, 0, 0); kevent_init(&s->space_ev, 0, 0); kevent_init(&s->in_ev, 0, 0); kevent_init(&s->ready, 1, 0);
             r = s->id;
             break;
         }
@@ -242,7 +285,7 @@ static u64 k_conhost(u64 op, u64 a, u64 b, u64 c, u64 d)
         session *s = by_id((u32)a);
         if (s && s->host_pid == pid && !s->closed) {
             for (u32 i = 0; i < c && s->ih - s->it < IN_CAP; i++) { s->in[s->ih++ % IN_CAP] = tmp[i]; if (tmp[i] == '\n') s->lines++; }
-            kevent_set(&s->in_ev);
+            kevent_set(&s->in_ev); kevent_set(&s->ready);
             r = 1;
         }
         spin_unlock(&lk);
@@ -265,7 +308,7 @@ static u64 k_conhost(u64 op, u64 a, u64 b, u64 c, u64 d)
         for (int i = 0; i < n; i++) if (pids[i] > top) top = pids[i];
         if (top && n > (int)(b >> 8)) {                    /* b >> 8: how many programs to keep (the session's own shell) */
             void *p = process_by_pid(top);
-            if (p) { process_terminate(p, 0xC000013A); kobj_unref(p); r = 1; }
+            if (p) { process_ctrl_event(p, (u32)(b & 0xFF)); kobj_unref(p); r = 1; }
         }
         break;
     }
@@ -306,9 +349,28 @@ static u64 k_conhost(u64 op, u64 a, u64 b, u64 c, u64 d)
         { session *s = by_id((u32)a); if (s && s->host_pid == pid && b) { s->cx = (int)(c & 0xFFFF); s->cy = (int)((c >> 16) & 0xFFFF); s->cur_seq = (u32)d; r = 1; } }
         spin_unlock(&lk);
         break;
+    case CH_EVENT: {
+        u32 pids[32];
+        int n = 0;
+        if (b) pids[n++] = (u32)b;
+        else {
+            spin_lock(&lk);
+            session *s = of_pid(pid);
+            if (s) { for (int i = 0; i < MAXATT && n < 32; i++) if (att[i].s == s) pids[n++] = att[i].pid; }
+            else pids[n++] = pid;
+            spin_unlock(&lk);
+        }
+        for (int i = 0; i < n; i++) {
+            void *p = process_by_pid(pids[i]);
+            if (!p) continue;
+            if (!b || may_signal((u32)b, p)) { process_ctrl_event(p, (u32)a); r = 1; }
+            kobj_unref(p);
+        }
+        break;
+    }
     case CH_WAITING:
         spin_lock(&lk);
-        { session *s = by_id((u32)a); r = s ? (u64)s->waiting : 0; }
+        { session *s = by_id((u32)a); r = s ? (u64)s->waiting | (u64)s->raw << 1 : 0; }
         spin_unlock(&lk);
         break;
     }

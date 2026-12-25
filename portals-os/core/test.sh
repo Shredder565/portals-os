@@ -96,8 +96,27 @@ else echo "FAIL memory leaked: free MB at boot and after the programs: $(echo $M
 line_check "attack: 7 of 7 attempts faulted"    "isolation: kernel memory and privileged instructions fault in user mode"
 line_check "isolate.exe exited with code -1073741819 " "isolation: the attacking process alone was ended"
 
-if grep -qF "big.exe is larger than 2 MB" <<<"$CLEAN"; then echo "PASS big (over 2 MB, refused)"
-else echo "FAIL big: a file over 2 MB was not refused"; fail=1; fi
+# what real Windows programs rely on (tests/compat)
+check pipeio   "RESULT pipeio OK"                                    0
+check procs    "RESULT procs OK"                                     0
+check waits    "RESULT waits OK"                                     0
+check avx      "RESULT avx OK"                                       0
+check winapi   "RESULT winapi OK"                                    0
+check winclip  "RESULT winclip OK"                                    0
+check filelock "RESULT filelock OK"                                   0
+check sockaio  "RESULT sockaio OK"                                   0
+check commit   "RESULT commit OK"                                    0
+if [ -f out/apps/msvceh.exe ]; then check msvceh "RESULT msvceh OK" 0; else echo "SKIP msvceh (built with clang and lld-link)"; fi
+check cmd      "N=20"                                                7
+line_check "after sub rc=5" "cmd: call :label with arguments, exit /b"
+line_check "MORE"           "cmd: a pipe into a program, > and >> redirection"
+line_check "two"            "cmd: for /l with a block and an if inside"
+
+# programs over 2 MB (they were refused until the loader mapped files on demand)
+check big      "RESULT big OK table=400000 ws=demand faults=2 moved=1" 0
+line_check "RESULT bigchild OK data=22,44,55"                        "big: a second process has its own copy of the data"
+line_check "bigcut.exe: section 2 is outside the file or image (is the file complete?)" "big: a file cut off at 2.5 MB is refused"
+line_check "bignull.exe: not an executable (no MZ header)"           "big: 2.5 MB of zeros are refused"
 
 line_check "Portals Core"                       "boot banner"
 line_check "ExitBootServices ok"                "ExitBootServices"
@@ -262,6 +281,8 @@ if [ "${SKIP_EXTRA:-0}" != 1 ]; then
     if [ "${GUI_TESTS:-1}" = 1 ]; then tests/gui/run.sh || fail=1; fi
     if [ "${DESKTOP_TESTS:-1}" = 1 ]; then tests/desktop/run.sh out || fail=1; fi   # the Portals desktop (apps/): explorer.exe as shell and file manager, Settings, Task Manager, Notepad, the terminal, Run; two boots + the disk read back
     if [ "${GPU_TESTS:-1}" = 1 ]; then tests/gpu/run.sh || fail=1; fi   # display drivers: virtio-gpu, std VGA, VMware SVGA, GOP
+    if [ "${GEN9_TESTS:-1}" = 1 ]; then tests/gpu/gen9/run.sh || fail=1; fi   # 3D on Intel Gen9: shader compiler, batches and kernel submission on an interpreter (host; no real GPU)
+    if [ "${REALAPPS_TESTS:-1}" = 1 ]; then tests/realapps/run.sh || fail=1; fi   # programs we did not write (Rust, Go, Haskell, MSVC, mingw; Python, Node.js, Tk), downloaded on demand; SKIP when offline
     if [ "${GL_TESTS:-1}" = 1 ]; then tests/opengl/run.sh || fail=1; fi   # OpenGL: GLSL compiler, JIT vs interpreter, conformance against Mesa (host), the demos in QEMU
     if [ "${D3D_TESTS:-1}" = 1 ]; then tests/d3d/run.sh || fail=1; fi     # Direct3D 9 / 11 + DXGI: shader translators, 13 scenes against OpenGL (host, our DLLs under Wine's loader), the demos in QEMU
 fi

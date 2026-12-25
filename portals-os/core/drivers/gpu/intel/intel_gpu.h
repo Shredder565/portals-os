@@ -252,5 +252,7 @@ void intel_backlight_report(igpu *g);
 void intel_watchdog_step(igpu *g);
 void intel_irq(int vector, void *ctx);
 igpu *intel_first(void);
+/* intel_gt.c: 3D on the render engine of Gen9 */
+int  intel_gt_irq(igpu *g, u32 master);         /* DE_MASTER_IRQ as read; 1 = it was the engine */
 
 #endif

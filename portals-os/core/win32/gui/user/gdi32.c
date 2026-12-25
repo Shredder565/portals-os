@@ -159,7 +159,8 @@ static BOOL WINAPI SetViewportOrgEx(HDC dc, int x, int y, POINT *old) { return (
 static BOOL WINAPI SetWindowOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_WINDOWORG, (u64)(s64)x, (u64)(s64)y, old); }
 static BOOL WINAPI OffsetViewportOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_OFFSETVIEWPORT, (u64)(s64)x, (u64)(s64)y, old); }
 static BOOL WINAPI GetCurrentPositionEx(HDC dc, POINT *p) { return (BOOL)SYS(NtDCAttr, dc, DA_GETPOS, 0, 0, p); }
-static BOOL WINAPI MoveToEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_MOVETO, (u64)(s64)x, (u64)(s64)y, old); }
+int gdi_path_add(HDC dc, int op, const POINT *p, int n);
+static BOOL WINAPI MoveToEx(HDC dc, int x, int y, POINT *old) { POINT p_ = { x, y }; gdi_path_add(dc, 0, &p_, 1); return (BOOL)SYS(NtDCAttr, dc, DA_MOVETO, (u64)(s64)x, (u64)(s64)y, old); }
 static int WINAPI SetStretchBltMode(HDC dc, int m) { (void)dc; (void)m; return 3; }
 static int WINAPI GetStretchBltMode(HDC dc) { (void)dc; return 3; }
 static int WINAPI SetMapMode(HDC dc, int m) { (void)dc; (void)m; return 1; }
@@ -189,10 +190,12 @@ BOOL WINAPI DrawEdge(HDC dc, RECT *r, UINT edge, UINT flags)
     if (flags & 0x2000) { r->left = a[0]; r->top = a[1]; r->right = a[2]; r->bottom = a[3]; }
     return ok;
 }
-static BOOL WINAPI LineTo(HDC dc, int x, int y) { int a[2] = { x, y }; return (BOOL)SYS(NtDraw, dc, DR_LINETO, a, 2); }
-static BOOL WINAPI Polyline(HDC dc, const POINT *p, int n) { return (BOOL)SYS(NtDraw, dc, DR_POLYLINE, p, (u64)(s64)n * 2); }
-static BOOL WINAPI PolylineTo(HDC dc, const POINT *p, DWORD n) { return (BOOL)SYS(NtDraw, dc, DR_POLYLINETO, p, (u64)n * 2); }
-static BOOL WINAPI Polygon(HDC dc, const POINT *p, int n) { return (BOOL)SYS(NtDraw, dc, DR_POLYGON, p, (u64)(s64)n * 2); }
+/* between BeginPath and EndPath the figures are recorded instead of drawn (gdimore.c) */
+int gdi_path_add(HDC dc, int op, const POINT *p, int n);
+static BOOL WINAPI LineTo(HDC dc, int x, int y) { int a[2] = { x, y }; if (gdi_path_add(dc, 1, (const POINT *)a, 1)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_LINETO, a, 2); }
+static BOOL WINAPI Polyline(HDC dc, const POINT *p, int n) { if (gdi_path_add(dc, 2, p, n)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_POLYLINE, p, (u64)(s64)n * 2); }
+static BOOL WINAPI PolylineTo(HDC dc, const POINT *p, DWORD n) { if (gdi_path_add(dc, 1, p, (int)n)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_POLYLINETO, p, (u64)n * 2); }
+static BOOL WINAPI Polygon(HDC dc, const POINT *p, int n) { if (gdi_path_add(dc, 3, p, n)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_POLYGON, p, (u64)(s64)n * 2); }
 static BOOL WINAPI Rectangle(HDC dc, int l, int t, int r, int b) { int a[4] = { l, t, r, b }; return (BOOL)SYS(NtDraw, dc, DR_RECTANGLE, a, 4); }
 static BOOL WINAPI RoundRect(HDC dc, int l, int t, int r, int b, int w, int h) { int a[6] = { l, t, r, b, w, h }; return (BOOL)SYS(NtDraw, dc, DR_ROUNDRECT, a, 6); }
 static BOOL WINAPI Ellipse(HDC dc, int l, int t, int r, int b) { int a[4] = { l, t, r, b }; return (BOOL)SYS(NtDraw, dc, DR_ELLIPSE, a, 4); }

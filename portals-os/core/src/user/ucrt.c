@@ -486,7 +486,7 @@ static int WINAPI crt___stdio_common_vsprintf(u64 opt, char *b, size_t n, const 
     fmt_exp_digits = 2;
     if (!b) return r;
     if (opt & 2) return r;                                 /* standard snprintf: the full length */
-    if (r >= (int)n) { if (n && !(opt & 1)) b[n - 1] = 0; return -1; }
+    if ((size_t)(u32)r >= n) { if (n && !(opt & 1)) b[n - 1] = 0; return -1; }
     return r;
 }
 static int WINAPI crt___stdio_common_vsprintf_s(u64 opt, char *b, size_t n, const char *fmt, void *loc, va_list ap)
@@ -496,7 +496,7 @@ static int WINAPI crt___stdio_common_vsprintf_s(u64 opt, char *b, size_t n, cons
     fmt_exp_digits = (opt & 0x10) ? 3 : 2;
     int r = fmt_vsnprintf(b, n, fmt, ap);
     fmt_exp_digits = 2;
-    if (r >= (int)n) { b[0] = 0; set_errno(ERANGE); return -1; }
+    if ((size_t)(u32)r >= n) { b[0] = 0; set_errno(ERANGE); return -1; }
     return r;
 }
 static int WINAPI crt___stdio_common_vsnprintf_s(u64 opt, char *b, size_t n, size_t count, const char *fmt, void *loc, va_list ap)
@@ -507,7 +507,7 @@ static int WINAPI crt___stdio_common_vsnprintf_s(u64 opt, char *b, size_t n, siz
     fmt_exp_digits = (opt & 0x10) ? 3 : 2;
     int r = fmt_vsnprintf(b, lim, fmt, ap);
     fmt_exp_digits = 2;
-    if (r >= (int)lim) {
+    if ((size_t)(u32)r >= lim) {
         if (count == (size_t)-1 || count + 1 > n) { if (count == (size_t)-1) return -1; b[0] = 0; set_errno(ERANGE); return -1; }
         return -1;                                         /* truncated as asked (_TRUNCATE) */
     }
@@ -540,14 +540,14 @@ static int WINAPI crt___stdio_common_vswprintf(u64 opt, wchar *b, size_t n, cons
     proc_free(s.b);
     if (!b) return r;
     if (opt & 2) return r;
-    if (r >= (int)n) return -1;
+    if ((size_t)(u32)r >= n) return -1;
     return r;
 }
 static int WINAPI crt___stdio_common_vswprintf_s(u64 opt, wchar *b, size_t n, const wchar *fmt, void *loc, va_list ap)
 {
     if (!b || !n || !fmt) { set_errno(EINVAL); return -1; }
     int r = crt___stdio_common_vswprintf(opt | 2, b, n, fmt, loc, ap);
-    if (r >= (int)n) { b[0] = 0; set_errno(ERANGE); return -1; }
+    if ((size_t)(u32)r >= n) { b[0] = 0; set_errno(ERANGE); return -1; }
     return r;
 }
 static int WINAPI crt___stdio_common_vsnwprintf_s(u64 opt, wchar *b, size_t n, size_t count, const wchar *fmt, void *loc, va_list ap)
@@ -555,14 +555,14 @@ static int WINAPI crt___stdio_common_vsnwprintf_s(u64 opt, wchar *b, size_t n, s
     if (!b || !n || !fmt) { set_errno(EINVAL); return -1; }
     size_t lim = count == (size_t)-1 || count + 1 > n ? n : count + 1;
     int r = crt___stdio_common_vswprintf(opt | 2, b, lim, fmt, loc, ap);
-    if (r >= (int)lim) return -1;
+    if ((size_t)(u32)r >= lim) return -1;
     return r;
 }
 
 /* msvcrt-style names (3-digit exponents, legacy wide specifiers) */
 static int WINAPI crt_vswprintf_ms(wchar *b, const wchar *fmt, va_list ap) { return crt___stdio_common_vswprintf(4 | 0x10 | 2, b, (size_t)1 << 28, fmt, NULL, ap); }
 static int WINAPI crt__vsnwprintf(wchar *b, size_t n, const wchar *fmt, va_list ap) { return crt___stdio_common_vswprintf(4 | 0x10, b, n, fmt, NULL, ap); }
-static int WINAPI crt_vswprintf_c99(wchar *b, size_t n, const wchar *fmt, va_list ap) { int r = crt___stdio_common_vswprintf(4 | 0x10 | 2, b, n, fmt, NULL, ap); return r >= (int)n ? -1 : r; }
+static int WINAPI crt_vswprintf_c99(wchar *b, size_t n, const wchar *fmt, va_list ap) { int r = crt___stdio_common_vswprintf(4 | 0x10 | 2, b, n, fmt, NULL, ap); return r < 0 || (size_t)(u32)r >= n ? -1 : r; }
 static int crt_swprintf(wchar *b, const wchar *fmt, ...) { va_list ap; va_start(ap, fmt); int r = crt_vswprintf_ms(b, fmt, ap); va_end(ap); return r; }
 static int crt__snwprintf(wchar *b, size_t n, const wchar *fmt, ...) { va_list ap; va_start(ap, fmt); int r = crt__vsnwprintf(b, n, fmt, ap); va_end(ap); return r; }
 static int crt__swprintf_c99(wchar *b, size_t n, const wchar *fmt, ...) { va_list ap; va_start(ap, fmt); int r = crt_vswprintf_c99(b, n, fmt, ap); va_end(ap); return r; }
@@ -1328,12 +1328,23 @@ static long tz_timezone;
 static int tz_daylight;
 static char tz_std[] = "UTC", tz_dst[] = "UTC";
 static char *tz_names[2] = { tz_std, tz_dst };
-static void WINAPI crt__tzset(void) { }
+static u32 (WINAPI *tz_get)(void *);
+static long tz_secs(void)                                  /* UTC - local time, in seconds */
+{
+    u8 tzi[172];
+    if (!tz_get) tz_get = (u32 (WINAPI *)(void *))find_export(find_dll("kernel32.dll"), "GetTimeZoneInformation");
+    static u32 at;
+    static long v;
+    u32 now = (u32)tick_ms();
+    if (!at || now - at > 1000) { tz_get(tzi); v = *(s32 *)tzi * 60l; at = now ? now : 1; }
+    return v;
+}
+static void WINAPI crt__tzset(void) { tz_timezone = tz_secs(); }
 static int *WINAPI crt___daylight(void) { return &tz_daylight; }
 static long *WINAPI crt___timezone(void) { return &tz_timezone; }
 static char **WINAPI crt___tzname(void) { return tz_names; }
 static long *WINAPI crt___dstbias(void) { static long b = -3600; return &b; }
-static int WINAPI crt__get_timezone(long *t) { *t = 0; return 0; }
+static int WINAPI crt__get_timezone(long *t) { *t = tz_secs(); return 0; }
 static int WINAPI crt__get_daylight(int *d) { *d = 0; return 0; }
 static int WINAPI crt__get_dstbias(long *d) { *d = -3600; return 0; }
 static int WINAPI crt__get_tzname(size_t *ret, char *b, size_t n, int i)
@@ -1377,8 +1388,14 @@ static tm_ *WINAPI crt__gmtime64(const long long *t) { if (!t || *t < 0) { set_e
 static tm_ *WINAPI crt__gmtime32(const int *t) { long long v = *t; return crt__gmtime64(&v); }
 static int WINAPI crt__gmtime64_s(tm_ *r, const long long *t) { if (!r || !t || *t < 0) return EINVAL; to_tm(*t, r); return 0; }
 static int WINAPI crt__gmtime32_s(tm_ *r, const int *t) { long long v = *t; return crt__gmtime64_s(r, &v); }
-static long long WINAPI crt__mktime64(tm_ *t) { return from_tm(t); }
-static int WINAPI crt__mktime32(tm_ *t) { return (int)from_tm(t); }
+static tm_ *WINAPI crt__localtime64(const long long *t) { if (!t || *t < 0) { set_errno(EINVAL); return NULL; } to_tm(*t - tz_secs(), &tm_buf); return &tm_buf; }
+static tm_ *WINAPI crt__localtime32(const int *t) { long long v = *t; return crt__localtime64(&v); }
+static int WINAPI crt__localtime64_s(tm_ *r, const long long *t) { if (!r || !t || *t < 0) return EINVAL; to_tm(*t - tz_secs(), r); return 0; }
+static int WINAPI crt__localtime32_s(tm_ *r, const int *t) { long long v = *t; return crt__localtime64_s(r, &v); }
+static long long WINAPI crt__mkgmtime64(tm_ *t) { return from_tm(t); }
+static int WINAPI crt__mkgmtime32(tm_ *t) { return (int)from_tm(t); }
+static long long WINAPI crt__mktime64(tm_ *t) { return from_tm(t) + tz_secs(); }
+static int WINAPI crt__mktime32(tm_ *t) { return (int)(from_tm(t) + tz_secs()); }
 static long long WINAPI crt__time64(long long *t)
 {
     long long v = (long long)((filetime_now() - 116444736000000000ull) / 10000000ull);
@@ -1399,9 +1416,9 @@ static char *WINAPI crt_asctime(const tm_ *t)
     return asc_buf;
 }
 static int WINAPI crt_asctime_s(char *b, size_t n, const tm_ *t) { if (!b || n < 26) return EINVAL; strcpy(b, crt_asctime(t)); return 0; }
-static char *WINAPI crt__ctime64(const long long *t) { tm_ *r = crt__gmtime64(t); return r ? crt_asctime(r) : NULL; }
+static char *WINAPI crt__ctime64(const long long *t) { tm_ *r = crt__localtime64(t); return r ? crt_asctime(r) : NULL; }
 static char *WINAPI crt__ctime32(const int *t) { long long v = *t; return crt__ctime64(&v); }
-static int WINAPI crt__ctime64_s(char *b, size_t n, const long long *t) { tm_ r; if (crt__gmtime64_s(&r, t)) return EINVAL; return crt_asctime_s(b, n, &r); }
+static int WINAPI crt__ctime64_s(char *b, size_t n, const long long *t) { tm_ r; if (crt__localtime64_s(&r, t)) return EINVAL; return crt_asctime_s(b, n, &r); }
 
 static size_t do_strftime(char *out, size_t max, const char *f, const tm_ *t)
 {
@@ -1451,7 +1468,7 @@ static size_t do_strftime(char *out, size_t max, const char *f, const tm_ *t)
             case 'W': fmt_snprintf(tmp, sizeof tmp, "%02d", (t->yday + 7 - (t->wday + 6) % 7) / 7); break;
             case 'y': fmt_snprintf(tmp, sizeof tmp, "%02d", y % 100); break;
             case 'Y': fmt_snprintf(tmp, sizeof tmp, "%d", y); break;
-            case 'z': s = "+0000"; break;
+            case 'z': { long o = -tz_secs() / 60; fmt_snprintf(tmp, sizeof tmp, "%c%02ld%02ld", o < 0 ? '-' : '+', (o < 0 ? -o : o) / 60, (o < 0 ? -o : o) % 60); break; }
             case 'Z': s = "UTC"; break;
             case '%': s = "%"; break;
             default: if (!*f) return 0; tmp[0] = '%'; tmp[1] = *f; tmp[2] = 0; break;
@@ -1848,9 +1865,9 @@ const export_t ucrt_exports[] = {
     X(_tzset), A("tzset", crt__tzset), X(__daylight), X(__timezone), X(__tzname), X(__dstbias), X(_get_timezone),
     X(_get_daylight), X(_get_dstbias), X(_get_tzname), A("_daylight", &tz_daylight), A("_timezone", &tz_timezone),
     A("_tzname", tz_names), X(_gmtime64), A("gmtime", crt__gmtime64), X(_gmtime32), X(_gmtime64_s), X(_gmtime32_s),
-    A("_localtime64", crt__gmtime64), A("localtime", crt__gmtime64), A("_localtime32", crt__gmtime32),
-    A("_localtime64_s", crt__gmtime64_s), A("_localtime32_s", crt__gmtime32_s), X(_mktime64), A("mktime", crt__mktime64),
-    X(_mktime32), A("_mkgmtime64", crt__mktime64), A("_mkgmtime", crt__mktime64), A("_mkgmtime32", crt__mktime32),
+    X(_localtime64), A("localtime", crt__localtime64), X(_localtime32),
+    X(_localtime64_s), X(_localtime32_s), X(_mktime64), A("mktime", crt__mktime64),
+    X(_mktime32), X(_mkgmtime64), A("_mkgmtime", crt__mkgmtime64), X(_mkgmtime32),
     X(_time64), A("time", crt__time64), X(_time32), X(_difftime64), A("difftime", crt__difftime64), X(_difftime32),
     X(asctime), X(asctime_s), X(_ctime64), A("ctime", crt__ctime64), X(_ctime32), X(_ctime64_s), X(strftime),
     X(_strftime_l), X(wcsftime), X(clock),
@@ -1868,6 +1885,6 @@ const export_t ucrt_exports[] = {
     X(fmodf), X(hypotf), X(copysignf), X(fminf), X(fmaxf), X(remainderf), X(fdimf), X(ldexpf), X(frexpf), X(modff),
     X(lroundf), X(nanf), X(fmaf), A("_hypotf", crt_hypotf), A("_copysignf", crt_copysignf),
     /* setjmp */
-    A("_setjmp", crt__setjmp), A("_setjmpex", crt__setjmp), A("setjmp", crt__setjmp), A("longjmp", crt_longjmp),
+    A("_setjmp", crt__setjmp), A("_setjmpex", crt__setjmp), A("setjmp", crt__setjmp), A("__intrinsic_setjmp", crt__setjmp), A("__intrinsic_setjmpex", crt__setjmp), A("longjmp", crt_longjmp),
     { NULL, NULL }
 };

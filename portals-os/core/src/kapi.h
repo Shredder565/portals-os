@@ -468,7 +468,12 @@ int        display_listen(void (*fn)(display_t *d, int ev));            /* up to
  * 0x1B00..0x1BFF security, message ports (LPC) and the event log (src/se_abi.h),
  * 0x1C00..0x1CFF sound (win32/winmm/wave_abi.h: waveOut/waveIn streams,
  * Beep, MessageBeep, master volume; drivers/audio), 0x1D00..0x1D0F power
- * (drivers/acpi/power_sys.c: battery and AC status, standby). The
+ * (drivers/acpi/power_sys.c: battery and AC status, standby), 0x1E00..0x1E0F
+ * the console host, 0x1E10 network adapters (iphlpapi), 0x1E40 3D on the
+ * graphics card (win32/gpu3d/gpu3d_abi.h: GPU3D_SYS (op, a, b, c) - info, open,
+ * close, buffers, submit, wait; kernel half drivers/gpu/intel/intel_gt.c), 0x1840 sockets as
+ * handles (net/sockobj.h), 0x1F00..0x1F1F asynchronous I/O, pipes, jobs and
+ * CreateProcess (src/kio_abi.h). The
  * handler gets up to 6 arguments (the user stub uses the Windows convention:
  * mov r10, rcx; mov eax, NR; syscall) and its return value goes to RAX.
  * It runs in the calling thread with interrupts on, may block, and must

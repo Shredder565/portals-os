@@ -160,7 +160,7 @@ static void present_front(gl_context *c)
 static int ensure_driver(void)
 {
     if (g_tls == TLS_OUT_OF_INDEXES) { g_tls = TlsAlloc(); g_tls_w = TlsAlloc(); }
-    if (!g_drv) g_drv = sw_driver_create();
+    if (!g_drv) g_drv = pgl_driver_create();
     return g_drv != NULL && g_tls != TLS_OUT_OF_INDEXES;
 }
 

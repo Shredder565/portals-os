@@ -14,8 +14,8 @@
  *                        same intr_frame and calls syscall_dispatch(frame).
  *                        Every return to ring 3 goes through IRETQ, so the
  *                        kernel may change any register (exceptions, APCs).
- *   switch_context       save callee-saved registers + FPU/SSE state of
- *                        one thread, load another's.
+ *   switch_context       save callee-saved registers + FPU/SSE/AVX state of
+ *                        one thread, load another's (XSAVE, else FXSAVE).
  *   thread_entry_stub    where a new thread starts after its first switch.
  *   ap_trampoline        16-bit start code for the other CPUs (SMP).
  */
@@ -215,6 +215,8 @@ syscall_entry:
      * volatile registers in the Windows ABI, as after a real syscall). Only
      * for a canonical user RIP - SYSRET to a non-canonical address faults in
      * ring 0 - otherwise the general IRETQ path. */
+    cmp qword ptr [rbx + 120], 0x100    /* frame->vector: SetThreadContext changed it? then every register counts */
+    jne frame_return
     mov rcx, [rbx + 136]            /* frame->rip */
     mov rax, rcx
     shr rax, 47
@@ -259,11 +261,21 @@ switch_context:
     push r13
     push r14
     push r15
-    fxsave [r8]
+    mov r10, rdx                    /* the new stack (EDX:EAX is the XSAVE mask) */
+    xor edx, edx
+    mov eax, [rip + xsave_mask]
+    test eax, eax
+    jz 1f
+    xsave [r8]
     mov [rcx], rsp
-    mov rsp, rdx
+    mov rsp, r10
+    xrstor [r9]
+    jmp 2f
+1:  fxsave [r8]
+    mov [rcx], rsp
+    mov rsp, r10
     fxrstor [r9]
-    pop r15
+2:  pop r15
     pop r14
     pop r13
     pop r12
@@ -305,7 +317,7 @@ ap_pm32:
     movw %ax, %es
     movw %ax, %ss
     movl %cr4, %eax
-    orl $0x6A0, %eax                /* PAE, PGE, OSFXSR, OSXMMEXCPT */
+    orl $0x6A0, %eax                /* PAE, PGE, OSFXSR, OSXMMEXCPT (OSXSAVE: cpu.c) */
     movl %eax, %cr4
     movl 0x8000 + (ap_cr3 - ap_trampoline_start), %eax
     movl %eax, %cr3
