@@ -40,6 +40,11 @@ def ck(ok, what, more=""):
     return ok
 
 
+# Mounting NTFS (FUSE) needs root; GitHub's machines run the tests as a user who may use sudo.
+ROOT = [] if os.geteuid() == 0 else ["sudo", "-n"]
+OWN = "uid=%d,gid=%d" % (os.getuid(), os.getgid())
+
+
 def sh(*c, **k):
     r = subprocess.run(c, capture_output=True, text=True, **k)
     if r.returncode:
@@ -104,14 +109,14 @@ def windows_disk(path, tmp, free_mb):
     sh("mkntfs", "-F", "-Q", "-q", "-L", "Windows", nt)
     m = os.path.join(tmp, "mnt")
     os.makedirs(m, exist_ok=True)
-    sh("ntfs-3g", nt, m)
+    sh(*ROOT, "ntfs-3g", "-o", OWN, nt, m)
     os.makedirs(m + "/Windows/System32")
     os.makedirs(m + "/Users/anna")
     with open(m + "/Windows/System32/kernel32.dll", "wb") as f:
         f.write(os.urandom(700000))
     with open(m + "/Users/anna/letter.txt", "w") as f:
         f.write("dear anna\n")
-    sh("umount", m)
+    sh(*ROOT, "umount", m)
     total = 1 + 40 + 16 + 80 + free_mb + 1
     if os.path.exists(path):
         os.unlink(path)
@@ -328,7 +333,7 @@ def check_core_disk(disk, tmp, parts=2):
     ck(r.returncode == 0, "ntfsfix is content with it")
     m = os.path.join(tmp, "mnt")
     os.makedirs(m, exist_ok=True)
-    if subprocess.run(["ntfs-3g", "-o", "ro", n, m], capture_output=True).returncode == 0:
+    if subprocess.run([*ROOT, "ntfs-3g", "-o", "ro," + OWN, n, m], capture_output=True).returncode == 0:
         try:
             miss = [f for f in ("PORTALS/STARTUP.TXT", "PORTALS/SYSTEM/core.efi", "PORTALS/SYSTEM/portalsboot.efi", "PORTALS/APPS/services.exe", "PORTALS/SETUP/old-partition-table.bak")
                     if not os.path.exists(os.path.join(m, f))]
@@ -336,7 +341,7 @@ def check_core_disk(disk, tmp, parts=2):
             w = [open(os.path.join(m, "Users/anna", f)).read().strip() if os.path.exists(os.path.join(m, "Users/anna", f)) else None for f in ("mine.txt", "again.txt")]
             ck(w == ["anna's words"] * 2, "a file written in the first start was there in the second", "" if w[0] == w[1] else str(w))
         finally:
-            sh("umount", m)
+            sh(*ROOT, "umount", m)
     os.unlink(e)
     os.unlink(n)
 
@@ -750,7 +755,7 @@ def main():
     except Exception as e:  # noqa: BLE001
         ck(False, "stopped: %s: %s" % (type(e).__name__, e))
     finally:
-        subprocess.run(["umount", os.path.join(tmp, "mnt")], capture_output=True)
+        subprocess.run([*ROOT, "umount", os.path.join(tmp, "mnt")], capture_output=True)
         shutil.rmtree(tmp, ignore_errors=True)
     print("== setup (%s): %s" % (scenario, "all passed" if not bad else "%d FAILED" % bad))
     sys.exit(1 if bad else 0)

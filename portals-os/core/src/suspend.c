@@ -202,7 +202,7 @@ static u8 wake_stack[8192] __attribute__((aligned(16)));
 
 /* The time stamp counter may have been reset: it never runs backwards for
  * programs (QueryPerformanceCounter reads it directly). */
-static void tsc_forward(void) { if (rdtsc_() < tsc_at_sleep) wrmsr(0x10, tsc_at_sleep); }
+static void tsc_forward(void) { u64 now = rdtsc_(); if (now < tsc_at_sleep) tsc_shift((s64)(tsc_at_sleep - now)); }
 
 /* From the trampoline: long mode, our page tables, a stack of its own; nothing else is ours yet. */
 static void WINAPI s3_wake_c(u64 arg)
@@ -221,8 +221,8 @@ static void WINAPI s3_wake_c(u64 arg)
     s3_wake_return(wake_rsp);
 }
 
-/* Any CPU after the first, at its start (smp.c ap_main) and after S3: memory types and clock like the boot CPU. */
-void cpu_match_boot(void) { mtrr_load(); mm_load_pat(); tsc_forward(); }
+/* Any CPU after the first, at its start (smp.c ap_main) and after S3: memory types like the boot CPU (its clock: tsc_match). */
+void cpu_match_boot(void) { mtrr_load(); mm_load_pat(); }
 
 u32 s3_wake_vector(void) { return (u32)TRAMPOLINE; }
 

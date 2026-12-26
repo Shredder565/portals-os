@@ -185,6 +185,7 @@ extern volatile u64 g_ticks;
 extern u64 g_tsc_hz;
 extern int timer_running;
 u64  rdtsc_(void);
+void tsc_shift(s64 by);                       /* this CPU's time-stamp counter, moved */
 #define VEC_TIMER    0x30
 #define VEC_KEYBOARD 0x31
 #define VEC_RESCHED  0x32

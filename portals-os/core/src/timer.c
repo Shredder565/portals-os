@@ -199,6 +199,17 @@ void timer_tick(void)
 
 u64 tick_ms(void) { return g_ticks; }
 
+/* Move this CPU's time-stamp counter. IA32_TSC_ADJUST does it exactly; without it, writing the counter loses the
+ * moment between reading and writing. */
+void tsc_shift(s64 by)
+{
+    u32 a = 0, b, c = 0, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if (a >= 7) { a = 7; c = 0; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); } else b = 0;
+    if (b & 2) wrmsr(0x3B, rdmsr(0x3B) + (u64)by);
+    else wrmsr(0x10, rdtsc_() + (u64)by);
+}
+
 
 void udelay(u64 us)
 {

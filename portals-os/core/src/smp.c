@@ -72,9 +72,39 @@ static u64 ap_tops[MAX_CPUS];                      /* their boot stacks: the idl
 static u8 ap_started[MAX_CPUS];
 int low_memory_ok;
 
+/* The time-stamp counters of all CPUs must agree: programs read them directly (QueryPerformanceCounter), and a thread
+ * that changes the CPU must not see time go back. While a CPU starts, the boot CPU keeps writing its counter to
+ * bsp_tsc (start_cpu); the new one compares. What it reads is always a little old, so our counter must be ahead by the
+ * time the value took to arrive: the smallest difference is that time plus what the counters really differ. Firmware
+ * or a wake-up from S3 (counters start at 0, the boot CPU's is set forward first) can leave them far apart. */
+static volatile u64 bsp_tsc;
+static s64 tsc_moved[MAX_CPUS];
+static void tsc_match(int id)
+{
+    tsc_moved[id] = 0;
+    for (int round = 0; round < 4; round++) {
+        s64 least = 0;
+        u64 last = 0;
+        int seen = 0;
+        for (u32 spins = 0; seen < 500 && spins < 5000000; spins++) {
+            u64 theirs = bsp_tsc;
+            __asm__ volatile("lfence" ::: "memory");
+            u64 ours = rdtsc_();
+            if (!theirs || theirs == last) { cpu_relax(); continue; }
+            last = theirs;
+            s64 diff = (s64)(ours - theirs);
+            if (!seen++ || diff < least) least = diff;
+        }
+        if (seen < 500 || (least >= 0 && least < (s64)(g_tsc_hz / 50000))) return;       /* (20 us: a slow way, not a wrong clock) */
+        tsc_shift(-least);
+        tsc_moved[id] -= least;
+    }
+}
+
 static void WINAPI ap_main(u64 id)
 {
-    cpu_match_boot();                              /* memory types (PAT, MTRR after S3) and clock */
+    cpu_match_boot();                              /* memory types (PAT, MTRR after S3) */
+    tsc_match((int)id);
     cpu_init_ap((int)id);
     cpus[id].apic_id = lapic_id();
     timer_init_ap();
@@ -114,8 +144,10 @@ static int start_cpu(u32 apic, int id)
     udelay(10000);
     for (int k = 0; k < 2 && !ap_ready; k++) {
         lapic_send_ipi(apic, 0x4600 | (u32)(TRAMPOLINE >> 12));   /* STARTUP at 0x8000 */
-        for (int w = 0; w < 200 && !ap_ready; w++) udelay(1000);
+        for (u64 end = rdtsc_() + g_tsc_hz / 5; !ap_ready && rdtsc_() < end; ) bsp_tsc = rdtsc_();      /* 200 ms; tsc_match reads it */
     }
+    bsp_tsc = 0;
+    if (ap_ready && tsc_moved[id]) kprintf("[portals] SMP: CPU %d's time-stamp counter moved by %lld to match\n", id, tsc_moved[id]);
     return ap_ready ? 0 : -1;
 }
 
