@@ -44,8 +44,8 @@ static int hex_color(const char *s, int n, u32 *out)
     u32 v[8];
     if (n != 3 && n != 4 && n != 6 && n != 8) return 0;
     for (int i = 0; i < n; i++) { int h = hexv((u8)s[i]); if (h < 0) return 0; v[i] = (u32)h; }
-    if (n <= 4) *out = (n == 4 ? v[3] * 17 : 255) << 24 | v[0] * 17 << 16 | v[1] * 17 << 8 | v[2] * 17;
-    else *out = (n == 8 ? v[6] << 4 | v[7] : 255) << 24 | v[0] << 20 | v[1] << 16 | v[2] << 12 | v[3] << 8 | v[4] << 4 | v[5];
+    if (n <= 4) *out = (u32)(n == 4 ? v[3] * 17 : 255) << 24 | v[0] * 17 << 16 | v[1] * 17 << 8 | v[2] * 17;
+    else *out = (u32)(n == 8 ? v[6] << 4 | v[7] : 255) << 24 | v[0] << 20 | v[1] << 16 | v[2] << 12 | v[3] << 8 | v[4] << 4 | v[5];
     return 1;
 }
 static int name_color(const char *s, int n, u32 *out)

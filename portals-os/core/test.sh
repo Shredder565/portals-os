@@ -195,7 +195,9 @@ if [ "${SKIP_SMP:-0}" != 1 ]; then
     echo "   finished in $(( $(date +%s) - start ))s"
     CLEAN4=$(tr -d '\r' < "$LOG4" 2>/dev/null)
     smp_check() {   # smp_check TEXT DESCRIPTION
-        if grep -qF -- "$1" <<<"$CLEAN4"; then echo "PASS $2"; else echo "FAIL $2 (no \"$1\")"; fail=1; fi
+        if grep -qF -- "$1" <<<"$CLEAN4"; then echo "PASS $2"; else
+            echo "FAIL $2 (no \"$1\"); its lines: $(grep -aF -B5 -- "$(cut -d' ' -f1,2 <<<"$1")" <<<"$CLEAN4" | tr '\n' '~' | cut -c1-450)"; fail=1
+        fi
     }
     smp_check "[portals] SMP: 4 CPUs running"        "SMP: 4 CPUs started (ACPI MADT, INIT-SIPI-SIPI)"
     smp_check "RESULT smp OK cpus=4 used="           "SMP: threads ran on different CPUs"

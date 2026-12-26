@@ -13,6 +13,7 @@ int jpeg_decode(const u8 *p, int n, u8 *out, int stride, int maxw, int maxh, jpe
 #define MAX_SIDE 16384
 #define MAX_PIXELS (24 * 1024 * 1024)
 static int size_ok(int w, int h) { return w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && (s64)w * h <= MAX_PIXELS; }
+static u32 be32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | (u32)p[3]; }
 static u32 le32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
 static u32 le16(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8; }
 
@@ -144,7 +145,7 @@ int image_decode(Mem *m, const u8 *d, int n, Image *im)
     if (n > 24 && !memcmp(d, "\x89PNG", 4)) {
         int w, h;
         unsigned int *px;
-        if (!size_ok((int)(d[16] << 24 | d[17] << 16 | d[18] << 8 | d[19]), (int)(d[20] << 24 | d[21] << 16 | d[22] << 8 | d[23])) || png_decode(d, (unsigned)n, MAX_SIDE, &w, &h, &px)) return 0;
+        if (!size_ok((int)be32(d + 16), (int)be32(d + 20)) || png_decode(d, (unsigned)n, MAX_SIDE, &w, &h, &px)) return 0;
         if (m->used + (size_t)w * (size_t)h * 4 > m->limit) { free(px); return 0; }
         im->px = wan(m, (size_t)w * (size_t)h, 4);
         memcpy(im->px, px, (size_t)w * (size_t)h * 4);

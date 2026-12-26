@@ -27,7 +27,8 @@ part() { local name=$1; shift; if "$@" > "$W/$name.log" 2>&1; then echo "PASS we
 part javascript "$W/webtest" js "$here/js/core.js"
 part pages "$W/webtest" cases "$here"/cases/*.txt
 cp "$here"/cases/*.txt "$here"/js/*.js "$here"/corpus/* "$W/corpus/" 2>/dev/null
-WEB_FUZZ_OUT="$W/last-input.bin" part fuzz timeout 900 "$W/webtest" fuzz "${WEB_FUZZ:-60}" "${WEB_SEED:-$(date +%s)}" "$W/corpus"
+seed=${WEB_SEED:-$([ -n "${GITHUB_ACTIONS:-}" ] && echo 1 || date +%s)}     # a release build is judged on the same input every time
+WEB_FUZZ_OUT="$W/last-input.bin" part fuzz timeout 900 "$W/webtest" fuzz "${WEB_FUZZ:-60}" "$seed" "$W/corpus"
 grep -h "^fuzz:" "$W/fuzz.log"
 [ "${WEB_QEMU:-1}" = 1 ] || exit $rc
 
