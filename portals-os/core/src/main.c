@@ -211,11 +211,13 @@ static void run_startup(void)
 }
 
 void se_console_gate(void);
+void live_init(void) __attribute__((weak));               /* drivers/setup */
 static void shell_thread(void *arg)
 {
     (void)arg;
     /* drivers may wait for their devices' interrupts: they start in thread context */
     drivers_init();
+    if (live_init) live_init();     /* from a CD: C: in memory */
     fs_automount();
     /* a USB stick is found by the "usb" thread, after the drivers have started */
     for (int i = 0; i < 200 && boot.from_usb && storage_boot_guid_valid && !fs_volume('C'); i++) sleep_ms(50);

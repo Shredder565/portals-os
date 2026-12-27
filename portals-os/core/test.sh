@@ -328,6 +328,7 @@ if [ "${SKIP_EXTRA:-0}" != 1 ]; then
     tests/usb/run-pads.sh out xhci ehci-uhci uhci ohci || fail=1    # Xbox 360 / One, DualShock 4, DualSense, generic pads (usbredir): XInput, DirectInput 8, winmm, raw input, vibration, hot-plug
     tests/usb/run-sound.sh out xhci ehci-uhci uhci ohci || fail=1   # USB sound: QEMU's card, a UAC1 headset, a UAC2 DAC with feedback; default device switching
     tests/setup/run.sh out || fail=1        # installing Portals to a disk: tables, formatters and power cuts (host), portals-setup.exe on virtio/AHCI/NVMe (QEMU)
+    tests/live/run.sh out || fail=1         # from a CD: C: in memory, the desktop, other disks untouched
     tests/acpi/run.sh out || fail=1         # ACPI: AML interpreter (host, iasl), events/EC/power (host), q35 + pc with a fake battery SSDT: tray, WM_POWERBROADCAST, lid, power button, S5
     tests/input/run.sh || fail=1            # touchpads (host): DesignWare I2C model, HID over I2C, Precision Touchpad gestures
     if [ "${GUI_TESTS:-1}" = 1 ]; then tests/gui/run.sh || fail=1; fi

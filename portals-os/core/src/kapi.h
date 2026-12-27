@@ -126,6 +126,12 @@ typedef struct { volatile u32 locked; u32 cpu; } spinlock_t;
 #define SPINLOCK_INIT { 0, 0 }
 void spin_lock(spinlock_t *l);
 void spin_unlock(spinlock_t *l);
+/* The PS/2 controller has one data port for the keyboard and the mouse: whoever reads it holds this, with interrupts
+ * off. Handlers only try; the one that sets a device up calls kbd_irq() afterwards for what they left. */
+int  i8042_try(void);
+void i8042_release(void);
+void kbd_irq(void);
+
 u64  spin_lock_irqsave(spinlock_t *l);              /* interrupts off + lock */
 void spin_unlock_irqrestore(spinlock_t *l, u64 flags);
 

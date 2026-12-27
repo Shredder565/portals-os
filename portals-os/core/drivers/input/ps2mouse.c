@@ -96,18 +96,21 @@ static void mouse_irq(int v, void *ctx)
 {
     (void)v; (void)ctx;
     for (int i = 0; i < 16; i++) {
-        u8 st = inb(STATUS);
-        if (!(st & 1) || !(st & 0x20)) break;             /* nothing, or a keyboard byte (its handler reads it) */
-        ps2mouse_byte(inb(DATA));
+        if (!i8042_try()) break;
+        u8 st = inb(STATUS), b = 0;
+        int ours = (st & 1) && (st & 0x20);               /* else nothing, or a keyboard byte (its handler reads it) */
+        if (ours) b = inb(DATA);
+        i8042_release();
+        if (!ours) break;
+        ps2mouse_byte(b);
     }
 }
 
 int mouse_present(void) { return present; }
 
 /* 0 if a mouse answered and reports now. */
-static int mouse_hw_init(void)
+static int mouse_set_up(void)
 {
-    u64 f = spin_lock_irqsave(&lock);
     ctl(0xA8);                                /* enable the aux port */
     ctl(0x20);
     u8 cfg = wait_out() ? inb(DATA) : 0x47;
@@ -116,10 +119,7 @@ static int mouse_hw_init(void)
     ctl(0x60);
     if (wait_in()) outb(DATA, cfg);
     for (int i = 0; i < 16 && (inb(STATUS) & 1); i++) inb(DATA);
-    if (!aux_cmd(0xF6)) {                     /* set defaults */
-        spin_unlock_irqrestore(&lock, f);
-        return -1;
-    }
+    if (!aux_cmd(0xF6)) return -1;            /* set defaults */
     aux_cmd_arg(0xF3, 200); aux_cmd_arg(0xF3, 100); aux_cmd_arg(0xF3, 80);
     mouse_id = aux_cmd(0xF2) ? aux_read() : 0;
     if (mouse_id == 3) {
@@ -134,8 +134,17 @@ static int mouse_hw_init(void)
     aux_cmd(0xE6);                            /* scaling 1:1 */
     aux_cmd(0xF4);                            /* enable data reporting */
     npkt = 0;
-    spin_unlock_irqrestore(&lock, f);
     return 0;
+}
+static int mouse_hw_init(void)
+{
+    u64 f = spin_lock_irqsave(&lock);
+    while (!i8042_try()) cpu_relax();
+    int r = mouse_set_up();
+    i8042_release();
+    spin_unlock_irqrestore(&lock, f);
+    kbd_irq();                                /* keys typed meanwhile */
+    return r;
 }
 
 /* S3 (kapi.h; after the keyboard, which programs the controller) */

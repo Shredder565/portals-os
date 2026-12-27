@@ -27,6 +27,7 @@ typedef struct {
     u32    fb_width, fb_height, fb_stride;     /* stride in pixels */
     u32    fb_rshift, fb_gshift, fb_bshift;    /* bit positions of red/green/blue */
     u64    rsdp;                       /* ACPI root pointer; 0 if not found */
+    int    live;                       /* started from a CD or a live ISO: C: is made in memory (drivers/setup/live.c) */
     int    from_usb;                   /* started from a USB disk: C: comes when USB has found it */
     EFI_RUNTIME_SERVICES *rt;          /* still usable after ExitBootServices */
     char   fw_vendor[64];
@@ -249,6 +250,7 @@ const rd_file *fs_find(const char *path);
 typedef void (*fs_dir_fn)(const char *name, u64 size, void *ctx);
 int   fs_list_dir(const char *path, fs_dir_fn fn, void *ctx);
 size_t ramdisk_count(void), ramdisk_bytes(void);
+const rd_file *ramdisk_get(size_t i);                /* NULL after the last */
 
 /* ---- arch.S ---- */
 u64  WINAPI call_on_stack(void *fn, void *arg, void *stack_top);

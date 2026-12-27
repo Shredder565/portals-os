@@ -69,6 +69,9 @@ static void find_framebuffer(EFI_BOOT_SERVICES *bs)
     EFI_GUID gop_guid = GOP_GUID;
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
     if (EFI_ERROR(bs->LocateProtocol(&gop_guid, NULL, (void **)&gop)) || !gop || !gop->Mode) return;
+    /* Set the mode that is on: a boot loader with display drivers of its own (GRUB's video_bochs, from the ISO's menu)
+     * can have changed it behind the firmware's back, and what the firmware says about it would be wrong. */
+    gop->SetMode(gop, gop->Mode->Mode);
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *mi = gop->Mode->Info;
     switch (mi->PixelFormat) {
     case PixelBlueGreenRedReserved8BitPerColor: boot.fb_rshift = 16; boot.fb_gshift = 8; boot.fb_bshift = 0; break;

@@ -86,6 +86,9 @@ done
 if [ -f "$core/STARTUP.TXT" ]; then
 	cp "$core/STARTUP.TXT" "$work/fat/PORTALS/STARTUP.TXT"
 fi
+# "Install Portals" copies the core from here; and the desktop comes up by itself.
+cp "$core/BOOTX64.EFI" "$work/fat/PORTALS/SYSTEM/core.efi"
+printf 'desktop\r\n' >> "$work/fat/PORTALS/STARTUP.TXT"
 # size: the files + 10% + 1 MiB for the FAT and directories, in KiB
 kib=$(du -sk "$work/fat" | cut -f1)
 kib=$((kib + kib / 10 + 1024))
@@ -98,7 +101,7 @@ cp "$work/efi.img" "$efiimg"
 echo "portals-core hook: $efiimg $((before / 1024)) KiB -> $(($(stat -c %s "$efiimg") / 1024)) KiB (Portals Core added)"
 
 # 3. The menu entry (UEFI only), after the live system's entries: before the
-#    first submenu (Utilities / Advanced), else at the end.
+#    first submenu that is not switched off (Utilities), else at the end.
 if grep -q "Portals Core" "$cfg"; then
 	echo "portals-core hook: $cfg already has Portals Core"
 	exit 0
@@ -114,7 +117,10 @@ fi
 
 EOF
 awk -v entry="$work/entry.cfg" '
-	!done && /^[[:space:]]*submenu[[:space:]]/ {
+	# not inside an "if": live-build wraps "Advanced install options" in "if false"
+	/^[[:space:]]*if[[:space:]]/ { depth++ }
+	/^[[:space:]]*fi([[:space:];]|$)/ { depth-- }
+	!done && !depth && /^[[:space:]]*submenu[[:space:]]/ {
 		while ((getline line < entry) > 0) print line
 		done = 1
 	}

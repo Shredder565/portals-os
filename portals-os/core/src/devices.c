@@ -177,8 +177,10 @@ static int one_apps(const fs_dirent_t *e, void *ctx) { (void)e; *(int *)ctx = 1;
 /* C: is where Portals writes its registry and the users' files, so it must be a Portals volume. The partition we were
  * started from is one; if the firmware did not say which that is (started from a CD, or from an MBR stick), one
  * with \PORTALS\APPS. Never "the first disk there is": that may be somebody's Windows. */
-static int may_be_c(const filesystem_t *fs, void *vol, int boot_dev)
+int live_is_disk(blockdev_t *bd) __attribute__((weak));     /* drivers/setup/live.c */
+static int may_be_c(const filesystem_t *fs, void *vol, int boot_dev, blockdev_t *bd)
 {
+    if (boot.live) return live_is_disk && live_is_disk(bd);
     if (boot_dev) return 1;
     if (storage_root_wanted || storage_boot_guid_valid) return 0;
     int any = 0;
@@ -196,7 +198,7 @@ static void mount_all(void)
         for (int f = 0; f < n_fses; f++) {
             void *vol = NULL;
             if (!fses[f]->mount || fses[f]->mount(bdevs[b], 0, &vol) != 0) continue;
-            int letter = volumes[2].fs || may_be_c(fses[f], vol, boot_dev) ? 2 : 3;      /* C: */
+            int letter = volumes[2].fs || may_be_c(fses[f], vol, boot_dev, bdevs[b]) ? 2 : 3;      /* C: */
             while (letter < 26 && volumes[letter].fs) letter++;
             if (letter >= 26) break;
             volumes[letter].letter = (char)('A' + letter);

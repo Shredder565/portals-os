@@ -103,9 +103,11 @@ memory map, `ExitBootServices`). After that the machine is ours.
 
 `portals-setup.exe` ("Install Portals") puts Portals on a whole disk or into the free space next to
 Windows or Linux, repairs its start-up and removes it. The rules that protect other people's data,
-what is on the disk afterwards and the limits: `drivers/setup/README.md`. Start from a USB stick with
-`out/portals-core.img` (not the CD image: from a CD there is no C: to copy from), type `desktop`, then Start > Install
-Portals. Tests: `tests/setup/run.sh`.
+what is on the disk afterwards and the limits: `drivers/setup/README.md`. Start from a USB stick or a
+CD (or the live ISO's menu), type `desktop` (the live ISO does it by itself), then Start > Install Portals. Tests: `tests/setup/run.sh`.
+
+Started from a CD or the live ISO (`drivers/setup/live.c`), C: is made in memory and filled with Portals' files; what is
+saved there is gone when the computer is switched off, and no disk of the computer becomes C:. Tests: `tests/live/run.sh`.
 
 ### Laptops: ACPI, power, touchpads (`drivers/acpi`, `drivers/i2c`, `drivers/input`)
 

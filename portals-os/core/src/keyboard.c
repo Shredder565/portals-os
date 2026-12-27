@@ -93,14 +93,23 @@ static void handle_scancode(u8 sc)
     input_key_event((u16)((ext ? 0xE000 : 0) | code), vk, (u8)c, !release, mods);
 }
 
+static int i8042_held;
+int  i8042_try(void)     { return !__atomic_exchange_n(&i8042_held, 1, __ATOMIC_ACQUIRE); }
+void i8042_release(void) { __atomic_store_n(&i8042_held, 0, __ATOMIC_RELEASE); }
+
 static void kbd_handler(int v, void *ctx) { (void)v; (void)ctx; kbd_irq(); }
 
 void kbd_irq(void)
 {
-    for (int i = 0; i < 16 && (inb(KBD_STATUS) & 1); i++) {
-        u8 st = inb(KBD_STATUS);
-        if (st & 0x20) break;                           /* a mouse byte: the mouse driver (IRQ 12) reads it */
-        u8 sc = inb(KBD_DATA);
+    for (int i = 0; i < 16; i++) {
+        u64 f = irq_save();
+        if (!i8042_try()) { irq_restore(f); return; }   /* the mouse is being set up on another CPU: its replies are not keys */
+        u8 st = inb(KBD_STATUS), sc = 0;
+        int key = (st & 1) && !(st & 0x20);             /* (a mouse byte: the mouse driver, IRQ 12, reads it) */
+        if (key) sc = inb(KBD_DATA);
+        i8042_release();
+        irq_restore(f);
+        if (!key) return;
         handle_scancode(sc);
     }
 }

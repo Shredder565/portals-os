@@ -116,8 +116,11 @@ def main():
         m, _ = ser.wait_re(r"RESULT elevated tag=manifest1 user=User elevated=1", left(60), pos)
         check("requestedExecutionLevel=requireAdministrator: prompt, then elevated (key Y)", m is not None)
         m, _ = ser.wait_re(r"uacdemo: step 3 ok=1", left(30), pos)
-        time.sleep(1.5)
-        d.screenshot("uac-3-after")
+        for _ in range(12):                                # until the desktop is drawn again (a busy host is slow)
+            time.sleep(1)
+            d.screenshot("uac-3-after")
+            if g.near(d.pixel(20, 20), wall, 12):
+                break
         check("the desktop is back after the prompt", g.near(d.pixel(20, 20), wall, 12), "%s" % (d.pixel(20, 20),))
 
         # 4. a standard user: an administrator's name and password; first a wrong one

@@ -10,11 +10,13 @@
  * Files over 2 MB (RAMDISK_MAX_FILE) are listed but not copied: they run from
  * the disk (every program does when a storage driver found it; the copies are
  * for machines whose disk we cannot drive).
+ * Started from a CD or a live ISO (boot.live), \PORTALS\SYSTEM and FONTS are
+ * read too: drivers/setup/live.c makes a C: drive in memory from all of it.
  * After boot the files are read-only memory: fs_find() returns them.
  */
 #include "core.h"
 
-#define MAX_FILES 128
+#define MAX_FILES 512
 static rd_file files[MAX_FILES];
 static size_t n_files, n_bytes;
 
@@ -23,6 +25,7 @@ static EFI_FILE_PROTOCOL *root;
 
 size_t ramdisk_count(void) { return n_files; }
 size_t ramdisk_bytes(void) { return n_bytes; }
+const rd_file *ramdisk_get(size_t i) { return i < n_files ? &files[i] : NULL; }
 
 static EFI_FILE_PROTOCOL *open_path(const CHAR16 *path)
 {
@@ -39,7 +42,7 @@ static void add_file(EFI_FILE_PROTOCOL *f, const char *path, u64 size)
     strncpy(r->name, path, sizeof r->name - 1);
     r->size = size;
     r->data = NULL;
-    if (size <= RAMDISK_MAX_FILE) {
+    if (size <= (boot.live ? 64u << 20 : RAMDISK_MAX_FILE)) {        /* live: there is no disk to run the big ones from */
         void *buf;
         if (EFI_ERROR(bs->AllocatePool(EfiLoaderData, size + 1, &buf))) return;
         UINTN got = size;
@@ -75,6 +78,21 @@ static void load_dir(const CHAR16 *wpath, const char *path)
     }
     bs->FreePool(info);
     d->Close(d);
+}
+
+/* Is this volume on a CD (an El Torito boot image)? Its device path ends with a CD-ROM node (type 4, subtype 2). */
+static int on_cd(EFI_HANDLE h)
+{
+    EFI_GUID dp_guid = DEVICE_PATH_GUID;
+    u8 *dp;
+    if (EFI_ERROR(bs->HandleProtocol(h, &dp_guid, (void **)&dp))) return 0;
+    for (int guard = 0; guard < 64 && dp[0] != 0x7F; guard++) {
+        u16 len = (u16)(dp[2] | dp[3] << 8);
+        if (dp[0] == 4 && dp[1] == 2) return 1;
+        if (len < 4) break;
+        dp += len;
+    }
+    return 0;
 }
 
 static EFI_FILE_PROTOCOL *open_volume(EFI_HANDLE h)
@@ -136,6 +154,17 @@ static EFI_FILE_PROTOCOL *find_volume(EFI_HANDLE boot_dev)
     return found;
 }
 
+static void load_file(const CHAR16 *wpath, const char *path)
+{
+    EFI_FILE_PROTOCOL *f = open_path(wpath);
+    if (!f) return;
+    EFI_GUID info_guid = FILE_INFO_GUID;
+    u8 ibuf[512];
+    UINTN isize = sizeof ibuf;
+    if (!EFI_ERROR(f->GetInfo(f, &info_guid, &isize, ibuf))) add_file(f, path, ((EFI_FILE_INFO *)ibuf)->FileSize);
+    f->Close(f);
+}
+
 int ramdisk_load(EFI_HANDLE image, EFI_BOOT_SERVICES *boot_services)
 {
     EFI_GUID li_guid = LOADED_IMAGE_GUID;
@@ -143,25 +172,25 @@ int ramdisk_load(EFI_HANDLE image, EFI_BOOT_SERVICES *boot_services)
     bs = boot_services;
     if (EFI_ERROR(bs->HandleProtocol(image, &li_guid, (void **)&li))) return -1;
     root = open_volume(li->DeviceHandle);
+    int cd = boot.live = on_cd(li->DeviceHandle);
     if (!root || !has_apps(root)) {
         EFI_FILE_PROTOCOL *other = find_volume(li->DeviceHandle);
         if (other) {
             if (root) root->Close(root);
             root = other;
+            boot.live = 1; cd = 0;             /* chainloaded by the live ISO's GRUB, from a CD or a stick */
             kprintf("[portals] programs from another volume with \\PORTALS\\APPS (the boot volume has none)\n");
         }
     }
     if (!root) return -1;
 
     load_dir((const CHAR16 *)u"\\PORTALS\\APPS", "\\PORTALS\\APPS");
-    EFI_FILE_PROTOCOL *f = open_path((const CHAR16 *)u"\\PORTALS\\STARTUP.TXT");
-    if (f) {
-        EFI_GUID info_guid = FILE_INFO_GUID;
-        u8 ibuf[512];
-        UINTN isize = sizeof ibuf;
-        if (!EFI_ERROR(f->GetInfo(f, &info_guid, &isize, ibuf)))
-            add_file(f, "\\PORTALS\\STARTUP.TXT", ((EFI_FILE_INFO *)ibuf)->FileSize);
-        f->Close(f);
+    load_file((const CHAR16 *)u"\\PORTALS\\STARTUP.TXT", "\\PORTALS\\STARTUP.TXT");
+    if (boot.live) {
+        load_dir((const CHAR16 *)u"\\PORTALS\\SYSTEM", "\\PORTALS\\SYSTEM");
+        load_dir((const CHAR16 *)u"\\PORTALS\\FONTS", "\\PORTALS\\FONTS");
+        /* "Install Portals" copies the core from C:; the live ISO has it as SYSTEM\core.efi, our own CD is started from it */
+        if (cd && !fs_find("\\PORTALS\\SYSTEM\\core.efi")) load_file((const CHAR16 *)u"\\EFI\\BOOT\\BOOTX64.EFI", "\\PORTALS\\SYSTEM\\core.efi");
     }
     root->Close(root);
     return 0;
