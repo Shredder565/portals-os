@@ -466,6 +466,7 @@ static void luma_lt4(__m128i r[6], int alpha, int beta, const u8 tc0[4])
     /* delta = clip3(-tc, tc, ((q0 - p0) * 4 + p1 - q1 + 4) >> 3) */
     __m128i o[2][2];
     for (int h = 0; h < 2; h++) {
+#undef U
 #define U(v) (h ? _mm_unpackhi_epi8(v, z) : _mm_unpacklo_epi8(v, z))
         __m128i P0 = U(p0), Q0 = U(q0), T = U(tc);
         __m128i dl = _mm_add_epi16(_mm_slli_epi16(_mm_sub_epi16(Q0, P0), 2), _mm_sub_epi16(U(p1), U(q1)));

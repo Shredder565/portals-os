@@ -1,0 +1,54 @@
+# the test programs of tests/, as 32-bit programs (tests/wow64/run.sh)
+mem
+hello
+args one "two words" three
+heap
+math
+strings
+time
+sleep
+crtfmt
+exitcode
+fault
+nullptr
+stackovf
+rocode
+missing
+threads
+tls
+process
+isolate
+cppexc
+smp
+stress
+files
+cwdtest
+dllimp
+dllload
+pebwalk
+ucrtapp alpha "two words"
+ntapi
+kuser
+cppdll
+pipeio
+procs
+waits
+avx
+winapi
+tzone
+locales
+keys
+filelock
+sockaio
+seh32
+msvceh
+winclip
+inirich
+evil
+wowtest
+wowtest64
+wowtest nsis nsis-x86unicodelzma.exe
+wowtest nsis nsis-x86ansizlib.exe
+wowtest64 nsis nsis-x86unicodebzip2.exe
+mem
+shutdown

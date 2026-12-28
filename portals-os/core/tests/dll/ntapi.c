@@ -36,6 +36,14 @@ static volatile int restored;
 static void WINAPI fls_cb(void *v) { if (v == (void *)0x1234) restored += 100; }
 static DWORD WINAPI fls_thread(void *arg) { FlsSetValue((DWORD)(ULONG_PTR)arg, (void *)0x1234); return 0; }
 
+#ifdef _WIN64
+#define NCPU_AT 56                                       /* SYSTEM_BASIC_INFORMATION.NumberOfProcessors */
+#define ARCH PROCESSOR_ARCHITECTURE_AMD64
+#else
+#define NCPU_AT 40
+#define ARCH PROCESSOR_ARCHITECTURE_INTEL
+#endif
+
 int main(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -46,7 +54,10 @@ int main(void)
     NT(wait_fn, NtWaitForSingleObject); NT(delay_fn, NtDelayExecution); NT(close_fn, NtClose);
     NT(initus_fn, RtlInitUnicodeString); NT(ver_fn, RtlGetVersion); NT(st2err_fn, RtlNtStatusToDosError);
     NT(u2mb_fn, RtlUnicodeToMultiByteN); NT(rha_fn, RtlAllocateHeap); NT(rhf_fn, RtlFreeHeap);
-    NT(rhr_fn, RtlReAllocateHeap); NT(rhs_fn, RtlSizeHeap); NT(cap_fn, RtlCaptureContext); NT(rest_fn, RtlRestoreContext);
+    NT(rhr_fn, RtlReAllocateHeap); NT(rhs_fn, RtlSizeHeap); NT(cap_fn, RtlCaptureContext); 
+#ifdef _WIN64
+    NT(rest_fn, RtlRestoreContext);
+#endif
     if (fails) return 1;
 
     /* versions: Windows 11 23H2 */
@@ -66,8 +77,13 @@ int main(void)
     CHECK(!VerifyVersionInfoW(&need11, VER_MAJORVERSION, m) && GetLastError() == ERROR_OLD_WIN_VERSION, "version 11.0 is newer");
     DWORD gv = GetVersion();
     CHECK((gv & 0xFF) == 10 && (gv >> 16) == 22631, "GetVersion");
-    unsigned char *peb = (unsigned char *)__readgsqword(0x60);
-    CHECK(*(ULONG *)(peb + 0x118) == 10 && *(USHORT *)(peb + 0x120) == 22631, "PEB OS version");
+    unsigned char *peb = 
+#ifdef _WIN64
+        (unsigned char *)__readgsqword(0x60);
+#else
+        (unsigned char *)__readfsdword(0x30);
+#endif
+    CHECK(*(ULONG *)(peb + (sizeof(void *) == 8 ? 0x118 : 0xA4)) == 10 && *(USHORT *)(peb + (sizeof(void *) == 8 ? 0x120 : 0xAC)) == 22631, "PEB OS version");
 
     /* process and system information */
     PROCESS_BASIC_INFORMATION pbi;
@@ -77,11 +93,11 @@ int main(void)
     ULONG_PTR port = 1;
     CHECK(NtQueryInformationProcess(GetCurrentProcess(), 7, &port, sizeof port, NULL) == 0 && port == 0, "ProcessDebugPort");
     unsigned char sbi[64];
-    CHECK(NtQuerySystemInformation(0, sbi, sizeof sbi, &len) == 0 && *(ULONG *)(sbi + 8) == 4096 && sbi[56] >= 1, "SystemBasicInformation");
-    CHECK(NtQuerySystemInformation(0, sbi, 10, &len) == (LONG)0xC0000004 && len == 64, "info length mismatch");
+    CHECK(NtQuerySystemInformation(0, sbi, sizeof sbi, &len) == 0 && *(ULONG *)(sbi + 8) == 4096 && sbi[NCPU_AT] >= 1, "SystemBasicInformation");
+    CHECK(NtQuerySystemInformation(0, sbi, 10, &len) == (LONG)0xC0000004 && len == NCPU_AT + sizeof(void *), "info length mismatch");
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    CHECK(si.dwPageSize == 4096 && si.dwNumberOfProcessors == sbi[56] && si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64, "GetSystemInfo");
+    CHECK(si.dwPageSize == 4096 && si.dwNumberOfProcessors == sbi[NCPU_AT] && si.wProcessorArchitecture == ARCH, "GetSystemInfo");
     GetNativeSystemInfo(&si);
     MEMORYSTATUSEX ms = { sizeof ms };
     CHECK(GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > ms.ullAvailPhys && ms.ullAvailPhys > 1024 * 1024, "GlobalMemoryStatusEx");
@@ -168,12 +184,14 @@ int main(void)
     h1 = RtlReAllocateHeap(heap, HEAP_ZERO_MEMORY, h1, 5000);
     CHECK(h1 && !h1[4999] && HeapSize(heap, 0, h1) == 5000 && RtlFreeHeap(heap, 0, h1), "RtlReAllocateHeap");
 
+#ifdef _WIN64                                      /* (32-bit programs have no RtlRestoreContext) */
     /* contexts: RtlCaptureContext + RtlRestoreContext come back here once */
     CONTEXT ctx;
     restored = 0;
     RtlCaptureContext(&ctx);
     if (!restored) { restored = 1; RtlRestoreContext(&ctx, NULL); }
     CHECK(restored == 1, "RtlCaptureContext/RtlRestoreContext");
+#endif
 
     /* SLists */
     SLIST_HEADER head;

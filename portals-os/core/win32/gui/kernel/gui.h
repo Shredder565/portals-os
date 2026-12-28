@@ -98,6 +98,7 @@ void   wm_fonts_changed(void);           /* wm.c: the font set changed while the
 void   wm_drag_image(const wchar *label, int on, int effect);   /* wm.c: the label that follows the pointer while dragging */
 /* clipbrd.c: the clipboard and drag and drop broker */
 void   clip_syscalls_register(void);
+int    clip_name(u32 id, wchar *out, int n);
 void   clip_window_destroyed(wnd_tag_t w);
 void   clip_thread_exit(u32 tid, u32 pid);
 

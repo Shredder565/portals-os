@@ -511,6 +511,7 @@ static void assoc_scan(void)
 static void refresh_log(void);
 /* what setup programs registered: ...\CurrentVersion\Uninstall, for the computer (HKLM) and for the user (HKCU) */
 #define UNINST L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+#define UNINST32 L"Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"      /* and what 32-bit setup programs did */
 typedef struct { WCHAR key[100], name[100], ver[40], pub[80], cmd[400]; DWORD kb; int user, fixed; } App;
 static App apps[100];
 static int napps;
@@ -522,18 +523,20 @@ static int installed_scan(void)                              /* 1: the list is a
     const int was = napps;
     memcpy(old, apps, sizeof old);
     napps = 0;
-    for (int u = 0; u < 2; u++) {
+    for (int w = 0; w < 3; w++) {
+        const int u = w == 1;
+        const WCHAR *const uninst_key = w == 2 ? UNINST32 : UNINST;
         HKEY root = u ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE, k;
-        if (RegOpenKeyExW(root, UNINST, 0, KEY_READ, &k)) continue;
+        if (RegOpenKeyExW(root, uninst_key, 0, KEY_READ, &k)) continue;
         for (DWORD i = 0; napps < 100; i++) {
             App *a = &apps[napps];
-            WCHAR path[200], parent[8] = L"";
+            WCHAR path[240], parent[8] = L"";
             DWORD n = 100, v = 0;
             const LONG e = RegEnumKeyExW(k, i, a->key, &n, NULL, NULL, NULL, NULL);
             if (e == ERROR_MORE_DATA) continue;
             if (e) break;
             a->name[0] = a->ver[0] = a->pub[0] = a->cmd[0] = 0; a->kb = 0; a->user = u;
-            wsprintfW(path, L"%s\\%s", UNINST, a->key);
+            wsprintfW(path, L"%s\\%s", uninst_key, a->key);
             reg_get_sz(root, path, L"DisplayName", a->name, 100);
             reg_get_sz(root, path, L"ParentKeyName", parent, 8);
             if (!a->name[0] || parent[0] || (reg_get_dw(root, path, L"SystemComponent", &v) && v)) continue;      /* updates and hidden parts: not in the list, as on Windows */

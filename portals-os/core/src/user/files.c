@@ -29,7 +29,7 @@ u32 kio_pipe_flush(u64 h);
 
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define TRUE 1
 #define FALSE 0
 #define INVALID_HANDLE F_INVALID_HANDLE
@@ -99,7 +99,6 @@ _Static_assert(sizeof(f_info) == sizeof(wf_info), "f_info = wf_info");
 void f_set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
 static BOOL fail(u32 e) { f_set_err(e); return FALSE; }
 static BOOL result(u64 e) { if (e) return fail((u32)e); return TRUE; }
-#define U(x) ((u64)(x))
 
 int f_is_console(HANDLE h) { return h == H_STDIN || h == H_STDOUT || h == H_STDERR || h == (HANDLE)0x10C; }
 
@@ -131,10 +130,10 @@ static u32 to8_out(const char *s, char *out, u32 size)
     return n;
 }
 
-u32 f_stat(const char *path, f_info *out) { return (u32)wf_stat(U(path), U(out)); }
-u32 f_fstat(HANDLE h, f_info *out) { return (u32)wf_fstat(U(h), U(out)); }
-u32 f_find_first(const char *pattern, f_info *out, HANDLE *h) { return (u32)wf_find_first(U(pattern), U(out), U(h)); }
-u32 f_find_next(HANDLE h, f_info *out) { return (u32)wf_find_next(U(h), U(out)); }
+u32 f_stat(const char *path, f_info *out) { return (u32)KCALL(wf_stat, U(path), U(out)); }
+u32 f_fstat(HANDLE h, f_info *out) { return (u32)KCALL(wf_fstat, U(h), U(out)); }
+u32 f_find_first(const char *pattern, f_info *out, HANDLE *h) { u64 w = 0; u32 e = (u32)KCALL(wf_find_first, U(pattern), U(out), U(&w)); *h = (HANDLE)w; return e; }
+u32 f_find_next(HANDLE h, f_info *out) { return (u32)KCALL(wf_find_next, U(h), U(out)); }
 
 static void put64(void *p, u64 v) { memcpy(p, &v, 8); }
 
@@ -165,7 +164,7 @@ static HANDLE create_file_a_(const char *name, DWORD access, DWORD share, void *
     if (!stricmp_(name, "CONIN$")) return H_STDIN;
     {                                                        /* devices: "NUL", "\\\\.\\NUL", "CON" */
         const char *d = !strncmp(name, "\\\\.\\", 4) || !strncmp(name, "\\\\?\\", 4) ? name + 4 : name;
-        if (!stricmp_(d, "NUL") || !stricmp_(d, "NUL:")) { u64 nh = k_null_device(); f_set_err(nh ? 0 : 8); return nh ? (HANDLE)nh : INVALID_HANDLE; }
+        if (!stricmp_(d, "NUL") || !stricmp_(d, "NUL:")) { u64 nh = KCALL(k_null_device); f_set_err(nh ? 0 : 8); return nh ? (HANDLE)nh : INVALID_HANDLE; }
         if (!stricmp_(d, "CON") || !stricmp_(d, "CON:")) return access & 0x40000000u ? H_STDOUT : H_STDIN;
         if (!stricmp_(d, "CONOUT$")) return H_STDOUT;
         if (!stricmp_(d, "CONIN$")) return H_STDIN;
@@ -179,7 +178,7 @@ static HANDLE create_file_a_(const char *name, DWORD access, DWORD share, void *
         f_set_err(0);
         return (HANDLE)h;
     }
-    u64 e = wf_open(U(name), U(map_access(access)), U(share & 7), U(disp), U(flags), U(&h));
+    u64 e = KCALL(wf_open, U(name), U(map_access(access)), U(share & 7), U(disp), U(flags), U(&h));
     if (e && e != ERROR_ALREADY_EXISTS) { fail((u32)e); return INVALID_HANDLE; }
     f_set_err((u32)e);                                       /* 0, or 183 for an existing file (OPEN/CREATE_ALWAYS) */
     return (HANDLE)h;
@@ -205,7 +204,7 @@ HANDLE WINAPI k32f_CreateFileW(const wchar *name, DWORD access, DWORD share, voi
 }
 
 /* ==== reading and writing ================================================== */
-typedef struct { u64 Internal, InternalHigh; u32 Offset, OffsetHigh; HANDLE hEvent; } OVERLAPPED;
+typedef struct { uptr Internal, InternalHigh; u32 Offset, OffsetHigh; HANDLE hEvent; } OVERLAPPED;
 BOOL kio_rw(HANDLE h, void *buf, u32 n, u32 *done, void *ovl, int write, void *fn);        /* kio.c: files, pipes */
 
 static void ovl_done(OVERLAPPED *o, u32 status, u32 n)       /* the console: done at once */
@@ -246,7 +245,7 @@ BOOL WINAPI k32f_SetFilePointerEx(HANDLE h, s64 dist, s64 *newpos, DWORD method)
 {
     u64 pos = 0;
     if (f_is_console(h)) return fail(ERROR_INVALID_HANDLE);
-    u64 e = wf_seek(U(h), U(dist), U(method), U(&pos));
+    u64 e = KCALL(wf_seek, U(h), U(dist), U(method), U(&pos));
     if (e) return fail((u32)e);
     if (newpos) *newpos = (s64)pos;
     return TRUE;
@@ -262,23 +261,23 @@ DWORD WINAPI k32f_SetFilePointer(HANDLE h, s32 lo, s32 *hi, DWORD method)
     return (DWORD)pos;
 }
 
-BOOL WINAPI k32f_SetEndOfFile(HANDLE h) { return result(wf_set_eof(U(h))); }
+BOOL WINAPI k32f_SetEndOfFile(HANDLE h) { return result(KCALL(wf_set_eof, U(h))); }
 
 BOOL WINAPI k32f_FlushFileBuffers(HANDLE h)
 {
     if (f_is_console(h)) { proc_flush_stdout(); return TRUE; }
-    if (!wf_handle_kind(U(h)) && kio_is_pipe(U(h))) return result(kio_pipe_flush(U(h)));
-    return result(wf_flush(U(h)));
+    if (!KCALL(wf_handle_kind, U(h)) && kio_is_pipe(U(h))) return result(kio_pipe_flush(U(h)));
+    return result(KCALL(wf_flush, U(h)));
 }
 
 DWORD WINAPI k32f_GetFileType(HANDLE h)
 {
     if (f_is_console(h)) return 2;                          /* FILE_TYPE_CHAR */
-    u64 k = wf_handle_kind(U(h));
+    u64 k = KCALL(wf_handle_kind, U(h));
     if (k == 1 || k == 2) { f_set_err(0); return 1; }        /* FILE_TYPE_DISK */
     if (kio_is_pipe(U(h))) { f_set_err(0); return 3; }       /* FILE_TYPE_PIPE */
-    if (k_sockobj((u64)1 /* SO_IS */, U(h))) { f_set_err(0); return 3; }     /* a socket */
-    if (k_object_kind(U(h)) & 2) { f_set_err(0); return 2; }  /* NUL */
+    if (KCALL(k_sockobj, KA(1) /* SO_IS */, U(h))) { f_set_err(0); return 3; }     /* a socket */
+    if (KCALL(k_object_kind, U(h)) & 2) { f_set_err(0); return 2; }  /* NUL */
     fail(ERROR_INVALID_HANDLE);
     return 0;                                               /* FILE_TYPE_UNKNOWN */
 }
@@ -338,7 +337,7 @@ BOOL WINAPI k32f_SetFileTime(HANDLE h, const u64 *c, const u64 *a, const u64 *m)
     if (c) memcpy(&t[0], c, 8);
     if (a) memcpy(&t[1], a, 8);
     if (m) memcpy(&t[2], m, 8);
-    return result(wf_set_times(U(h), U(t)));
+    return result(KCALL(wf_set_times, U(h), U(t)));
 }
 
 DWORD WINAPI k32f_GetFileAttributesA(const char *name)
@@ -376,7 +375,7 @@ BOOL WINAPI k32f_GetFileAttributesExW(const wchar *name, int level, void *out)
     return k32f_GetFileAttributesExA(p, level, out);
 }
 
-BOOL WINAPI k32f_SetFileAttributesA(const char *name, DWORD attr) { return result(wf_set_attr(U(name), U(attr))); }
+BOOL WINAPI k32f_SetFileAttributesA(const char *name, DWORD attr) { return result(KCALL(wf_set_attr, U(name), U(attr))); }
 BOOL WINAPI k32f_SetFileAttributesW(const wchar *name, DWORD attr)
 {
     char p[WF_PATH_MAX];
@@ -387,7 +386,7 @@ BOOL WINAPI k32f_SetFileAttributesW(const wchar *name, DWORD attr)
 DWORD WINAPI k32f_GetFinalPathNameByHandleW(HANDLE h, wchar *buf, DWORD size, DWORD flags)
 {
     char p[WF_PATH_MAX + 40], q[WF_PATH_MAX];
-    u64 e = wf_get_path(U(h), U(q));
+    u64 e = KCALL(wf_get_path, U(h), U(q));
     if (e) { fail((u32)e); return 0; }
     if (flags & 2) fmt_snprintf(p, sizeof p, "\\Device\\HarddiskVolume%d%s", q[0] - 'C' + 1, q + 2);     /* VOLUME_NAME_NT */
     else if (flags & 4) strcpy(p, q + 2);                      /* VOLUME_NAME_NONE */
@@ -469,7 +468,7 @@ BOOL WINAPI k32f_FindNextFileA(HANDLE h, void *out) { return find_next(h, out, 0
 BOOL WINAPI k32f_FindNextFileW(HANDLE h, void *out) { return find_next(h, out, 1); }
 BOOL WINAPI k32f_FindClose(HANDLE h)
 {
-    if (wf_handle_kind(U(h)) != 3) return fail(ERROR_INVALID_HANDLE);
+    if (KCALL(wf_handle_kind, U(h)) != 3) return fail(ERROR_INVALID_HANDLE);
     return result(sys_close(U(h)) == ~0ull ? ERROR_INVALID_HANDLE : 0);
 }
 
@@ -481,9 +480,9 @@ BOOL WINAPI k32f_FindClose(HANDLE h)
         u32 e = to8(a, p);                                                   \
         return e ? fail(e) : k32f_##name##A(p);                              \
     }
-BOOL WINAPI k32f_DeleteFileA(const char *a) { return result(wf_delete(U(a))); }
-BOOL WINAPI k32f_RemoveDirectoryA(const char *a) { return result(wf_rmdir(U(a))); }
-BOOL WINAPI k32f_SetCurrentDirectoryA(const char *a) { return result(wf_set_cwd(U(a))); }
+BOOL WINAPI k32f_DeleteFileA(const char *a) { return result(KCALL(wf_delete, U(a))); }
+BOOL WINAPI k32f_RemoveDirectoryA(const char *a) { return result(KCALL(wf_rmdir, U(a))); }
+BOOL WINAPI k32f_SetCurrentDirectoryA(const char *a) { return result(KCALL(wf_set_cwd, U(a))); }
 W1(DeleteFile, wf_delete)
 W1(RemoveDirectory, wf_rmdir)
 W1(SetCurrentDirectory, wf_set_cwd)
@@ -491,7 +490,7 @@ W1(SetCurrentDirectory, wf_set_cwd)
 BOOL WINAPI k32f_CreateDirectoryA(const char *a, void *sa)
 {
     int pushed = se_sa_push(sa);
-    u64 e = wf_mkdir(U(a));
+    u64 e = KCALL(wf_mkdir, U(a));
     if (pushed) se_sa_pop();
     return result(e);
 }
@@ -509,7 +508,7 @@ BOOL WINAPI k32f_MoveFileExA(const char *from, const char *to, DWORD flags)
 {
     if (!from) return fail(ERROR_INVALID_PARAMETER);
     if (!to) return flags & MOVEFILE_DELAY_UNTIL_REBOOT ? TRUE : fail(ERROR_INVALID_PARAMETER);
-    return result(wf_rename(U(from), U(to), U(flags)));
+    return result(KCALL(wf_rename, U(from), U(to), U(flags)));
 }
 BOOL WINAPI k32f_MoveFileA(const char *from, const char *to) { return k32f_MoveFileExA(from, to, MOVEFILE_COPY_ALLOWED); }
 BOOL WINAPI k32f_MoveFileExW(const wchar *from, const wchar *to, DWORD flags)
@@ -524,7 +523,7 @@ BOOL WINAPI k32f_MoveFileW(const wchar *from, const wchar *to) { return k32f_Mov
 BOOL WINAPI k32f_CopyFileA(const char *from, const char *to, BOOL fail_if_exists)
 {
     if (!from || !to) return fail(ERROR_INVALID_PARAMETER);
-    return result(wf_copy(U(from), U(to), U(fail_if_exists != 0)));
+    return result(KCALL(wf_copy, U(from), U(to), U(fail_if_exists != 0)));
 }
 BOOL WINAPI k32f_CopyFileW(const wchar *from, const wchar *to, BOOL fail_if_exists)
 {
@@ -549,7 +548,7 @@ static u64 full_path(const char *name, char *p)
         return 0;
     }
     if (!stricmp_(name, "NUL")) { strcpy(p, "\\\\.\\NUL"); return 0; }
-    u64 e = wf_full_path(U(name), U(p));
+    u64 e = KCALL(wf_full_path, U(name), U(p));
     size_t n = strlen(name), k = e ? 0 : strlen(p);
     if (k && (name[n - 1] == '\\' || name[n - 1] == '/') && p[k - 1] != '\\' && k + 1 < WF_PATH_MAX) { p[k] = '\\'; p[k + 1] = 0; }
     return e;
@@ -590,21 +589,21 @@ DWORD WINAPI k32f_GetLongPathNameW(const wchar *s, wchar *out, DWORD size)
 DWORD WINAPI k32f_GetCurrentDirectoryA(DWORD size, char *buf)
 {
     char p[WF_PATH_MAX];
-    if (wf_get_cwd(U(p))) return 0;
+    if (KCALL(wf_get_cwd, U(p))) return 0;
     return to8_out(p, buf, size);
 }
 DWORD WINAPI k32f_GetCurrentDirectoryW(DWORD size, wchar *buf)
 {
     char p[WF_PATH_MAX];
-    if (wf_get_cwd(U(p))) return 0;
+    if (KCALL(wf_get_cwd, U(p))) return 0;
     return to16(p, buf, size);
 }
 
 /* ==== drives and volumes =============================================================== */
-DWORD WINAPI k32f_GetLogicalDrives(void) { return (DWORD)wf_drives(); }
+DWORD WINAPI k32f_GetLogicalDrives(void) { return (DWORD)KCALL(wf_drives); }
 DWORD WINAPI k32f_GetLogicalDriveStringsW(DWORD size, wchar *buf)
 {
-    u32 m = (u32)wf_drives(), need = 1, o = 0;
+    u32 m = (u32)KCALL(wf_drives), need = 1, o = 0;
     for (int i = 0; i < 26; i++) if (m & (1u << i)) need += 4;
     if (!buf || size < need) return need;
     for (int i = 0; i < 26; i++)
@@ -617,11 +616,11 @@ DWORD WINAPI k32f_GetLogicalDriveStringsW(DWORD size, wchar *buf)
 static char drive_of(const char *root)
 {
     char p[WF_PATH_MAX];
-    if (!root || !root[0]) { if (wf_get_cwd(U(p))) return 0; root = p; }
+    if (!root || !root[0]) { if (KCALL(wf_get_cwd, U(p))) return 0; root = p; }
     char d = root[0];
     if (d >= 'a' && d <= 'z') d -= 32;
     if (d < 'A' || d > 'Z' || root[1] != ':') {             /* a relative folder: its drive */
-        if (wf_full_path(U(root), U(p))) return 0;
+        if (KCALL(wf_full_path, U(root), U(p))) return 0;
         d = p[0];
     }
     return d;
@@ -637,18 +636,18 @@ static char drive_ofW(const wchar *root)
 DWORD WINAPI k32f_GetDriveTypeA(const char *root)
 {
     char d = drive_of(root);
-    return d && (wf_drives() & (1u << (d - 'A'))) ? 3 : 1;   /* DRIVE_FIXED : DRIVE_NO_ROOT_DIR */
+    return d && (KCALL(wf_drives) & (1u << (d - 'A'))) ? 3 : 1;   /* DRIVE_FIXED : DRIVE_NO_ROOT_DIR */
 }
 DWORD WINAPI k32f_GetDriveTypeW(const wchar *root)
 {
     char d = drive_ofW(root);
-    return d && (wf_drives() & (1u << (d - 'A'))) ? 3 : 1;
+    return d && (KCALL(wf_drives) & (1u << (d - 'A'))) ? 3 : 1;
 }
 
 static BOOL volinfo(char d, wf_volinfo *v)
 {
     if (!d) return fail(ERROR_INVALID_DRIVE);
-    return result(wf_volume(U(d), U(v)));
+    return result(KCALL(wf_volume, U(d), U(v)));
 }
 
 BOOL WINAPI k32f_GetVolumeInformationA(const char *root, char *label, DWORD lsize, DWORD *serial, DWORD *maxlen,
@@ -710,10 +709,10 @@ static void temp_dir(char *out)
 {
     const char *t = env_get("TMP");
     if (!t || !*t) t = env_get("TEMP");
-    if (!t || !*t || wf_full_path(U(t), U(out))) {
+    if (!t || !*t || KCALL(wf_full_path, U(t), U(out))) {
         strcpy(out, "C:\\TEMP");
         f_info i;
-        if (f_stat(out, &i)) wf_mkdir(U(out));
+        if (f_stat(out, &i)) KCALL(wf_mkdir, U(out));
     }
     size_t n = strlen(out);
     if (n && out[n - 1] != '\\' && n + 1 < WF_PATH_MAX) { out[n] = '\\'; out[n + 1] = 0; }
@@ -763,33 +762,35 @@ void WINAPI k32f_SetFileApisToANSI(void) { }
  * handle: it is then finished when it returns, which its caller has to expect anyway. */
 static BOOL lock_file(HANDLE h, u64 at, u64 len, u32 flags)
 {
-    for (u64 e; (e = wf_lock(U(h), flags & 2 ? 1 : 0, at, len)); sys_sleep(3))       /* LOCKFILE_EXCLUSIVE_LOCK */
+    for (u64 e; (e = KCALL(wf_lock, U(h), flags & 2 ? 1 : 0, at, len)); sys_sleep(3))       /* LOCKFILE_EXCLUSIVE_LOCK */
         if (e != 33 || (flags & 1)) return fail((u32)e);                              /* LOCKFILE_FAIL_IMMEDIATELY */
     return TRUE;
 }
 static BOOL lock_done(void *o)
 {
     if (!o) return TRUE;
-    u64 *ov = o, ev = ov[3] & ~1ull;
-    ov[0] = ov[1] = 0;
-    if (ev) { static BOOL (WINAPI *set)(u64); if (!set) set = (BOOL (WINAPI *)(u64))find_export(find_dll("kernel32.dll"), "SetEvent"); set(ev); }
+    OVERLAPPED *ov = o;
+    u64 ev = U(ov->hEvent) & ~1ull;
+    ov->Internal = ov->InternalHigh = 0;
+    if (ev) { static BOOL (WINAPI *set)(HANDLE); if (!set) set = (BOOL (WINAPI *)(HANDLE))find_export(find_dll("kernel32.dll"), "SetEvent"); set((HANDLE)ev); }
     return TRUE;
 }
 BOOL WINAPI k32f_LockFile(HANDLE h, DWORD a, DWORD ah, DWORD n, DWORD nh) { return lock_file(h, a | (u64)ah << 32, n | (u64)nh << 32, 3); }
 BOOL WINAPI k32f_UnlockFile(HANDLE h, DWORD a, DWORD ah, DWORD n, DWORD nh)
 {
-    u64 e = wf_lock(U(h), 2, a | (u64)ah << 32, n | (u64)nh << 32);
+    u64 e = KCALL(wf_lock, U(h), 2, a | KA(ah) << 32, n | KA(nh) << 32);
     return e ? fail((u32)e) : TRUE;
 }
+static u64 ovl_at(const OVERLAPPED *o) { return o->Offset | (u64)o->OffsetHigh << 32; }
 BOOL WINAPI k32f_LockFileEx(HANDLE h, DWORD flags, DWORD r, DWORD n, DWORD nh, void *o)
 {
     if (!o || r) return fail(ERROR_INVALID_PARAMETER);
-    return lock_file(h, ((u64 *)o)[2], n | (u64)nh << 32, flags) && lock_done(o);
+    return lock_file(h, ovl_at(o), n | (u64)nh << 32, flags) && lock_done(o);
 }
 BOOL WINAPI k32f_UnlockFileEx(HANDLE h, DWORD r, DWORD n, DWORD nh, void *o)
 {
     if (!o || r) return fail(ERROR_INVALID_PARAMETER);
-    u64 at = ((u64 *)o)[2];
+    u64 at = ovl_at(o);
     return k32f_UnlockFile(h, (u32)at, (u32)(at >> 32), n, nh) && lock_done(o);
 }
 
@@ -810,25 +811,25 @@ static BOOL WINAPI k32n_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BO
     if (completion) return fail(ERROR_NOT_SUPPORTED_);       /* completion routines for folder changes: not yet */
     if (!o) {
         u32 got = 0;
-        u64 e = wf_watch_read(U(h), U(buf), U(len), U(&got), how, ~0ull);
+        u64 e = KCALL(wf_watch_read, U(h), U(buf), U(len), U(&got), how, ~0ull);
         if (ret) *ret = got;
         return result(e);
     }
-    u64 ev = (u64)o->hEvent & ~1ull;
+    u64 ev = (uptr)o->hEvent & ~1ull;
     if (ev) sys_event_op(ev, 1);                               /* ResetEvent, like Windows does */
-    *(volatile u64 *)&o->Internal = STATUS_PENDING_;
+    *(volatile uptr *)&o->Internal = STATUS_PENDING_;
     o->InternalHigh = 0;
-    u64 e = wf_watch_async(U(h), U(buf), U(len), U(o), how, ev);
+    u64 e = KCALL(wf_watch_async, U(h), U(buf), U(len), U(o), how, ev);
     if (e == 0) { if (ret) *ret = (DWORD)o->InternalHigh; return TRUE; }
     if (e == ERROR_IO_PENDING_) return TRUE;                   /* queued: GetOverlappedResult / the event */
-    *(volatile u64 *)&o->Internal = 0;
+    *(volatile uptr *)&o->Internal = 0;
     return fail((u32)e);
 }
 
 static HANDLE WINAPI k32n_FindFirstChangeNotificationA(const char *path, BOOL subtree, DWORD filter)
 {
     u64 h = 0;
-    u64 e = path ? wf_change_first(U(path), U(subtree != 0), U(filter), U(&h)) : ERROR_INVALID_PARAMETER;
+    u64 e = path ? KCALL(wf_change_first, U(path), U(subtree != 0), U(filter), U(&h)) : ERROR_INVALID_PARAMETER;
     if (e) { fail((u32)e); return INVALID_HANDLE; }
     return (HANDLE)h;
 }
@@ -839,10 +840,10 @@ static HANDLE WINAPI k32n_FindFirstChangeNotificationW(const wchar *path, BOOL s
     if (e) { fail(e); return INVALID_HANDLE; }
     return k32n_FindFirstChangeNotificationA(p, subtree, filter);
 }
-static BOOL WINAPI k32n_FindNextChangeNotification(HANDLE h) { return result(wf_change_next(U(h))); }
+static BOOL WINAPI k32n_FindNextChangeNotification(HANDLE h) { return result(KCALL(wf_change_next, U(h))); }
 static BOOL WINAPI k32n_FindCloseChangeNotification(HANDLE h)
 {
-    if (wf_handle_kind(U(h)) != 4) return fail(ERROR_INVALID_HANDLE);
+    if (KCALL(wf_handle_kind, U(h)) != 4) return fail(ERROR_INVALID_HANDLE);
     return result(sys_close(U(h)) == ~0ull ? ERROR_INVALID_HANDLE : 0);
 }
 
@@ -861,13 +862,62 @@ static HANDLE create_mapping_a_(HANDLE file, void *sa, DWORD prot, DWORD hi, DWO
 {
     (void)sa;
     u64 h = 0, size = (u64)hi << 32 | lo;
-    u64 e = wf_section_create(file == INVALID_HANDLE ? 0 : U(file), U(prot), size, U(name && name[0] ? name : NULL), U(&h));
+    u64 e = KCALL(wf_section_create, file == INVALID_HANDLE ? 0 : U(file), U(prot), size, U(name && name[0] ? name : NULL), U(&h));
     if (e && e != ERROR_ALREADY_EXISTS) { fail((u32)e); return NULL; }
     f_set_err((u32)e);                                         /* 183: it existed (a handle to it) */
     return (HANDLE)h;
 }
+/* SEC_IMAGE: a program or DLL laid out as the loader would, for those who want to look at its headers, exports or
+ * resources (LoadLibrary does not come here). A section in memory with a copy of the file's sections in their places;
+ * nothing is relocated, and no view of it can be executed. */
+#define SEC_IMAGE_ 0x01000000u
+static u32 image_copy(const u8 *f, u64 n, HANDLE *out)
+{
+    u32 pe, soh, soi, sects, tab;
+    if (n < 0x40 || f[0] != 'M' || f[1] != 'Z') return 193;                  /* ERROR_BAD_EXE_FORMAT */
+    memcpy(&pe, f + 0x3C, 4);
+    if ((u64)pe + 24 + 64 > n || memcmp(f + pe, "PE\0\0", 4)) return 193;
+    sects = f[pe + 6] | (u32)f[pe + 7] << 8;
+    tab = pe + 24 + (f[pe + 20] | (u32)f[pe + 21] << 8);
+    memcpy(&soi, f + pe + 24 + 56, 4); memcpy(&soh, f + pe + 24 + 60, 4);
+    if (!soi || soi > 0x7FFF0000u || sects > 96 || (u64)tab + 40ull * sects > n) return 193;
+    HANDLE h = create_mapping_a_(INVALID_HANDLE, NULL, 0x04, 0, soi, NULL);
+    if (!h) return TEB_LAST_ERROR(teb());
+    u64 base = 0;
+    u64 e = KCALL(wf_map_view, U(h), 2, 0, 0, U(&base));
+    if (e) { sys_close(U(h)); return (u32)e; }
+    u8 *m = (u8 *)(uptr)base;
+    if (soh > n) soh = (u32)n;
+    memcpy(m, f, soh < soi ? soh : soi);
+    for (u32 i = 0; i < sects; i++) {
+        u32 s[4];                                                                /* VirtualSize, VirtualAddress, SizeOfRawData, PointerToRawData */
+        memcpy(s, f + tab + 40 * i + 8, 16);
+        if (s[0] && s[2] > s[0]) s[2] = s[0];
+        if (s[1] >= soi || s[3] >= n) continue;
+        if (s[2] > soi - s[1]) s[2] = soi - s[1];
+        if (s[2] > n - s[3]) s[2] = (u32)(n - s[3]);
+        memcpy(m + s[1], f + s[3], s[2]);
+    }
+    KCALL(wf_unmap_view, U(m));
+    *out = h;
+    return 0;
+}
+static HANDLE image_mapping(HANDLE file)
+{
+    u64 base = 0, size = 0;
+    HANDLE h = create_mapping_a_(file, NULL, 0x02, 0, 0, NULL), out = NULL;
+    if (!h) return NULL;
+    u32 e = (u32)KCALL(wf_map_view, U(h), 4, 0, 0, U(&base));
+    sys_close(U(h));
+    if (!e && !k32f_GetFileSizeEx(file, (s64 *)&size)) e = TEB_LAST_ERROR(teb());
+    if (!e) e = image_copy((const u8 *)(uptr)base, size, &out);
+    if (base) KCALL(wf_unmap_view, U((void *)(uptr)base));
+    f_set_err(e);
+    return e ? NULL : out;
+}
 static HANDLE WINAPI k32n_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const char *name)
 {
+    if ((prot & SEC_IMAGE_) && file != INVALID_HANDLE) return image_mapping(file);
     int pushed = se_sa_push(sa);
     HANDLE h = create_mapping_a_(file, sa, prot, hi, lo, name);
     if (pushed) se_sa_pop();
@@ -889,7 +939,7 @@ static HANDLE WINAPI k32n_OpenFileMappingA(DWORD access, BOOL inherit, const cha
 {
     (void)inherit;
     u64 h = 0;
-    u64 e = name ? wf_section_open(U(name), U(access), U(&h)) : ERROR_INVALID_PARAMETER;
+    u64 e = name ? KCALL(wf_section_open, U(name), U(access), U(&h)) : ERROR_INVALID_PARAMETER;
     if (e) { fail((u32)e); return NULL; }
     return (HANDLE)h;
 }
@@ -900,25 +950,25 @@ static HANDLE WINAPI k32n_OpenFileMappingW(DWORD access, BOOL inherit, const wch
     if (e) { fail(e); return NULL; }
     return k32n_OpenFileMappingA(access, inherit, n);
 }
-static void *WINAPI k32n_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, u64 size, void *want)
+static void *WINAPI k32n_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, uptr size, void *want)
 {
-    u64 base = (u64)want;
-    u64 e = wf_map_view(U(h), U(access), (u64)hi << 32 | lo, size, U(&base));
+    u64 base = (uptr)want;
+    u64 e = KCALL(wf_map_view, U(h), U(access), KA(hi) << 32 | lo, size, U(&base));
     if (e) { fail((u32)e); return NULL; }
     return (void *)base;
 }
-static void *WINAPI k32n_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, u64 size)
+static void *WINAPI k32n_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, uptr size)
 {
     return k32n_MapViewOfFileEx(h, access, hi, lo, size, NULL);
 }
-static void *WINAPI k32n_MapViewOfFileExNuma(HANDLE h, DWORD access, DWORD hi, DWORD lo, u64 size, void *want, DWORD node)
+static void *WINAPI k32n_MapViewOfFileExNuma(HANDLE h, DWORD access, DWORD hi, DWORD lo, uptr size, void *want, DWORD node)
 {
     (void)node;
     return k32n_MapViewOfFileEx(h, access, hi, lo, size, want);
 }
-static BOOL WINAPI k32n_UnmapViewOfFile(const void *base) { return result(wf_unmap_view(U(base))); }
-static BOOL WINAPI k32n_UnmapViewOfFileEx(const void *base, DWORD flags) { (void)flags; return result(wf_unmap_view(U(base))); }
-static BOOL WINAPI k32n_FlushViewOfFile(const void *base, u64 size) { return result(wf_flush_view(U(base), size)); }
+static BOOL WINAPI k32n_UnmapViewOfFile(const void *base) { return result(KCALL(wf_unmap_view, U(base))); }
+static BOOL WINAPI k32n_UnmapViewOfFileEx(const void *base, DWORD flags) { (void)flags; return result(KCALL(wf_unmap_view, U(base))); }
+static BOOL WINAPI k32n_FlushViewOfFile(const void *base, uptr size) { return result(KCALL(wf_flush_view, U(base), size)); }
 
 #define N(x) { #x, (void *)k32n_##x }
 static const export_t files_k32_more[] = {

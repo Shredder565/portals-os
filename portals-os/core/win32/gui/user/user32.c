@@ -61,6 +61,14 @@ GUI_SYSCALL(NtUserMisc, 0x1025);
 /* the numbers above must match enum NR_* in ../shared/w32.h */
 _Static_assert(NR_MenuBar == 0x1022 && NR_ScrollBar == 0x1023 && NR_UserMisc == 0x1025, "user32 system call numbers");
 
+/* The kernel writes 64 bits for each window. */
+int list_windows(HWND parent, HWND *out, int max)
+{
+    u64 w[512];
+    if (max > 512) max = 512;
+    return wide_list((int)SYS(NtListWindows, parent, w, max), w, out, max);
+}
+
 /* ==== helpers ============================================================ */
 int wlen(const wchar *s) { int n = 0; if (s) while (s[n]) n++; return n; }
 void wcpy(wchar *d, const wchar *s, int n)
@@ -169,12 +177,13 @@ static LRESULT call_proc(WNDPROC proc, int unicode, HWND h, UINT msg, WPARAM wp,
  * Between processes the texts of WM_SETTEXT / WM_GETTEXT and the data of WM_COPYDATA are copied; other messages of the
  * system that carry a pointer are not sent there. */
 typedef struct { ULONG_PTR kind; DWORD size; const void *data; } COPYDATA_;
+typedef struct { u64 kind; u32 size, pad; u64 pad2; } copy_head;    /* on its way to another process, 32-bit or not: this, then the data */
 static void deliver(const MSG *m);
 static int send_wait(HWND h, const wnd_info *i, UINT msg, WPARAM wp, LPARAM lp, UINT ms, LRESULT *res)
 {
     send_args a = { h, msg, wp, lp, NULL, 0, 0 };
     static u32 mypid;
-    if (!mypid) { wnd_info me; (void)me; mypid = *(volatile u32 *)((u8 *)teb() + 0x40); }        /* TEB.ClientId.UniqueProcess */
+    if (!mypid) { wnd_info me; (void)me; mypid = (u32)TEB_PID(teb()); }        /* TEB.ClientId.UniqueProcess */
     u8 *tmp = NULL;
     *res = 0;
     if (msg == WM_GETTEXT && wp < 1u << 20) a.back = (u32)wp * 2;      /* deliver_wait() answers with a copy */
@@ -182,11 +191,12 @@ static int send_wait(HWND h, const wnd_info *i, UINT msg, WPARAM wp, LPARAM lp, 
         if (msg == WM_SETTEXT) { a.data = (const void *)lp; a.size = lp ? (u32)(wlen((const wchar *)lp) + 1) * 2 : 0; }
         else if (msg == 0x4A && lp) {                      /* WM_COPYDATA: the structure, then the data */
             const COPYDATA_ *c = (const COPYDATA_ *)lp;
-            tmp = proc_alloc(sizeof *c + c->size);
+            copy_head w = { c->kind, c->size, 0, 0 };
+            tmp = proc_alloc(sizeof w + c->size);
             if (!tmp) return 0;
-            memcpy(tmp, c, sizeof *c);
-            if (c->size) memcpy(tmp + sizeof *c, c->data, c->size);
-            a.data = tmp; a.size = (u32)sizeof *c + c->size;
+            memcpy(tmp, &w, sizeof w);
+            if (c->size) memcpy(tmp + sizeof w, c->data, c->size);
+            a.data = tmp; a.size = (u32)sizeof w + c->size;
         } else if (lp && (msg == WM_CREATE || msg == WM_NCCREATE || msg == WM_GETMINMAXINFO || msg == WM_NCCALCSIZE || msg == 0x46 || msg == 0x47 || msg == 0x2B || msg == 0x2C || msg == 0x4E ||
                    (msg >= 0x140 && msg < 0x163 && lp > 0xFFFF) || (msg >= 0x180 && msg < 0x1B2 && lp > 0xFFFF) || msg == EM_REPLACESEL)) { TEB_LAST_ERROR(teb()) = 1159; return 0; }      /* ERROR_MESSAGE_SYNC_ONLY */
     }
@@ -236,13 +246,19 @@ static void deliver_wait(const MSG *m)                     /* a message whose se
 {
     LRESULT r = 0;
     MSG k = *m;
-    const u32 before = set_handling(m->sender), n = (u32)SYS(NtUserMisc, UM_DATA, m->sender, 0, 0);
+    const u32 from = MSG_SENDER(m);
+    const u32 before = set_handling(from), n = (u32)SYS(NtUserMisc, UM_DATA, from, 0, 0);
     u8 *b = NULL;
     if (n && (b = proc_alloc((size_t)n + 2)) != NULL) {
-        SYS(NtUserMisc, UM_DATA, m->sender, b, n);
+        SYS(NtUserMisc, UM_DATA, from, b, n);
         b[n] = b[n + 1] = 0;
-        if (m->message == 0x4A && n >= sizeof(COPYDATA_)) { COPYDATA_ *c = (COPYDATA_ *)b; c->data = c->size ? b + sizeof *c : NULL; if (c->size > n - sizeof *c) c->size = (DWORD)(n - sizeof *c); }
+        COPYDATA_ c;
         k.lParam = (LPARAM)b;
+        if (m->message == 0x4A && n >= sizeof(copy_head)) {
+            const copy_head *w = (const copy_head *)b;
+            c.kind = (ULONG_PTR)w->kind; c.size = w->size > n - sizeof *w ? (DWORD)(n - sizeof *w) : w->size; c.data = c.size ? b + sizeof *w : NULL;
+            k.lParam = (LPARAM)&c;
+        }
         r = send_msg(k.hwnd, k.message, k.wParam, k.lParam);
     } else if (m->message == WM_GETTEXT && m->wParam && m->wParam < 1u << 20) {         /* into a buffer of our own; UM_WAIT copies it into the sender's */
         wnd_info i;
@@ -250,10 +266,10 @@ static void deliver_wait(const MSG *m)                     /* a message whose se
         if (b && winfo(m->hwnd, &i)) {
             ((wchar *)b)[0] = 0;
             r = send_msg(k.hwnd, k.message, k.wParam, (LPARAM)b);
-            if (get_handling() == m->sender) reply(m->sender, r, b, (u32)m->wParam * 2);
+            if (get_handling() == from) reply(from, r, b, (u32)m->wParam * 2);
         }
     } else r = send_msg(k.hwnd, k.message, k.wParam, k.lParam);
-    if (get_handling() == m->sender) reply(m->sender, r, NULL, 0);
+    if (get_handling() == from) reply(from, r, NULL, 0);
     set_handling(before);
     proc_free(b);
 }
@@ -282,16 +298,21 @@ static void pos_changed(HWND h, UINT what)
     WINDOWPOS_ p = { h, NULL, 0, 0, 0, 0, what | 0x0014 };                   /* SWP_NOZORDER | SWP_NOACTIVATE */
     if (!SYS(NtGetRect, h, 1, &r)) return;
     HWND par = (HWND)SYS(NtQuery, Q_GETPARENT, h);
-    if (par && ((LONG)SYS(NtGetLong, h, (u64)(s64)-16, 4) & WS_CHILD)) SYS(NtMapPoints, 0, par, &r, 2);
+    if (par && ((LONG)SYS(NtGetLong, h, KA((s64)-16), 4) & WS_CHILD)) SYS(NtMapPoints, 0, par, &r, 2);
     p.x = r.left; p.y = r.top; p.cx = r.right - r.left; p.cy = r.bottom - r.top;
     send_msg(h, 0x0047, 0, (LPARAM)&p);
 }
+/* Windows that have not had their WM_NCCREATE and WM_CREATE yet: the menu bar and the smallest size of a window may change
+ * its size, but its program must not hear of that before (it has nothing to answer with; Notepad++ crashes). */
+static HWND unborn[8];
+static int is_unborn(HWND h) { for (int i = 0; i < 8; i++) if (unborn[i] == h) return 1; return 0; }
 static void deliver(const MSG *m)
 {
-    if (m->sender) { deliver_wait(m); return; }
+    if (MSG_SENDER(m)) { deliver_wait(m); return; }
+    if ((m->message == WM_SIZE || m->message == WM_MOVE) && is_unborn(m->hwnd)) return;
     if (m->message == WM_GETMINMAXINFO && !m->lParam) { ask_minmax(m->hwnd); return; }          /* the user begins to size the window */
     /* (not for hidden windows: the first WM_SIZE and WM_MOVE of a new window come without it) */
-    int seen = (m->message == WM_SIZE || m->message == WM_MOVE) && ((LONG)SYS(NtGetLong, m->hwnd, (u64)(s64)-16, 4) & WS_VISIBLE);
+    int seen = (m->message == WM_SIZE || m->message == WM_MOVE) && ((LONG)SYS(NtGetLong, m->hwnd, KA((s64)-16), 4) & WS_VISIBLE);
     if (!seen) { }
     else if (m->message == WM_SIZE) pos_changed(m->hwnd, 0x0002);                 /* SWP_NOMOVE */
     else if (m->message == WM_MOVE) pos_changed(m->hwnd, 0x0001);            /* SWP_NOSIZE */
@@ -401,6 +422,8 @@ HWND WINAPI CreateWindowExW(DWORD ex, const wchar *cls, const wchar *title, DWOR
     if (!h) return NULL;
     wnd_info i;
     if (!winfo(h, &i)) return NULL;
+    int slot = 0;
+    while (slot < 7 && !__sync_bool_compare_and_swap(&unborn[slot], NULL, h)) slot++;      /* (slot 7: nobody is that deep) */
     if (!(style & WS_CHILD)) menu_window_created(h, menu, cls);     /* hMenu or the class menu (menu.c) */
     if (!(style & WS_CHILD)) {
         ask_minmax(h);
@@ -408,10 +431,12 @@ HWND WINAPI CreateWindowExW(DWORD ex, const wchar *cls, const wchar *title, DWOR
     CREATESTRUCTW cs;
     cs.lpCreateParams = param; cs.hInstance = inst; cs.hMenu = menu; cs.hwndParent = parent;
     cs.cx = i.cx; cs.cy = i.cy; cs.x = x; cs.y = y; cs.style = (LONG)style; cs.lpszName = title; cs.lpszClass = cls; cs.dwExStyle = ex;
-    if (hook_cbt(3, (WPARAM)h, (LPARAM)&(struct { CREATESTRUCTW *cs; HWND after; }){ &cs, NULL })) { DestroyWindow(h); return NULL; }        /* HCBT_CREATEWND */
-    if (!send_msg(h, WM_NCCREATE, 0, (LPARAM)&cs)) { SYS(NtDestroyWindow, h); return NULL; }
+    if (hook_cbt(3, (WPARAM)h, (LPARAM)&(struct { CREATESTRUCTW *cs; HWND after; }){ &cs, NULL })) { if (slot < 7) unborn[slot] = NULL; DestroyWindow(h); return NULL; }        /* HCBT_CREATEWND */
+    const int nc = send_msg(h, WM_NCCREATE, 0, (LPARAM)&cs) != 0;
+    if (nc && IsWindow(h)) { nc_calc(h, FALSE); deliver_sent(); }
+    if (slot < 7) unborn[slot] = NULL;
+    if (!nc) { SYS(NtDestroyWindow, h); return NULL; }
     if (!IsWindow(h)) return NULL;
-    nc_calc(h, FALSE);
     if (send_msg(h, WM_CREATE, 0, (LPARAM)&cs) == -1) { DestroyWindow(h); return NULL; }
     if (!IsWindow(h) || !winfo(h, &i)) return NULL;
     send_msg(h, WM_SIZE, SIZE_RESTORED, ((LPARAM)(u16)i.client_cy << 16) | (u16)i.client_cx);
@@ -444,13 +469,13 @@ static void send_destroy(HWND h)
 {
     send_msg(h, WM_DESTROY, 0, 0);
     HWND kids[256];
-    int n = (int)SYS(NtListWindows, h, kids, 256);
+    int n = list_windows(h, kids, 256);
     for (int i = 0; i < n; i++) if (IsWindow(kids[i])) send_destroy(kids[i]);
 }
 static void send_ncdestroy(HWND h)
 {
     HWND kids[256];
-    int n = (int)SYS(NtListWindows, h, kids, 256);
+    int n = list_windows(h, kids, 256);
     for (int i = 0; i < n; i++) if (IsWindow(kids[i])) send_ncdestroy(kids[i]);
     send_msg(h, WM_NCDESTROY, 0, 0);
     ctl_forget(h);
@@ -463,7 +488,7 @@ BOOL WINAPI DestroyWindow(HWND h)
     if (i.tid != my_tid()) return (BOOL)SYS(NtDestroyWindow, h);     /* not ours: no messages */
     if (!i.parent) {                                                 /* windows it owns go first */
         HWND tops[256];
-        int n = (int)SYS(NtListWindows, 0, tops, 256);
+        int n = list_windows(0, tops, 256);
         for (int k = 0; k < n; k++) {
             wnd_info o;
             if (tops[k] != h && winfo(tops[k], &o) && o.owner == h) DestroyWindow(tops[k]);
@@ -496,7 +521,7 @@ void nc_calc(HWND h, BOOL full)
     WINDOWPOS_ wp = { h, NULL, 0, 0, 0, 0, 0x27 };         /* NOSIZE | NOMOVE | NOZORDER | FRAMECHANGED */
     RECT w, c;
     if (!SYS(NtGetRect, h, 1, &w)) return;
-    HWND par = ((LONG)SYS(NtGetLong, h, (u64)(s64)-16, 4) & WS_CHILD) ? (HWND)SYS(NtQuery, Q_GETPARENT, h) : NULL;
+    HWND par = ((LONG)SYS(NtGetLong, h, KA((s64)-16), 4) & WS_CHILD) ? (HWND)SYS(NtQuery, Q_GETPARENT, h) : NULL;
     if (par) SYS(NtMapPoints, 0, par, &w, 2);
     p.r[0] = p.r[1] = p.r[2] = w; p.pos = &wp;
     wp.x = w.left; wp.y = w.top; wp.cx = w.right - w.left; wp.cy = w.bottom - w.top;
@@ -522,7 +547,7 @@ static BOOL WINAPI SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy
         after = p.after; x = p.x; y = p.y; cx = p.cx; cy = p.cy; flags = p.flags;
     }
     if (flags & 0x20) nc_calc(h, TRUE);
-    BOOL r = (BOOL)SYS(NtSetWindowPos, h, after, (u64)(u32)x | (u64)(u32)y << 32, (u64)(u32)cx | (u64)(u32)cy << 32, flags);
+    BOOL r = (BOOL)SYS(NtSetWindowPos, h, after, KA((u32)x) | KA((u32)y) << 32, KA((u32)cx) | KA((u32)cy) << 32, flags);
     deliver_sent();
     return r;
 }
@@ -557,12 +582,12 @@ static BOOL WINAPI IsChild(HWND p, HWND c) { return (BOOL)SYS(NtQuery, Q_ISCHILD
 HWND WINAPI GetParent(HWND h) { return (HWND)SYS(NtQuery, Q_GETPARENT, h); }
 static HWND WINAPI GetAncestor(HWND h, UINT flags) { return flags == 1 ? GetParent(h) : (HWND)SYS(NtQuery, Q_GETANCESTOR, h); }
 static HWND WINAPI GetWindow(HWND h, UINT cmd) { return (HWND)SYS(NtQuery, Q_GETWINDOW, h, cmd); }
-static HWND WINAPI GetTopWindow(HWND h) { if (h) return GetWindow(h, 5); HWND t[1]; return SYS(NtListWindows, 0, t, 1) ? t[0] : NULL; }
+static HWND WINAPI GetTopWindow(HWND h) { if (h) return GetWindow(h, 5); HWND t[1]; return list_windows(0, t, 1) ? t[0] : NULL; }
 static HWND GetDesktopWindow_(void) { return (HWND)SYS(NtQuery, Q_DESKTOP, 0); }
 static HWND WINAPI GetDesktopWindow(void) { return GetDesktopWindow_(); }
-static HWND WINAPI GetDlgItem(HWND h, int id) { return (HWND)SYS(NtQuery, Q_GETDLGITEM, h, (u64)(u32)id); }
+static HWND WINAPI GetDlgItem(HWND h, int id) { return (HWND)SYS(NtQuery, Q_GETDLGITEM, h, KA((u32)id)); }
 static int WINAPI GetDlgCtrlID(HWND h) { return (int)SYS(NtQuery, Q_GETDLGCTRLID, h); }
-static HWND WINAPI WindowFromPoint(POINT p) { return (HWND)SYS(NtQuery, Q_FROMPOINT, 0, (u64)(u32)p.x | (u64)(u32)p.y << 32); }
+static HWND WINAPI WindowFromPoint(POINT p) { return (HWND)SYS(NtQuery, Q_FROMPOINT, 0, KA((u32)p.x) | KA((u32)p.y) << 32); }
 static HWND WINAPI ChildWindowFromPoint(HWND h, POINT p)
 {
     POINT s = p;
@@ -582,7 +607,7 @@ typedef BOOL (WINAPI *WNDENUMPROC)(HWND, LPARAM);
 static BOOL enum_children(HWND h, WNDENUMPROC fn, LPARAM lp)
 {
     HWND kids[256];
-    int n = (int)SYS(NtListWindows, h, kids, 256);
+    int n = list_windows(h, kids, 256);
     for (int i = 0; i < n; i++) {
         if (!IsWindow(kids[i])) continue;
         if (!fn(kids[i], lp)) return FALSE;
@@ -594,14 +619,14 @@ static BOOL WINAPI EnumChildWindows(HWND h, WNDENUMPROC fn, LPARAM lp) { if (!fn
 static BOOL WINAPI EnumWindows(WNDENUMPROC fn, LPARAM lp)
 {
     HWND t[256];
-    int n = (int)SYS(NtListWindows, 0, t, 256);
+    int n = list_windows(0, t, 256);
     for (int i = 0; i < n; i++) if (IsWindow(t[i]) && !fn(t[i], lp)) return FALSE;
     return TRUE;
 }
 static BOOL WINAPI EnumThreadWindows(DWORD tid, WNDENUMPROC fn, LPARAM lp)
 {
     HWND t[256];
-    int n = (int)SYS(NtListWindows, 0, t, 256);
+    int n = list_windows(0, t, 256);
     for (int i = 0; i < n; i++) { wnd_info w; if (winfo(t[i], &w) && w.tid == tid && !fn(t[i], lp)) return FALSE; }
     return TRUE;
 }
@@ -691,20 +716,20 @@ static BOOL WINAPI SubtractRect(RECT *d, const RECT *a, const RECT *b)
 }
 
 /* ==== window data ======================================================== */
-static LONG_PTR WINAPI GetWindowLongPtrW(HWND h, int i) { return (LONG_PTR)SYS(NtGetLong, h, (u64)(s64)i, 8); }
-static LONG_PTR WINAPI SetWindowLongPtrW(HWND h, int i, LONG_PTR v) { LONG_PTR r = (LONG_PTR)SYS(NtSetLong, h, (u64)(s64)i, v, 8, 1); deliver_sent(); return r; }
-static LONG_PTR WINAPI SetWindowLongPtrA(HWND h, int i, LONG_PTR v) { LONG_PTR r = (LONG_PTR)SYS(NtSetLong, h, (u64)(s64)i, v, 8, 0); deliver_sent(); return r; }
-static LONG WINAPI GetWindowLongW(HWND h, int i) { return (LONG)SYS(NtGetLong, h, (u64)(s64)i, 4); }
-static LONG WINAPI SetWindowLongW(HWND h, int i, LONG v) { return (LONG)SYS(NtSetLong, h, (u64)(s64)i, (u64)(s64)v, 4, 1); }
-static LONG WINAPI SetWindowLongA(HWND h, int i, LONG v) { return (LONG)SYS(NtSetLong, h, (u64)(s64)i, (u64)(s64)v, 4, 0); }
-static WORD WINAPI GetWindowWord(HWND h, int i) { return (WORD)SYS(NtGetLong, h, (u64)(s64)i, 4); }
+static LONG_PTR WINAPI GetWindowLongPtrW(HWND h, int i) { return (LONG_PTR)SYS(NtGetLong, h, KA((s64)i), LONGSIZE(i)); }
+static LONG_PTR WINAPI SetWindowLongPtrW(HWND h, int i, LONG_PTR v) { LONG_PTR r = (LONG_PTR)SYS(NtSetLong, h, KA((s64)i), v, LONGSIZE(i), 1); deliver_sent(); return r; }
+static LONG_PTR WINAPI SetWindowLongPtrA(HWND h, int i, LONG_PTR v) { LONG_PTR r = (LONG_PTR)SYS(NtSetLong, h, KA((s64)i), v, LONGSIZE(i), 0); deliver_sent(); return r; }
+static LONG WINAPI GetWindowLongW(HWND h, int i) { return (LONG)SYS(NtGetLong, h, KA((s64)i), 4); }
+static LONG WINAPI SetWindowLongW(HWND h, int i, LONG v) { return (LONG)SYS(NtSetLong, h, KA((s64)i), KA((s64)v), 4, 1); }
+static LONG WINAPI SetWindowLongA(HWND h, int i, LONG v) { return (LONG)SYS(NtSetLong, h, KA((s64)i), KA((s64)v), 4, 0); }
+static WORD WINAPI GetWindowWord(HWND h, int i) { return (WORD)SYS(NtGetLong, h, KA((s64)i), 4); }
 
 static BOOL WINAPI SetPropW(HWND h, const wchar *n, HANDLE v) { return (BOOL)SYS(NtProp, 0, h, n, v); }
 static HANDLE WINAPI GetPropW(HWND h, const wchar *n) { return (HANDLE)SYS(NtProp, 1, h, n); }
 static HANDLE WINAPI RemovePropW(HWND h, const wchar *n) { return (HANDLE)SYS(NtProp, 2, h, n); }
-static BOOL WINAPI SetPropA(HWND h, const char *n, HANDLE v) { wchar w[32]; if (IS_INTRES(n)) return FALSE; a2w(n, w, 32); return SetPropW(h, w, v); }
-static HANDLE WINAPI GetPropA(HWND h, const char *n) { wchar w[32]; if (IS_INTRES(n)) return NULL; a2w(n, w, 32); return GetPropW(h, w); }
-static HANDLE WINAPI RemovePropA(HWND h, const char *n) { wchar w[32]; if (IS_INTRES(n)) return NULL; a2w(n, w, 32); return RemovePropW(h, w); }
+static BOOL WINAPI SetPropA(HWND h, const char *n, HANDLE v) { wchar w[32]; if (IS_INTRES(n)) return SetPropW(h, (const wchar *)n, v); a2w(n, w, 32); return SetPropW(h, w, v); }
+static HANDLE WINAPI GetPropA(HWND h, const char *n) { wchar w[32]; if (IS_INTRES(n)) return GetPropW(h, (const wchar *)n); a2w(n, w, 32); return GetPropW(h, w); }
+static HANDLE WINAPI RemovePropA(HWND h, const char *n) { wchar w[32]; if (IS_INTRES(n)) return RemovePropW(h, (const wchar *)n); a2w(n, w, 32); return RemovePropW(h, w); }
 
 /* ==== text =============================================================== */
 static BOOL WINAPI SetWindowTextW(HWND h, const wchar *t) { return (BOOL)send_msg(h, WM_SETTEXT, 0, (LPARAM)(t ? t : (const wchar *)L"")); }
@@ -781,7 +806,7 @@ static void erase_now(HWND h)                             /* WM_ERASEBKGND for t
 }
 /* this thread's ctl_paint_into calls, innermost first: a free place in our TEB (after the CRT's) */
 typedef struct paint_into { struct paint_into *up; HWND h; HDC dc; } paint_into;
-#define PAINT_INTO (*(paint_into **)(teb() + 0x1910))
+#define PAINT_INTO (*(paint_into **)(teb() + ON64(0x1910, 0x1010)))
 LRESULT ctl_paint_into(WNDPROC p, HWND h, HDC dc)
 {
     paint_into me = { PAINT_INTO, h, dc };
@@ -791,7 +816,7 @@ LRESULT ctl_paint_into(WNDPROC p, HWND h, HDC dc)
     PAINT_INTO = &me;
     const LRESULT r = p(h, WM_PAINT, 0, 0);
     PAINT_INTO = me.up;
-    if (saved) SYS(NtSaveRestoreDC, dc, 1, (u64)(s64)saved);
+    if (saved) SYS(NtSaveRestoreDC, dc, 1, KA((s64)saved));
     return r;
 }
 HDC WINAPI BeginPaint(HWND h, PAINTSTRUCT *ps)
@@ -832,7 +857,7 @@ static BOOL WINAPI RedrawWindow(HWND h, const RECT *r, HRGN rgn, UINT flags)
         UpdateWindow(h);
         if (flags & RDW_ALLCHILDREN) {
             HWND kids[256];
-            int n = (int)SYS(NtListWindows, h, kids, 256);
+            int n = list_windows(h, kids, 256);
             for (int i = 0; i < n; i++) RedrawWindow(kids[i], NULL, NULL, flags & (RDW_UPDATENOW | RDW_ALLCHILDREN));
         }
     }
@@ -925,7 +950,7 @@ static LRESULT WINAPI DispatchMessageA(const MSG *m) { return DispatchMessageW(m
 static BOOL posted(u64 r) { if (r == 2) { TEB_LAST_ERROR(teb()) = 5; return FALSE; } return (BOOL)r; }
 BOOL WINAPI PostMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp) { return posted(SYS(NtPostMessage, h, msg, wp, lp, 0)); }
 static BOOL WINAPI PostThreadMessageW(DWORD tid, UINT msg, WPARAM wp, LPARAM lp) { return posted(SYS(NtPostMessage, (HWND)(ULONG_PTR)tid, msg, wp, lp, 1)); }
-void WINAPI PostQuitMessage(int code) { SYS(NtPostMessage, 0, WM_QUIT, (u64)(s64)code, 0, 2); }
+void WINAPI PostQuitMessage(int code) { SYS(NtPostMessage, 0, WM_QUIT, KA((s64)code), 0, 2); }
 
 LRESULT WINAPI SendMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp) { return send_msg(h, msg, wp, lp); }
 static LRESULT WINAPI SendMessageA(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -959,7 +984,7 @@ static LRESULT WINAPI SendMessageTimeoutW(HWND h, UINT msg, WPARAM wp, LPARAM lp
     if (res) *res = 0;
     if (h == (HWND)0xFFFF) {                               /* HWND_BROADCAST: each top-level window gets that long */
         HWND t[256];
-        int n = (int)SYS(NtListWindows, 0, t, 256);
+        int n = list_windows(0, t, 256);
         for (int k = 0; k < n; k++) if (winfo(t[k], &i)) { if (i.tid == my_tid()) send_msg(t[k], msg, wp, lp); else send_wait(t[k], &i, msg, wp, lp, ms ? ms : 1, &r); }
         return 1;
     }
@@ -972,7 +997,7 @@ static LRESULT WINAPI SendMessageTimeoutW(HWND h, UINT msg, WPARAM wp, LPARAM lp
 static BOOL WINAPI SendNotifyMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp)      /* another thread's window: not waited for */
 {
     wnd_info i;
-    if (h == (HWND)0xFFFF) { HWND t[256]; int n = (int)SYS(NtListWindows, 0, t, 256); for (int k = 0; k < n; k++) SendNotifyMessageW(t[k], msg, wp, lp); return TRUE; }
+    if (h == (HWND)0xFFFF) { HWND t[256]; int n = list_windows(0, t, 256); for (int k = 0; k < n; k++) SendNotifyMessageW(t[k], msg, wp, lp); return TRUE; }
     if (!winfo(h, &i)) { TEB_LAST_ERROR(teb()) = 1400; return FALSE; }
     if (i.tid == my_tid()) { send_msg(h, msg, wp, lp); return TRUE; }
     return posted(SYS(NtPostMessage, h, msg, wp, lp, 3));
@@ -1002,7 +1027,7 @@ static HBRUSH class_brush(HWND h)
     return (HBRUSH)b;
 }
 
-static int *alt_alone(void) { return (int *)(teb() + 0x1918); }          /* Alt went down and nothing else since: its release opens the menu bar */
+static int *alt_alone(void) { return (int *)(teb() + ON64(0x1918, 0x1018)); }          /* Alt went down and nothing else since: its release opens the menu bar */
 LRESULT WINAPI DefWindowProcW(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -1011,7 +1036,7 @@ LRESULT WINAPI DefWindowProcW(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (cs && cs->lpszName && !IS_INTRES(cs->lpszName)) SYS(NtText, 1, h, cs->lpszName);
         return TRUE;
     }
-    case WM_NCHITTEST: return (LRESULT)(s64)SYS(NtHitTest, h, (u64)(s64)(short)(lp & 0xFFFF), (u64)(s64)(short)(lp >> 16));
+    case WM_NCHITTEST: return (LRESULT)(s64)SYS(NtHitTest, h, KA((s64)(short)(lp & 0xFFFF)), KA((s64)(short)(lp >> 16)));
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(h, &ps);
@@ -1042,8 +1067,8 @@ LRESULT WINAPI DefWindowProcW(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (!lp) return 0;
         RECT *r = (RECT *)lp;
         int l, t, rr, b;
-        const UINT st = (UINT)SYS(NtGetLong, h, (u64)(s64)-16, 4);
-        nc_metrics(st, (UINT)SYS(NtGetLong, h, (u64)(s64)-20, 4), (st & WS_CHILD) != 0, &l, &t, &rr, &b);
+        const UINT st = (UINT)SYS(NtGetLong, h, KA((s64)-16), 4);
+        nc_metrics(st, (UINT)SYS(NtGetLong, h, KA((s64)-20), 4), (st & WS_CHILD) != 0, &l, &t, &rr, &b);
         if (!(st & WS_CHILD) && (st & WS_CAPTION) == WS_CAPTION && menu_has_bar(h)) t += MENUBAR_H;
         r->left += l; r->top += t; r->right -= rr; r->bottom -= b;
         return 0;
@@ -1074,19 +1099,19 @@ LRESULT WINAPI DefWindowProcW(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (wp != VK_MENU) *alt_alone() = 0; else if (!(lp & 1 << 30)) *alt_alone() = 1;
         if (wp == VK_F4) { HWND t = (HWND)SYS(NtQuery, Q_GETANCESTOR, h); send_msg(t, WM_SYSCOMMAND, SC_CLOSE, 0); }
         return 0;
-    case WM_SETTEXT: return (LRESULT)SYS(NtText, 1, h, lp ? lp : (LPARAM)L"");
-    case WM_GETTEXT: return (LRESULT)SYS(NtText, 0, h, lp, wp);
+    case WM_SETTEXT: return (LRESULT)SYS(NtText, 1, h, lp ? (const wchar *)lp : (const wchar *)L"");
+    case WM_GETTEXT: return (LRESULT)SYS(NtText, 0, h, (wchar *)lp, wp);
     case WM_GETTEXTLENGTH: return (LRESULT)SYS(NtText, 2, h);
-    case WM_SETFONT: SYS(NtSetLong, h, (u64)(s64)GWLP_PORTALS_FONT, wp, 8, 1); if (lp) InvalidateRect(h, NULL, TRUE); return 0;
-    case WM_GETFONT: return (LRESULT)SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_FONT, 8);
+    case WM_SETFONT: SYS(NtSetLong, h, KA((s64)GWLP_PORTALS_FONT), wp, 8, 1); if (lp) InvalidateRect(h, NULL, TRUE); return 0;
+    case WM_GETFONT: return (LRESULT)SYS(NtGetLong, h, KA((s64)GWLP_PORTALS_FONT), 8);
     case WM_SETICON: {                                               /* 0 small, 1 big: both are kept; the title bar shows the small one if there is one */
         LRESULT old;
         if (wp == 1) { old = (LRESULT)GetPropW(h, big_icon); if (lp) SetPropW(h, big_icon, (HANDLE)lp); else RemovePropW(h, big_icon); }
-        else old = (LRESULT)SYS(NtSetLong, h, (u64)(s64)GWLP_PORTALS_ICON, lp, 8, 1);
+        else old = (LRESULT)SYS(NtSetLong, h, KA((s64)GWLP_PORTALS_ICON), lp, 8, 1);
         wnd_icon_changed(h);
         return old;
     }
-    case WM_GETICON: return wp == 1 ? (LRESULT)GetPropW(h, big_icon) : (LRESULT)SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_ICON, 8);
+    case WM_GETICON: return wp == 1 ? (LRESULT)GetPropW(h, big_icon) : (LRESULT)SYS(NtGetLong, h, KA((s64)GWLP_PORTALS_ICON), 8);
     case WM_ACTIVATE:
         if ((wp & 0xFFFF) != WA_INACTIVE && !IsIconic(h)) {
             HWND f = GetFocus();
@@ -1208,7 +1233,7 @@ static int is_class_w(HWND h, const char *name)
 static int dlg_kids(HWND p, HWND *out, int n, int max, int depth)
 {
     HWND k[256];
-    const int c = (int)SYS(NtListWindows, p, k, 256);
+    const int c = list_windows(p, k, 256);
     for (int i = 0; i < c && n < max; i++) {
         wnd_info w;
         if (!winfo(k[i], &w)) continue;
@@ -1316,7 +1341,7 @@ static short WINAPI GetKeyState(int vk) { return (short)SYS(NtKeyState, 0, vk); 
 static short WINAPI GetAsyncKeyState(int vk) { return (short)SYS(NtKeyState, 1, vk); }
 static BOOL WINAPI GetKeyboardState(BYTE *k) { return (BOOL)SYS(NtKeyState, 2, 0, k); }
 static BOOL WINAPI GetCursorPos(POINT *p) { return p && (BOOL)SYS(NtCursor, 1, 0, p); }
-static BOOL WINAPI SetCursorPos(int x, int y) { return (BOOL)SYS(NtUserMisc, UM_SETCURSORPOS, (u64)(s64)x, (u64)(s64)y); }
+static BOOL WINAPI SetCursorPos(int x, int y) { return (BOOL)SYS(NtUserMisc, UM_SETCURSORPOS, KA((s64)x), KA((s64)y)); }
 static int WINAPI ShowCursor(BOOL show) { return (int)SYS(NtCursor, 2, show != 0); }
 static UINT WINAPI GetDoubleClickTime(void) { return 500; }
 /* MessageBeep: a short generated tone per kind (core/win32/winmm, system call 0x1C07, asynchronous) */
@@ -1405,7 +1430,7 @@ static int wfmt(wchar *out, int max, const wchar *f, va_list ap)
         while (*f && k < 20 && (*f == '-' || *f == '+' || *f == ' ' || *f == '#' || (*f >= '0' && *f <= '9') || *f == '.')) spec[k++] = (char)*f++;
         int narrow = 0, l64 = 0;
         if (*f == 'h') { narrow = 1; f++; }
-        else if (*f == 'I') { f++; if (f[0] == '3' && f[1] == '2') f += 2; else { l64 = 1; if (f[0] == '6' && f[1] == '4') f += 2; } }      /* the size of a pointer: %Id, %Ix */
+        else if (*f == 'I') { f++; if (f[0] == '3' && f[1] == '2') f += 2; else if (f[0] == '6' && f[1] == '4') { l64 = 1; f += 2; } else l64 = ON64(1, 0); }      /* the size of a pointer: %Id, %Ix */
         else if (*f == 'l') { f++; if (*f == 'l') { l64 = 1; f++; } }
         char c = (char)*f++;
         char tmp[512];

@@ -27,8 +27,8 @@
 typedef int LONG;
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
-typedef void *HKEY;
+typedef khandle HANDLE;
+typedef khandle HKEY;
 #define TRUE 1
 #define FALSE 0
 
@@ -82,58 +82,57 @@ USER_SYSCALL(cm_flush, 0x1A08);
 USER_SYSCALL(cm_notify, 0x1A09);
 USER_SYSCALL(cm_info, 0x1A0A);
 _Static_assert(CM_SYS_INFO == 0x1A0A, "registry system call numbers");
-#define U(x) ((u64)(x))
 
-typedef struct { u16 Length, MaximumLength; u32 pad; wchar *Buffer; } USTR;
-typedef struct { u32 Length, pad; HANDLE RootDirectory; USTR *ObjectName; u32 Attributes, pad2; void *sd, *qos; } OA;
+typedef struct { u16 Length, MaximumLength; PAD64(pad) wchar *Buffer; } USTR;
+typedef struct { u32 Length; PAD64(pad) HANDLE RootDirectory; USTR *ObjectName; u32 Attributes; PAD64(pad2) void *sd, *qos; } OA;      /* (the registry's system calls read both layouts: cm.c) */
 typedef u32 NTSTATUS;
 
 static NTSTATUS WINAPI NtCreateKey(HANDLE *h, DWORD access, const OA *oa, u32 title, const USTR *cls, u32 options, u32 *disp)
 {
     (void)title; (void)cls;
-    return (NTSTATUS)cm_open(U(h), U(access), U(oa), U(options), U(disp), U(1));
+    return (NTSTATUS)OUT_HANDLE(h, KCALL(cm_open, U(&wide_), U(access), U(oa), U(options), U(disp), U(1)));
 }
 static NTSTATUS WINAPI NtOpenKeyEx(HANDLE *h, DWORD access, const OA *oa, u32 options)
 {
-    return (NTSTATUS)cm_open(U(h), U(access), U(oa), U(options), U(0), U(0));
+    return (NTSTATUS)OUT_HANDLE(h, KCALL(cm_open, U(&wide_), U(access), U(oa), U(options), U(0), U(0)));
 }
 static NTSTATUS WINAPI NtOpenKey(HANDLE *h, DWORD access, const OA *oa) { return NtOpenKeyEx(h, access, oa, 0); }
 static NTSTATUS WINAPI NtQueryValueKey(HANDLE h, const USTR *name, u32 cls, void *buf, u32 len, u32 *ret)
 {
-    USTR empty = { 0, 0, 0, NULL };
-    return (NTSTATUS)cm_query_value(U(h), U(name ? name : &empty), U(cls), U(buf), U(len), U(ret));
+    USTR empty = { .Buffer = NULL };
+    return (NTSTATUS)KCALL(cm_query_value, U(h), U(name ? name : &empty), U(cls), U(buf), U(len), U(ret));
 }
 static NTSTATUS WINAPI NtSetValueKey(HANDLE h, const USTR *name, u32 title, u32 type, const void *data, u32 size)
 {
     (void)title;
-    USTR empty = { 0, 0, 0, NULL };
-    return (NTSTATUS)cm_set_value(U(h), U(name ? name : &empty), U(type), U(data), U(size));
+    USTR empty = { .Buffer = NULL };
+    return (NTSTATUS)KCALL(cm_set_value, U(h), U(name ? name : &empty), U(type), U(data), U(size));
 }
 static NTSTATUS WINAPI NtDeleteValueKey(HANDLE h, const USTR *name)
 {
-    USTR empty = { 0, 0, 0, NULL };
-    return (NTSTATUS)cm_delete_value(U(h), U(name ? name : &empty));
+    USTR empty = { .Buffer = NULL };
+    return (NTSTATUS)KCALL(cm_delete_value, U(h), U(name ? name : &empty));
 }
-static NTSTATUS WINAPI NtDeleteKey(HANDLE h) { return (NTSTATUS)cm_delete_key(U(h)); }
+static NTSTATUS WINAPI NtDeleteKey(HANDLE h) { return (NTSTATUS)KCALL(cm_delete_key, U(h)); }
 static NTSTATUS WINAPI NtEnumerateKey(HANDLE h, u32 i, u32 cls, void *buf, u32 len, u32 *ret)
 {
-    return (NTSTATUS)cm_enum_key(U(h), U(i), U(cls), U(buf), U(len), U(ret));
+    return (NTSTATUS)KCALL(cm_enum_key, U(h), U(i), U(cls), U(buf), U(len), U(ret));
 }
 static NTSTATUS WINAPI NtEnumerateValueKey(HANDLE h, u32 i, u32 cls, void *buf, u32 len, u32 *ret)
 {
-    return (NTSTATUS)cm_enum_value(U(h), U(i), U(cls), U(buf), U(len), U(ret));
+    return (NTSTATUS)KCALL(cm_enum_value, U(h), U(i), U(cls), U(buf), U(len), U(ret));
 }
 static NTSTATUS WINAPI NtQueryKey(HANDLE h, u32 cls, void *buf, u32 len, u32 *ret)
 {
-    return (NTSTATUS)cm_query_key(U(h), U(cls), U(buf), U(len), U(ret));
+    return (NTSTATUS)KCALL(cm_query_key, U(h), U(cls), U(buf), U(len), U(ret));
 }
-static NTSTATUS WINAPI NtFlushKey(HANDLE h) { return (NTSTATUS)cm_flush(U(h)); }
-typedef struct { u64 Status, Information; } IOSB;
+static NTSTATUS WINAPI NtFlushKey(HANDLE h) { return (NTSTATUS)KCALL(cm_flush, U(h)); }
+typedef struct { uptr Status, Information; } IOSB;
 static NTSTATUS WINAPI NtNotifyChangeKey(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IOSB *iosb, u32 filter,
                                          BOOL subtree, void *buf, u32 buflen, BOOL async)
 {
     (void)apc; (void)apc_ctx; (void)buf; (void)buflen;
-    NTSTATUS st = (NTSTATUS)cm_notify(U(h), U(ev), U(filter), U(subtree != 0), U(async != 0));
+    NTSTATUS st = (NTSTATUS)KCALL(cm_notify, U(h), U(ev), U(filter), U(subtree != 0), U(async != 0));
     if (iosb) { iosb->Status = st; iosb->Information = 0; }
     return st;
 }
@@ -155,7 +154,7 @@ static const wchar *user_key_path(void)
         wchar tmp[128], sid[96];
         const char *s = "\\Registry\\User\\";
         size_t n = utf8_to_utf16(s, strlen(s), tmp, 30);
-        u32 k = (u32)cm_info(U(CMI_USER_SID), U(sid), U(96));
+        u32 k = (u32)KCALL(cm_info, U(CMI_USER_SID), U(sid), U(96));
         if (k >= 96) { const char *d = CM_USER_SID; k = (u32)utf8_to_utf16(d, strlen(d), sid, 95); }
         memcpy(tmp + n, sid, 2ull * k);
         tmp[n + k] = 0;
@@ -167,12 +166,12 @@ static const wchar *user_key_path(void)
 static void ustr_set(USTR *u, const wchar *s)
 {
     size_t n = s ? wcslen(s) : 0;
-    u->Length = (u16)(n * 2); u->MaximumLength = (u16)(n * 2 + 2); u->pad = 0; u->Buffer = (wchar *)s;
+    u->Length = (u16)(n * 2); u->MaximumLength = (u16)(n * 2 + 2); u->Buffer = (wchar *)s;
 }
 static NTSTATUS open_abs(const wchar *path, HANDLE *out)
 {
     USTR u; ustr_set(&u, path);
-    OA oa = { sizeof(OA), 0, NULL, &u, 0x40, 0, NULL, NULL };
+    OA oa = { .Length = sizeof(OA), .ObjectName = &u, .Attributes = 0x40 };
     return NtOpenKeyEx(out, 0x2000000, &oa, 0);
 }
 static NTSTATUS WINAPI RtlOpenCurrentUser(DWORD access, HANDLE *out) { (void)access; return open_abs(user_key_path(), out); }
@@ -222,7 +221,7 @@ static HANDLE predef[6], override_[6];
 static ulock_t predef_lock;
 static int predef_index(HKEY h)
 {
-    u64 v = (u64)h;
+    u64 v = (uptr)h;
     if ((v >> 32) != 0xFFFFFFFFull && (v >> 32) != 0) return -1;
     v &= 0xFFFFFFFF;
     return (v >= 0x80000000u && v <= 0x80000005u) ? (int)(v - 0x80000000u) : -1;
@@ -245,14 +244,14 @@ static LONG real_key(HKEY h, HANDLE *out)
     NTSTATUS st = open_abs(p, &k);
     if (st) return st2err(st);
     ulock(&predef_lock);
-    if (predef[i]) { sys_close((u64)k); k = predef[i]; } else predef[i] = k;
+    if (predef[i]) { sys_close(KA(k)); k = predef[i]; } else predef[i] = k;
     uunlock(&predef_lock);
     *out = k;
     return ERROR_SUCCESS;
 }
 
 /* security.c: the kernel handle of a key (predefined keys opened on the way) */
-long adv_real_key(void *h, void **out) { return real_key(h, out); }
+long adv_real_key(void *h, void **out) { HANDLE k = NULL; long e = real_key(h, &k); *out = k; return e; }
 
 static wchar *a2w_dup(const char *s)
 {
@@ -271,7 +270,7 @@ static LONG open_sub(HKEY h, const wchar *sub, u32 options, DWORD sam, HANDLE *o
     if (e) return e;
     while (sub && *sub == '\\') sub++;
     USTR u; ustr_set(&u, sub && *sub ? sub : NULL);
-    OA oa = { sizeof(OA), 0, root, &u, 0x40, 0, NULL, NULL };
+    OA oa = { .Length = sizeof(OA), .RootDirectory = root, .ObjectName = &u, .Attributes = 0x40 };
     NTSTATUS st = create ? NtCreateKey(out, sam, &oa, 0, NULL, options & 1, disp) : NtOpenKeyEx(out, sam, &oa, 0);
     return st2err(st);
 }
@@ -333,7 +332,7 @@ static LONG WINAPI RegCloseKey(HKEY h)
 {
     if (predef_index(h) >= 0) return ERROR_SUCCESS;
     if (!h) return ERROR_INVALID_HANDLE;
-    return sys_close((u64)h) == ~0ull ? ERROR_INVALID_HANDLE : ERROR_SUCCESS;
+    return sys_close(KA(h)) == ~0ull ? ERROR_INVALID_HANDLE : ERROR_SUCCESS;
 }
 
 /* a value's type and data (W), into *buf (proc_alloc'd) */
@@ -452,13 +451,13 @@ static LONG WINAPI RegDeleteValueA(HKEY h, const char *name) { wchar *w = a2w_du
 
 static LONG WINAPI RegDeleteKeyExW(HKEY h, const wchar *sub, DWORD sam, DWORD res)
 {
-    (void)sam; (void)res;
+    (void)res;
     if (!sub) return ERROR_INVALID_PARAMETER;
     HANDLE k;
-    LONG e = open_sub(h, sub, 0, 0x10000, &k, 0, NULL);
+    LONG e = open_sub(h, sub, 0, 0x10000 | (sam & 0x300), &k, 0, NULL);      /* KEY_WOW64_32KEY / 64KEY: which of the two views */
     if (e) return e;
     e = st2err(NtDeleteKey(k));
-    sys_close((u64)k);
+    sys_close(KA(k));
     return e;
 }
 static LONG WINAPI RegDeleteKeyW(HKEY h, const wchar *sub) { return RegDeleteKeyExW(h, sub, 0, 0); }
@@ -637,7 +636,7 @@ static LONG get_value(HKEY h, const wchar *sub, const wchar *value, DWORD flags,
     u32 t, size;
     u8 *d = NULL;
     e = query_raw(k, value, &t, &d, &size);
-    if (opened) sys_close((u64)opened);
+    if (opened) sys_close(KA(opened));
     if (e) goto fail;
     if (t == REG_EXPAND_SZ && !(flags & RRF_NOEXPAND)) {
         typedef DWORD (WINAPI *exp_fn)(const wchar *, wchar *, DWORD);
@@ -754,7 +753,7 @@ static LONG delete_tree(HANDLE k)
         if (e) return e;
         HANDLE c;
         e = open_sub(k, n, 0, 0xF003F, &c, 0, NULL);
-        if (!e) { e = delete_tree(c); if (!e) e = st2err(NtDeleteKey(c)); sys_close((u64)c); }
+        if (!e) { e = delete_tree(c); if (!e) e = st2err(NtDeleteKey(c)); sys_close(KA(c)); }
         proc_free(n);
         if (e) return e;
     }
@@ -780,7 +779,7 @@ static LONG WINAPI RegDeleteTreeW(HKEY h, const wchar *sub)
     if (e) return e;
     e = delete_tree(k);
     if (!e && sub && *sub) e = st2err(NtDeleteKey(k));
-    if (sub && *sub) sys_close((u64)k);
+    if (sub && *sub) sys_close(KA(k));
     return e;
 }
 static LONG WINAPI RegDeleteTreeA(HKEY h, const char *sub) { wchar *w = a2w_dup(sub); LONG e = RegDeleteTreeW(h, w); wfree(w); return e; }
@@ -856,14 +855,14 @@ static LONG WINAPI RegOverridePredefKey(HKEY pre, HKEY nk)
         LONG e = real_key(nk, &real);
         if (e) return e;
         u64 out = 0;
-        if (sys_duplicate(~0ull, (u64)real, ~0ull, &out, 0) == ~0ull) return ERROR_INVALID_HANDLE;
+        if (sys_duplicate(~0ull, KA(real), ~0ull, &out, 0) == ~0ull) return ERROR_INVALID_HANDLE;
         dup = (HANDLE)out;
     }
     ulock(&predef_lock);
     HANDLE old = override_[i];
     override_[i] = dup;
     uunlock(&predef_lock);
-    if (old) sys_close((u64)old);
+    if (old) sys_close(KA(old));
     return ERROR_SUCCESS;
 }
 static LONG WINAPI RegDisablePredefinedCache(void) { return ERROR_SUCCESS; }
@@ -947,8 +946,13 @@ static int cpu_rand(int seed, u64 *v)                          /* RDSEED (seed =
     if (!(have & (seed ? 2 : 1))) return 0;
     for (int i = 0; i < 16; i++) {
         u8 ok;
-        if (seed) __asm__ volatile("rdseed %0; setc %1" : "=r"(*v), "=qm"(ok));
-        else __asm__ volatile("rdrand %0; setc %1" : "=r"(*v), "=qm"(ok));
+        uptr x;
+        if (seed) __asm__ volatile("rdseed %0; setc %1" : "=r"(x), "=qm"(ok));
+        else __asm__ volatile("rdrand %0; setc %1" : "=r"(x), "=qm"(ok));
+        *v = x;
+#ifdef __i386__                                            /* (half a u64 at a time) */
+        if (ok) { if (seed) __asm__ volatile("rdseed %0; setc %1" : "=r"(x), "=qm"(ok)); else __asm__ volatile("rdrand %0; setc %1" : "=r"(x), "=qm"(ok)); *v |= (u64)x << 32; }
+#endif
         if (ok) return 1;
     }
     return 0;
@@ -968,7 +972,7 @@ static void rng_seed(void)
         u64 t1 = rdtsc_();
         pool[i & 15] = rol(pool[i & 15], 5) ^ (u32)(t1 - t0) ^ (u32)(t1 >> (i & 7));
     }
-    u64 extra[6] = { rdtsc_(), *(volatile u64 *)0x7FFE0014, (u64)current_tid_u(), (u64)&pool, (u64)cur, filetime_now() };
+    u64 extra[6] = { rdtsc_(), *(volatile u64 *)0x7FFE0014, (u64)current_tid_u(), (uptr)&pool, (uptr)cur, filetime_now() };
     for (int i = 0; i < 6; i++) { pool[(i * 2 + 3) & 15] ^= (u32)extra[i]; pool[(i * 2 + 4) & 15] ^= (u32)(extra[i] >> 32); }
     u32 key[8], out[16];
     for (int i = 0; i < 8; i++) key[i] = rng_key[i] ^ pool[i];
@@ -998,16 +1002,16 @@ static void rng_bytes(u8 *buf, size_t n)
 static BOOL WINAPI SystemFunction036(void *buf, DWORD len) { if (len && !buf) return FALSE; rng_bytes(buf, len); return TRUE; }
 static BOOL WINAPI SystemFunction040(void *m, DWORD n, DWORD f) { (void)m; (void)n; (void)f; return TRUE; }   /* RtlEncryptMemory */
 static BOOL WINAPI SystemFunction041(void *m, DWORD n, DWORD f) { (void)m; (void)n; (void)f; return TRUE; }   /* RtlDecryptMemory */
-static BOOL WINAPI CryptAcquireContextW(u64 *prov, const wchar *c, const wchar *p, DWORD type, DWORD fl)
+static BOOL WINAPI CryptAcquireContextW(uptr *prov, const wchar *c, const wchar *p, DWORD type, DWORD fl)
 {
     (void)c; (void)p; (void)type; (void)fl;
     if (!prov) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
     *prov = 0x50524E47;                                        /* "PRNG": one provider for everything */
     return TRUE;
 }
-static BOOL WINAPI CryptAcquireContextA(u64 *prov, const char *c, const char *p, DWORD type, DWORD fl) { (void)c; (void)p; return CryptAcquireContextW(prov, NULL, NULL, type, fl); }
-static BOOL WINAPI CryptReleaseContext(u64 prov, DWORD fl) { (void)prov; (void)fl; return TRUE; }
-static BOOL WINAPI CryptGenRandom(u64 prov, DWORD len, u8 *buf)
+static BOOL WINAPI CryptAcquireContextA(uptr *prov, const char *c, const char *p, DWORD type, DWORD fl) { (void)c; (void)p; return CryptAcquireContextW(prov, NULL, NULL, type, fl); }
+static BOOL WINAPI CryptReleaseContext(uptr prov, DWORD fl) { (void)prov; (void)fl; return TRUE; }
+static BOOL WINAPI CryptGenRandom(uptr prov, DWORD len, u8 *buf)
 {
     if (!prov) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     return SystemFunction036(buf, len);

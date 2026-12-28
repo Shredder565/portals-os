@@ -78,9 +78,10 @@ mkdir "$work/fat"
 mcopy -s -n -m -i "$efiimg" '::*' "$work/fat/"
 rm -rf "$work/fat/PORTALS" "$work/fat/portals"
 mkdir -p "$work/fat/PORTALS/APPS" "$work/fat/PORTALS/SYSTEM" "$work/fat/PORTALS/FONTS"
-for sub in apps:APPS system:SYSTEM fonts:FONTS; do
+for sub in apps:APPS system:SYSTEM fonts:FONTS syswow64:SYSWOW64; do
 	src=$core/${sub%%:*}
 	[ -d "$src" ] || continue
+	mkdir -p "$work/fat/PORTALS/${sub#*:}"
 	find "$src" -maxdepth 1 -type f -exec cp {} "$work/fat/PORTALS/${sub#*:}/" \;
 done
 if [ -f "$core/STARTUP.TXT" ]; then
@@ -110,6 +111,7 @@ cat > "$work/entry.cfg" <<EOF
 if [ "\${grub_platform}" = "efi" ]; then
 menuentry "$TITLE" --id portals-core {
 	insmod chain
+	terminal_output console        # leaves our graphics mode: the firmware's own one is back for Core
 	echo "Starting Portals Core (preview). It is not Linux: our own OS, in early development."
 	chainloader /$efidir/PortalsCore/BOOTX64.EFI
 }

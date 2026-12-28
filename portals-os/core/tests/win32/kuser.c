@@ -20,14 +20,22 @@ static unsigned long long ksystime(int off)
 
 /* writes into the page: must fault (access violation), caught by a vectored handler */
 extern void kuser_write(void);
+#ifdef _WIN64
+#define IP Rip
+#define SKIP 11                                          /* the length of the mov */
 __asm__(".globl kuser_write\nkuser_write:\n movl $1, 0x7FFE0000\n ret\n");
+#else
+#define IP Eip
+#define SKIP 10
+__asm__(".globl _kuser_write\n_kuser_write:\n movl $1, 0x7FFE0000\n ret\n");
+#endif
 static volatile int faulted;
 static LONG WINAPI veh(EXCEPTION_POINTERS *e)
 {
-    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && e->ContextRecord->Rip == (DWORD64)kuser_write &&
+    if (e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && e->ContextRecord->IP == (DWORD_PTR)kuser_write &&
         e->ExceptionRecord->ExceptionInformation[0] == 1 && e->ExceptionRecord->ExceptionInformation[1] == 0x7FFE0000) {
         faulted = 1;
-        e->ContextRecord->Rip += 11;                 /* skip the 11-byte mov */
+        e->ContextRecord->IP += SKIP;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;

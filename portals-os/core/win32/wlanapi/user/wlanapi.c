@@ -23,7 +23,7 @@
 #include "../../../src/user/user.h"
 #include "../../../drivers/net/wifi/wlan_abi.h"
 
-typedef u32 DWORD; typedef int BOOL; typedef void *HANDLE;
+typedef u32 DWORD; typedef int BOOL; typedef khandle HANDLE;
 typedef struct { u32 a; u16 b, c; u8 d[8]; } GUID;
 USER_SYSCALL(NtWlanStatus, 0x1D40);
 USER_SYSCALL(NtWlanScan, 0x1D41);
@@ -71,7 +71,7 @@ static u32 open_handles;
 static void notify_stop(void);
 
 static void *zalloc(size_t n) { void *p = proc_alloc(n); if (p) memset(p, 0, n); return p; }
-static int handle_ok(HANDLE h) { return ((u64)h & 0xFFFF0000) == 0x574C0000 && open_handles; }
+static int handle_ok(HANDLE h) { return ((uptr)h & 0xFFFF0000) == 0x574C0000 && open_handles; }
 static void guid_for(const wlan_status *s, GUID *g)
 {
     g->a = 0x504F5254; g->b = 0x414C; g->c = 0x5357;           /* "PORTALSW" + the MAC address */
@@ -145,7 +145,7 @@ static DWORD WINAPI WlanEnumInterfaces(HANDLE h, void *reserved, WLAN_INTERFACE_
     wlan_status s;
     if (!handle_ok(h)) return ERROR_INVALID_HANDLE;
     if (!out || reserved) return ERROR_INVALID_PARAMETER;
-    int present = (int)NtWlanStatus(&s, sizeof s);
+    int present = (int)KCALL(NtWlanStatus, &s, sizeof s);
     WLAN_INTERFACE_INFO_LIST *l = zalloc(sizeof *l);
     if (!l) return ERROR_NOT_ENOUGH_MEMORY;
     if (present) {
@@ -158,7 +158,7 @@ static DWORD WINAPI WlanEnumInterfaces(HANDLE h, void *reserved, WLAN_INTERFACE_
     return ERROR_SUCCESS;
 }
 
-static int have_interface(wlan_status *s) { return (int)NtWlanStatus(s, sizeof *s) == 1; }
+static int have_interface(wlan_status *s) { return (int)KCALL(NtWlanStatus, s, sizeof *s) == 1; }
 
 static DWORD WINAPI WlanScan(HANDLE h, const GUID *g, const DOT11_SSID *ssid, const void *ie, void *reserved)
 {
@@ -167,7 +167,7 @@ static DWORD WINAPI WlanScan(HANDLE h, const GUID *g, const DOT11_SSID *ssid, co
     if (!handle_ok(h)) return ERROR_INVALID_HANDLE;
     if (!g) return ERROR_INVALID_PARAMETER;
     if (!have_interface(&s)) return ERROR_NOT_FOUND;
-    return (DWORD)NtWlanScan();
+    return (DWORD)KCALL(NtWlanScan);
 }
 
 static DWORD WINAPI WlanGetAvailableNetworkList(HANDLE h, const GUID *g, DWORD flags, void *reserved, WLAN_AVAILABLE_NETWORK_LIST **out)
@@ -179,7 +179,7 @@ static DWORD WINAPI WlanGetAvailableNetworkList(HANDLE h, const GUID *g, DWORD f
     if (!have_interface(&s)) return ERROR_NOT_FOUND;
     wlan_network *nets = zalloc(sizeof(wlan_network) * 64);
     if (!nets) return ERROR_NOT_ENOUGH_MEMORY;
-    int n = (int)NtWlanList(nets, 64);
+    int n = (int)KCALL(NtWlanList, nets, 64);
     WLAN_AVAILABLE_NETWORK_LIST *l = zalloc(sizeof *l + sizeof(WLAN_AVAILABLE_NETWORK) * (size_t)(n ? n - 1 : 0));
     if (!l) { proc_free(nets); return ERROR_NOT_ENOUGH_MEMORY; }
     l->dwNumberOfItems = (DWORD)n;
@@ -213,7 +213,7 @@ static DWORD WINAPI WlanGetNetworkBssList(HANDLE h, const GUID *g, const DOT11_S
     if (!have_interface(&s)) return ERROR_NOT_FOUND;
     wlan_network *nets = zalloc(sizeof(wlan_network) * 64);
     if (!nets) return ERROR_NOT_ENOUGH_MEMORY;
-    int n = (int)NtWlanList(nets, 64), m = 0;
+    int n = (int)KCALL(NtWlanList, nets, 64), m = 0;
     size_t size = sizeof(WLAN_BSS_LIST) + sizeof(WLAN_BSS_ENTRY) * (size_t)(n ? n - 1 : 0);
     WLAN_BSS_LIST *l = zalloc(size);
     if (!l) { proc_free(nets); return ERROR_NOT_ENOUGH_MEMORY; }
@@ -284,8 +284,8 @@ static DWORD WINAPI WlanSetProfile(HANDLE h, const GUID *g, DWORD flags, const w
     if (reason) *reason = 0;
     int r = parse_profile(xml, ssid, &len, key, &ac);
     if (r <= 0) { if (reason) *reason = r < 0 ? 0x00080009 : 0x00080003; return 1206; }   /* ERROR_BAD_PROFILE */
-    if (!overwrite && NtWlanGetProfile(ssid, (u64)len, &old, sizeof old) == 0) return 183;   /* ERROR_ALREADY_EXISTS */
-    DWORD e = (DWORD)NtWlanSetProfile(ssid, (u64)len, key[0] ? key : NULL, (u64)ac);
+    if (!overwrite && KCALL(NtWlanGetProfile, ssid, KA(len), &old, sizeof old) == 0) return 183;   /* ERROR_ALREADY_EXISTS */
+    DWORD e = (DWORD)KCALL(NtWlanSetProfile, ssid, KA(len), key[0] ? key : NULL, KA(ac));
     memset(key, 0, sizeof key);
     if (e == 86 && reason) *reason = 0x00080013;                 /* a bad key */
     return e == 86 ? 1206 : e;
@@ -306,7 +306,7 @@ static DWORD WINAPI WlanGetProfile(HANDLE h, const GUID *g, const wchar *name, v
     if (!handle_ok(h)) return ERROR_INVALID_HANDLE;
     if (!g || !name || !xml) return ERROR_INVALID_PARAMETER;
     int len = w_to_utf8(name, 256, ssid, 32);
-    if (NtWlanGetProfile(ssid, (u64)len, &d, sizeof d) != 0) return ERROR_NOT_FOUND;
+    if (KCALL(NtWlanGetProfile, ssid, KA(len), &d, sizeof d) != 0) return ERROR_NOT_FOUND;
     wchar *out = zalloc(2200 * sizeof(wchar)), *o = out;
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     const wchar *end = out + 2190;
@@ -363,14 +363,14 @@ static DWORD WINAPI WlanConnect(HANDLE h, const GUID *g, const WLAN_CONNECTION_P
     } else if (p->wlanConnectionMode == 0 && p->strProfile) {    /* a saved profile by name (= the SSID) */
         wlan_profile_data d;
         len = w_to_utf8(p->strProfile, 256, ssid, 32);
-        if (NtWlanGetProfile(ssid, (u64)len, &d, sizeof d) != 0) return ERROR_NOT_FOUND;
+        if (KCALL(NtWlanGetProfile, ssid, KA(len), &d, sizeof d) != 0) return ERROR_NOT_FOUND;
     } else if (p->pDot11Ssid && p->pDot11Ssid->uSSIDLength <= 32) {      /* discovery: an SSID (open network or saved key) */
         len = (int)p->pDot11Ssid->uSSIDLength; memcpy(ssid, p->pDot11Ssid->ucSSID, (size_t)len);
     } else return ERROR_INVALID_PARAMETER;
     if (p->pDot11Ssid && p->pDot11Ssid->uSSIDLength && p->pDot11Ssid->uSSIDLength <= 32 && p->wlanConnectionMode <= 1) {
         len = (int)p->pDot11Ssid->uSSIDLength; memcpy(ssid, p->pDot11Ssid->ucSSID, (size_t)len);
     }
-    DWORD e = (DWORD)NtWlanConnect(ssid, (u64)len, key[0] ? key : NULL);
+    DWORD e = (DWORD)KCALL(NtWlanConnect, ssid, KA(len), key[0] ? key : NULL);
     memset(key, 0, sizeof key);
     return e;
 }
@@ -380,7 +380,7 @@ static DWORD WINAPI WlanDisconnect(HANDLE h, const GUID *g, void *reserved)
     (void)reserved;
     if (!handle_ok(h)) return ERROR_INVALID_HANDLE;
     if (!g) return ERROR_INVALID_PARAMETER;
-    return (DWORD)NtWlanDisconnect();
+    return (DWORD)KCALL(NtWlanDisconnect);
 }
 
 static DWORD WINAPI WlanQueryInterface(HANDLE h, const GUID *g, u32 opcode, void *reserved, DWORD *size, void **data, u32 *value_type)
@@ -427,7 +427,7 @@ static DWORD WINAPI WlanGetProfileList(HANDLE h, const GUID *g, void *reserved, 
     wlan_profile pr[32];
     if (!handle_ok(h)) return ERROR_INVALID_HANDLE;
     if (!g || !out || reserved) return ERROR_INVALID_PARAMETER;
-    int n = (int)NtWlanProfiles(pr, 32);
+    int n = (int)KCALL(NtWlanProfiles, pr, 32);
     WLAN_PROFILE_INFO_LIST *l = zalloc(sizeof *l + sizeof(WLAN_PROFILE_INFO) * (size_t)(n ? n - 1 : 0));
     if (!l) return ERROR_NOT_ENOUGH_MEMORY;
     l->dwNumberOfItems = (DWORD)n;
@@ -443,7 +443,7 @@ static DWORD WINAPI WlanDeleteProfile(HANDLE h, const GUID *g, const wchar *name
     if (!handle_ok(h)) return ERROR_INVALID_HANDLE;
     if (!g || !name) return ERROR_INVALID_PARAMETER;
     int len = w_to_utf8(name, 256, ssid, 32);
-    return (DWORD)NtWlanForget(ssid, (u64)len);
+    return (DWORD)KCALL(NtWlanForget, ssid, KA(len));
 }
 
 /* ---- notifications ---------------------------------------------------------------------------
@@ -488,7 +488,7 @@ static DWORD WINAPI notify_thread(void *arg)
     int have = 0;
     (void)arg;
     while (notif.cb && sleep) {
-        if ((int)NtWlanStatus(&s, sizeof s) == 1) {
+        if ((int)KCALL(NtWlanStatus, &s, sizeof s) == 1) {
             if (have) {
                 if (s.scan_seq != last.scan_seq) notify(&s, 7, 0);
                 if (last.state < 2 && s.state >= 2) notify(&s, 9, 1);

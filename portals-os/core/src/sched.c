@@ -114,6 +114,19 @@ static void after_switch(void)
     }
 }
 
+/* What this CPU needs for thread t besides its registers: page tables, the TEB. */
+void thread_load_user(thread_t *t)
+{
+    percpu_t *c = this_cpu();
+    process_t *p = t->proc && !t->as_left ? t->proc : NULL;
+    int wow = p && p->wow;
+    wrmsr(MSR_KERNEL_GS_BASE, wow ? (u32)t->teb : t->teb);
+    cpu_user32(wow ? (u32)t->teb + TEB32_OFF : 0);
+    c->kernel_cr3 = (u64)(p ? p->pml4 : kernel_pml4);
+    c->user_cr3 = wow ? (u64)p->pml4_user : 0;
+    as_switch(p ? p->pml4 : kernel_pml4);
+}
+
 /* Pick the next thread and switch to it. Interrupts off, sched_lock held. */
 void schedule(void)
 {
@@ -132,8 +145,7 @@ void schedule(void)
     c->current = next;
     c->kstack_top = next->kstack_top;
     cpu_set_rsp0(next->kstack_top);
-    wrmsr(MSR_KERNEL_GS_BASE, next->teb);
-    as_switch(next->proc && !next->as_left ? next->proc->pml4 : kernel_pml4);
+    thread_load_user(next);
     switch_context(&prev->ksp, next->ksp, prev->fpu, next->fpu);
     after_switch();
 }

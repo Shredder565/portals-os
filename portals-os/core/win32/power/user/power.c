@@ -36,7 +36,7 @@ static void *zero(void *p, size_t n) { u8 *b = p; while (n--) *b++ = 0; return p
 static BOOL WINAPI GetSystemPowerStatus(SYSTEM_POWER_STATUS *s)
 {
     if (!s) { TEB_LAST_ERROR(teb()) = 87; return 0; }
-    if ((u64)NtPowerStatus(s) == 1) return 1;
+    if ((u64)KCALL(NtPowerStatus, s) == 1) return 1;
     s->ACLineStatus = 1; s->BatteryFlag = 128; s->BatteryLifePercent = 255; s->SystemStatusFlag = 0;
     s->BatteryLifeTime = s->BatteryFullLifeTime = 0xFFFFFFFF;
     return 1;
@@ -49,13 +49,13 @@ static NTSTATUS WINAPI CallNtPowerInformation(int level, void *in, DWORD inlen, 
     case 5: {                                                /* SystemBatteryState */
         if (!out || outlen < sizeof(SYSTEM_BATTERY_STATE)) return STATUS_BUFFER_TOO_SMALL;
         SYSTEM_BATTERY_STATE *b = out;
-        if ((u64)NtPowerBatteryState(b) != 0 || (b->AcOnLine > 1)) { zero(b, sizeof *b); b->AcOnLine = 1; b->EstimatedTime = 0xFFFFFFFF; }
+        if ((u64)KCALL(NtPowerBatteryState, b) != 0 || (b->AcOnLine > 1)) { zero(b, sizeof *b); b->AcOnLine = 1; b->EstimatedTime = 0xFFFFFFFF; }
         return STATUS_SUCCESS;
     }
     case 4: {                                                /* SystemPowerCapabilities */
         if (!out || outlen < 76) return STATUS_BUFFER_TOO_SMALL;
         zero(out, 76);
-        NtPowerCaps(out, 76);
+        KCALL(NtPowerCaps, out, 76);
         return STATUS_SUCCESS;
     }
     case 16:                                                 /* SystemExecutionState */
@@ -69,10 +69,10 @@ static NTSTATUS WINAPI CallNtPowerInformation(int level, void *in, DWORD inlen, 
 }
 
 static NTSTATUS WINAPI NtPowerInformation(int level, void *in, DWORD inlen, void *out, DWORD outlen) { return CallNtPowerInformation(level, in, inlen, out, outlen); }
-static u8 WINAPI SetSuspendState(u8 hibernate, u8 force, u8 nowake) { (void)hibernate; (void)force; (void)nowake; return (u64)NtPowerAction(1) == 1; }
-static BOOL WINAPI SetSystemPowerState(BOOL suspend, BOOL force) { (void)suspend; (void)force; return (u64)NtPowerAction(1) == 1; }
+static u8 WINAPI SetSuspendState(u8 hibernate, u8 force, u8 nowake) { (void)hibernate; (void)force; (void)nowake; return (u64)KCALL(NtPowerAction, 1) == 1; }
+static BOOL WINAPI SetSystemPowerState(BOOL suspend, BOOL force) { (void)suspend; (void)force; return (u64)KCALL(NtPowerAction, 1) == 1; }
 static BOOL WINAPI IsSystemResumeAutomatic(void) { return 0; }
-static u8 WINAPI GetPwrCapabilities(void *caps) { if (!caps) return 0; zero(caps, 76); NtPowerCaps(caps, 76); return 1; }
+static u8 WINAPI GetPwrCapabilities(void *caps) { if (!caps) return 0; zero(caps, 76); KCALL(NtPowerCaps, caps, 76); return 1; }
 static u8 WINAPI IsPwrSuspendAllowed(void) { return 1; }
 static u8 WINAPI IsPwrHibernateAllowed(void) { return 0; }
 static u8 WINAPI IsPwrShutdownAllowed(void) { return 1; }

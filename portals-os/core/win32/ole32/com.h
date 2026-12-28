@@ -11,8 +11,8 @@
 typedef int BOOL;
 typedef int LONG;
 typedef unsigned int UINT, DWORD;
-typedef long long LONG_PTR, LPARAM;
-typedef unsigned long long ULONG_PTR, WPARAM;
+typedef sptr LONG_PTR, LPARAM;
+typedef uptr ULONG_PTR, WPARAM;
 #define TRUE 1
 #define FALSE 0
 #endif
@@ -22,6 +22,13 @@ typedef GUID IID, CLSID;
 #define S_OK 0
 #define S_FALSE 1
 #define E_NOTIMPL ((HRESULT)0x80004001)
+/* Methods that do nothing: name_N takes N arguments (words, "this" too), so that 32-bit callers get their stack back. */
+#define COM_STUB_(name, n, args, r) static HRESULT WINAPI __attribute__((unused)) name##_##n args { return r; }
+#define COM_STUBS(name, r) COM_STUB_(name, 1, (void *a_), ((void)a_, r)) COM_STUB_(name, 2, (void *a_, uptr b_), ((void)a_, (void)b_, r)) \
+    COM_STUB_(name, 3, (void *a_, uptr b_, uptr c_), ((void)a_, (void)b_, (void)c_, r)) \
+    COM_STUB_(name, 4, (void *a_, uptr b_, uptr c_, uptr d_), ((void)a_, (void)b_, (void)c_, (void)d_, r)) \
+    COM_STUB_(name, 5, (void *a_, uptr b_, uptr c_, uptr d_, uptr e_), ((void)a_, (void)b_, (void)c_, (void)d_, (void)e_, r)) \
+    COM_STUB_(name, 6, (void *a_, uptr b_, uptr c_, uptr d_, uptr e_, uptr f_), ((void)a_, (void)b_, (void)c_, (void)d_, (void)e_, (void)f_, r))
 #define E_NOINTERFACE ((HRESULT)0x80004002)
 #define E_POINTER ((HRESULT)0x80004003)
 #define E_ABORT ((HRESULT)0x80004004)

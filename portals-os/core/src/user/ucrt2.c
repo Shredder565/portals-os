@@ -3,13 +3,14 @@
  * _popen), file times and modes, the console's single keys (_getch), wide
  * input, locale tables, temporary names. The rest: ucrt.c, crtfile.c, msvcrt.c.
  */
+#define CRT_SOURCE
 #include "user.h"
 #include "files.h"
 #include "crtfile.h"
 #include "kio.h"
 
 typedef int BOOL;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define ENOENT 2
 #define EACCES 13
 #define EEXIST 17
@@ -119,7 +120,7 @@ static const char **narrow_v(const wchar *const *w)
     if (!w) return NULL;
     int n = 0;
     while (w[n]) n++;
-    const char **v = proc_alloc((size_t)(n + 1) * 8);
+    const char **v = proc_alloc((size_t)(n + 1) * sizeof *v);
     if (!v) return NULL;
     for (int i = 0; i < n; i++) v[i] = u8dup(w[i]);
     v[n] = NULL;
@@ -134,31 +135,31 @@ static s64 do_wspawn(int mode, const wchar *name, const wchar *const *argv, cons
     free_v(a); free_v(e); proc_free(n);
     return r;
 }
-static s64 WINAPI crt__spawnv(int m, const char *n, const char *const *a) { return do_spawn(m, n, a, NULL, 0); }
-static s64 WINAPI crt__spawnve(int m, const char *n, const char *const *a, const char *const *e) { return do_spawn(m, n, a, e, 0); }
-static s64 WINAPI crt__spawnvp(int m, const char *n, const char *const *a) { return do_spawn(m, n, a, NULL, 1); }
-static s64 WINAPI crt__spawnvpe(int m, const char *n, const char *const *a, const char *const *e) { return do_spawn(m, n, a, e, 1); }
-static s64 WINAPI crt__execv(const char *n, const char *const *a) { return do_spawn(2, n, a, NULL, 0); }
-static s64 WINAPI crt__execve(const char *n, const char *const *a, const char *const *e) { return do_spawn(2, n, a, e, 0); }
-static s64 WINAPI crt__execvp(const char *n, const char *const *a) { return do_spawn(2, n, a, NULL, 1); }
-static s64 WINAPI crt__execvpe(const char *n, const char *const *a, const char *const *e) { return do_spawn(2, n, a, e, 1); }
-static s64 WINAPI crt__wspawnv(int m, const wchar *n, const wchar *const *a) { return do_wspawn(m, n, a, NULL, 0); }
-static s64 WINAPI crt__wspawnve(int m, const wchar *n, const wchar *const *a, const wchar *const *e) { return do_wspawn(m, n, a, e, 0); }
-static s64 WINAPI crt__wspawnvp(int m, const wchar *n, const wchar *const *a) { return do_wspawn(m, n, a, NULL, 1); }
-static s64 WINAPI crt__wspawnvpe(int m, const wchar *n, const wchar *const *a, const wchar *const *e) { return do_wspawn(m, n, a, e, 1); }
-static s64 WINAPI crt__wexecv(const wchar *n, const wchar *const *a) { return do_wspawn(2, n, a, NULL, 0); }
-static s64 WINAPI crt__wexecve(const wchar *n, const wchar *const *a, const wchar *const *e) { return do_wspawn(2, n, a, e, 0); }
-static s64 WINAPI crt__wexecvp(const wchar *n, const wchar *const *a) { return do_wspawn(2, n, a, NULL, 1); }
-static s64 WINAPI crt__wexecvpe(const wchar *n, const wchar *const *a, const wchar *const *e) { return do_wspawn(2, n, a, e, 1); }
+static sptr WINAPI crt__spawnv(int m, const char *n, const char *const *a) { return do_spawn(m, n, a, NULL, 0); }
+static sptr WINAPI crt__spawnve(int m, const char *n, const char *const *a, const char *const *e) { return do_spawn(m, n, a, e, 0); }
+static sptr WINAPI crt__spawnvp(int m, const char *n, const char *const *a) { return do_spawn(m, n, a, NULL, 1); }
+static sptr WINAPI crt__spawnvpe(int m, const char *n, const char *const *a, const char *const *e) { return do_spawn(m, n, a, e, 1); }
+static sptr WINAPI crt__execv(const char *n, const char *const *a) { return do_spawn(2, n, a, NULL, 0); }
+static sptr WINAPI crt__execve(const char *n, const char *const *a, const char *const *e) { return do_spawn(2, n, a, e, 0); }
+static sptr WINAPI crt__execvp(const char *n, const char *const *a) { return do_spawn(2, n, a, NULL, 1); }
+static sptr WINAPI crt__execvpe(const char *n, const char *const *a, const char *const *e) { return do_spawn(2, n, a, e, 1); }
+static sptr WINAPI crt__wspawnv(int m, const wchar *n, const wchar *const *a) { return do_wspawn(m, n, a, NULL, 0); }
+static sptr WINAPI crt__wspawnve(int m, const wchar *n, const wchar *const *a, const wchar *const *e) { return do_wspawn(m, n, a, e, 0); }
+static sptr WINAPI crt__wspawnvp(int m, const wchar *n, const wchar *const *a) { return do_wspawn(m, n, a, NULL, 1); }
+static sptr WINAPI crt__wspawnvpe(int m, const wchar *n, const wchar *const *a, const wchar *const *e) { return do_wspawn(m, n, a, e, 1); }
+static sptr WINAPI crt__wexecv(const wchar *n, const wchar *const *a) { return do_wspawn(2, n, a, NULL, 0); }
+static sptr WINAPI crt__wexecve(const wchar *n, const wchar *const *a, const wchar *const *e) { return do_wspawn(2, n, a, e, 0); }
+static sptr WINAPI crt__wexecvp(const wchar *n, const wchar *const *a) { return do_wspawn(2, n, a, NULL, 1); }
+static sptr WINAPI crt__wexecvpe(const wchar *n, const wchar *const *a, const wchar *const *e) { return do_wspawn(2, n, a, e, 1); }
 /* the list forms: arguments up to NULL (e: then the environment) */
 #define LIST(first) const char *v[128]; int n = 0; va_list ap; v[n++] = first; va_start(ap, first); while (n < 127 && v[n - 1]) v[n++] = va_arg(ap, const char *); v[n - (v[n - 1] ? 0 : 1)] = NULL
-static s64 crt__spawnl(int m, const char *p, const char *a, ...) { LIST(a); va_end(ap); return do_spawn(m, p, v, NULL, 0); }
-static s64 crt__spawnlp(int m, const char *p, const char *a, ...) { LIST(a); va_end(ap); return do_spawn(m, p, v, NULL, 1); }
-static s64 crt__spawnle(int m, const char *p, const char *a, ...) { LIST(a); const char *const *e = va_arg(ap, const char *const *); va_end(ap); return do_spawn(m, p, v, e, 0); }
-static s64 crt__execl(const char *p, const char *a, ...) { LIST(a); va_end(ap); return do_spawn(2, p, v, NULL, 0); }
-static s64 crt__execlp(const char *p, const char *a, ...) { LIST(a); va_end(ap); return do_spawn(2, p, v, NULL, 1); }
-static s64 crt__execle(const char *p, const char *a, ...) { LIST(a); const char *const *e = va_arg(ap, const char *const *); va_end(ap); return do_spawn(2, p, v, e, 0); }
-static s64 WINAPI crt__cwait(int *st, s64 h, int act)
+static sptr crt__spawnl(int m, const char *p, const char *a, ...) { LIST(a); va_end(ap); return do_spawn(m, p, v, NULL, 0); }
+static sptr crt__spawnlp(int m, const char *p, const char *a, ...) { LIST(a); va_end(ap); return do_spawn(m, p, v, NULL, 1); }
+static sptr crt__spawnle(int m, const char *p, const char *a, ...) { LIST(a); const char *const *e = va_arg(ap, const char *const *); va_end(ap); return do_spawn(m, p, v, e, 0); }
+static sptr crt__execl(const char *p, const char *a, ...) { LIST(a); va_end(ap); return do_spawn(2, p, v, NULL, 0); }
+static sptr crt__execlp(const char *p, const char *a, ...) { LIST(a); va_end(ap); return do_spawn(2, p, v, NULL, 1); }
+static sptr crt__execle(const char *p, const char *a, ...) { LIST(a); const char *const *e = va_arg(ap, const char *const *); va_end(ap); return do_spawn(2, p, v, e, 0); }
+static sptr WINAPI crt__cwait(int *st, sptr h, int act)
 {
     (void)act;
     if (!h || h == -1) { set_errno(ECHILD); return -1; }
@@ -239,7 +240,7 @@ static int WINAPI crt__pclose(void *f)
 }
 
 /* ==== files ================================================================== */
-int k32f_SetFileAttributesA(const char *p, u32 a) WINAPI;
+int k32f_SetFileAttributesA(const char *p, u32 a) STDCALL;
 static int WINAPI crt__umask(int m) { static int cur_mask; int o = cur_mask; cur_mask = m & 0x180; return o; }
 static int WINAPI crt__umask_s(int m, int *o) { int v = crt__umask(m); if (!o) return EINVAL; *o = v; return 0; }
 static int WINAPI crt__chmod(const char *p, int mode)
@@ -266,11 +267,12 @@ static int WINAPI crt__utime64(const char *p, const s64 *t)
     HANDLE h = k32f_CreateFileA(p, 0x100, 7, NULL, 3, 0x02000000, NULL);     /* FILE_WRITE_ATTRIBUTES */
     if (h == F_INVALID_HANDLE) return win_errno();
     int r = set_times(h, t);
-    sys_close((u64)h);
+    sys_close(KA(h));
     return r;
 }
 static int WINAPI crt__utime32(const char *p, const s32 *t) { s64 v[2]; if (t) { v[0] = t[0]; v[1] = t[1]; } return crt__utime64(p, t ? v : NULL); }
 static int WINAPI crt__wutime64(const wchar *w, const s64 *t) { char *p = u8dup(w); int r = crt__utime64(p, t); proc_free(p); return r; }
+static int __attribute__((unused)) WINAPI crt__wutime32(const wchar *w, const s32 *t) { s64 v[2]; if (t) { v[0] = t[0]; v[1] = t[1]; } return crt__wutime64(w, t ? v : NULL); }
 static int WINAPI crt__locking(int fd, int mode, long n)
 {
     HANDLE h = crtf_get_osfhandle(fd);
@@ -278,7 +280,7 @@ static int WINAPI crt__locking(int fd, int mode, long n)
     if (h == (HANDLE)~0ull) return -1;
     if (n < 0 || mode < 0 || mode > 4) { set_errno(EINVAL); return -1; }
     k32f_SetFilePointerEx(h, 0, &at, 1);
-    typedef BOOL (WINAPI *lk_fn)(HANDLE, u32, u32, u32, u32);
+    typedef BOOL (STDCALL *lk_fn)(HANDLE, u32, u32, u32, u32);
     lk_fn f = (lk_fn)k32(mode == 0 ? "UnlockFile" : "LockFile");
     for (int i = 0; ; i++) {
         if (f(h, (u32)at, (u32)(at >> 32), (u32)n, 0)) return 0;
@@ -300,7 +302,7 @@ static wchar *WINAPI crt__wgetcwd(wchar *b, int n)
 }
 static wchar *WINAPI crt__wfullpath(wchar *out, const wchar *rel, size_t n)
 {
-    typedef u32 (WINAPI *fp_fn)(const wchar *, u32, wchar *, wchar **);
+    typedef u32 (STDCALL *fp_fn)(const wchar *, u32, wchar *, wchar **);
     wchar t[1024];
     u32 l = rel && *rel ? ((fp_fn)k32("GetFullPathNameW"))(rel, 1024, t, NULL) : 0;
     if (!rel || !*rel) return crt__wgetcwd(out, (int)n);
@@ -314,20 +316,24 @@ static int WINAPI crt__wstat64i32(const wchar *w, void *o) { char *p = u8dup(w);
 static int WINAPI crt__wstat32(const wchar *w, void *o) { char *p = u8dup(w); int r = ((int (WINAPI *)(const char *, void *))crt("_stat32"))(p, o); proc_free(p); return r; }
 /* _wfindfirst*: the narrow ones with the name converted; variants 64i32 and 64 */
 static void widen_fd(const u8 *a, u8 *o, int name_at) { memcpy(o, a, (size_t)name_at); wchar *w = (wchar *)(o + name_at); const char *s = (const char *)a + name_at; w[utf8_to_utf16(s, strlen(s), w, 259)] = 0; }
-static s64 wfind(const wchar *w, void *o, const char *fn, int at)
+static sptr wfind(const wchar *w, void *o, const char *fn, int at)
 {
     u8 b[320];
     char *p = u8dup(w);
-    s64 h = ((s64 (WINAPI *)(const char *, void *))crt(fn))(p, b);
+    sptr h = ((sptr (WINAPI *)(const char *, void *))crt(fn))(p, b);
     proc_free(p);
     if (h != -1) widen_fd(b, o, at);
     return h;
 }
-static int wfindn(s64 h, void *o, const char *fn, int at) { u8 b[320]; int r = ((int (WINAPI *)(s64, void *))crt(fn))(h, b); if (!r) widen_fd(b, o, at); return r; }
-static s64 WINAPI crt__wfindfirst64(const wchar *w, void *o) { return wfind(w, o, "_findfirst64", 40); }
-static s64 WINAPI crt__wfindfirst64i32(const wchar *w, void *o) { return wfind(w, o, "_findfirst64i32", 36); }
-static int WINAPI crt__wfindnext64(s64 h, void *o) { return wfindn(h, o, "_findnext64", 40); }
-static int WINAPI crt__wfindnext64i32(s64 h, void *o) { return wfindn(h, o, "_findnext64i32", 36); }
+static int wfindn(sptr h, void *o, const char *fn, int at) { u8 b[320]; int r = ((int (WINAPI *)(sptr, void *))crt(fn))(h, b); if (!r) widen_fd(b, o, at); return r; }
+static sptr WINAPI crt__wfindfirst64(const wchar *w, void *o) { return wfind(w, o, "_findfirst64", 40); }
+static sptr WINAPI crt__wfindfirst64i32(const wchar *w, void *o) { return wfind(w, o, "_findfirst64i32", 36); }
+static int WINAPI crt__wfindnext64(sptr h, void *o) { return wfindn(h, o, "_findnext64", 40); }
+static int WINAPI crt__wfindnext64i32(sptr h, void *o) { return wfindn(h, o, "_findnext64i32", 36); }
+static sptr WINAPI crt__wfindfirst32(const wchar *w, void *o) { return wfind(w, o, "_findfirst32", 20); }
+static sptr WINAPI crt__wfindfirst32i64(const wchar *w, void *o) { return wfind(w, o, "_findfirst32i64", 24); }
+static int WINAPI crt__wfindnext32(sptr h, void *o) { return wfindn(h, o, "_findnext32", 20); }
+static int WINAPI crt__wfindnext32i64(sptr h, void *o) { return wfindn(h, o, "_findnext32i64", 24); }
 static void *WINAPI crt__wfdopen(int fd, const wchar *m) { char *p = u8dup(m); void *f = p ? crtf__fdopen(fd, p) : NULL; proc_free(p); return f; }
 void *WINAPI crtf__fsopen(const char *name, const char *mode, int sh);
 static void *WINAPI crt__wfsopen(const wchar *n, const wchar *m, int sh) { char *p = u8dup(n), *q = u8dup(m); void *f = p && q ? crtf__fsopen(p, q, sh) : NULL; proc_free(p); proc_free(q); return f; }
@@ -357,7 +363,7 @@ static char *WINAPI crt_tmpnam(char *b)
 {
     static char own[300];
     char t[300];
-    u32 l = ((u32 (WINAPI *)(u32, char *))k32("GetTempPathA"))(240, t);
+    u32 l = ((u32 (STDCALL *)(u32, char *))k32("GetTempPathA"))(240, t);
     if (!l || l >= 240) l = 0;
     t[l++] = 's';
     if (!unique(t, l)) return NULL;
@@ -533,7 +539,7 @@ static int WINAPI crt__wmakepath_s(wchar *o, size_t n, const wchar *dr, const wc
     return 0;
 }
 static void WINAPI crt__wmakepath(wchar *o, const wchar *a, const wchar *b, const wchar *c, const wchar *d) { crt__wmakepath_s(o, 260, a, b, c, d); }
-static int WINAPI crt__wputenv_s(const wchar *n, const wchar *v) { if (!n || !v) return EINVAL; typedef BOOL (WINAPI *se_fn)(const wchar *, const wchar *); return ((se_fn)k32("SetEnvironmentVariableW"))(n, *v ? v : NULL) ? 0 : EINVAL; }
+static int WINAPI crt__wputenv_s(const wchar *n, const wchar *v) { if (!n || !v) return EINVAL; typedef BOOL (STDCALL *se_fn)(const wchar *, const wchar *); return ((se_fn)k32("SetEnvironmentVariableW"))(n, *v ? v : NULL) ? 0 : EINVAL; }
 static int WINAPI crt__timespec64_get(s64 *ts, int base) { u64 f = filetime_now() - 116444736000000000ull; if (!ts || base != 1) return 0; ts[0] = (s64)(f / 10000000); ts[1] = (s64)(f % 10000000 * 100); return base; }
 static int WINAPI crt__timespec32_get(s32 *ts, int base) { s64 v[2]; if (!ts || base != 1) return 0; crt__timespec64_get(v, 1); ts[0] = (s32)v[0]; ts[1] = (s32)v[1]; return base; }
 typedef struct { s64 time; u16 ms; s16 tz, dst; } timeb64;
@@ -544,13 +550,14 @@ static void WINAPI crt__ftime64(timeb64 *t)
     ((int (WINAPI *)(long *))crt("_get_timezone"))(&z);
     t->time = (s64)(f / 10000000); t->ms = (u16)(f / 10000 % 1000); t->tz = (s16)(z / 60); t->dst = 0;
 }
+static void WINAPI crt__ftime32(s32 *o) { timeb64 t; crt__ftime64(&t); o[0] = (s32)t.time; memcpy(o + 1, &t.ms, 6); }
 static int WINAPI crt__ftime64_s(timeb64 *t) { if (!t) return EINVAL; crt__ftime64(t); return 0; }
 static short WINAPI crt__ldclass(double d) { u64 v; memcpy(&v, &d, 8); u64 e = (v >> 52) & 0x7FF, m = v << 12; return e == 0x7FF ? m ? 2 : 1 : e ? -1 : m ? -2 : 0; }
 static double WINAPI crt_lgammal(double x) { return ((double (WINAPI *)(double))crt("lgamma"))(x); }
 static int WINAPI crt___fpe_flt_rounds(void) { u32 m; __asm__ volatile("stmxcsr %0" : "=m"(m)); static const u8 t[4] = { 1, 3, 2, 0 }; return t[(m >> 13) & 3]; }
 static int WINAPI crt__heapmin(void) { return 0; }
 static int WINAPI crt__heapchk(void) { return -2; }            /* _HEAPOK */
-static s64 WINAPI crt__get_heap_handle(void) { return 0x48454150; }
+static sptr WINAPI crt__get_heap_handle(void) { return 0x48454150; }
 static const char *errs[43];
 static int nerr = 43;
 static const char **WINAPI crt___sys_errlist(void)
@@ -561,15 +568,16 @@ static const char **WINAPI crt___sys_errlist(void)
 static int *WINAPI crt___sys_nerr(void) { return &nerr; }
 
 #define X(n) { #n, (void *)crt_##n }
-#define A(n, f) { n, (void *)crt_##f }
+#define A(n, f) A_(n, f)                                  /* (f may be an ON64) */
+#define A_(n, f) { n, (void *)crt_##f }
 static const export_t ucrt2_exports[] = {
     X(_spawnv), X(_spawnve), X(_spawnvp), X(_spawnvpe), X(_spawnl), X(_spawnlp), X(_spawnle), X(_execv), X(_execve), X(_execvp), X(_execvpe),
     X(_execl), X(_execlp), X(_execle), X(_wspawnv), X(_wspawnve), X(_wspawnvp), X(_wspawnvpe), X(_wexecv), X(_wexecve), X(_wexecvp), X(_wexecvpe),
     A("spawnv", _spawnv), A("spawnvp", _spawnvp), A("execv", _execv), A("execvp", _execvp), A("execl", _execl), A("execlp", _execlp),
     X(_cwait), X(system), X(_wsystem), X(_popen), X(_wpopen), X(_pclose), A("popen", _popen), A("pclose", _pclose),
     X(_umask), X(_umask_s), A("umask", _umask), X(_chmod), X(_wchmod), A("chmod", _chmod), X(_futime64), X(_futime32), X(_utime64), X(_utime32), X(_wutime64),
-    A("_utime", _utime64), A("_futime", _futime64), A("_wutime", _wutime64), X(_locking), X(_wgetcwd), X(_wfullpath), X(_wstat64i32), X(_wstat32),
-    X(_wfindfirst64), X(_wfindfirst64i32), X(_wfindnext64), X(_wfindnext64i32), A("_wfindfirst", _wfindfirst64i32), A("_wfindnext", _wfindnext64i32),
+    A("_utime", ON64(_utime64, _utime32)), A("_futime", ON64(_futime64, _futime32)), A("_wutime", ON64(_wutime64, _wutime32)), X(_locking), X(_wgetcwd), X(_wfullpath), X(_wstat64i32), X(_wstat32),
+    X(_wfindfirst64), X(_wfindfirst64i32), X(_wfindnext64), X(_wfindnext64i32), X(_wfindfirst32), X(_wfindfirst32i64), X(_wfindnext32), X(_wfindnext32i64), A("_wfindfirsti64", ON64(_wfindfirst64, _wfindfirst32i64)), A("_wfindnexti64", ON64(_wfindnext64, _wfindnext32i64)), A("_wfindfirst", ON64(_wfindfirst64i32, _wfindfirst32)), A("_wfindnext", ON64(_wfindnext64i32, _wfindnext32)),
     X(_wfdopen), X(_wfsopen), X(_wsopen), X(_wsopen_s), X(_wsopen_dispatch), X(_sopen_dispatch), X(_wcreat), X(_getmaxstdio), X(_setmaxstdio),
     X(tmpnam), X(tmpnam_s), X(_tempnam), A("tempnam", _tempnam), X(_mktemp), X(_mktemp_s), A("mktemp", _mktemp),
     X(fgetwc), A("getwc", fgetwc), X(ungetwc), X(getwchar), X(fgetws), X(_getch), X(_getche), X(_getwch), X(_getwche), X(_kbhit), X(_ungetch), X(_ungetwch),
@@ -577,7 +585,7 @@ static const export_t ucrt2_exports[] = {
     X(_wsetlocale), X(_lock_locales), X(_unlock_locales), A("___lc_collate_cp_func", ___lc_collate_cp_func), A("___lc_locale_name_func", ___lc_locale_name_func),
     X(_Getdays), X(_Getmonths), X(_Gettnames), X(_Strftime), X(_W_Getdays), X(_W_Getmonths), A("_W_Gettnames", _Gettnames), X(_Wcsftime), X(_wcsftime_l),
     X(wcstok_s), X(__strncnt), X(__wcsncnt), X(_wsplitpath), X(_wsplitpath_s), X(_wmakepath), X(_wmakepath_s), X(_wputenv_s),
-    X(_ftime64), X(_ftime64_s), A("_ftime", _ftime64), X(_timespec64_get), X(_timespec32_get), X(_ldclass), X(lgammal), X(__fpe_flt_rounds), X(_heapmin), X(_heapchk), X(_get_heap_handle), X(__sys_errlist), X(__sys_nerr),
+    X(_ftime64), X(_ftime64_s), X(_ftime32), A("_ftime", ON64(_ftime64, _ftime32)), X(_timespec64_get), X(_timespec32_get), X(_ldclass), X(lgammal), X(__fpe_flt_rounds), X(_heapmin), X(_heapchk), X(_get_heap_handle), X(__sys_errlist), X(__sys_nerr),
     { NULL, NULL }
 };
 USER_DLL(ucrt2, "ucrtbase.dll", ucrt2_exports);

@@ -174,6 +174,15 @@ long strtol(const char *s, char **end, int base)
     return neg ? -v : v;
 }
 
+/* In the kernel the two below return what they wrote, never more than outmax: callers put the terminating 0 there, and texts
+ * come from programs (a window title of 40 characters used to put a 0 byte behind a buffer on the kernel's stack). In the
+ * user library they return what the whole text needs, as MultiByteToWideChar must. */
+#ifdef PORTALS_USER_BUILD
+#define WRITTEN(o) (o)
+#else
+#define WRITTEN(o) (out && (o) > outmax ? outmax : (o))
+#endif
+
 /* UTF-8 -> UTF-16 (BMP only, surrogate pairs for the rest). Returns units written. */
 size_t utf8_to_utf16(const char *s, size_t n, wchar *out, size_t outmax)
 {
@@ -192,7 +201,7 @@ size_t utf8_to_utf16(const char *s, size_t n, wchar *out, size_t outmax)
         if (out && o < outmax) out[o] = (wchar)c;
         o++;
     }
-    return o;
+    return WRITTEN(o);
 }
 
 /* UTF-16 -> UTF-8. Returns bytes written (or needed when out is NULL). */
@@ -212,5 +221,5 @@ size_t utf16_to_utf8(const wchar *s, size_t n, char *out, size_t outmax)
         else { tmp[k++] = 0xF0 | (c >> 18); tmp[k++] = 0x80 | ((c >> 12) & 0x3F); tmp[k++] = 0x80 | ((c >> 6) & 0x3F); tmp[k++] = 0x80 | (c & 0x3F); }
         for (int j = 0; j < k; j++) { if (out && o < outmax) out[o] = (char)tmp[j]; o++; }
     }
-    return o;
+    return WRITTEN(o);
 }

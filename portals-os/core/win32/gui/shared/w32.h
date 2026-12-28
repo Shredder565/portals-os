@@ -15,11 +15,19 @@ typedef int            LONG;
 typedef unsigned int   UINT, DWORD, COLORREF;
 typedef unsigned short WORD;
 typedef unsigned char  BYTE;
+#ifdef __i386__                             /* the user-mode half for 32-bit programs */
+typedef unsigned int   WPARAM;
+typedef int            LPARAM, LRESULT, LONG_PTR, INT_PTR;
+typedef unsigned int   ULONG_PTR, UINT_PTR;
+typedef khandle HANDLE, HWND, HDC, HGDIOBJ, HBRUSH, HPEN, HFONT, HBITMAP, HICON, HCURSOR, HMENU, HRGN;
+typedef void *HINSTANCE;
+#else
 typedef unsigned long long WPARAM;
 typedef long long      LPARAM, LRESULT, LONG_PTR, INT_PTR;
 typedef unsigned long long ULONG_PTR, UINT_PTR;
 typedef void *HANDLE, *HWND, *HDC, *HGDIOBJ, *HBRUSH, *HPEN, *HFONT, *HBITMAP, *HICON,
              *HCURSOR, *HMENU, *HINSTANCE, *HRGN;
+#endif
 typedef short          ATOM_;
 #define TRUE  1
 #define FALSE 0
@@ -27,7 +35,11 @@ typedef short          ATOM_;
 typedef struct { LONG left, top, right, bottom; } RECT;
 typedef struct { LONG x, y; } POINT;
 typedef struct { LONG cx, cy; } SIZE;
-typedef struct { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt; DWORD sender; } MSG;     /* sender: lPrivate on Windows; here the number of a SendMessage that waits (UM_REPLY) */
+typedef struct { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT pt;
+#ifndef __i386__                            /* (the programs' structure has no room for it there: user/wow.c) */
+                 DWORD sender;
+#endif
+} MSG;     /* sender: lPrivate on Windows; here the number of a SendMessage that waits (UM_REPLY) */
 typedef LRESULT (WINAPI *WNDPROC)(HWND, UINT, WPARAM, LPARAM);
 typedef void (WINAPI *TIMERPROC)(HWND, UINT, UINT_PTR, DWORD);
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT;
@@ -298,9 +310,10 @@ enum { ICON_APP = 0, ICON_INFO, ICON_WARN, ICON_ERROR, ICON_QUESTION, ICON_PORTA
 enum { CUR_ARROW = 0, CUR_IBEAM, CUR_WAIT, CUR_CROSS, CUR_SIZENWSE, CUR_SIZENESW, CUR_SIZEWE,
        CUR_SIZENS, CUR_SIZEALL, CUR_NO, CUR_HAND, CUR_UPARROW, CUR_COUNT,
        CUR_NONE = 100, CUR_IMAGE };          /* SetCursor(NULL); a picture (UM_CURSORIMAGE) */
-/* standard cursors and icons are handles that carry their resource id */
-#define CURSOR_TAG 0x00C70000
-#define ICON_TAG   0x00C80000
+/* standard cursors and icons are handles that carry their resource id. Others are addresses in user mode, so these are
+ * numbers no program has memory at (src/mm.c keeps the place free in 32-bit programs). */
+#define CURSOR_TAG 0x7FFF0000
+#define ICON_TAG   0x7FFE0000
 
 /* ==== system calls (kapi.h: 0x1000..0x1FFF belong to win32k-style code) ==
  * Arguments are u64; more than six travel in a structure. The kernel checks

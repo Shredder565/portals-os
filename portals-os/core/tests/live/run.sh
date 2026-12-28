@@ -21,7 +21,7 @@ boot() {
     local typed=0
     for i in $(seq 480); do
         sleep 0.5; kill -0 $q 2>/dev/null || break
-        if [ $typed = 0 ] && has 'Type "help" for commands.'; then typed=1; sleep 1; printf 'desktop\r' >&7; fi
+        if [ $typed = 0 ] && has 'Type "help" for commands.'; then typed=1; sleep 1; printf 'C:\\PORTALS\\SYSWOW64\\regsvr32.exe /s nothere.dll\r' >&7; sleep 6; printf 'desktop\r' >&7; fi
         [ $typed = 1 ] && has "$until" && break
     done
     sleep 1; exec 7>&-; kill $q 2>/dev/null; wait $q 2>/dev/null; wait $c 2>/dev/null
@@ -32,6 +32,7 @@ boot "shell ready" -m 1024 -cdrom "$O/portals-core.iso" -drive if=none,id=o,form
 has "[live] C: is in memory" && ! has "SOME COULD NOT"; ck $? "CD: C: is made in memory and filled"
 has "default hives created in C:"; ck $? "CD: the registry is on it"
 has "TrueType faces from"; ck $? "CD: the fonts are found"
+if [ -f "$O/syswow64/portals32.dll" ]; then has "regsvr32.exe exited with code"; ck $? "CD: a 32-bit program runs"; fi
 has "shell ready"; ck $? "CD: the desktop starts (explorer.exe)"
 has "D: is fat/exfat/ntfs on vblk0"; ck $? "CD: somebody's disk with a \\PORTALS\\APPS folder is D:, not C:"
 [ "$(sha256sum < "$W/other.img")" = "$before" ]; ck $? "CD: and not a byte of it has changed"

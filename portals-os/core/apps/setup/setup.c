@@ -9,7 +9,7 @@
  * and copies the files: the new partitions already have drive letters then, and
  * the disk's partition table changes only after everything is there.
  *
- * What is copied: C:\PORTALS\APPS, SYSTEM and FONTS (from the installation stick), the
+ * What is copied: C:\PORTALS\APPS, SYSTEM, FONTS and SYSWOW64 (from the installation stick), the
  * kernel and the Portals Boot Manager to Portals' own EFI system partition. Settings, accounts
  * and files of the stick stay on the stick: the first start asks for an account.
  *
@@ -128,7 +128,7 @@ static int usable(const su_disk *d)
 }
 
 /* ---- the files ---------------------------------------------------------------------------- */
-static const WCHAR *trees[] = { L"PORTALS\\APPS", L"PORTALS\\SYSTEM", L"PORTALS\\FONTS" };
+static const WCHAR *trees[] = { L"PORTALS\\APPS", L"PORTALS\\SYSTEM", L"PORTALS\\FONTS", L"PORTALS\\SYSWOW64" };        /* (the last only where it was built) */
 static su64 copied;
 static BYTE *cbuf, *vbuf;
 #define CB 262144
@@ -289,7 +289,7 @@ static int install(int disk)
     copied = 0;
     wsprintfW(b, L"%c:\\PORTALS", s.root); CreateDirectoryW(b, NULL);
     int ok = 1;
-    for (int i = 0; ok && i < 3; i++) { wsprintfW(a, L"C:\\%s", trees[i]); wsprintfW(b, L"%c:\\%s", s.root, trees[i]); ok = walk(a, b, NULL); }
+    for (int i = 0; ok && i < 4; i++) { wsprintfW(a, L"C:\\%s", trees[i]); if (i == 3 && !exists(a)) break; wsprintfW(b, L"%c:\\%s", s.root, trees[i]); ok = walk(a, b, NULL); }
     if (ok) {
         say(L"Installing the boot manager", 900);
         WCHAR core[MAX_PATH], mgr[MAX_PATH];
@@ -658,7 +658,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdl, int show)
     if (!cbuf || !vbuf) return 1;
     theme_load();
     sys(SU_INFO, 0, &info, sizeof info);
-    for (int i = 0; i < 3; i++) { WCHAR p[60]; wsprintfW(p, L"C:\\%s", trees[i]); walk(p, NULL, &need); }
+    for (int i = 0; i < 4; i++) { WCHAR p[60]; wsprintfW(p, L"C:\\%s", trees[i]); walk(p, NULL, &need); }
     ui_log("[setup] %u MB to copy; firmware variables %s, Secure Boot %s%s\n", (unsigned)(need >> 20), info.vars ? "yes" : "no", info.secure_boot ? "on" : "off", info.installed ? ", installed system" : "");
     WNDCLASSW wc;
     ZeroMemory(&wc, sizeof wc);

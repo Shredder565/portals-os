@@ -100,7 +100,7 @@ void ctl_fill(HWND h, HDC dc, UINT msg, int l, int t, int r, int b)
 static int text_of(HWND h, wchar *buf, int n) { buf[0] = 0; return (int)SYS(NtText, 0, h, buf, n); }
 
 /* ==== BUTTON ============================================================= */
-typedef struct { int check, hot, pressed, captured, drop, shield; HANDLE img; UINT imgtype; struct { void *il; RECT m; UINT align; } il; RECT margin; wchar *note; } btn_t;
+typedef struct { int check, hot, pressed, captured, drop, shield, quiet; HANDLE img; UINT imgtype; struct { void *il; RECT m; UINT align; } il; RECT margin; wchar *note; } btn_t;
 enum { BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_CHECKBOX, BS_AUTOCHECKBOX, BS_RADIOBUTTON, BS_3STATE, BS_AUTO3STATE,
        BS_GROUPBOX, BS_USERBUTTON, BS_AUTORADIOBUTTON, BS_PUSHBOX, BS_OWNERDRAW, BS_SPLITBUTTON, BS_DEFSPLITBUTTON, BS_COMMANDLINK, BS_DEFCOMMANDLINK };
 #define BS_LEFTTEXT 0x20
@@ -273,7 +273,7 @@ static void btn_click(HWND h, btn_t *b, wnd_info *wi)
     else if (type == BS_AUTORADIOBUTTON && wi->parent) {
         /* the other automatic radio buttons of the group: from the WS_GROUP before to the one after */
         HWND kids[512];
-        const int n = (int)SYS(NtListWindows, wi->parent, kids, 512);
+        const int n = list_windows(wi->parent, kids, 512);
         int me = -1, a = 0, z = n;
         wnd_info ki;
         for (int i = 0; i < n; i++) if (kids[i] == h) me = i;
@@ -304,7 +304,7 @@ static LRESULT WINAPI ButtonProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDBLCLK: if (wi.style & BS_NOTIFY || type == BS_OWNERDRAW || type == BS_RADIOBUTTON) notify(h, 5);       /* BN_DBLCLK */  /* fall through */
     case WM_LBUTTONDOWN:
         if (type == BS_GROUPBOX) return 0;
-        SetFocus(h);
+        { const int q = b->quiet; b->quiet = 1; SetFocus(h); if (!(b = ctl_get(h, 0))) return 0; b->quiet = q; }
         if ((type == BS_SPLITBUTTON || type == BS_DEFSPLITBUTTON) && (short)(lp & 0xFFFF) >= wi.client_cx - 18) {
             struct { HWND from; UINT_PTR id; UINT code; RECT r; } n = { h, wi.id, (UINT)-1248, { 0, 0, wi.client_cx, wi.client_cy } };          /* BCN_DROPDOWN */
             b->pressed = 1; inval(h);
@@ -343,13 +343,17 @@ static LRESULT WINAPI ButtonProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == VK_SPACE && b->pressed) { b->pressed = 0; btn_click(h, b, &wi); }
         return 0;
     case WM_CHAR: return 0;
-    case WM_SETFOCUS: case WM_KILLFOCUS: if (msg == WM_KILLFOCUS && b->pressed && !b->captured) b->pressed = 0; inval(h); if (wi.style & BS_NOTIFY) notify(h, msg == WM_SETFOCUS ? 6 : 7); return 0;
+    case WM_SETFOCUS: case WM_KILLFOCUS: if (msg == WM_KILLFOCUS && b->pressed && !b->captured) b->pressed = 0; inval(h); if (wi.style & BS_NOTIFY) notify(h, msg == WM_SETFOCUS ? 6 : 7);
+        /* a radio button says "clicked" when it gets the focus other than by the mouse; Delphi's dialogs (Inno Setup) choose it by that */
+        if (msg == WM_SETFOCUS && (type == BS_RADIOBUTTON || type == BS_AUTORADIOBUTTON) && IsWindow(h) && (b = ctl_get(h, 0)) && !b->quiet) notify(h, BN_CLICKED);
+        return 0;
+    case 0x00F8: b->quiet = wp != 0; return 0;                               /* BM_SETDONTCLICK: not so */
     case WM_ENABLE: inval(h); return 0;
     case BM_GETCHECK: return b->check;
     case BM_SETCHECK: if (b->check != (int)wp) { b->check = (int)wp; inval(h); } return 0;
     case BM_GETSTATE: return b->check | (b->pressed ? 4 : 0) | (GetFocus() == h ? 8 : 0) | (b->hot ? 0x200 : 0);
     case BM_SETSTATE: b->pressed = wp != 0; inval(h); return 0;
-    case BM_SETSTYLE: SYS(NtSetLong, h, (u64)(s64)-16, (wi.style & ~0xFFFFu) | (UINT)(wp & 0xFFFF), 4, 1); if (lp) inval(h); return 0;
+    case BM_SETSTYLE: SYS(NtSetLong, h, KA((s64)-16), (wi.style & ~0xFFFFu) | (UINT)(wp & 0xFFFF), 4, 1); if (lp) inval(h); return 0;
     case BM_CLICK: btn_click(h, b, &wi); return 0;
     case 0xF6: return b->imgtype == wp ? (LRESULT)b->img : 0;                     /* BM_GETIMAGE */
     case 0xF7: { const HANDLE o = b->img; b->img = (HANDLE)lp; b->imgtype = (UINT)wp; inval(h); return (LRESULT)o; }
@@ -403,11 +407,11 @@ static LRESULT WINAPI StaticProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             else pd_frame(dc, 0, 0, W, H, TH_CTRL_BORDER);
         } else if (type == 3) {                                   /* SS_ICON */
             { ctl_bg(h, dc, WM_CTLCOLORSTATIC, &txt); ctl_fill(h, dc, WM_CTLCOLORSTATIC, 0, 0, W, H); }
-            HICON ic = (HICON)SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_ICON, 8);
+            HICON ic = (HICON)SYS(NtGetLong, h, KA((s64)GWLP_PORTALS_ICON), 8);
             if (!uicon_draw(dc, 0, 0, ic, 0, 0)) pd_icon(dc, 0, 0, 32, ICON_APP, "A");
         } else if (type == 0xE) {                                 /* SS_BITMAP */
             { ctl_bg(h, dc, WM_CTLCOLORSTATIC, &txt); ctl_fill(h, dc, WM_CTLCOLORSTATIC, 0, 0, W, H); }
-            HBITMAP bm = (HBITMAP)SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_ICON, 8);
+            HBITMAP bm = (HBITMAP)SYS(NtGetLong, h, KA((s64)GWLP_PORTALS_ICON), 8);
             BITMAP b;
             if (bm && GetObjectW(bm, sizeof b, &b)) {
                 HDC mem = (HDC)SYS(NtCreateCompatibleDC, dc);
@@ -441,19 +445,19 @@ static LRESULT WINAPI StaticProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDBLCLK: { wnd_info wi; if (info(h, &wi) && (wi.style & 0x100)) notify(h, 1); return 0; }
     case 0x0170: case 0x0172: {                                   /* STM_SETICON, STM_SETIMAGE */
         HANDLE img = msg == 0x0170 ? (HANDLE)wp : (HANDLE)lp;
-        LRESULT old = (LRESULT)SYS(NtSetLong, h, (u64)(s64)GWLP_PORTALS_ICON, img, 8, 1);
+        LRESULT old = (LRESULT)SYS(NtSetLong, h, KA((s64)GWLP_PORTALS_ICON), img, 8, 1);
         wnd_info wi;
         int iw = 32, ih = 32;
         if (info(h, &wi) && !(wi.style & 0x200)) {                /* sized to the image unless SS_CENTERIMAGE */
             BITMAP b;
             if ((wi.style & 0x1F) == 0xE && img && GetObjectW(img, sizeof b, &b)) { iw = b.bmWidth; ih = b.bmHeight; }
             else uicon_size(img, &iw, &ih);
-            SYS(NtSetWindowPos, h, 0, 0, (u64)(u32)iw | (u64)(u32)ih << 32, 2 | 4 | 0x10);
+            SYS(NtSetWindowPos, h, 0, 0, KA((u32)iw) | KA((u32)ih) << 32, 2 | 4 | 0x10);
         }
         inval(h);
         return old;
     }
-    case 0x0171: case 0x0173: return SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_ICON, 8);       /* STM_GETICON, STM_GETIMAGE */
+    case 0x0171: case 0x0173: return SYS(NtGetLong, h, KA((s64)GWLP_PORTALS_ICON), 8);       /* STM_GETICON, STM_GETIMAGE */
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
@@ -1141,7 +1145,7 @@ static LRESULT WINAPI EditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case 0x00B9: e->modified = (int)wp; return 0;        /* EM_SETMODIFY */
     case 0x00B7: ed_update_caret(h, e, &wi); return 0;   /* EM_SCROLLCARET */
     case 0x00CF:                                         /* EM_SETREADONLY */
-        SYS(NtSetLong, h, (u64)(s64)-16, wp ? (wi.style | ES_READONLY) : (wi.style & ~(UINT)ES_READONLY), 4, 1);
+        SYS(NtSetLong, h, KA((s64)-16), wp ? (wi.style | ES_READONLY) : (wi.style & ~(UINT)ES_READONLY), 4, 1);
         inval(h);
         return TRUE;
     case 0x0301: ed_copy(h, e, &wi); return 0;           /* WM_COPY */
@@ -1205,7 +1209,7 @@ static const char *mb_names[] = { "", "OK", "Cancel", "Abort", "Retry", "Ignore"
 
 static LRESULT WINAPI MsgBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    mbox_t *m = (mbox_t *)SYS(NtGetLong, h, (u64)(s64)-21, 8);         /* GWLP_USERDATA */
+    mbox_t *m = (mbox_t *)SYS(NtGetLong, h, KA((s64)-21), 8);         /* GWLP_USERDATA */
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
@@ -1299,7 +1303,7 @@ int WINAPI MessageBoxW(HWND owner, const wchar *text, const wchar *caption, UINT
     HWND dlg = CreateWindowExW(0, (const wchar *)L"PortalsMessageBox", caption ? caption : (const wchar *)L"Error",
                                WS_POPUP | WS_CAPTION | WS_SYSMENU, wx, wy, ww, wh, ow, NULL, NULL, NULL);
     if (!dlg) { proc_free(m.text); return 0; }
-    SYS(NtSetLong, dlg, (u64)(s64)-21, &m, 8, 1);
+    SYS(NtSetLong, dlg, KA((s64)-21), &m, 8, 1);
     HWND first = NULL, btns[3];
     for (int i = 0; i < nb; i++) {
         int id = sets[set][i];
@@ -1342,10 +1346,10 @@ int WINAPI MessageBoxW(HWND owner, const wchar *text, const wchar *caption, UINT
         DispatchMessageW(&msg);
     }
     if (owner_was_enabled && IsWindow(ow)) EnableWindow(ow, TRUE);
-    if (IsWindow(dlg)) { SYS(NtSetLong, dlg, (u64)(s64)-21, 0, 8, 1); DestroyWindow(dlg); }
+    if (IsWindow(dlg)) { SYS(NtSetLong, dlg, KA((s64)-21), 0, 8, 1); DestroyWindow(dlg); }
     if (ow && IsWindow(ow)) { SYS(NtFocus, FOC_SETACTIVE, ow); deliver_sent(); }
     proc_free(m.text);
-    if (quit) SYS(NtPostMessage, 0, WM_QUIT, (u64)(s64)quit_code, 0, 2);
+    if (quit) SYS(NtPostMessage, 0, WM_QUIT, KA((s64)quit_code), 0, 2);
     int res = m.done ? m.result : (m.cancel_id ? m.cancel_id : sets[set][0]);
     gui_log("[gui] MessageBox \"%s\" closed: %s\n", ca, mb_names[res < 12 ? res : 0]);
     return res;

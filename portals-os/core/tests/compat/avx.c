@@ -6,6 +6,23 @@
 #include <immintrin.h>
 #include "t.h"
 
+#ifndef _WIN64                                          /* eight registers there */
+#define xmm9 xmm3
+#define ymm10 ymm2
+#define ymm14 ymm3
+#define ymm15 ymm4
+#endif
+#define R_(r) #r
+#define R(r) R_(r)
+#ifdef _WIN64
+#define X10 "xmm10"
+#define X14 "xmm14"
+#define X15 "xmm15"
+#else
+#define X10 "xmm2"
+#define X14 "xmm3"
+#define X15 "xmm4"
+#endif
 static volatile LONG bad;
 static int have;
 __attribute__((target("avx"))) static void avx_loop(int seed)
@@ -14,11 +31,11 @@ __attribute__((target("avx"))) static void avx_loop(int seed)
     for (int i = 0; i < 64; i++) in[i / 8][i % 8] = (unsigned)(seed * 1000 + i);
     for (int k = 0; k < 400; k++) {
         __asm__ volatile("vmovdqu 0(%0), %%ymm0\n vmovdqu 32(%0), %%ymm1\n vmovdqu 64(%0), %%ymm5\n vmovdqu 96(%0), %%ymm6\n"
-                         "vmovdqu 128(%0), %%ymm7\n vmovdqu 160(%0), %%ymm10\n vmovdqu 192(%0), %%ymm14\n vmovdqu 224(%0), %%ymm15\n"
+                         "vmovdqu 128(%0), %%ymm7\n vmovdqu 160(%0), %%" R(ymm10) "\n vmovdqu 192(%0), %%" R(ymm14) "\n vmovdqu 224(%0), %%" R(ymm15) "\n"
                          "mov $20000, %%ecx\n 1: pause\n dec %%ecx\n jnz 1b\n"
                          "vmovdqu %%ymm0, 0(%1)\n vmovdqu %%ymm1, 32(%1)\n vmovdqu %%ymm5, 64(%1)\n vmovdqu %%ymm6, 96(%1)\n"
-                         "vmovdqu %%ymm7, 128(%1)\n vmovdqu %%ymm10, 160(%1)\n vmovdqu %%ymm14, 192(%1)\n vmovdqu %%ymm15, 224(%1)\n"
-                         : : "r"(in), "r"(out) : "ecx", "memory", "xmm0", "xmm1", "xmm5", "xmm6", "xmm7", "xmm10", "xmm14", "xmm15");
+                         "vmovdqu %%ymm7, 128(%1)\n vmovdqu %%" R(ymm10) ", 160(%1)\n vmovdqu %%" R(ymm14) ", 192(%1)\n vmovdqu %%" R(ymm15) ", 224(%1)\n"
+                         : : "r"(in), "r"(out) : "ecx", "memory", "xmm0", "xmm1", "xmm5", "xmm6", "xmm7", X10, X14, X15);
         if (memcmp(in, out, sizeof in)) { InterlockedIncrement(&bad); break; }
     }
 }
@@ -26,7 +43,7 @@ static void sse_loop(int seed)
 {
     unsigned in[4] = { (unsigned)seed, 2, 3, 4 }, out[4];
     for (int k = 0; k < 400; k++) {
-        __asm__ volatile("movdqu (%0), %%xmm9\n mov $20000, %%ecx\n 1: pause\n dec %%ecx\n jnz 1b\n movdqu %%xmm9, (%1)" : : "r"(in), "r"(out) : "ecx", "memory", "xmm9");
+        __asm__ volatile("movdqu (%0), %%" R(xmm9) "\n mov $20000, %%ecx\n 1: pause\n dec %%ecx\n jnz 1b\n movdqu %%" R(xmm9) ", (%1)" : : "r"(in), "r"(out) : "ecx", "memory", R(xmm9));
         if (memcmp(in, out, 16)) { InterlockedIncrement(&bad); break; }
     }
 }

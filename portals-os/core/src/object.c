@@ -310,6 +310,7 @@ static thread_t *futex_list;
 int futex_wait_user(u64 addr, u64 expected, u32 size, u64 timeout_ms)
 {
     thread_t *t = current_thread();
+    addr = uaddr(current_process(), addr);
     if (!user_ok((void *)addr, size, 0)) return 1;
     u64 deadline = (timeout_ms == KWAIT_INFINITE) ? 0 : g_ticks + timeout_ms + 1;
     u64 fl = spin_lock_irqsave(&sched_lock);
@@ -341,6 +342,7 @@ int futex_wait_user(u64 addr, u64 expected, u32 size, u64 timeout_ms)
 
 int futex_wake(process_t *p, u64 addr, int all)
 {
+    addr = uaddr(p, addr);
     int n = 0;
     u64 fl = spin_lock_irqsave(&sched_lock);
     for (thread_t **pp = &futex_list; *pp; ) {

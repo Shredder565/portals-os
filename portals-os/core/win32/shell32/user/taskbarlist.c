@@ -19,9 +19,8 @@ static HRESULT WINAPI tl_qi(void *t, const IID *iid, void **out)
     return E_NOINTERFACE;
 }
 static u32 WINAPI tl_ref(void *t) { (void)t; return 2; }       /* one object for everybody, never freed */
-static HRESULT WINAPI tl_ok(void *t) { (void)t; return S_OK; }
-#define OK tl_ok
-static void *const tl_vtbl[21] = { tl_qi, tl_ref, tl_ref, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK, OK };
+COM_STUBS(tl_ok, S_OK)
+static void *const tl_vtbl[21] = { tl_qi, tl_ref, tl_ref, tl_ok_1, tl_ok_2, tl_ok_2, tl_ok_2, tl_ok_2, tl_ok_3, tl_ok_6, tl_ok_3, tl_ok_3, tl_ok_2, tl_ok_3, tl_ok_4, tl_ok_4, tl_ok_4, tl_ok_3, tl_ok_4, tl_ok_3, tl_ok_3 };
 static struct { void *const *vtbl; } taskbar_list = { tl_vtbl };
 
 static HRESULT WINAPI cf_qi(IClassFactory *f, const IID *iid, void **out)

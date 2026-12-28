@@ -131,10 +131,10 @@ static HRESULT WINAPI ia_qi(itemarray *a, const IID *iid, void **out)
 }
 static u32 WINAPI ia_addref(itemarray *a) { return ++a->refs; }
 static u32 WINAPI ia_release(itemarray *a) { u32 r = --a->refs; if (!r) { for (int i = 0; i < a->n; i++) si_release(a->items[i]); proc_free(a); } return r; }
-static HRESULT WINAPI ia_notimpl(itemarray *a) { (void)a; return E_NOTIMPL; }
+COM_STUBS(ia_notimpl, E_NOTIMPL)
 static HRESULT WINAPI ia_count(itemarray *a, u32 *n) { if (!n) return E_POINTER; *n = (u32)a->n; return S_OK; }
 static HRESULT WINAPI ia_at(itemarray *a, u32 i, shitem **out) { if (!out) return E_POINTER; if (i >= (u32)a->n) { *out = NULL; return E_INVALIDARG; } *out = a->items[i]; a->items[i]->refs++; return S_OK; }
-static const void *const itemarray_vtbl[] = { ia_qi, ia_addref, ia_release, ia_notimpl, ia_notimpl, ia_notimpl, ia_notimpl, ia_count, ia_at, ia_notimpl };
+static const void *const itemarray_vtbl[] = { ia_qi, ia_addref, ia_release, ia_notimpl_5, ia_notimpl_4, ia_notimpl_4, ia_notimpl_4, ia_count, ia_at, ia_notimpl_2 };
 
 /* ==== the dialog object ============================================================================= */
 typedef struct {
@@ -266,7 +266,7 @@ static HRESULT WINAPI fd_getresults(fdobj *d, void **out)
     *out = a;
     return S_OK;
 }
-static HRESULT WINAPI fd_notimpl(fdobj *d) { (void)d; return E_NOTIMPL; }
+COM_STUBS(fd_notimpl, E_NOTIMPL)
 static HRESULT WINAPI fd_saveasitem(fdobj *d, void *item)
 {
     wchar p[520];
@@ -288,7 +288,7 @@ static const void *const save_vtbl[] = {
     fd_qi, fd_addref, fd_release, fd_show, fd_settypes, fd_settypeindex, fd_gettypeindex, fd_advise, fd_unadvise, fd_setoptions,
     fd_getoptions, fd_setdeffolder, fd_setfolder, fd_getfolder, fd_cursel, fd_setname, fd_getname, fd_settitle, fd_setok,
     fd_setnamelabel, fd_getresult, fd_addplace, fd_setdefext, fd_close, fd_setguid, fd_clear, fd_setfilter,
-    fd_saveasitem, fd_notimpl, fd_notimpl, fd_notimpl, fd_notimpl,
+    fd_saveasitem, fd_notimpl_2, fd_notimpl_3, fd_notimpl_2, fd_notimpl_5,
 };
 
 /* ==== the class factory ============================================================================== */

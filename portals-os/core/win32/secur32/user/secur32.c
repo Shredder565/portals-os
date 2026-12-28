@@ -32,7 +32,7 @@
  */
 #include "../../crypt32/user/w32int.h"
 
-typedef struct { u64 lower, upper; } SECHANDLE;
+typedef struct { uptr lower, upper; } SECHANDLE;
 typedef struct { u32 cbBuffer, BufferType; void *pvBuffer; } SECBUFFER;
 typedef struct { u32 ulVersion, cBuffers; SECBUFFER *pBuffers; } SECBUFFERDESC;
 #define SECBUFFER_EMPTY 0
@@ -237,7 +237,7 @@ static SECURITY_STATUS acquire(const char *pkg, u32 use, const void *auth, SECHA
         }
     }
     if (c->inbound) tls_random(c->ticket_key, sizeof c->ticket_key);
-    out->lower = (u64)c; out->upper = CRED_MAGIC;
+    out->lower = (uptr)c; out->upper = CRED_MAGIC;
     if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFull;
     return SEC_E_OK;
 }
@@ -390,7 +390,7 @@ static SECURITY_STATUS isc(SECHANDLE *hcred, SECHANDLE *hctx, const char *target
         x->tls = tls_new(&x->cfg);
         if (!x->tls) { free_ctx(x); return SEC_E_INSUFFICIENT_MEMORY; }
         tls_start(x->tls);
-        if (newctx) { newctx->lower = (u64)x; newctx->upper = CTX_MAGIC_S; }
+        if (newctx) { newctx->lower = (uptr)x; newctx->upper = CTX_MAGIC_S; }
         SECURITY_STATUS r = give_token(x, req, out);
         return r ? r : SEC_I_CONTINUE_NEEDED;
     }
@@ -495,7 +495,7 @@ static SECURITY_STATUS WINAPI AcceptSecurityContext(SECHANDLE *cred, SECHANDLE *
         newctx->lower = newctx->upper = 0;
         return r;
     }
-    newctx->lower = (u64)x; newctx->upper = CTX_MAGIC_S;
+    newctx->lower = (uptr)x; newctx->upper = CTX_MAGIC_S;
     return r;
 }
 
@@ -632,9 +632,10 @@ static SECURITY_STATUS query_attr(SECHANDLE *h, u32 attr, void *buf, int wide)
         void *s1, *s2;
         if (wide) { s1 = utf8_to_w(sig, (size_t)-1); s2 = utf8_to_w(enc, (size_t)-1); }
         else { s1 = str_dup(sig); s2 = str_dup(enc); }
-        *(void **)o = s1; *(void **)(o + 8) = s2;
-        st32le(o + 16, (u32)inf.cipher_bits);
-        st32le(o + 20, 0); st32le(o + 24, inf.aead == 1 ? (inf.cipher_bits == 128 ? CALG_AES_128 : CALG_AES_256) : 0);
+        ((void **)o)[0] = s1; ((void **)o)[1] = s2;
+        o += 2 * sizeof(void *);
+        st32le(o, (u32)inf.cipher_bits);
+        st32le(o + 4, 0); st32le(o + 8, inf.aead == 1 ? (inf.cipher_bits == 128 ? CALG_AES_128 : CALG_AES_256) : 0);
         return SEC_E_OK;
     }
     case SECPKG_ATTR_PACKAGE_INFO:

@@ -59,30 +59,32 @@ static inline void fe_sub(fe h, const fe f, const fe g)          /* + 2p so noth
     fe_carry(h);
 }
 
+typedef struct { u64 lo, hi; } sum128;
+static inline void sum_mul(sum128 *s, u64 a, u64 b) { u64 c = 0, l = mac64(a, b, s->lo, &c); s->lo = l; s->hi += c; }
+static inline u64 sum_carry(sum128 *s, u64 add, u64 *limb)       /* + add; the low 51 bits, and what goes to the next limb */
+{
+    u64 c = 0;
+    s->lo = adc64(s->lo, add, &c); s->hi += c;
+    *limb = s->lo & M51;
+    return s->hi << 13 | s->lo >> 51;
+}
 static void fe_mul(fe h, const fe f, const fe g)
 {
-    u128 r0, r1, r2, r3, r4;
-    u64 g1_19 = g[1] * 19, g2_19 = g[2] * 19, g3_19 = g[3] * 19, g4_19 = g[4] * 19;
-    r0 = (u128)f[0] * g[0] + (u128)f[1] * g4_19 + (u128)f[2] * g3_19 + (u128)f[3] * g2_19 + (u128)f[4] * g1_19;
-    r1 = (u128)f[0] * g[1] + (u128)f[1] * g[0] + (u128)f[2] * g4_19 + (u128)f[3] * g3_19 + (u128)f[4] * g2_19;
-    r2 = (u128)f[0] * g[2] + (u128)f[1] * g[1] + (u128)f[2] * g[0] + (u128)f[3] * g4_19 + (u128)f[4] * g3_19;
-    r3 = (u128)f[0] * g[3] + (u128)f[1] * g[2] + (u128)f[2] * g[1] + (u128)f[3] * g[0] + (u128)f[4] * g4_19;
-    r4 = (u128)f[0] * g[4] + (u128)f[1] * g[3] + (u128)f[2] * g[2] + (u128)f[3] * g[1] + (u128)f[4] * g[0];
-    u64 c;
-    c = (u64)(r0 >> 51); h[0] = (u64)r0 & M51; r1 += c;
-    c = (u64)(r1 >> 51); h[1] = (u64)r1 & M51; r2 += c;
-    c = (u64)(r2 >> 51); h[2] = (u64)r2 & M51; r3 += c;
-    c = (u64)(r3 >> 51); h[3] = (u64)r3 & M51; r4 += c;
-    c = (u64)(r4 >> 51); h[4] = (u64)r4 & M51; h[0] += c * 19;
-    c = h[0] >> 51; h[0] &= M51; h[1] += c;
+    sum128 r[5] = { { 0, 0 } };
+    u64 g19[5] = { 0, g[1] * 19, g[2] * 19, g[3] * 19, g[4] * 19 };
+    for (int k = 0; k < 5; k++)
+        for (int i = 0; i < 5; i++) sum_mul(&r[k], f[i], i <= k ? g[k - i] : g19[5 + k - i]);
+    u64 c = 0, o[5];
+    for (int k = 0; k < 5; k++) c = sum_carry(&r[k], c, &o[k]);
+    h[0] = o[0] + c * 19;
+    c = h[0] >> 51; h[0] &= M51; h[1] = o[1] + c; h[2] = o[2]; h[3] = o[3]; h[4] = o[4];
 }
 static inline void fe_sq(fe h, const fe f) { fe_mul(h, f, f); }
 
 static void fe_mul_small(fe h, const fe f, u64 k)
 {
-    u128 t;
     u64 c = 0;
-    for (int i = 0; i < 5; i++) { t = (u128)f[i] * k + c; h[i] = (u64)t & M51; c = (u64)(t >> 51); }
+    for (int i = 0; i < 5; i++) { sum128 t = { 0, 0 }; sum_mul(&t, f[i], k); c = sum_carry(&t, c, &h[i]); }
     h[0] += c * 19;
     c = h[0] >> 51; h[0] &= M51; h[1] += c;
 }

@@ -93,7 +93,7 @@ typedef struct { UINT mask; int fmt, cx; void *pszText; int cchTextMax, iSubItem
 typedef struct { NMHDR hdr; int iItem, iSubItem; UINT uNewState, uOldState, uChanged; POINT ptAction; LPARAM lParam; } NMLISTVIEW_;
 typedef struct { NMHDR hdr; int iItem, iSubItem; UINT uNewState, uOldState, uChanged; POINT ptAction; LPARAM lParam; UINT uKeyFlags; } NMITEMACTIVATE_;
 typedef struct { NMHDR hdr; LVITEM_ item; } NMLVDISPINFO_;
-typedef struct { NMHDR hdr; u16 wVKey; UINT flags; } NMLVKEYDOWN_;
+typedef struct PACKED86 { NMHDR hdr; u16 wVKey; UINT flags; } NMLVKEYDOWN_;
 typedef struct { POINT pt; UINT flags; int iItem, iSubItem, iGroup; } LVHITTESTINFO_;
 typedef struct { UINT flags; const void *psz; LPARAM lParam; POINT pt; UINT vkDirection; } LVFINDINFO_;
 

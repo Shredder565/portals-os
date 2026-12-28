@@ -9,7 +9,7 @@
 #include "kio.h"
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 static BOOL fail(DWORD e) { TEB_LAST_ERROR(teb()) = e; return 0; }
 static void *k32(const char *n) { return find_export(find_dll("kernel32.dll"), n); }
 
@@ -26,27 +26,29 @@ static BOOL WINAPI GetVolumeInformationByHandleW(HANDLE h, wchar *name, DWORD nn
 /* NUMA: one node */
 static u64 all_cpus(void) { u64 n = sys_proc_info(0); return n >= 64 ? ~0ull : (1ull << n) - 1; }
 static BOOL WINAPI GetNumaNodeProcessorMask(u8 node, u64 *m) { if (node) return fail(87); *m = all_cpus(); return 1; }
-static BOOL WINAPI GetNumaNodeProcessorMaskEx(u16 node, u64 *ga) { if (node) return fail(87); ga[0] = all_cpus(); ga[1] = 0; return 1; }
+typedef struct { uptr mask; u16 group, reserved[3]; } GROUP_AFFINITY;
+static GROUP_AFFINITY all_affinity(void) { return (GROUP_AFFINITY){ .mask = (uptr)all_cpus() }; }
+static BOOL WINAPI GetNumaNodeProcessorMaskEx(u16 node, GROUP_AFFINITY *ga) { if (node) return fail(87); *ga = all_affinity(); return 1; }
 static BOOL WINAPI GetNumaProcessorNode(u8 cpu, u8 *node) { *node = cpu < sys_proc_info(0) ? 0 : 0xFF; return 1; }
 static BOOL WINAPI GetNumaProcessorNodeEx(void *pn, u16 *node) { (void)pn; *node = 0; return 1; }
 static BOOL WINAPI GetNumaAvailableMemoryNode(u8 node, u64 *b) { if (node) return fail(87); *b = sys_proc_info(3) * 4096; return 1; }
-static BOOL WINAPI SetThreadGroupAffinity(HANDLE t, const u64 *ga, u64 *old)
+static BOOL WINAPI SetThreadGroupAffinity(HANDLE t, const GROUP_AFFINITY *ga, GROUP_AFFINITY *old)
 {
-    if (!ga || (ga[1] & 0xFFFF)) return fail(87);
-    u64 r = ((u64 (WINAPI *)(HANDLE, u64))k32("SetThreadAffinityMask"))(t, ga[0]);
+    if (!ga || ga->group) return fail(87);
+    uptr r = ((uptr (WINAPI *)(HANDLE, uptr))k32("SetThreadAffinityMask"))(t, ga->mask);
     if (!r) return 0;
-    if (old) { old[0] = r; old[1] = 0; }
+    if (old) { *old = all_affinity(); old->mask = r; }
     return 1;
 }
-static BOOL WINAPI GetThreadGroupAffinity(HANDLE t, u64 *ga) { (void)t; ga[0] = all_cpus(); ga[1] = 0; return 1; }
+static BOOL WINAPI GetThreadGroupAffinity(HANDLE t, GROUP_AFFINITY *ga) { (void)t; *ga = all_affinity(); return 1; }
 /* memory hints: nothing is lost by not following them */
-static BOOL WINAPI PrefetchVirtualMemory(HANDLE p, u64 n, void *r, DWORD f) { (void)p; (void)n; (void)r; (void)f; return 1; }
-static DWORD WINAPI DiscardVirtualMemory(void *a, u64 n) { return ((void *(WINAPI *)(void *, u64, DWORD, DWORD))k32("VirtualAlloc"))(a, n, 0x80000, 4) ? 0 : TEB_LAST_ERROR(teb()); }     /* MEM_RESET */
-static DWORD WINAPI OfferVirtualMemory(void *a, u64 n, DWORD pr) { (void)pr; return DiscardVirtualMemory(a, n); }
-static DWORD WINAPI ReclaimVirtualMemory(void *a, u64 n) { (void)a; (void)n; return 0; }
+static BOOL WINAPI PrefetchVirtualMemory(HANDLE p, uptr n, void *r, DWORD f) { (void)p; (void)n; (void)r; (void)f; return 1; }
+static DWORD WINAPI DiscardVirtualMemory(void *a, uptr n) { return ((void *(WINAPI *)(void *, uptr, DWORD, DWORD))k32("VirtualAlloc"))(a, n, 0x80000, 4) ? 0 : TEB_LAST_ERROR(teb()); }     /* MEM_RESET */
+static DWORD WINAPI OfferVirtualMemory(void *a, uptr n, DWORD pr) { (void)pr; return DiscardVirtualMemory(a, n); }
+static DWORD WINAPI ReclaimVirtualMemory(void *a, uptr n) { (void)a; (void)n; return 0; }
 static HANDLE WINAPI CreateFileMappingFromApp(HANDLE f, void *sa, u32 prot, u64 size, const wchar *n) { return ((HANDLE (WINAPI *)(HANDLE, void *, DWORD, DWORD, DWORD, const wchar *))k32("CreateFileMappingW"))(f, sa, prot, (DWORD)(size >> 32), (DWORD)size, n); }
-static void *WINAPI MapViewOfFileFromApp(HANDLE m, u32 acc, u64 off, u64 size) { return ((void *(WINAPI *)(HANDLE, DWORD, DWORD, DWORD, u64))k32("MapViewOfFile"))(m, acc, (DWORD)(off >> 32), (DWORD)off, size); }
-static BOOL WINAPI GetProcessMitigationPolicy(HANDLE p, int pol, void *b, u64 n) { (void)p; (void)pol; if (!b || !n) return fail(87); memset(b, 0, n); if (pol == 0) *(u32 *)b = 3; return 1; }    /* DEP is on, for good */
+static void *WINAPI MapViewOfFileFromApp(HANDLE m, u32 acc, u64 off, uptr size) { return ((void *(WINAPI *)(HANDLE, DWORD, DWORD, DWORD, uptr))k32("MapViewOfFile"))(m, acc, (DWORD)(off >> 32), (DWORD)off, size); }
+static BOOL WINAPI GetProcessMitigationPolicy(HANDLE p, int pol, void *b, uptr n) { (void)p; (void)pol; if (!b || !n) return fail(87); memset(b, 0, n); if (pol == 0) *(u32 *)b = 3; return 1; }    /* DEP is on, for good */
 /* AppModel: a plain desktop program */
 static s32 WINAPI policy0(DWORD *v) { *v = 0; return 0; }
 static s32 WINAPI AppPolicyGetWindowingModel(HANDLE t, DWORD *v) { (void)t; *v = 2; return 0; }         /* ClassicDesktop */

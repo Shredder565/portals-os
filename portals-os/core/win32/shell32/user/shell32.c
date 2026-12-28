@@ -22,7 +22,7 @@
 #include "../../ole32/com.h"
 #include "../../comdlg32/pfd.h"
 
-typedef void *HKEY;
+typedef khandle HKEY;
 #define HKCU ((HKEY)(LONG_PTR)(int)0x80000001)
 #define HKLM ((HKEY)(LONG_PTR)(int)0x80000002)
 #define HKCR ((HKEY)(LONG_PTR)(int)0x80000000)
@@ -49,7 +49,7 @@ static void user_profile_first(wchar *s, int cch)
     static const char var[] = "%USERPROFILE%";
     wchar prof[128], rest[1040];
     for (int i = 0; i < 13; i++) if ((s[i] | 0x20) != (wchar)(var[i] | 0x20) && s[i] != (wchar)var[i]) return;
-    u32 n = (u32)sh_cm_info((u64)2 /* CMI_PROFILE_DIR */, (u64)prof, (u64)128);
+    u32 n = (u32)KCALL(sh_cm_info, KA(2) /* CMI_PROFILE_DIR */, KA(prof), KA(128));
     if (!n || n >= 128) return;
     wcpy(rest, s + 13, 1040);
     wcpy(s, prof, cch);
@@ -96,13 +96,13 @@ static const struct { int csidl; const char *value; int common; const char *fixe
     { 0x19, "Common Desktop", 1, "C:\\Users\\Public\\Desktop" }, { 0x1A, "AppData", 0, NULL }, { 0x1C, "Local AppData", 0, NULL },
     { 0x20, "Cache", 0, NULL }, { 0x21, "Cookies", 0, NULL }, { 0x22, "History", 0, NULL },
     { 0x23, "Common AppData", 1, "C:\\ProgramData" }, { 0x24, NULL, 0, "C:\\PORTALS" }, { 0x25, NULL, 0, "C:\\PORTALS\\SYSTEM" },
-    { 0x26, NULL, 0, "C:\\Program Files" }, { 0x27, "My Pictures", 0, NULL }, { 0x28, NULL, 0, "%USERPROFILE%" },
-    { 0x29, NULL, 0, "C:\\PORTALS\\SYSTEM" }, { 0x2A, NULL, 0, "C:\\Program Files" }, { 0x2B, NULL, 0, "C:\\Program Files\\Common Files" },
-    { 0x2C, NULL, 0, "C:\\Program Files\\Common Files" }, { 0x2E, "Common Documents", 1, "C:\\Users\\Public\\Documents" },
+    { 0x26, NULL, 0, ON64("C:\\Program Files", "C:\\Program Files (x86)") }, { 0x27, "My Pictures", 0, NULL }, { 0x28, NULL, 0, "%USERPROFILE%" },
+    { 0x29, NULL, 0, "C:\\PORTALS\\SYSWOW64" }, { 0x2A, NULL, 0, "C:\\Program Files (x86)" }, { 0x2B, NULL, 0, ON64("C:\\Program Files\\Common Files", "C:\\Program Files (x86)\\Common Files") },
+    { 0x2C, NULL, 0, "C:\\Program Files (x86)\\Common Files" }, { 0x2E, "Common Documents", 1, "C:\\Users\\Public\\Documents" },
     { 0x14, NULL, 0, "C:\\PORTALS\\Fonts" }, { 0x30, NULL, 0, "%USERPROFILE%\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools" },
     { 0x3B, NULL, 0, "%USERPROFILE%\\AppData\\Local\\Microsoft\\Windows\\Burn\\Burn" },
     { 0x7F01, "{374DE290-123F-4565-9164-39C4925E467B}", 0, NULL },          /* private: Downloads (no CSIDL) */
-    { 0x7F02, NULL, 0, "%USERPROFILE%\\AppData\\LocalLow" }, { 0x7F03, NULL, 0, "C:\\Users" }, { 0x7F04, NULL, 0, "C:\\Users\\Public" },
+    { 0x7F05, NULL, 0, "C:\\Program Files" }, { 0x7F02, NULL, 0, "%USERPROFILE%\\AppData\\LocalLow" }, { 0x7F03, NULL, 0, "C:\\Users" }, { 0x7F04, NULL, 0, "C:\\Users\\Public" },
 };
 static int create_tree(const wchar *path);
 static HRESULT folder_path(int csidl, wchar *out)
@@ -185,7 +185,7 @@ static const struct { GUID id; int csidl; } kfids[] = {
     { { 0xA520A1A4, 0x1780, 0x4FF6, { 0xBD, 0x18, 0x16, 0x73, 0x43, 0xC5, 0xAF, 0x16 } }, 0x7F02 }, /* LocalAppDataLow */
     { { 0x62AB5D82, 0xFDC1, 0x4DC3, { 0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97 } }, 0x23 },   /* ProgramData */
     { { 0x905E63B6, 0xC1BF, 0x494E, { 0xB2, 0x9C, 0x65, 0xB7, 0x32, 0xD3, 0xD2, 0x1A } }, 0x26 },   /* ProgramFiles */
-    { { 0x6D809377, 0x6AF0, 0x444B, { 0x89, 0x57, 0xA3, 0x77, 0x3F, 0x02, 0x20, 0x0E } }, 0x26 },   /* ProgramFilesX64 */
+    { { 0x6D809377, 0x6AF0, 0x444B, { 0x89, 0x57, 0xA3, 0x77, 0x3F, 0x02, 0x20, 0x0E } }, 0x7F05 },   /* ProgramFilesX64 */
     { { 0x7C5A40EF, 0xA0FB, 0x4BFC, { 0x87, 0x4A, 0xC0, 0xF2, 0xE0, 0xB9, 0xFA, 0x8E } }, 0x2A },   /* ProgramFilesX86 */
     { { 0xF7F1ED05, 0x9F6D, 0x47A2, { 0xAA, 0xAE, 0x29, 0xD3, 0x17, 0xC6, 0xF0, 0x66 } }, 0x2B },   /* ProgramFilesCommon */
     { { 0xF38BF404, 0x1D43, 0x42F2, { 0x93, 0x05, 0x67, 0xDE, 0x0B, 0x28, 0xFC, 0x23 } }, 0x24 },   /* Windows */
@@ -619,7 +619,7 @@ static HINSTANCE WINAPI FindExecutableW(const wchar *file, const wchar *dir, wch
 }
 
 /* ==== SHFileOperation ==================================================================================== */
-typedef struct { HWND hwnd; UINT wFunc; const void *pFrom, *pTo; u16 fFlags; BOOL fAnyOperationsAborted; void *hNameMappings; const void *lpszProgressTitle; } SHFILEOPSTRUCT_;
+typedef struct PACKED86 { HWND hwnd; UINT wFunc; const void *pFrom, *pTo; u16 fFlags; BOOL fAnyOperationsAborted; void *hNameMappings; const void *lpszProgressTitle; } SHFILEOPSTRUCT_;
 #define FO_MOVE 1
 #define FO_COPY 2
 #define FO_DELETE 3
@@ -908,3 +908,7 @@ USER_DLL(shlwapi, "shlwapi.dll", shlwapi_exports);
 /* api-ms-win-shcore-* -> shcore.dll: the known-folder path wrapper lives there on Windows too */
 static const export_t shcore_exports[] = { { "SHGetKnownFolderPath", (void *)SHGetKnownFolderPath_Wrap }, { NULL, NULL } };
 USER_DLL(shcore_sh, "shcore.dll", shcore_exports);
+
+/* shfolder.dll: what setup programs brought along for Windows 95, and load from the system folder ever since */
+static const export_t shfolder_exports[] = { E(SHGetFolderPathA), E(SHGetFolderPathW), { NULL, NULL } };
+USER_DLL(shfolder, "shfolder.dll", shfolder_exports);

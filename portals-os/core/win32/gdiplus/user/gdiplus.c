@@ -5,8 +5,8 @@
  */
 #include "../../../src/user/user.h"
 typedef struct { u32 version; void *cb; int no_thread, no_codecs; } startup_in;
-static int WINAPI GdiplusStartup(u64 *token, const startup_in *in, void *out) { (void)in; (void)out; if (token) *token = 0; TEB_LAST_ERROR(teb()) = 50; return 7; }
-static void WINAPI GdiplusShutdown(u64 token) { (void)token; }
+static int WINAPI GdiplusStartup(uptr *token, const startup_in *in, void *out) { (void)in; (void)out; if (token) *token = 0; TEB_LAST_ERROR(teb()) = 50; return 7; }
+static void WINAPI GdiplusShutdown(uptr token) { (void)token; }
 static int WINAPI not_started(void) { return 18; }
 static void *WINAPI GdipAlloc(size_t n) { return proc_alloc(n); }
 static void WINAPI GdipFree(void *p) { proc_free(p); }

@@ -112,10 +112,10 @@ static snd_info info;                                /* the default device, for 
 static u32 info_gen;
 static void get_info(void)
 {
-    u32 g = (u32)MmSndGen(0ull, 0ull);
+    u32 g = (u32)KCALL(MmSndGen, 0ull, 0ull);
     if (g == info_gen) return;
     memset(&info, 0, sizeof info);
-    MmSndInfo((u64)&info, 0, 0, 0, 0, 0);
+    KCALL(MmSndInfo, KA(&info), 0, 0, 0, 0, 0);
     info_gen = g;
 }
 static u32 mix_rate(void) { get_info(); return info.rate ? info.rate : 48000; }
@@ -131,7 +131,7 @@ static ulock_t dev_lk;
 static int dev_find(int flow, u32 id, int dflt, snd_dev *out)      /* the device now: 1 if it is there */
 {
     snd_dev d;
-    for (u64 i = 0; MmSndDevs(i, &d) == 0; i++)
+    for (u64 i = 0; KCALL(MmSndDevs, i, &d) == 0; i++)
         if (((d.dirs >> flow) & 1) && (dflt ? (d.deflt >> flow) & 1 : d.id == id)) { *out = d; return 1; }
     return 0;
 }
@@ -242,11 +242,11 @@ static HRESULT WINAPI ev_unregister(epvol *e, void *cb)
     return E_INVALIDARG;
 }
 static HRESULT WINAPI ev_chcount(epvol *e, u32 *n) { (void)e; if (!n) return E_POINTER; *n = 2; return S_OK; }
-static void master_get(u32 *vol, u32 *mute) { u32 o[2] = { 0xFFFF, 0 }; MmSndMaster(0, 0, 0, (u64)o, 0, 0); *vol = o[0]; *mute = o[1]; }
+static void master_get(u32 *vol, u32 *mute) { u32 o[2] = { 0xFFFF, 0 }; KCALL(MmSndMaster, 0, 0, 0, KA(o), 0, 0); *vol = o[0]; *mute = o[1]; }
 static HRESULT master_set_scalar(float s)
 {
     if (!(s >= 0.0f && s <= 1.0f)) return E_INVALIDARG;
-    MmSndMaster(1, (u64)(u32)(s * 65535.0f + 0.5f), 0, 0, 0, 0);
+    KCALL(MmSndMaster, 1, KA((u32)(s * 65535.0f + 0.5f)), 0, 0, 0, 0);
     return S_OK;
 }
 static float master_scalar(void) { u32 v, m; master_get(&v, &m); return (float)v / 65535.0f; }
@@ -263,7 +263,7 @@ static HRESULT WINAPI ev_setchlevel(epvol *e, u32 ch, float db, const GUID *ctx)
 static HRESULT WINAPI ev_setchscalar(epvol *e, u32 ch, float s, const GUID *ctx) { if (ch >= 2) return E_INVALIDARG; return ev_setscalar(e, s, ctx); }
 static HRESULT WINAPI ev_getchlevel(epvol *e, u32 ch, float *db) { if (ch >= 2) return E_INVALIDARG; return ev_getlevel(e, db); }
 static HRESULT WINAPI ev_getchscalar(epvol *e, u32 ch, float *s) { if (ch >= 2) return E_INVALIDARG; return ev_getscalar(e, s); }
-static HRESULT WINAPI ev_setmute(epvol *e, BOOL m, const GUID *ctx) { (void)e; (void)ctx; MmSndMaster(2, 0, m ? 1 : 0, 0, 0, 0); return S_OK; }
+static HRESULT WINAPI ev_setmute(epvol *e, BOOL m, const GUID *ctx) { (void)e; (void)ctx; KCALL(MmSndMaster, 2, 0, m ? 1 : 0, 0, 0, 0); return S_OK; }
 static HRESULT WINAPI ev_getmute(epvol *e, BOOL *m) { (void)e; if (!m) return E_POINTER; u32 v, mu; master_get(&v, &mu); *m = mu != 0; return S_OK; }
 static HRESULT WINAPI ev_stepinfo(epvol *e, u32 *step, u32 *count) { (void)e; if (!step || !count) return E_POINTER; *count = 101; *step = (u32)(master_scalar() * 100.0f + 0.5f); return S_OK; }
 static HRESULT WINAPI ev_stepup(epvol *e, const GUID *c) { (void)e; (void)c; float s = master_scalar() + 0.01f; return master_set_scalar(s > 1 ? 1 : s); }
@@ -315,7 +315,7 @@ typedef struct aclient {
 static int ac_lost(aclient *a)                                       /* its device was unplugged */
 {
     u32 v = 0;
-    if (a->dev && a->h) MmSndCtl(a->h, SNDCTL_LOST, 0, (u64)&v, 0, 0);
+    if (a->dev && a->h) KCALL(MmSndCtl, a->h, SNDCTL_LOST, 0, KA(&v), 0, 0);
     return v != 0;
 }
 static void ac_apply_volume(aclient *a)
@@ -325,7 +325,7 @@ static void ac_apply_volume(aclient *a)
     u32 vl = (u32)(l * 65535.0f + 0.5f), vr = (u32)(r * 65535.0f + 0.5f);
     if (vl > 0xFFFF) vl = 0xFFFF;
     if (vr > 0xFFFF) vr = 0xFFFF;
-    MmSndCtl(a->h, SNDCTL_SETVOL, vl | vr << 16, 0, 0, 0);
+    KCALL(MmSndCtl, a->h, SNDCTL_SETVOL, vl | vr << 16, 0, 0, 0);
 }
 
 static HRESULT ac_qi_any(aclient *a, const IID *iid, void **out)
@@ -343,7 +343,7 @@ static u32 ac_release_any(aclient *a)
 {
     u32 r = m_dec(&a->refs);
     if (r) return r;
-    if (a->h) { MmSndCtl(a->h, SNDCTL_SETEVENT, 0, 0, 0, 0); m_close((HANDLE)a->h); }
+    if (a->h) { KCALL(MmSndCtl, a->h, SNDCTL_SETEVENT, 0, 0, 0, 0); m_close((HANDLE)a->h); }
     if (a->buf) proc_free(a->buf);
     proc_free(a);
     return 0;
@@ -388,10 +388,10 @@ static HRESULT ac_init(aclient *a, u32 mode, u32 flags, REFERENCE_TIME dur, cons
     u64 h = 0;
     snd_dev now;
     if (a->dev && !dev_find(a->flow, a->dev, 0, &now)) return AUDCLNT_E_DEVICE_INVALIDATED;
-    u64 e = MmSndOpenOn((u64)(a->flow == eCapture ? 1 : 0), (u64)&sf, (u64)ms, (u64)&h, (u64)a->dev, 0ull);
+    u64 e = KCALL(MmSndOpenOn, KA((a->flow == eCapture ? 1 : 0)), KA(&sf), KA(ms), KA(&h), KA(a->dev), 0ull);
     if (e || !h) { m_log("[wasapi] stream open failed (%u)\n", (u32)e); return AUDCLNT_E_ENDPOINT_CREATE_FAILED; }
     a->h = h;
-    if (a->flow == eRender) MmSndCtl(h, SNDCTL_PAUSE, 0, 0, 0, 0);       /* nothing plays before Start */
+    if (a->flow == eRender) KCALL(MmSndCtl, h, SNDCTL_PAUSE, 0, 0, 0, 0);       /* nothing plays before Start */
     a->buf = proc_alloc((size_t)(a->flow == eRender ? a->buffer_frames : a->period_frames) * f.block + 64);
     if (!a->buf) { m_close((HANDLE)h); a->h = 0; return E_OUTOFMEMORY; }
     u32 wl = w->wFormatTag == WAVE_FORMAT_EXTENSIBLE_ ? sizeof(WAVEFORMATEXTENSIBLE_) : sizeof(WAVEFORMATEX_);
@@ -431,7 +431,7 @@ static u64 queued_bytes(aclient *a, u32 *underruns)
 {
     snd_pos p;
     memset(&p, 0, sizeof p);
-    MmSndPos(a->h, (u64)&p, 0, 0, 0, 0);
+    KCALL(MmSndPos, a->h, KA(&p), 0, 0, 0, 0);
     if (underruns) *underruns = p.underruns;
     return p.queued;
 }
@@ -490,7 +490,7 @@ static HRESULT WINAPI ac_start(aclient *a)
     else if (ac_lost(a)) r = AUDCLNT_E_DEVICE_INVALIDATED;
     else if (a->event_mode && !a->event) r = AUDCLNT_E_EVENTHANDLE_NOT_SET;
     else {
-        MmSndCtl(a->h, a->flow == eRender ? SNDCTL_RESUME : SNDCTL_START, 0, 0, 0, 0);
+        KCALL(MmSndCtl, a->h, a->flow == eRender ? SNDCTL_RESUME : SNDCTL_START, 0, 0, 0, 0);
         a->started = 1;
         if (a->event && a->flow == eRender) m_set(a->event);
     }
@@ -503,7 +503,7 @@ static HRESULT WINAPI ac_stop(aclient *a)
     HRESULT r = S_OK;
     if (!a->inited) r = AUDCLNT_E_NOT_INITIALIZED;
     else if (!a->started) r = S_FALSE;
-    else { MmSndCtl(a->h, a->flow == eRender ? SNDCTL_PAUSE : SNDCTL_STOP, 0, 0, 0, 0); a->started = 0; }
+    else { KCALL(MmSndCtl, a->h, a->flow == eRender ? SNDCTL_PAUSE : SNDCTL_STOP, 0, 0, 0, 0); a->started = 0; }
     uunlock(&a->lk);
     return r;
 }
@@ -514,7 +514,7 @@ static HRESULT WINAPI ac_reset(aclient *a)
     if (!a->inited) r = AUDCLNT_E_NOT_INITIALIZED;
     else if (a->started) r = AUDCLNT_E_NOT_STOPPED;
     else if (a->pending_out) r = (HRESULT)0x8889000B;           /* AUDCLNT_E_BUFFER_OPERATION_PENDING */
-    else { MmSndCtl(a->h, SNDCTL_RESET, 0, 0, 0, 0); a->frames_done = 0; }
+    else { KCALL(MmSndCtl, a->h, SNDCTL_RESET, 0, 0, 0, 0); a->frames_done = 0; }
     uunlock(&a->lk);
     return r;
 }
@@ -523,7 +523,7 @@ static HRESULT WINAPI ac_seteventhandle(aclient *a, HANDLE e)
     if (!e) return E_INVALIDARG;
     if (!a->inited) return AUDCLNT_E_NOT_INITIALIZED;
     if (!a->event_mode) return AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
-    if (MmSndCtl(a->h, SNDCTL_SETEVENT, (u64)e, 0, 0, 0)) return E_INVALIDARG;
+    if (KCALL(MmSndCtl, a->h, SNDCTL_SETEVENT, KA(e), 0, 0, 0)) return E_INVALIDARG;
     a->event = e;
     return S_OK;
 }
@@ -627,7 +627,7 @@ static HRESULT WINAPI rc_releasebuffer(void *p, u32 n, u32 flags)
     if (!n) return S_OK;
     u64 bytes = (u64)n * a->f.block;
     if (flags & AUDCLNT_BUFFERFLAGS_SILENT) memset(a->buf, a->f.bits == 8 && !a->f.is_float ? 0x80 : 0, bytes);
-    u64 w = MmSndWrite(a->h, (u64)a->buf, bytes, 0, 0, 0);
+    u64 w = KCALL(MmSndWrite, a->h, KA(a->buf), bytes, 0, 0, 0);
     if (w != bytes) m_log("[wasapi] render: %llu of %llu bytes taken\n", w, bytes);
     return S_OK;
 }
@@ -645,7 +645,7 @@ static HRESULT WINAPI cc_getbuffer(void *p, u8 **data, u32 *frames, u32 *flags, 
     u64 q = queued_bytes(a, &ov) / a->f.block;
     if (!q) { if (devpos) *devpos = a->frames_done; if (qpc) *qpc = m_qpc_hns(); return AUDCLNT_S_BUFFER_EMPTY; }
     u32 n = q > a->period_frames ? a->period_frames : (u32)q;
-    u64 got = MmSndRead(a->h, (u64)a->buf, (u64)n * a->f.block, 0, 0, 0);
+    u64 got = KCALL(MmSndRead, a->h, KA(a->buf), KA(n) * a->f.block, 0, 0, 0);
     if (got == (u64)-1 || got == 0) return AUDCLNT_S_BUFFER_EMPTY;
     n = (u32)(got / a->f.block);
     if (ov != a->overflows) { *flags |= AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY; a->overflows = ov; }
@@ -685,7 +685,7 @@ static HRESULT WINAPI clk_pos(void *p, u64 *pos, u64 *qpc)
     if (!pos) return E_POINTER;
     snd_pos sp;
     memset(&sp, 0, sizeof sp);
-    MmSndPos(a->h, (u64)&sp, 0, 0, 0, 0);
+    KCALL(MmSndPos, a->h, KA(&sp), 0, 0, 0, 0);
     *pos = sp.played;                                           /* render: heard (DMA position); capture: captured */
     if (qpc) *qpc = m_qpc_hns();
     return S_OK;
@@ -890,7 +890,7 @@ static void tell(int kind, int flow, const snd_dev *d)
         COM_RELEASE(cb[i]);
     }
 }
-static int dev_list(snd_dev *l, int max) { int n = 0; while (n < max && MmSndDevs((u64)n, &l[n]) == 0) n++; return n; }
+static int dev_list(snd_dev *l, int max) { int n = 0; while (n < max && KCALL(MmSndDevs, KA(n), &l[n]) == 0) n++; return n; }
 static u32 WINAPI note_main(void *arg)
 {
     (void)arg;
@@ -898,11 +898,11 @@ static u32 WINAPI note_main(void *arg)
     if (!was) { note_thread = 0; return 0; }
     snd_dev *now = was + 16;
     int nw = dev_list(was, 16);
-    u32 seen = (u32)MmSndGen(0ull, 0ull);
+    u32 seen = (u32)KCALL(MmSndGen, 0ull, 0ull);
     nw = dev_list(was, 16);
     note_thread = 2;
     for (;;) {
-        u32 g = (u32)MmSndGen((u64)seen, 2000ull);
+        u32 g = (u32)KCALL(MmSndGen, KA(seen), 2000ull);
         int any = 0;
         ulock(&note_lk);
         for (int i = 0; i < 32; i++) if (note[i]) any = 1;
@@ -977,7 +977,7 @@ static HRESULT WINAPI en_enum(devenum *e, int flow, u32 mask, devcoll **out)
     snd_dev sd;
     if (mask & DEVICE_STATE_ACTIVE)
         for (int f = eRender; f <= eCapture; f++)
-            for (u64 i = 0; (flow == eAll || flow == f) && MmSndDevs(i, &sd) == 0; i++) {
+            for (u64 i = 0; (flow == eAll || flow == f) && KCALL(MmSndDevs, i, &sd) == 0; i++) {
                 mmdev *d = ((sd.dirs >> f) & 1) && c->n < 32 ? get_dev(f, &sd, 0) : NULL;
                 if (d) c->d[c->n++] = d;
             }
@@ -1005,7 +1005,7 @@ static HRESULT WINAPI en_getdevice(devenum *e, const wchar *id, mmdev **out)
     char a[80]; w2a_(id, a, sizeof a);
     snd_dev sd;
     for (int f = 0; f < 2; f++)
-        for (u64 i = 0; MmSndDevs(i, &sd) == 0; i++) {
+        for (u64 i = 0; KCALL(MmSndDevs, i, &sd) == 0; i++) {
             char t[80];
             if (!((sd.dirs >> f) & 1)) continue;
             dev_id(f, &sd, t, sizeof t);
@@ -1070,8 +1070,8 @@ static HRESULT WINAPI ActivateAudioInterfaceAsync(const wchar *path, const IID *
     return E_NOTIMPL;
 }
 /* for Settings > Sound: the devices as the kernel lists them, and choosing the default one */
-static int WINAPI PortalsSoundDevice(int index, snd_dev *d) { return index >= 0 && d && MmSndDevs((u64)index, d) == 0; }
-static int WINAPI PortalsSetDefaultSound(int dir, u32 id) { return MmSndSetDef((u64)(dir != 0), (u64)id) == 0; }
+static int WINAPI PortalsSoundDevice(int index, snd_dev *d) { return index >= 0 && d && KCALL(MmSndDevs, KA(index), d) == 0; }
+static int WINAPI PortalsSetDefaultSound(int dir, u32 id) { return KCALL(MmSndSetDef, KA((dir != 0)), KA(id)) == 0; }
 
 #define E(n) { #n, (void *)n }
 static const export_t mmdevapi_exports[] = { E(PortalsSetDefaultSound), E(PortalsSoundDevice), E(ActivateAudioInterfaceAsync), E(DllCanUnloadNow), E(DllGetClassObject), { NULL, NULL } };

@@ -57,7 +57,24 @@ static inline s64 tls_time(void) { return tls_host_time_override ? tls_host_time
 void tls_random(void *buf, size_t n);           /* tests/net/tls: /dev/urandom (or a fixed stream) */
 #endif
 
+/* The few steps with 128-bit numbers that the big-number code needs; 32-bit compilers have no such type. */
+#ifdef __SIZEOF_INT128__
 typedef unsigned __int128 u128;
+static inline u64 mac64(u64 a, u64 b, u64 add, u64 *c) { u128 s = (u128)a * b + add + *c; *c = (u64)(s >> 64); return (u64)s; }     /* a * b + add + *c */
+#else
+static inline u64 mac64(u64 a, u64 b, u64 add, u64 *c)
+{
+    u64 al = (u32)a, ah = a >> 32, bl = (u32)b, bh = b >> 32, ll = al * bl, lh = al * bh, hl = ah * bl, hi = ah * bh;
+    u64 mid = (ll >> 32) + (u32)lh + (u32)hl, lo = mid << 32 | (u32)ll;
+    hi += (mid >> 32) + (lh >> 32) + (hl >> 32);
+    lo += add; hi += lo < add;
+    lo += *c; hi += lo < *c;
+    *c = hi;
+    return lo;
+}
+#endif
+static inline u64 adc64(u64 a, u64 b, u64 *c) { u64 s = a + b, r = s + *c; *c = (s < a) + (r < s); return r; }           /* a + b + *c */
+static inline u64 sbb64(u64 a, u64 b, u64 *br) { u64 d = a - b, r = d - *br; *br = (a < b) | (d < *br); return r; }      /* a - b - *br */
 
 static inline void tls_wipe(void *p, size_t n)
 {

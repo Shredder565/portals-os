@@ -1467,9 +1467,13 @@ static u64 k_ClassLong(HWND h, int i, int set, LONG_PTR v)
 static u64 k_Prop(int op, HWND h, const wchar *uname, HANDLE v)
 {
     wchar name[32];
-    if (IS_INTRES(uname) || ucopy_w(name, uname, 32) < 0) return 0;
+    if (!uname || (!IS_INTRES(uname) && ucopy_w(name, uname, 32) < 0)) return 0;
     u64 r = 0;
     W32_LOCK();
+    if (IS_INTRES(uname)) {                         /* an atom (all programs made with Delphi do that): the same property as under the atom's name */
+        const u32 atom = (u32)(ULONG_PTR)uname;
+        if (!clip_name(atom, name, 32)) { name[0] = '#'; for (int i = 0; i < 4; i++) name[1 + i] = (wchar)('a' + (atom >> (12 - 4 * i) & 15)); name[5] = 0; }
+    }
     if (!wnd_get(h) || (op != 1 && !uipi_allows(wnd_get(h), UIPI_CHANGE))) { W32_UNLOCK(); return 0; }
     for (prop **pp = &props; *pp; pp = &(*pp)->next)
         if ((*pp)->h == h && !wstricmp((*pp)->name, name)) {

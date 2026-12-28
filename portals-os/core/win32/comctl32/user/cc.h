@@ -59,7 +59,7 @@ static inline void cc_inval(HWND h) { InvalidateRect(h, NULL, TRUE); }
 static inline int cc_key(int vk) { return (SYS(NtKeyState, 0, vk) & 0x8000) != 0; }
 static inline void cc_setpos(HWND h, int x, int y, int cx, int cy, UINT flags)
 {
-    SYS(NtSetWindowPos, h, 0, (u64)(u32)x | (u64)(u32)y << 32, (u64)(u32)cx | (u64)(u32)cy << 32, flags);
+    SYS(NtSetWindowPos, h, 0, KA((u32)x) | KA((u32)y) << 32, KA((u32)cx) | KA((u32)cy) << 32, flags);
     deliver_sent();
 }
 static inline wchar *cc_wdup(const wchar *s)

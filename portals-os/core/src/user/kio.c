@@ -13,11 +13,10 @@
 
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define TRUE 1
 #define FALSE 0
 #define INVALID ((HANDLE)~0ull)
-#define U(x) ((u64)(x))
 
 USER_SYSCALL(k_io, 0x1F00);
 USER_SYSCALL(k_cancel, 0x1F01);
@@ -40,7 +39,7 @@ USER_SYSCALL(k_object, 0x1F12);
 USER_SYSCALL(k_times, 0x1F14);
 _Static_assert(KIO_IO == 0x1F00 && KIO_TIMES == 0x1F14, "system call numbers");
 
-#define CUR_PROCESS (~0ull)
+#define CUR_PROCESS (~0ull)                               /* (as the kernel takes it) */
 #define ST_PENDING 0x103u
 #define ST_BUFFER_OVERFLOW 0x80000005u
 static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
@@ -59,53 +58,53 @@ static u32 to8(const wchar *w, char *out, u32 size)
 }
 
 /* ---- handles ----------------------------------------------------------------------- */
-void kio_inherit(u64 h) { k_handle(h, U(1), U(1), U(0)); }
+void kio_inherit(u64 h) { KCALL(k_handle, h, U(1), U(1), U(0)); }
 u64 sys_dup_simple(u64 h, int inherit)
 {
     u64 out = 0;
-    return k_dup(CUR_PROCESS, h, CUR_PROCESS, U(&out), U(2), (u64)(inherit != 0) << 32) ? 0 : out;
+    return KCALL(k_dup, CUR_PROCESS, h, CUR_PROCESS, U(&out), U(2), KA((inherit != 0)) << 32) ? 0 : out;
 }
 static BOOL WINAPI SetHandleInformation(HANDLE h, DWORD mask, DWORD flags)
 {
     if (is_con(h)) return TRUE;
-    return result(k_handle(U(h), U(mask), U(flags), U(0)));
+    return result(KCALL(k_handle, U(h), U(mask), U(flags), U(0)));
 }
 static BOOL WINAPI GetHandleInformation(HANDLE h, DWORD *flags)
 {
     if (is_con(h)) { *flags = 1; return TRUE; }
-    return result(k_handle(U(h), U(0), U(0), U(flags)));
+    return result(KCALL(k_handle, U(h), U(0), U(0), U(flags)));
 }
 static BOOL WINAPI DuplicateHandle(HANDLE sp, HANDLE h, HANDLE dp, HANDLE *out, DWORD access, BOOL inherit, DWORD options)
 {
     if (is_con(h)) { if (out) *out = h; return TRUE; }
     u64 o = 0;
-    u64 st = k_dup(U(sp), U(h), U(dp), out ? U(&o) : U(0), U(options), U(access) | (u64)(inherit != 0) << 32);
+    u64 st = KCALL(k_dup, U(sp), U(h), U(dp), out ? U(&o) : U(0), U(options), U(access) | KA((inherit != 0)) << 32);
     if (st) return result(st);
     if (out) *out = (HANDLE)o;
     return TRUE;
 }
 
 /* ---- waiting and APCs ------------------------------------------------------------------ */
-typedef void (WINAPI *apc_fn)(u64, u64, u64);
-void kio_run_apcs(void) { u64 a[4]; while (k_apc_next(U(a))) ((apc_fn)a[0])(a[1], a[2], a[3]); }
+typedef void (WINAPI *apc_fn)(uptr, uptr, uptr);
+void kio_run_apcs(void) { u64 a[4]; while (KCALL(k_apc_next, U(a))) ((apc_fn)a[0])((uptr)a[1], (uptr)a[2], (uptr)a[3]); }
 u64 kio_wait(u64 n, const u64 *hs, int all, u32 ms, int alertable, u64 signal)
 {
-    u64 r = k_wait(n, U(hs), U(all), ms == 0xFFFFFFFFu ? ~0ull : U(ms), U(alertable), signal);
+    u64 r = KCALL(k_wait, n, U(hs), U(all), ms == 0xFFFFFFFFu ? ~0ull : U(ms), U(alertable), signal);
     if (r == 0xC0) kio_run_apcs();
     return r;
 }
-static DWORD WINAPI QueueUserAPC(void *fn, HANDLE thread, u64 arg) { return (DWORD)result(k_apc_queue(U(thread), U(fn), arg, U(0), U(0))); }
-static BOOL WINAPI QueueUserAPC2(void *fn, HANDLE thread, u64 arg, u32 flags) { (void)flags; return (BOOL)QueueUserAPC(fn, thread, arg); }
+static DWORD WINAPI QueueUserAPC(void *fn, HANDLE thread, uptr arg) { return (DWORD)result(KCALL(k_apc_queue, U(thread), U(fn), arg, U(0), U(0))); }
+static BOOL WINAPI QueueUserAPC2(void *fn, HANDLE thread, uptr arg, u32 flags) { (void)flags; return (BOOL)QueueUserAPC(fn, thread, arg); }
 
 /* ---- reading and writing ------------------------------------------------------------------ */
-typedef struct { u64 Internal, InternalHigh; u32 Offset, OffsetHigh; HANDLE hEvent; } OVERLAPPED;
-u64 sys_io(const kio_req *r) { return k_io(U(r)); }
+typedef struct { uptr Internal, InternalHigh; u32 Offset, OffsetHigh; HANDLE hEvent; } OVERLAPPED;
+u64 sys_io(const kio_req *r) { return KCALL(k_io, U(r)); }
 
 u32 kio_write_all(u64 h, const void *buf, u32 n)
 {
     const u8 *b = buf;
     while (n) {
-        u64 io[2] = { 0, 0 };
+        uptr io[2] = { 0, 0 };
         kio_req r = { .h = h, .iosb = U(io), .buf = U(b), .off = ~0ull, .len = n, .op = KIO_WRITE };
         u32 st = (u32)sys_io(&r);
         if (st) return kio_status_error(st);
@@ -116,7 +115,7 @@ u32 kio_write_all(u64 h, const void *buf, u32 n)
 }
 
 /* ReadFile / WriteFile on everything but the console (files.c). fn: a completion routine. */
-static void WINAPI completion_thunk(u64 ctx, u64 iosb, u64 zero)
+static void WINAPI completion_thunk(uptr ctx, uptr iosb, uptr zero)
 {
     (void)zero;
     OVERLAPPED *o = (OVERLAPPED *)iosb;
@@ -124,7 +123,7 @@ static void WINAPI completion_thunk(u64 ctx, u64 iosb, u64 zero)
 }
 BOOL kio_rw(HANDLE h, void *buf, u32 n, u32 *done, void *ovl, int write, void *fn)
 {
-    u64 io[2] = { 0, 0 };
+    uptr io[2] = { 0, 0 };
     OVERLAPPED *o = ovl;
     kio_req r = { .h = U(h), .iosb = U(io), .buf = U(buf), .off = ~0ull, .len = n, .op = write ? KIO_WRITE : KIO_READ };
     if (o) {
@@ -165,53 +164,53 @@ static BOOL WINAPI GetOverlappedResultEx(HANDLE h, void *ovl, DWORD *got, DWORD 
     return result((u32)*st);
 }
 static BOOL WINAPI GetOverlappedResult(HANDLE h, void *ovl, DWORD *got, BOOL wait) { return GetOverlappedResultEx(h, ovl, got, wait ? 0xFFFFFFFFu : 0, FALSE); }
-static BOOL WINAPI CancelIoEx(HANDLE h, void *ovl) { return result(k_cancel(U(h), U(ovl), U(0))); }
-static BOOL WINAPI CancelIo(HANDLE h) { u64 st = k_cancel(U(h), U(0), U(1)); return st == 0xC0000225u ? TRUE : result(st); }
+static BOOL WINAPI CancelIoEx(HANDLE h, void *ovl) { return result(KCALL(k_cancel, U(h), U(ovl), U(0))); }
+static BOOL WINAPI CancelIo(HANDLE h) { u64 st = KCALL(k_cancel, U(h), U(0), U(1)); return st == 0xC0000225u ? TRUE : result(st); }
 static BOOL WINAPI CancelSynchronousIo(HANDLE t) { (void)t; return fail(1168); }     /* ERROR_NOT_FOUND */
 
 /* ---- completion ports ------------------------------------------------------------------------ */
-static HANDLE WINAPI CreateIoCompletionPort(HANDLE file, HANDLE port, u64 key, DWORD threads)
+static HANDLE WINAPI CreateIoCompletionPort(HANDLE file, HANDLE port, uptr key, DWORD threads)
 {
     (void)threads;
     HANDLE p = port;
-    if (!p) { p = (HANDLE)k_port_create(U(0)); if (!p) { set_err(8); return NULL; } }
+    if (!p) { p = (HANDLE)KCALL(k_port_create, U(0)); if (!p) { set_err(8); return NULL; } }
     if (file == INVALID) { set_err(port ? 87 : 0); return port ? NULL : p; }
-    u64 st = k_port_assoc(U(file), U(p), key);
+    u64 st = KCALL(k_port_assoc, U(file), U(p), key);
     if (st) { if (!port) sys_close(U(p)); result(st); return NULL; }
     set_err(0);
     return p;
 }
-static BOOL WINAPI PostQueuedCompletionStatus(HANDLE port, DWORD n, u64 key, void *ovl) { return result(k_port_post(U(port), key, U(ovl), U(0), U(n))); }
-static BOOL WINAPI GetQueuedCompletionStatus(HANDLE port, DWORD *n, u64 *key, void **ovl, DWORD ms)
+static BOOL WINAPI PostQueuedCompletionStatus(HANDLE port, DWORD n, uptr key, void *ovl) { return result(KCALL(k_port_post, U(port), key, U(ovl), U(0), U(n))); }
+static BOOL WINAPI GetQueuedCompletionStatus(HANDLE port, DWORD *n, uptr *key, void **ovl, DWORD ms)
 {
     kio_packet k;
     u32 got = 0;
     *ovl = NULL;
-    u64 st = k_port_get(U(port), U(&k), U(1), ms == 0xFFFFFFFFu ? ~0ull : U(ms), U(0), U(&got));
+    u64 st = KCALL(k_port_get, U(port), U(&k), U(1), ms == 0xFFFFFFFFu ? ~0ull : U(ms), U(0), U(&got));
     if (st) return fail(st == 0x102 ? 258 : st == 0xC0000120u ? 735 : kio_status_error((u32)st));
     *n = (DWORD)k.info; *key = k.key; *ovl = (void *)k.ctx;
     if ((k.status >> 30) == 3 || (u32)k.status == ST_BUFFER_OVERFLOW) return fail(kio_status_error((u32)k.status));    /* the operation itself failed */
     return TRUE;
 }
-typedef struct { u64 key; void *ovl; u64 internal; DWORD bytes; } OVERLAPPED_ENTRY;
+typedef struct { uptr key; void *ovl; uptr internal; DWORD bytes; } OVERLAPPED_ENTRY;
 static BOOL WINAPI GetQueuedCompletionStatusEx(HANDLE port, OVERLAPPED_ENTRY *out, DWORD max, DWORD *n, DWORD ms, BOOL alertable)
 {
     kio_packet k[64];
     u32 got = 0;
     *n = 0;
-    u64 st = k_port_get(U(port), U(k), U(max < 64 ? max : 64), ms == 0xFFFFFFFFu ? ~0ull : U(ms), U(alertable != 0), U(&got));
+    u64 st = KCALL(k_port_get, U(port), U(k), U(max < 64 ? max : 64), ms == 0xFFFFFFFFu ? ~0ull : U(ms), U(alertable != 0), U(&got));
     if (st == 0xC0) { kio_run_apcs(); return fail(0xC0); }
     if (st) return fail(st == 0x102 ? 258 : st == 0xC0000120u ? 735 : kio_status_error((u32)st));
     for (u32 i = 0; i < got; i++) { out[i].key = k[i].key; out[i].ovl = (void *)k[i].ctx; out[i].internal = k[i].status; out[i].bytes = (DWORD)k[i].info; }
     *n = got;
     return TRUE;
 }
-static BOOL WINAPI SetFileCompletionNotificationModes(HANDLE h, u8 modes) { return result(k_modes(U(h), U(modes))); }
+static BOOL WINAPI SetFileCompletionNotificationModes(HANDLE h, u8 modes) { return result(KCALL(k_modes, U(h), U(modes))); }
 
 /* ---- pipes --------------------------------------------------------------------------------------- */
 u32 kio_pipe_pair(u64 out[2], u32 size, int inherit)
 {
-    u64 st = k_pipe(U(KP_ANON), U(out), U(size));
+    u64 st = KCALL(k_pipe, U(KP_ANON), U(out), U(size));
     if (st) return kio_status_error((u32)st);
     if (inherit) { kio_inherit(out[0]); kio_inherit(out[1]); }
     return 0;
@@ -243,7 +242,7 @@ static HANDLE WINAPI CreateNamedPipeA(const char *name, DWORD open, DWORD mode, 
     if (!n) { fail(123); return INVALID; }
     kio_pipe p = { .name = U(n), .open_mode = (open & 3) | (open & 0x40080000), .pipe_mode = mode & 7, .max_instances = max, .out_size = out, .in_size = in, .timeout = timeout };
     int pushed = se_sa_push(sa);
-    u64 st = k_pipe(U(KP_CREATE), U(&p));
+    u64 st = KCALL(k_pipe, U(KP_CREATE), U(&p));
     if (pushed) se_sa_pop();
     if (st) { result(st); return INVALID; }
     if (sa_inherits(sa)) kio_inherit(p.handle);
@@ -258,25 +257,25 @@ static HANDLE WINAPI CreateNamedPipeW(const wchar *name, DWORD open, DWORD mode,
     return CreateNamedPipeA(n, open, mode, max, out, in, timeout, sa);
 }
 /* CreateFile on a pipe's name (files.c): 0 or a Win32 error */
-u32 kio_pipe_open(const char *name, u32 access, u32 flags, u64 *h) { return kio_status_error((u32)k_pipe(U(KP_OPEN), U(name), U(access), U(flags), U(h))); }
-u32 kio_pipe_create(kio_pipe *p) { return (u32)k_pipe(U(KP_CREATE), U(p)); }
-u32 kio_pipe_name_of(u64 h, char *buf, u32 size) { return (u32)k_pipe(U(KP_NAME), h, U(buf), U(size)); }
-int kio_is_pipe(u64 h) { u32 o[8]; return k_pipe(U(KP_INFO), h, U(o)) == 0; }
-u32 kio_pipe_info(u64 h, u32 o[8]) { return (u32)k_pipe(U(KP_INFO), h, U(o)); }
-u32 kio_pipe_flush(u64 h) { return kio_status_error((u32)k_pipe(U(KP_FLUSH), h)); }
+u32 kio_pipe_open(const char *name, u32 access, u32 flags, u64 *h) { return kio_status_error((u32)KCALL(k_pipe, U(KP_OPEN), U(name), U(access), U(flags), U(h))); }
+u32 kio_pipe_create(kio_pipe *p) { return (u32)KCALL(k_pipe, U(KP_CREATE), U(p)); }
+u32 kio_pipe_name_of(u64 h, char *buf, u32 size) { return (u32)KCALL(k_pipe, U(KP_NAME), h, U(buf), U(size)); }
+int kio_is_pipe(u64 h) { u32 o[8]; return KCALL(k_pipe, U(KP_INFO), h, U(o)) == 0; }
+u32 kio_pipe_info(u64 h, u32 o[8]) { return (u32)KCALL(k_pipe, U(KP_INFO), h, U(o)); }
+u32 kio_pipe_flush(u64 h) { return kio_status_error((u32)KCALL(k_pipe, U(KP_FLUSH), h)); }
 static BOOL WINAPI ConnectNamedPipe(HANDLE h, void *ovl)
 {
     OVERLAPPED *o = ovl;
-    u64 io[2];
+    uptr io[2];
     kio_req r = { .h = U(h), .iosb = U(io), .off = ~0ull, .op = KIO_LISTEN };
     if (o) { o->Internal = ST_PENDING; o->InternalHigh = 0; r.iosb = U(o); r.ctx = U(o->hEvent) & 1 ? 0 : U(o); r.event = U(o->hEvent) & ~1ull; }
     return result(sys_io(&r));
 }
-static BOOL WINAPI DisconnectNamedPipe(HANDLE h) { return result(k_pipe(U(KP_DISCONNECT), U(h))); }
+static BOOL WINAPI DisconnectNamedPipe(HANDLE h) { return result(KCALL(k_pipe, U(KP_DISCONNECT), U(h))); }
 static BOOL WINAPI PeekNamedPipe(HANDLE h, void *buf, DWORD n, DWORD *read, DWORD *avail, DWORD *left)
 {
     u32 o[3] = { 0, 0, 0 };
-    u64 st = k_pipe(U(KP_PEEK), U(h), U(buf), U(n), U(o));
+    u64 st = KCALL(k_pipe, U(KP_PEEK), U(h), U(buf), U(n), U(o));
     if (st) return result(st);
     if (read) *read = o[0];
     if (avail) *avail = o[1];
@@ -287,18 +286,18 @@ static BOOL WINAPI WaitNamedPipeA(const char *name, DWORD ms)
 {
     const char *n = name ? kio_pipe_name(name) : NULL;
     if (!n) return fail(123);
-    return result(k_pipe(U(KP_WAIT), U(n), ms == 0xFFFFFFFFu ? ~0ull : U(ms)));
+    return result(KCALL(k_pipe, U(KP_WAIT), U(n), ms == 0xFFFFFFFFu ? ~0ull : U(ms)));
 }
 static BOOL WINAPI WaitNamedPipeW(const wchar *name, DWORD ms) { char n[600]; u32 e = to8(name, n, sizeof n); return e ? fail(e) : WaitNamedPipeA(n, ms); }
 static BOOL WINAPI SetNamedPipeHandleState(HANDLE h, const DWORD *mode, const DWORD *max, const DWORD *timeout)
 {
     (void)max; (void)timeout;
-    return mode ? result(k_pipe(U(KP_SET_STATE), U(h), U(*mode))) : TRUE;
+    return mode ? result(KCALL(k_pipe, U(KP_SET_STATE), U(h), U(*mode))) : TRUE;
 }
 static BOOL WINAPI GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out, DWORD *in, DWORD *max)
 {
     u32 o[8];
-    u64 st = k_pipe(U(KP_INFO), U(h), U(o));
+    u64 st = KCALL(k_pipe, U(KP_INFO), U(h), U(o));
     if (st) return result(st);
     if (flags) *flags = o[0];
     if (out) *out = o[2];
@@ -309,7 +308,7 @@ static BOOL WINAPI GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out, DWORD *i
 static BOOL WINAPI GetNamedPipeHandleStateW(HANDLE h, DWORD *state, DWORD *inst, DWORD *max, DWORD *to, wchar *user, DWORD n)
 {
     u32 o[8];
-    u64 st = k_pipe(U(KP_INFO), U(h), U(o));
+    u64 st = KCALL(k_pipe, U(KP_INFO), U(h), U(o));
     if (st) return result(st);
     if (state) *state = o[1];
     if (inst) *inst = o[5];
@@ -321,7 +320,7 @@ static BOOL WINAPI GetNamedPipeHandleStateW(HANDLE h, DWORD *state, DWORD *inst,
 static BOOL WINAPI GetNamedPipeClientProcessId(HANDLE h, u32 *pid)
 {
     u32 o[8];
-    u64 st = k_pipe(U(KP_INFO), U(h), U(o));
+    u64 st = KCALL(k_pipe, U(KP_INFO), U(h), U(o));
     if (st) return result(st);
     *pid = o[7];
     return TRUE;
@@ -355,7 +354,7 @@ static BOOL WINAPI CallNamedPipeW(const wchar *name, void *in, DWORD nin, void *
 static HANDLE WINAPI CreateWaitableTimerW(void *sa, BOOL manual, const wchar *name)
 {
     (void)name;                                               /* (names are not shared between processes yet) */
-    u64 h = k_timer(U(KT_CREATE), U(manual != 0));
+    u64 h = KCALL(k_timer, U(KT_CREATE), U(manual != 0));
     if (h && sa_inherits(sa)) kio_inherit(h);
     set_err(h ? 0 : 8);
     return (HANDLE)h;
@@ -367,50 +366,55 @@ static BOOL WINAPI SetWaitableTimer(HANDLE h, const s64 *due, long period, void 
 {
     (void)resume;
     if (!due || period < 0) return fail(87);
-    return result(k_timer(U(KT_SET), U(h), U(*due), U((u32)period), U(fn), U(arg)));
+    return result(KCALL(k_timer, U(KT_SET), U(h), U(*due), U((u32)period), U(fn), U(arg)));
 }
 static BOOL WINAPI SetWaitableTimerEx(HANDLE h, const s64 *due, long period, void *fn, void *arg, void *wake, u32 tolerable) { (void)wake; (void)tolerable; return SetWaitableTimer(h, due, period, fn, arg, FALSE); }
-static BOOL WINAPI CancelWaitableTimer(HANDLE h) { return result(k_timer(U(KT_CANCEL), U(h), U(0), U(0), U(0), U(0))); }
+static BOOL WINAPI CancelWaitableTimer(HANDLE h) { return result(KCALL(k_timer, U(KT_CANCEL), U(h), U(0), U(0), U(0), U(0))); }
 
 /* ---- contexts ------------------------------------------------------------------------------------------ */
-static BOOL WINAPI GetThreadContext(HANDLE t, CONTEXT_ *c) { return result(k_context(U(t), U(0), U(c))); }
-static BOOL WINAPI SetThreadContext(HANDLE t, const CONTEXT_ *c) { return result(k_context(U(t), U(1), U(c))); }
-u32 WINAPI NtGetContextThread(u64 t, CONTEXT_ *c) { return (u32)k_context(t, U(0), U(c)); }
-u32 WINAPI NtSetContextThread(u64 t, CONTEXT_ *c) { return (u32)k_context(t, U(1), U(c)); }
+#define CTX_OURS ON64(0, 2)                                                  /* the CONTEXT of our kind of program */
+static BOOL WINAPI GetThreadContext(HANDLE t, CONTEXT_ *c) { return result(KCALL(k_context, U(t), U(0 | CTX_OURS), U(c))); }
+#ifndef __i386__
+static BOOL WINAPI Wow64GetThreadContext(HANDLE t, CONTEXT32 *c) { return result(KCALL(k_context, U(t), U(2), U(c))); }
+static BOOL WINAPI Wow64SetThreadContext(HANDLE t, const CONTEXT32 *c) { return result(KCALL(k_context, U(t), U(3), U(c))); }
+#endif
+static BOOL WINAPI SetThreadContext(HANDLE t, const CONTEXT_ *c) { return result(KCALL(k_context, U(t), U(1 | CTX_OURS), U(c))); }
+u32 WINAPI NtGetContextThread(uptr t, CONTEXT_ *c) { return (u32)KCALL(k_context, t, U(0 | CTX_OURS), U(c)); }
+u32 WINAPI NtSetContextThread(uptr t, CONTEXT_ *c) { return (u32)KCALL(k_context, t, U(1 | CTX_OURS), U(c)); }
 
 /* ---- jobs -------------------------------------------------------------------------------------------------- */
-typedef struct { s64 PerProcessUserTimeLimit, PerJobUserTimeLimit; u32 LimitFlags, pad; u64 MinWs, MaxWs; u32 ActiveProcessLimit, pad2; u64 Affinity; u32 PriorityClass, SchedulingClass; } JOB_BASIC_LIMIT;
-typedef struct { JOB_BASIC_LIMIT b; u64 io[6]; u64 ProcessMemoryLimit, JobMemoryLimit, PeakProcess, PeakJob; } JOB_EXT_LIMIT;
+typedef struct { s64 PerProcessUserTimeLimit, PerJobUserTimeLimit; u32 LimitFlags; PAD64(pad) uptr MinWs, MaxWs; u32 ActiveProcessLimit; PAD64(pad2) uptr Affinity; u32 PriorityClass, SchedulingClass; } JOB_BASIC_LIMIT;
+typedef struct { JOB_BASIC_LIMIT b; u64 io[6]; uptr ProcessMemoryLimit, JobMemoryLimit, PeakProcess, PeakJob; } JOB_EXT_LIMIT;
 typedef struct { s64 user, kernel, puser, pkernel; u32 faults, total, active, terminated; } JOB_ACCOUNTING;
-_Static_assert(sizeof(JOB_BASIC_LIMIT) == 64 && sizeof(JOB_EXT_LIMIT) == 144 && sizeof(JOB_ACCOUNTING) == 48, "job structures");
+_Static_assert(sizeof(JOB_BASIC_LIMIT) == ON64(64, 48) && sizeof(JOB_EXT_LIMIT) == ON64(144, 112) && sizeof(JOB_ACCOUNTING) == 48, "job structures");
 static HANDLE WINAPI CreateJobObjectW(void *sa, const wchar *name)
 {
     (void)name;
-    u64 h = k_job(U(KJ_CREATE));
+    u64 h = KCALL(k_job, U(KJ_CREATE));
     if (h && sa_inherits(sa)) kio_inherit(h);
     set_err(h ? 0 : 8);
     return (HANDLE)h;
 }
 static HANDLE WINAPI CreateJobObjectA(void *sa, const char *name) { (void)name; return CreateJobObjectW(sa, NULL); }
-static BOOL WINAPI AssignProcessToJobObject(HANDLE j, HANDLE p) { return result(k_job(U(KJ_ASSIGN), U(j), U(p))); }
-static BOOL WINAPI TerminateJobObject(HANDLE j, u32 code) { return result(k_job(U(KJ_TERMINATE), U(j), U(code))); }
-static BOOL WINAPI IsProcessInJob(HANDLE p, HANDLE j, BOOL *in) { *in = (BOOL)k_job(U(KJ_IN), U(p), U(j)); return TRUE; }
+static BOOL WINAPI AssignProcessToJobObject(HANDLE j, HANDLE p) { return result(KCALL(k_job, U(KJ_ASSIGN), U(j), U(p))); }
+static BOOL WINAPI TerminateJobObject(HANDLE j, u32 code) { return result(KCALL(k_job, U(KJ_TERMINATE), U(j), U(code))); }
+static BOOL WINAPI IsProcessInJob(HANDLE p, HANDLE j, BOOL *in) { *in = (BOOL)KCALL(k_job, U(KJ_IN), U(p), U(j)); return TRUE; }
 static BOOL WINAPI SetInformationJobObject(HANDLE j, int cls, const void *info, DWORD len)
 {
     if ((cls == 2 && len >= sizeof(JOB_BASIC_LIMIT)) || (cls == 9 && len >= sizeof(JOB_EXT_LIMIT))) {
         const JOB_BASIC_LIMIT *b = info;                      /* kept: active processes, kill on close, breakaway; memory and time limits are not enforced */
-        return result(k_job(U(KJ_LIMITS), U(j), U(b->LimitFlags), U(b->ActiveProcessLimit)));
+        return result(KCALL(k_job, U(KJ_LIMITS), U(j), U(b->LimitFlags), U(b->ActiveProcessLimit)));
     }
-    if (cls == 7 && len >= 16) return result(k_job(U(KJ_PORT), U(j), ((const u64 *)info)[1], ((const u64 *)info)[0]));   /* key, port */
+    if (cls == 7 && len >= 2 * sizeof(uptr)) return result(KCALL(k_job, U(KJ_PORT), U(j), ((const uptr *)info)[1], ((const uptr *)info)[0]));   /* key, port */
     if (cls == 4 || cls == 15) return TRUE;                   /* UI restrictions, CPU rate */
     return fail(87);
 }
 static BOOL WINAPI QueryInformationJobObject(HANDLE j, int cls, void *info, DWORD len, DWORD *ret)
 {
     u64 v[8];
-    u64 st = k_job(U(KJ_QUERY), U(j), U(v));
+    u64 st = KCALL(k_job, U(KJ_QUERY), U(j), U(v));
     if (st) return result(st);
-    u32 need = cls == 1 ? 48 : cls == 8 ? 96 : cls == 2 ? 64 : cls == 9 ? 144 : cls == 3 ? 16 : 0;
+    u32 need = cls == 1 ? 48 : cls == 8 ? 96 : cls == 2 ? sizeof(JOB_BASIC_LIMIT) : cls == 9 ? sizeof(JOB_EXT_LIMIT) : cls == 3 ? 8 + sizeof(uptr) : 0;
     if (!need) return fail(87);
     if (ret) *ret = need;
     if (len < need) return fail(24);                          /* ERROR_BAD_LENGTH */
@@ -420,64 +424,70 @@ static BOOL WINAPI QueryInformationJobObject(HANDLE j, int cls, void *info, DWOR
         a->user = a->puser = (s64)v[5] * 10000; a->total = (u32)v[0]; a->active = (u32)v[1]; a->terminated = (u32)v[2];
     } else if (cls == 2 || cls == 9) { JOB_BASIC_LIMIT *b = info; b->LimitFlags = (u32)v[3]; b->ActiveProcessLimit = (u32)v[4]; }
     else {                                                    /* JobObjectBasicProcessIdList */
-        u32 pids[256], max = (len - 8) / 8, n = (u32)k_job(U(KJ_PIDS), U(j), U(pids), U(256));
+        u32 pids[256], max = (len - 8) / sizeof(uptr), n = (u32)KCALL(k_job, U(KJ_PIDS), U(j), U(pids), U(256));
         u32 k = n < max ? n : max;
         if (k > 256) k = 256;
         ((u32 *)info)[0] = n; ((u32 *)info)[1] = k;
-        for (u32 i = 0; i < k; i++) ((u64 *)info)[1 + i] = pids[i];
-        if (ret) *ret = 8 + 8 * k;
+        for (u32 i = 0; i < k; i++) ((uptr *)((u32 *)info + 2))[i] = pids[i];
+        if (ret) *ret = 8 + (u32)sizeof(uptr) * k;
         if (k < n) return fail(234);
     }
     return TRUE;
 }
 
 /* ---- memory of processes -------------------------------------------------------------------------------------- */
-static BOOL WINAPI ReadProcessMemory(HANDLE p, const void *at, void *buf, u64 n, u64 *done)
+static BOOL WINAPI ReadProcessMemory(HANDLE p, const void *at, void *buf, uptr n, uptr *done)
 {
-    u64 st = k_memory(U(p), U(KM_READ), U(at), U(buf), n);
+    u64 st = KCALL(k_memory, U(p), U(KM_READ), U(at), U(buf), n);
     if (done) *done = st ? 0 : n;
     return result(st);
 }
-static BOOL WINAPI WriteProcessMemory(HANDLE p, void *at, const void *buf, u64 n, u64 *done)
+static BOOL WINAPI WriteProcessMemory(HANDLE p, void *at, const void *buf, uptr n, uptr *done)
 {
-    u64 st = k_memory(U(p), U(KM_WRITE), U(at), U(buf), n);
+    u64 st = KCALL(k_memory, U(p), U(KM_WRITE), U(at), U(buf), n);
     if (st == 0x8000000Du) {                                  /* read-only pages: made writable for the moment, as Windows does */
         u32 old, o2;
-        if (!k_memory(U(p), U(KM_PROTECT), U(at), n, U(0x40), U(&old))) {
-            st = k_memory(U(p), U(KM_WRITE), U(at), U(buf), n);
-            k_memory(U(p), U(KM_PROTECT), U(at), n, U(old), U(&o2));
+        if (!KCALL(k_memory, U(p), U(KM_PROTECT), U(at), n, U(0x40), U(&old))) {
+            st = KCALL(k_memory, U(p), U(KM_WRITE), U(at), U(buf), n);
+            KCALL(k_memory, U(p), U(KM_PROTECT), U(at), n, U(old), U(&o2));
         }
     }
     if (done) *done = st ? 0 : n;
     return result(st);
 }
-static void *WINAPI VirtualAllocEx(HANDLE p, void *at, u64 n, DWORD type, DWORD prot)
+static void *WINAPI VirtualAllocEx(HANDLE p, void *at, uptr n, DWORD type, DWORD prot)
 {
     u64 a = U(at);
-    u64 st = k_memory(U(p), U(KM_ALLOC), U(&a), n, U(type & 0x3000), U(prot & 0x1FF));
+    u64 st = KCALL(k_memory, U(p), U(KM_ALLOC), U(&a), n, U(type & 0x3000), U(prot & 0x1FF));
     if (st) { result(st); return NULL; }
     return (void *)a;
 }
-static void *WINAPI VirtualAlloc2(HANDLE p, void *at, u64 n, DWORD type, DWORD prot, void *ext, u32 next)
+static void *WINAPI VirtualAlloc2(HANDLE p, void *at, uptr n, DWORD type, DWORD prot, void *ext, u32 next)
 {
     (void)ext;
     if (next || (type & 0x44000)) { set_err(87); return NULL; }      /* address requirements, placeholders: not here (programs fall back) */
     return VirtualAllocEx(p ? p : (HANDLE)CUR_PROCESS, at, n, type, prot);
 }
-static BOOL WINAPI VirtualFreeEx(HANDLE p, void *at, u64 n, DWORD type) { return result(k_memory(U(p), U(KM_FREE), U(at), n, U(type))); }
-static BOOL WINAPI VirtualProtectEx(HANDLE p, void *at, u64 n, DWORD prot, DWORD *old) { return result(k_memory(U(p), U(KM_PROTECT), U(at), n, U(prot), U(old))); }
-static u64 WINAPI VirtualQueryEx(HANDLE p, const void *at, void *m, u64 len)
+static BOOL WINAPI VirtualFreeEx(HANDLE p, void *at, uptr n, DWORD type) { return result(KCALL(k_memory, U(p), U(KM_FREE), U(at), n, U(type))); }
+static BOOL WINAPI VirtualProtectEx(HANDLE p, void *at, uptr n, DWORD prot, DWORD *old) { return result(KCALL(k_memory, U(p), U(KM_PROTECT), U(at), n, U(prot), U(old))); }
+int mbi_out(const u64 *k, void *out);                         /* kernel32.c */
+static uptr WINAPI VirtualQueryEx(HANDLE p, const void *at, void *m, uptr len)
 {
-    if (len < 48) { set_err(24); return 0; }
-    return result(k_memory(U(p), U(KM_QUERY), U(at), U(m))) ? 48 : 0;
+    u64 b[6];
+    if (len < ON64(48, 28)) { set_err(24); return 0; }
+    if (!result(KCALL(k_memory, U(p), U(KM_QUERY), U(at), U(b)))) return 0;
+    mbi_out(b, m);
+    return ON64(48, 28);
 }
-int kio_mapped_path(u64 p, u64 at, char *out, u32 size) { return k_memory(p, U(KM_PATH), at, U(out), U(size)) == 0; }
+/* 1: a process of a 32-bit program, -1: not a handle */
+int kproc_wow(HANDLE p) { const u64 r = KCALL(k_object, U(p)); return r ? (r & 4) != 0 : -1; }
+int kio_mapped_path(u64 p, u64 at, char *out, u32 size) { return KCALL(k_memory, p, U(KM_PATH), at, U(out), U(size)) == 0; }
 
 /* ---- times --------------------------------------------------------------------------------------------------------- */
 static BOOL times(HANDLE h, u64 *c, u64 *e, u64 *k, u64 *u)
 {
     u64 v[4];
-    if (!result(k_times(U(h), U(v)))) return FALSE;
+    if (!result(KCALL(k_times, U(h), U(v)))) return FALSE;
     if (c) *c = v[0];
     if (e) *e = v[1];
     if (k) *k = v[2];
@@ -500,6 +510,9 @@ static const export_t kio_exports[] = {
     E(CreateJobObjectA), E(CreateJobObjectW), E(AssignProcessToJobObject), E(TerminateJobObject), E(IsProcessInJob),
     E(SetInformationJobObject), E(QueryInformationJobObject), E(ReadProcessMemory), E(WriteProcessMemory), E(VirtualAllocEx),
     E(VirtualAlloc2), E(VirtualFreeEx), E(VirtualProtectEx), E(VirtualQueryEx), E(GetProcessTimes), E(GetThreadTimes),
+#ifndef __i386__
+    E(Wow64GetThreadContext), E(Wow64SetThreadContext),
+#endif
     { NULL, NULL }
 };
 USER_DLL(kio_k32, "kernel32.dll", kio_exports);

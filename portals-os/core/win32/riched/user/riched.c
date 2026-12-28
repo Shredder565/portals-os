@@ -51,7 +51,7 @@ static void decode(const u8 *b, size_t n, int rtf, int uni, u32 cp, out *o)
 }
 static void place(HWND h, const wchar *s, int selection) { if (selection) CALL(0xC2, 0, s); else { CALL(WM_SETTEXT, 0, s); CALL(0xB1, 0, 0); } }
 #pragma pack(push, 4)
-typedef struct { u64 cookie; DWORD err; DWORD (WINAPI *cb)(u64, u8 *, LONG, LONG *); } EDITSTREAM_;
+typedef struct { uptr cookie; DWORD err; DWORD (WINAPI *cb)(uptr, u8 *, LONG, LONG *); } EDITSTREAM_;
 #pragma pack(pop)
 static LRESULT stream_in(HWND h, UINT f, EDITSTREAM_ *es)
 {
@@ -117,7 +117,7 @@ static LRESULT find(HWND h, UINT f, u8 *p, int wide, int ex)        /* FINDTEXT(
 #define SAME(i) ({ int j_ = 0; for (; j_ < k; j_++) { wchar x = s[(i) + j_], y = t[j_]; if (!(f & 4)) { if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; } if (x != y) break; } j_ == k; })
     if (k) { if (down) { for (int i = lo; i + k <= hi && r < 0; i++) if (SAME(i)) r = i; } else for (int i = hi - k; i >= lo && r < 0; i--) if (SAME(i)) r = i; }
 #undef SAME
-    const int e = r < 0 ? -1 : to_rich(s, n, r); if (ex) { g[4] = e; g[5] = e < 0 ? -1 : e + k; }
+    const int e = r < 0 ? -1 : to_rich(s, n, r); if (ex) { g += 2 + sizeof(void *) / 4; g[0] = e; g[1] = e < 0 ? -1 : e + k; }
     proc_free(s);
     return e;
 }

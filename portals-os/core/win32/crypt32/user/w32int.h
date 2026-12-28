@@ -15,9 +15,9 @@ typedef u32 DWORD;
 typedef int LONG;
 typedef u16 WORD;
 typedef u8 BYTE;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 typedef wchar WCHAR;
-typedef u64 ULONG_PTR, DWORD_PTR, SIZE_T;
+typedef uptr ULONG_PTR, DWORD_PTR, SIZE_T;
 typedef long HRESULT;
 typedef DWORD SECURITY_STATUS;
 #define TRUE 1

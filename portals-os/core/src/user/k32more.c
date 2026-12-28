@@ -9,7 +9,7 @@
 
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define E_PARAM 87
 #define E_SMALL 122
 #define E_NOTSUP 50
@@ -39,29 +39,30 @@ static BOOL WINAPI SetSystemTimeAdjustment(DWORD adj, BOOL off) { (void)adj; if 
 
 /* ==== modules of a process (the list in its PEB) ============================ */
 typedef struct { u64 base; u32 size; u64 entry; wchar path[261]; } modinfo;
-static int is_self(HANDLE p) { return p == (HANDLE)~0ull || (u32)sys_get_id((u64)p) == cur->pid; }
+static int is_self(HANDLE p) { return p == (HANDLE)~0ull || (u32)sys_get_id(KA(p)) == cur->pid; }
 static BOOL peek(HANDLE p, u64 at, void *b, u64 n)
 {
     if (is_self(p)) { memcpy(b, (void *)at, n); return 1; }
-    u64 got = 0;
-    return ((BOOL (WINAPI *)(HANDLE, u64, void *, u64, u64 *))k32("ReadProcessMemory"))(p, at, b, n, &got) && got == n;
+    uptr got = 0;
+    return ((BOOL (WINAPI *)(HANDLE, uptr, void *, uptr, uptr *))k32("ReadProcessMemory"))(p, (uptr)at, b, (uptr)n, &got) && got == n;
 }
 static int mod_nth(HANDLE p, int idx, u64 want, modinfo *m)        /* the idx-th, or the one at base want */
 {
-    u64 peb = (u64)cur->peb, ldr, head, e;
+    enum { W = sizeof(uptr) };                /* (of processes of our own kind: the layouts are ours) */
+    uptr peb = (uptr)cur->peb, ldr, head, e;
     if (!is_self(p)) {
-        u64 pbi[6];
+        uptr pbi[6];
         typedef u32 (WINAPI *qip_fn)(HANDLE, u32, void *, u32, u32 *);
         qip_fn q = (qip_fn)find_export(find_dll("ntdll.dll"), "NtQueryInformationProcess");
-        if (!q || q(p, 0, pbi, 48, NULL)) return 0;
+        if (!q || q(p, 0, pbi, sizeof pbi, NULL) || !pbi[1]) return 0;
         peb = pbi[1];
     }
-    if (!peek(p, peb + 0x18, &ldr, 8) || !ldr) return 0;
-    head = ldr + 0x10;                         /* InLoadOrderModuleList */
-    if (!peek(p, head, &e, 8)) return 0;
+    if (!peek(p, peb + PEB_LDR_AT, &ldr, W) || !ldr) return 0;
+    head = ldr + ON64(0x10, 0x0C);                        /* InLoadOrderModuleList */
+    if (!peek(p, head, &e, W)) return 0;
     for (int i = 0; e != head && i < 1024; i++) {
-        u64 v[12];                             /* LDR_DATA_TABLE_ENTRY up to FullDllName */
-        if (!peek(p, e, v, 0x58)) return 0;
+        uptr v[12];                            /* LDR_DATA_TABLE_ENTRY up to FullDllName */
+        if (!peek(p, e, v, 11 * W)) return 0;
         if (want ? v[6] == want : i == idx) {
             m->base = v[6]; m->entry = v[7]; m->size = (u32)v[8];
             u16 l = (u16)v[9];
@@ -74,23 +75,24 @@ static int mod_nth(HANDLE p, int idx, u64 want, modinfo *m)        /* the idx-th
     }
     return 0;
 }
-static BOOL WINAPI K32EnumProcessModules(HANDLE p, u64 *out, DWORD cb, DWORD *need)
+static BOOL WINAPI K32EnumProcessModules(HANDLE p, uptr *out, DWORD cb, DWORD *need)
 {
     modinfo m;
     int i = 0;
-    for (; mod_nth(p, i, 0, &m); i++) if ((DWORD)(i + 1) * 8 <= cb) out[i] = m.base;
+    for (; mod_nth(p, i, 0, &m); i++) if ((DWORD)(i + 1) * sizeof *out <= cb) out[i] = (uptr)m.base;
     if (!i) return fail(6);
-    if (need) *need = (DWORD)i * 8;
+    if (need) *need = (DWORD)(i * sizeof *out);
     return 1;
 }
-static BOOL WINAPI K32EnumProcessModulesEx(HANDLE p, u64 *out, DWORD cb, DWORD *need, DWORD f) { (void)f; return K32EnumProcessModules(p, out, cb, need); }
+static BOOL WINAPI K32EnumProcessModulesEx(HANDLE p, uptr *out, DWORD cb, DWORD *need, DWORD f) { (void)f; return K32EnumProcessModules(p, out, cb, need); }
 static BOOL mod_get(HANDLE p, u64 mod, modinfo *m) { return mod_nth(p, 0, mod, m) ? 1 : fail(6); }
-static BOOL WINAPI K32GetModuleInformation(HANDLE p, u64 mod, void *out, DWORD cb)
+static BOOL WINAPI K32GetModuleInformation(HANDLE p, uptr mod, void *out, DWORD cb)
 {
     modinfo m;
-    if (cb < 24) return fail(E_SMALL);
+    uptr *o = out;                             /* MODULEINFO: base, size, entry point */
+    if (cb < 3 * sizeof *o) return fail(E_SMALL);
     if (!mod_get(p, mod, &m)) return 0;
-    *(u64 *)out = m.base; *(u64 *)((u8 *)out + 8) = m.size; *(u64 *)((u8 *)out + 16) = m.entry;
+    o[0] = (uptr)m.base; o[1] = m.size; o[2] = (uptr)m.entry;
     return 1;
 }
 static DWORD by_image(HANDLE p, u64 mod, wchar *out, DWORD n, int base);
@@ -123,48 +125,49 @@ static DWORD by_image(HANDLE p, u64 mod, wchar *out, DWORD n, int base)
     if (base) { for (DWORD i = 0; i < k; i++) if (out[i] == '\\') s = i + 1; k -= s; memmove(out, out + s, (k + 1) * 2); }
     return k;
 }
-static DWORD WINAPI K32GetModuleBaseNameW(HANDLE p, u64 mod, wchar *out, DWORD n) { return mod_name(p, mod, out, n, 1); }
-static DWORD WINAPI K32GetModuleFileNameExW(HANDLE p, u64 mod, wchar *out, DWORD n) { return mod_name(p, mod, out, n, 0); }
-static DWORD WINAPI K32GetModuleBaseNameA(HANDLE p, u64 mod, char *out, DWORD n) { return mod_name_a(p, mod, out, n, 1); }
-static DWORD WINAPI K32GetModuleFileNameExA(HANDLE p, u64 mod, char *out, DWORD n) { return mod_name_a(p, mod, out, n, 0); }
+static DWORD WINAPI K32GetModuleBaseNameW(HANDLE p, uptr mod, wchar *out, DWORD n) { return mod_name(p, mod, out, n, 1); }
+static DWORD WINAPI K32GetModuleFileNameExW(HANDLE p, uptr mod, wchar *out, DWORD n) { return mod_name(p, mod, out, n, 0); }
+static DWORD WINAPI K32GetModuleBaseNameA(HANDLE p, uptr mod, char *out, DWORD n) { return mod_name_a(p, mod, out, n, 1); }
+static DWORD WINAPI K32GetModuleFileNameExA(HANDLE p, uptr mod, char *out, DWORD n) { return mod_name_a(p, mod, out, n, 0); }
 static BOOL WINAPI K32EmptyWorkingSet(HANDLE p) { (void)p; return 1; }
 
 /* ==== processors ============================================================ */
 static BOOL WINAPI GetLogicalProcessorInformationEx(DWORD rel, u8 *out, DWORD *len)
 {
     DWORD n = (DWORD)sys_proc_info(0), need = 0;
-    u64 all = n >= 64 ? ~0ull : (1ull << n) - 1;
+    uptr all = n >= 8 * sizeof(uptr) ? ~(uptr)0 : ((uptr)1 << n) - 1;
+    enum { CORE = ON64(48, 44), CACHE = ON64(56, 52), GROUP = ON64(80, 76) };        /* a GROUP_AFFINITY has 16 bytes, or 12 */
     u32 a, b, c, d, line = 64;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
     if ((b >> 8) & 255) line = ((b >> 8) & 255) * 8;
     if (!len || (rel > 7 && rel != 0xFFFF)) return fail(E_PARAM);
     for (int pass = 0; pass < 2; pass++) {
         DWORD at = 0;
-        if (rel == 0 || rel == 0xFFFF) for (DWORD i = 0; i < n; i++, at += 48) if (pass) {
-            memset(out + at, 0, 48);
-            *(u32 *)(out + at + 4) = 48; *(u16 *)(out + at + 30) = 1; *(u64 *)(out + at + 32) = 1ull << i;     /* PROCESSOR_RELATIONSHIP */
+        if (rel == 0 || rel == 0xFFFF) for (DWORD i = 0; i < n; i++, at += CORE) if (pass) {
+            memset(out + at, 0, CORE);
+            *(u32 *)(out + at + 4) = CORE; *(u16 *)(out + at + 30) = 1; *(uptr *)(out + at + 32) = (uptr)1 << i;     /* PROCESSOR_RELATIONSHIP */
         }
-        if (rel == 1 || rel == 0xFFFF) { if (pass) { memset(out + at, 0, 48); *(u32 *)(out + at) = 1; *(u32 *)(out + at + 4) = 48; *(u16 *)(out + at + 30) = 1; *(u64 *)(out + at + 32) = all; } at += 48; }     /* NUMA node 0 */
+        if (rel == 1 || rel == 0xFFFF) { if (pass) { memset(out + at, 0, CORE); *(u32 *)(out + at) = 1; *(u32 *)(out + at + 4) = CORE; *(u16 *)(out + at + 30) = 1; *(uptr *)(out + at + 32) = all; } at += CORE; }     /* NUMA node 0 */
         if (rel == 2 || rel == 0xFFFF) for (u32 i = 0; ; i++) {                                               /* caches: CPUID leaf 4 */
             __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
             if (a < 4) break;
             __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(4), "c"(i));
             u32 ty = a & 31, lv = (a >> 5) & 7;
             if (!ty || i > 8) break;
-            for (DWORD k = 0; k < (lv >= 3 ? 1 : n); k++, at += 56) if (pass) {
-                memset(out + at, 0, 56);
-                *(u32 *)(out + at) = 2; *(u32 *)(out + at + 4) = 56;
+            for (DWORD k = 0; k < (lv >= 3 ? 1 : n); k++, at += CACHE) if (pass) {
+                memset(out + at, 0, CACHE);
+                *(u32 *)(out + at) = 2; *(u32 *)(out + at + 4) = CACHE;
                 out[at + 8] = (u8)lv; out[at + 9] = (u8)((b >> 22) + 1); *(u16 *)(out + at + 10) = (u16)line;
                 *(u32 *)(out + at + 12) = ((b >> 22) + 1) * (((b >> 12) & 1023) + 1) * ((b & 4095) + 1) * (c + 1);
                 *(u32 *)(out + at + 16) = ty == 1 ? 2 : ty == 2 ? 1 : 0;                                      /* CacheData, CacheInstruction, CacheUnified */
-                *(u16 *)(out + at + 38) = 1; *(u64 *)(out + at + 40) = lv >= 3 ? all : 1ull << k;
+                *(u16 *)(out + at + 38) = 1; *(uptr *)(out + at + 40) = lv >= 3 ? all : (uptr)1 << k;
             }
         }
-        if (rel == 3 || rel == 0xFFFF) { if (pass) { memset(out + at, 0, 48); *(u32 *)(out + at) = 3; *(u32 *)(out + at + 4) = 48; *(u16 *)(out + at + 30) = 1; *(u64 *)(out + at + 32) = all; } at += 48; }
+        if (rel == 3 || rel == 0xFFFF) { if (pass) { memset(out + at, 0, CORE); *(u32 *)(out + at) = 3; *(u32 *)(out + at + 4) = CORE; *(u16 *)(out + at + 30) = 1; *(uptr *)(out + at + 32) = all; } at += CORE; }
         if (rel == 4 || rel == 0xFFFF) {                                                                     /* one group */
-            if (pass) { memset(out + at, 0, 80); *(u32 *)(out + at) = 4; *(u32 *)(out + at + 4) = 80; *(u16 *)(out + at + 8) = *(u16 *)(out + at + 10) = 1;
-                        out[at + 32] = out[at + 33] = (u8)n; *(u64 *)(out + at + 72) = all; }
-            at += 80;
+            if (pass) { memset(out + at, 0, GROUP); *(u32 *)(out + at) = 4; *(u32 *)(out + at + 4) = GROUP; *(u16 *)(out + at + 8) = *(u16 *)(out + at + 10) = 1;
+                        out[at + 32] = out[at + 33] = (u8)n; *(uptr *)(out + at + 72) = all; }
+            at += GROUP;
         }
         need = at;
         if (!pass && (!out || *len < need)) { *len = need; return fail(E_SMALL); }
@@ -179,7 +182,7 @@ static void WINAPI FlushProcessWriteBuffers(void)          /* every CPU that run
     u32 old;
     ulock(&l);
     if (!page) page = (void *)sys_vm_alloc(0, 4096, 0x3000, 4);
-    if (page) { *(volatile u8 *)page = 1; sys_vm_protect((u64)page, 4096, 1, &old); sys_vm_protect((u64)page, 4096, 4, &old); }
+    if (page) { *(volatile u8 *)page = 1; sys_vm_protect(KA(page), 4096, 1, &old); sys_vm_protect(KA(page), 4096, 4, &old); }
     uunlock(&l);
 }
 
@@ -196,13 +199,13 @@ static BOOL WINAPI DebugBreakProcess(HANDLE p) { (void)p; return fail(E_NOTSUP);
 static void WINAPI FatalExit(int c) { proc_exit(c); }
 
 /* ==== odds and ends ========================================================= */
-static HANDLE WINAPI CreateRemoteThreadEx(HANDLE p, void *sa, u64 stack, void *fn, void *arg, DWORD fl, void *attr, DWORD *tid)
+static HANDLE WINAPI CreateRemoteThreadEx(HANDLE p, void *sa, uptr stack, void *fn, void *arg, DWORD fl, void *attr, DWORD *tid)
 {
     (void)attr;
     if (!is_self(p)) { fail(E_NOTSUP); return NULL; }      /* only in the own process */
-    return ((HANDLE (WINAPI *)(void *, u64, void *, void *, DWORD, DWORD *))k32("CreateThread"))(sa, stack, fn, arg, fl, tid);
+    return ((HANDLE (WINAPI *)(void *, uptr, void *, void *, DWORD, DWORD *))k32("CreateThread"))(sa, stack, fn, arg, fl, tid);
 }
-static HANDLE WINAPI CreateRemoteThread(HANDLE p, void *sa, u64 stack, void *fn, void *arg, DWORD fl, DWORD *tid) { return CreateRemoteThreadEx(p, sa, stack, fn, arg, fl, NULL, tid); }
+static HANDLE WINAPI CreateRemoteThread(HANDLE p, void *sa, uptr stack, void *fn, void *arg, DWORD fl, DWORD *tid) { return CreateRemoteThreadEx(p, sa, stack, fn, arg, fl, NULL, tid); }
 static BOOL WINAPI CreateDirectoryExW(const wchar *tmpl, const wchar *name, void *sa) { (void)tmpl; return k32f_CreateDirectoryW(name, sa); }
 static BOOL WINAPI CreateDirectoryExA(const char *tmpl, const char *name, void *sa) { (void)tmpl; return k32f_CreateDirectoryA(name, sa); }
 static HANDLE WINAPI ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD fl)
@@ -229,7 +232,7 @@ static DWORD WINAPI GetLogicalDriveStringsA(DWORD n, char *o)
 }
 static u32 WINAPI SetHandleCount(u32 n) { return n; }
 static BOOL WINAPI GetProcessIoCounters(HANDLE p, u64 *c) { (void)p; if (!c) return fail(E_PARAM); memset(c, 0, 48); return 1; }     /* not counted yet */
-static void *WINAPI VirtualAllocExNuma(HANDLE p, void *a, u64 n, DWORD t, DWORD pr, DWORD node) { (void)node; return ((void *(WINAPI *)(HANDLE, void *, u64, DWORD, DWORD))k32("VirtualAllocEx"))(p, a, n, t, pr); }
+static void *WINAPI VirtualAllocExNuma(HANDLE p, void *a, uptr n, DWORD t, DWORD pr, DWORD node) { (void)node; return ((void *(WINAPI *)(HANDLE, void *, uptr, DWORD, DWORD))k32("VirtualAllocEx"))(p, a, n, t, pr); }
 static BOOL WINAPI GetNamedPipeHandleStateA(HANDLE h, DWORD *st, DWORD *inst, DWORD *mc, DWORD *to, char *user, DWORD un)
 {
     if (user) return fail(E_NOTSUP);
@@ -262,7 +265,7 @@ static HANDLE WINAPI FindFirstVolumeW(wchar *out, DWORD n)
     volfind *f = proc_alloc(sizeof *f);
     if (!f) { fail(8); return (HANDLE)~0ull; }
     f->sig = 0x4C4F5646; f->next = 0;
-    if (vol_next(f, out, n)) return f;
+    if (vol_next(f, out, n)) return (void *)f;
     proc_free(f);
     return (HANDLE)~0ull;
 }
@@ -293,7 +296,7 @@ static u64 root_len(const wchar *p)
     return p[0] == '\\' ? 1 : 0;
 }
 static s32 WINAPI PathCchSkipRoot(const wchar *p, const wchar **end) { u64 n = p ? root_len(p) : 0; if (!n || !end) return HR(E_PARAM); *end = p + n; return 0; }
-static s32 WINAPI PathCchCanonicalizeEx(wchar *out, u64 n, const wchar *in, DWORD fl)
+static s32 WINAPI PathCchCanonicalizeEx(wchar *out, uptr n, const wchar *in, DWORD fl)
 {
     (void)fl;
     if (!out || !n || !in) return HR(E_PARAM);
@@ -320,8 +323,8 @@ static s32 WINAPI PathCchCanonicalizeEx(wchar *out, u64 n, const wchar *in, DWOR
     out[k] = 0;
     return 0;
 }
-static s32 WINAPI PathCchCanonicalize(wchar *out, u64 n, const wchar *in) { return PathCchCanonicalizeEx(out, n, in, 0); }
-static s32 WINAPI PathCchCombineEx(wchar *out, u64 n, const wchar *a, const wchar *b, DWORD fl)
+static s32 WINAPI PathCchCanonicalize(wchar *out, uptr n, const wchar *in) { return PathCchCanonicalizeEx(out, n, in, 0); }
+static s32 WINAPI PathCchCombineEx(wchar *out, uptr n, const wchar *a, const wchar *b, DWORD fl)
 {
     if (!out || !n || (!a && !b)) return HR(E_PARAM);
     u64 la = a ? wcslen(a) : 0, lb = b ? wcslen(b) : 0, rb = b ? root_len(b) : 0;
@@ -338,8 +341,8 @@ static s32 WINAPI PathCchCombineEx(wchar *out, u64 n, const wchar *a, const wcha
     proc_free(t);
     return r;
 }
-static s32 WINAPI PathCchCombine(wchar *out, u64 n, const wchar *a, const wchar *b) { return PathCchCombineEx(out, n, a, b, 0); }
-static s32 WINAPI PathCchRemoveFileSpec(wchar *p, u64 n)
+static s32 WINAPI PathCchCombine(wchar *out, uptr n, const wchar *a, const wchar *b) { return PathCchCombineEx(out, n, a, b, 0); }
+static s32 WINAPI PathCchRemoveFileSpec(wchar *p, uptr n)
 {
     (void)n;
     if (!p) return HR(E_PARAM);
@@ -349,7 +352,7 @@ static s32 WINAPI PathCchRemoveFileSpec(wchar *p, u64 n)
     p[k] = 0;
     return k == l ? 1 : 0;
 }
-static s32 WINAPI PathCchAddBackslash(wchar *p, u64 n)
+static s32 WINAPI PathCchAddBackslash(wchar *p, uptr n)
 {
     u64 l = p ? wcslen(p) : 0;
     if (!p) return HR(E_PARAM);
@@ -379,10 +382,29 @@ static u64 WINAPI SymGetModuleBase64(HANDLE p, u64 a)
     return 0;
 }
 static u64 WINAPI SymLoadModuleExW(HANDLE p, HANDLE f, const wchar *img, const wchar *mod, u64 base, DWORD n, void *d, DWORD fl) { (void)p; (void)f; (void)img; (void)mod; (void)n; (void)d; (void)fl; return base; }
-static void *lookup_fe(u64 pc, u64 *base) { typedef void *(WINAPI *lf_fn)(u64, u64 *, void *); return ((lf_fn)find_export(find_dll("ntdll.dll"), "RtlLookupFunctionEntry"))(pc, base, NULL); }
+static void *lookup_fe(u64 pc, u64 *base) { if (ON64(0, 1)) return NULL; typedef void *(WINAPI *lf_fn)(u64, u64 *, void *); return ((lf_fn)find_export(find_dll("ntdll.dll"), "RtlLookupFunctionEntry"))(pc, base, NULL); }
 static void *WINAPI SymFunctionTableAccess64(HANDLE p, u64 a) { u64 b; (void)p; return lookup_fe(a, &b); }
 typedef struct { u64 off; u16 seg; u32 mode; } ADDR64_;
 typedef struct { ADDR64_ pc, ret, frame, stack, bstore; void *fte; u64 params[4]; BOOL far_, virt; u64 res[3]; } SFRAME;
+#ifdef __i386__
+/* 32-bit code: along the saved ebp */
+static BOOL WINAPI StackWalk64(DWORD mach, HANDLE p, HANDLE t, SFRAME *f, CONTEXT_ *c, void *rd, void *fta, void *gmb, void *tr)
+{
+    (void)t; (void)rd; (void)fta; (void)gmb; (void)tr;
+    if (mach != 0x14C || !is_self(p) || !f || !c) return fail(E_PARAM);
+    if (f->virt) {
+        u32 bp = c->Ebp;
+        if (bp < TEB_DEALLOC(teb()) || bp + 8 > TEB_STACK_BASE(teb()) || (bp & 3) || ((u32 *)bp)[0] <= bp) return 0;
+        c->Eip = ((u32 *)bp)[1]; c->Esp = bp + 8; c->Ebp = ((u32 *)bp)[0];
+    }
+    if (!c->Eip) return 0;
+    f->virt = 1;
+    f->pc.off = c->Eip; f->stack.off = c->Esp; f->frame.off = c->Ebp;
+    f->pc.mode = f->stack.mode = f->frame.mode = 3;
+    f->ret.off = 0;
+    return 1;
+}
+#else
 static BOOL WINAPI StackWalk64(DWORD mach, HANDLE p, HANDLE t, SFRAME *f, CONTEXT_ *c, void *rd, void *fta, void *gmb, void *tr)
 {
     (void)t; (void)rd; (void)fta; (void)gmb; (void)tr;
@@ -391,7 +413,7 @@ static BOOL WINAPI StackWalk64(DWORD mach, HANDLE p, HANDLE t, SFRAME *f, CONTEX
         u64 base, est;
         void *hd, *fe = lookup_fe(c->Rip, &base);
         typedef void *(WINAPI *vu_fn)(u32, u64, u64, void *, CONTEXT_ *, void **, u64 *, void *);
-        if (c->Rsp < *(u64 *)(teb() + 0x1478) || c->Rsp + 8 > *(u64 *)(teb() + 8)) return 0;
+        if (c->Rsp < TEB_DEALLOC(teb()) || c->Rsp + 8 > TEB_STACK_BASE(teb())) return 0;
         if (fe) ((vu_fn)find_export(find_dll("ntdll.dll"), "RtlVirtualUnwind"))(0, base, c->Rip, fe, c, &hd, &est, NULL);
         else { c->Rip = *(u64 *)c->Rsp; c->Rsp += 8; }
     }
@@ -402,6 +424,7 @@ static BOOL WINAPI StackWalk64(DWORD mach, HANDLE p, HANDLE t, SFRAME *f, CONTEX
     f->ret.off = 0;
     return 1;
 }
+#endif
 static BOOL WINAPI MiniDumpWriteDump(HANDLE p, DWORD pid, HANDLE f, DWORD t, void *a, void *b, void *c) { (void)p; (void)pid; (void)f; (void)t; (void)a; (void)b; (void)c; return fail(E_NOTSUP); }
 static DWORD WINAPI UnDecorateSymbolName(const char *s, char *o, DWORD n, DWORD fl) { (void)fl; if (!s || !o || !n) return fail(E_PARAM); DWORD k = 0; for (; s[k] && k + 1 < n; k++) o[k] = s[k]; o[k] = 0; return k; }
 static void *WINAPI ImageNtHeader(u8 *b) { return b && *(u16 *)b == 0x5A4D ? b + *(u32 *)(b + 0x3C) : NULL; }

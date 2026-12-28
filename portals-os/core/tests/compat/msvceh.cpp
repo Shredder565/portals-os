@@ -4,15 +4,15 @@
 extern "C" {
 int printf(const char *, ...);
 int strcmp(const char *, const char *);
-void *malloc(unsigned long long);
+void *malloc(__SIZE_TYPE__);
 void free(void *);
 __declspec(dllimport) void __stdcall ExitProcess(unsigned);
-__declspec(dllimport) void __stdcall RaiseException(unsigned long, unsigned long, unsigned long, const unsigned long long *);
+__declspec(dllimport) void __stdcall RaiseException(unsigned long, unsigned long, unsigned long, const __UINTPTR_TYPE__ *);
 int _fltused = 0;
 }
-void *operator new(unsigned long long n) { return malloc(n); }
+void *operator new(__SIZE_TYPE__ n) { return malloc(n); }
 void operator delete(void *p) noexcept { free(p); }
-void operator delete(void *p, unsigned long long) noexcept { free(p); }
+void operator delete(void *p, __SIZE_TYPE__) noexcept { free(p); }
 // the compiler's type descriptors point at type_info's virtual table, which is in Microsoft's static library
 extern "C" const void *const type_info_vft[2] __asm__("??_7type_info@@6B@") = { nullptr, nullptr };
 
@@ -35,7 +35,7 @@ __declspec(noinline) static void thrower(int k)
     case 2: throw Derived();
     case 3: throw new Derived();
     case 4: throw "text";
-    case 5: { const unsigned long long z[1] = { 0 }; RaiseException(0xE0001234, 0, 0, z); break; }
+    case 5: { const __UINTPTR_TYPE__ z[1] = { 0 }; RaiseException(0xE0001234, 0, 0, z); break; }
     }
 }
 __declspec(noinline) static int catcher(int k)

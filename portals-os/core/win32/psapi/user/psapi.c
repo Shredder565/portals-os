@@ -18,13 +18,13 @@
 
 typedef int BOOL;
 typedef unsigned int DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define MAXP 256
 #define SNAP_MAGIC 0x50414E53u
 typedef struct { u32 magic; int n, pos, mpos; u32 flags, pid; kproc_info p[1]; } snap;
 
 static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
-static u32 my_pid(void) { return (u32)*(u64 *)(teb() + 0x40); }
+static u32 my_pid(void) { return (u32)TEB_PID(teb()); }
 
 static kproc_info *take(int *n)
 {
@@ -44,7 +44,7 @@ static int find(u32 pid, kproc_info *out)
     proc_free(k);
     return ok;
 }
-static u32 pid_of(HANDLE h) { return h == (HANDLE)~0ull ? my_pid() : (u32)sys_get_id((u64)h); }
+static u32 pid_of(HANDLE h) { return h == (HANDLE)~0ull ? my_pid() : (u32)sys_get_id(KA(h)); }
 
 /* ---- toolhelp ---------------------------------------------------------------------- */
 static void remember(snap *s);
@@ -72,18 +72,18 @@ int toolhelp_close(void *h)
 {
     if (!h) return 0;
     for (int i = 0; i < MAXSNAP; i++)
-        if (live[i] == h && __sync_bool_compare_and_swap(&live[i], (snap *)h, NULL)) { ((snap *)h)->magic = 0; proc_free(h); return 1; }
+        if (live[i] == (void *)h && __sync_bool_compare_and_swap(&live[i], (snap *)h, NULL)) { ((snap *)h)->magic = 0; proc_free(h); return 1; }
     return 0;
 }
 static snap *snap_of(HANDLE h)
 {
-    for (int i = 0; h && i < MAXSNAP; i++) if (live[i] == h && ((snap *)h)->magic == SNAP_MAGIC) return h;
+    for (int i = 0; h && i < MAXSNAP; i++) if (live[i] == h && ((snap *)h)->magic == SNAP_MAGIC) return (void *)h;
     set_err(6);
     return NULL;
 }
-typedef struct { DWORD dwSize, cntUsage, th32ProcessID; u64 th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID;
+typedef struct { DWORD dwSize, cntUsage, th32ProcessID; uptr th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID;
                  int pcPriClassBase; DWORD dwFlags; wchar szExeFile[260]; } PROCESSENTRY32W_;
-typedef struct { DWORD dwSize, cntUsage, th32ProcessID; u64 th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID;
+typedef struct { DWORD dwSize, cntUsage, th32ProcessID; uptr th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID;
                  int pcPriClassBase; DWORD dwFlags; char szExeFile[260]; } PROCESSENTRY32A_;
 static void put_w(wchar *d, const char *s, int n) { size_t k = utf8_to_utf16(s, strlen(s), d, (size_t)n - 1); d[k] = 0; }
 static BOOL next_w(HANDLE h, PROCESSENTRY32W_ *e, int first)
@@ -142,19 +142,20 @@ static BOOL WINAPI K32EnumProcesses(DWORD *ids, DWORD cb, DWORD *needed)
     proc_free(k);
     return 1;
 }
-typedef struct { DWORD cb, PageFaultCount; u64 PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+typedef struct { DWORD cb, PageFaultCount; uptr PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
                  QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage; } PMC_EX;
+#define PMC_OLD ON64(72, 40)                       /* PROCESS_MEMORY_COUNTERS, without the last field */
 static BOOL WINAPI K32GetProcessMemoryInfo(HANDLE h, PMC_EX *out, DWORD cb)
 {
     kproc_info k;
-    if (!out || cb < 72) { set_err(24); return 0; }
+    if (!out || cb < PMC_OLD) { set_err(24); return 0; }
     if (!find(pid_of(h), &k)) { set_err(6); return 0; }
     PMC_EX m;
     memset(&m, 0, sizeof m);
-    m.cb = cb < sizeof m ? 72 : sizeof m;
+    m.cb = cb < sizeof m ? PMC_OLD : sizeof m;
     m.WorkingSetSize = m.PeakWorkingSetSize = k.ws_pages << 12;
     m.PagefileUsage = m.PeakPagefileUsage = m.PrivateUsage = k.commit_pages << 12;
-    memcpy(out, &m, cb < sizeof m ? 72 : sizeof m);
+    memcpy(out, &m, cb < sizeof m ? PMC_OLD : sizeof m);
     return 1;
 }
 static DWORD image_name(HANDLE h, wchar *buf, DWORD n, int base)
@@ -197,7 +198,7 @@ static BOOL WINAPI QueryFullProcessImageNameA(HANDLE h, DWORD flags, char *buf, 
     *n = r;
     return 1;
 }
-typedef struct { DWORD cb; u64 CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable, SystemCache, KernelTotal, KernelPaged,
+typedef struct { DWORD cb; uptr CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable, SystemCache, KernelTotal, KernelPaged,
                  KernelNonpaged, PageSize; DWORD HandleCount, ProcessCount, ThreadCount; } PERFINFO_;
 static BOOL WINAPI K32GetPerformanceInfo(PERFINFO_ *p, DWORD cb)
 {

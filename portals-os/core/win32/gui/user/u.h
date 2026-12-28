@@ -11,11 +11,37 @@
 
 /* System call stubs (Windows x64 convention: mov r10, rcx; mov eax, NR;
  * syscall). SYS(name, args...) passes up to six arguments as u64. */
+#ifdef __i386__
+#define GUI_SYSCALL(name, nr) \
+    u64 name(u64 a, u64 b, u64 c, u64 d, u64 e, u64 g) { return kcall(nr, (const u64[6]){ a, b, c, d, e, g }); }
+/* wow.c: structures with addresses in them, and whether the kernel writes to them */
+enum { GK_MSG = 1, GK_PAINT, GK_CW, GK_INFO, GK_CLASS, GK_SEND, GK_ULW, GK_TRAY, GK_APPBAR, GK_GLYPH, GK_TL, GK_BLT, GK_SCROLL, GK_DIB, GK_TEXT,
+       GK_OUT = 0x80, GK_BIG = 1308 };
+#define GK2_(type, k) type *: (k) | GK_OUT, const type *: (k)
+#define GK_(x) _Generic((x), GK2_(MSG, GK_MSG), GK2_(PAINTSTRUCT, GK_PAINT), GK2_(cw_args, GK_CW), GK2_(wnd_info, GK_INFO), GK2_(WNDCLASSEX_, GK_CLASS), \
+    GK2_(send_args, GK_SEND), GK2_(ulw_args, GK_ULW), GK2_(tray_item, GK_TRAY), GK2_(appbar_data, GK_APPBAR), GK2_(glyph_args, GK_GLYPH), \
+    GK2_(tl_args, GK_TL), GK2_(blt_args, GK_BLT), GK2_(scroll_args, GK_SCROLL), GK2_(dib_args, GK_DIB), GK2_(text_args, GK_TEXT), default: 0)
+typedef u64 (*gui_stub)(u64, u64, u64, u64, u64, u64);
+u64  gui_call(gui_stub f, u64 *args, const u8 *kind);
+#define TEB_SENDER (*(u32 *)(teb() + 0x1020))      /* MSG.sender of the message this thread got last */
+int  gui_get_object(HGDIOBJ h, int size, void *out);
+UINT gui_send_input(const void *in, UINT n);
+#define SYS_(f, a, b, c, d, e, g, ...) \
+    ((GK_(a) | GK_(b) | GK_(c) | GK_(d) | GK_(e) | GK_(g)) ? \
+     gui_call(f, (u64[6]){ KA(a), KA(b), KA(c), KA(d), KA(e), KA(g) }, (const u8[6]){ GK_(a), GK_(b), GK_(c), GK_(d), GK_(e), GK_(g) }) : \
+     f(KA(a), KA(b), KA(c), KA(d), KA(e), KA(g)))
+#else
 #define GUI_SYSCALL(name, nr) \
     __asm__(".text\n.globl " #name "\n" #name ":\n mov %rcx, %r10\n mov $" #nr ", %eax\n syscall\n ret\n"); \
     u64 name(u64, u64, u64, u64, u64, u64)
 #define SYS_(f, a, b, c, d, e, g, ...) f((u64)(a), (u64)(b), (u64)(c), (u64)(d), (u64)(e), (u64)(g))
+#endif
 #define SYS(...) SYS_(__VA_ARGS__, 0, 0, 0, 0, 0, 0)
+#ifdef __i386__
+#define MSG_SENDER(m) TEB_SENDER
+#else
+#define MSG_SENDER(m) ((m)->sender)
+#endif
 
 u64 NtRegisterClass(u64, u64, u64, u64, u64, u64);
 u64 NtUnregisterClass(u64, u64, u64, u64, u64, u64);
@@ -79,6 +105,7 @@ u64 NtMenuBar(u64, u64, u64, u64, u64, u64);
 u64 NtScrollBar(u64, u64, u64, u64, u64, u64);
 
 /* ---- user32.c ---- */
+int     list_windows(HWND parent, HWND *out, int max);   /* the children of a window (NULL: top-level windows): how many */
 int     wlen(const wchar *s);
 void    wcpy(wchar *d, const wchar *s, int n);
 int     wicmp(const wchar *a, const wchar *b);
@@ -88,6 +115,8 @@ wchar  *a2w_dup(const char *s);
 char   *w2a_dup(const wchar *s);
 LRESULT send_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 void    deliver_sent(void);
+/* the size of what ...WindowLongPtr reads or writes: a pointer in the window's extra bytes, all of the kernel's field for the indexes below 0 */
+#define LONGSIZE(i) ((i) >= 0 ? (int)sizeof(LONG_PTR) : 8)
 void    gui_log(const char *fmt, ...);
 LRESULT WINAPI DefWindowProcW(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 HWND    WINAPI CreateWindowExW(DWORD ex, const wchar *cls, const wchar *title, DWORD style, int x, int y, int cx, int cy,
@@ -134,11 +163,11 @@ LRESULT clip_portals_drag(HWND h, WPARAM wp, LPARAM lp);        /* WM_PORTALS_DR
 void    clip_fix_message(MSG *m);                               /* WM_DROPFILES token -> HDROP */
 extern LRESULT (*user_dd_hook)(HWND h, WPARAM wp, LPARAM lp);
 const char *clip_format_name(UINT f, char *buf, int n);
-void   *clip_galloc(size_t n);
-void   *clip_glock(void *h);
-void    clip_gunlock(void *h);
-size_t  clip_gsize(void *h);
-void    clip_gfree(void *h);
+HANDLE  clip_galloc(size_t n);
+void   *clip_glock(HANDLE h);
+void    clip_gunlock(HANDLE h);
+size_t  clip_gsize(HANDLE h);
+void    clip_gfree(HANDLE h);
 int     WINAPI GetSystemMetrics(int i);
 void    WINAPI PostQuitMessage(int code);
 BOOL    WINAPI PostMessageW(HWND h, UINT msg, WPARAM wp, LPARAM lp);

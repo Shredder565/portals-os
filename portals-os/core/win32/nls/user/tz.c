@@ -30,7 +30,7 @@ static int my_zone(tz_dyn *out, int fresh)                           /* -> index
     u32 now = (u32)tick_ms();
     s64 b = page_bias();
     if (fresh || !mine.at || now - mine.at > 1000 || b != mine.bias) {
-        nls_time(NT_TZ_GET, (u64)&mine.d, 0);
+        KCALL(nls_time, NT_TZ_GET, KA(&mine.d), 0);
         mine.zone = mine.d.key[0] && !mine.d.no_dst ? tz_find(mine.d.key) : -1;
         mine.bias = b; mine.at = now ? now : 1;
     }
@@ -77,7 +77,7 @@ static DWORD WINAPI GetTimeZoneInformation(tz_info *o)
     *o = d.i;
     return id;
 }
-static BOOL set_zone(const tz_dyn *d) { u64 e = nls_time(NT_TZ_SET, (u64)d, 0); mine.at = 0; return e ? fail((DWORD)e) : 1; }
+static BOOL set_zone(const tz_dyn *d) { u64 e = KCALL(nls_time, NT_TZ_SET, KA(d), 0); mine.at = 0; return e ? fail((DWORD)e) : 1; }
 static BOOL WINAPI SetDynamicTimeZoneInformation(const tz_dyn *d) { return d ? set_zone(d) : fail(87); }
 static BOOL WINAPI SetTimeZoneInformation(const tz_info *t)
 {
@@ -149,7 +149,7 @@ static int WINAPI PortalsTimeZone(int i, const char **key, const char **label, c
     if (i >= 0 && i < TZ_ZONES) { if (key) *key = tz_zones[i].key; if (label) *label = tz_zones[i].label; if (iana) *iana = tz_zones[i].iana; }
     return TZ_ZONES;
 }
-static u64 WINAPI PortalsClock(u32 op, u64 a) { return op >= NT_RTC && op <= NT_NTP_NOW ? nls_time(op, a, 0) : 87; }     /* ../tz.h NT_* */
+static u64 WINAPI PortalsClock(u32 op, u64 a) { return op >= NT_RTC && op <= NT_NTP_NOW ? KCALL(nls_time, op, a, 0) : 87; }     /* ../tz.h NT_* */
 
 #define E(f) { #f, (void *)f }
 static const export_t tz_exports[] = {

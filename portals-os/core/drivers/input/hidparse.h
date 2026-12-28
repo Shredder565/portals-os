@@ -16,7 +16,11 @@
  */
 #ifndef PORTALS_HIDPARSE_H
 #define PORTALS_HIDPARSE_H
+#ifdef PORTALS_USER_BUILD
+#include "../../src/user/user.h"
+#else
 #include "../../src/kapi.h"
+#endif
 
 #ifdef HIDPARSE_IMPL
 #define HID_API

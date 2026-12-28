@@ -146,11 +146,11 @@ static u64 new_obj(u32 magic, tls_privkey *k)
     if (!o) return 0;
     memset(o, 0, sizeof *o);
     o->magic = magic; o->k = k;
-    return (u64)o;
+    return (uptr)o;
 }
 u64 key_handle(tls_privkey *k) { return new_obj(NKEY_MAGIC, k); }
 
-static u32 WINAPI NCryptFreeObject(u64 h)
+static u32 WINAPI NCryptFreeObject(uptr h)
 {
     nobj *o = obj(h, NKEY_MAGIC);
     if (!o) o = obj(h, NPROV_MAGIC);
@@ -160,7 +160,7 @@ static u32 WINAPI NCryptFreeObject(u64 h)
     proc_free(o);
     return 0;
 }
-static u32 WINAPI NCryptOpenStorageProvider(u64 *h, const wchar *name, u32 flags)
+static u32 WINAPI NCryptOpenStorageProvider(uptr *h, const wchar *name, u32 flags)
 {
     (void)flags;
     if (!h) return NTE_INVALID_PARAMETER;
@@ -168,7 +168,7 @@ static u32 WINAPI NCryptOpenStorageProvider(u64 *h, const wchar *name, u32 flags
     if (name && !w_ieq(name, "Microsoft Software Key Storage Provider")) return 0x80090013;        /* NTE_BAD_PROVIDER: smart cards, TPM */
     return (*h = new_obj(NPROV_MAGIC, NULL)) ? 0 : NTE_NO_MEMORY;
 }
-static u32 WINAPI NCryptOpenKey(u64 prov, u64 *h, const wchar *name, u32 spec, u32 flags)
+static u32 WINAPI NCryptOpenKey(uptr prov, uptr *h, const wchar *name, u32 spec, u32 flags)
 {
     (void)spec; (void)flags;
     if (!obj(prov, NPROV_MAGIC)) return NTE_INVALID_HANDLE;
@@ -180,7 +180,7 @@ static u32 WINAPI NCryptOpenKey(u64 prov, u64 *h, const wchar *name, u32 spec, u
     memcpy(((nobj *)*h)->name, name, (w_len(name) + 1) * 2);
     return 0;
 }
-static u32 WINAPI NCryptDeleteKey(u64 h, u32 flags)
+static u32 WINAPI NCryptDeleteKey(uptr h, u32 flags)
 {
     (void)flags;
     nobj *o = obj(h, NKEY_MAGIC);
@@ -188,10 +188,10 @@ static u32 WINAPI NCryptDeleteKey(u64 h, u32 flags)
     if (!o->name[0] || key_delete(o->name)) return NTE_BAD_KEYSET;
     return NCryptFreeObject(h);
 }
-static BOOL WINAPI NCryptIsKeyHandle(u64 h) { return obj(h, NKEY_MAGIC) != NULL; }
+static BOOL WINAPI NCryptIsKeyHandle(uptr h) { return obj(h, NKEY_MAGIC) != NULL; }
 
 static int hash_named(const wchar *a) { return !a ? HASH_NONE : w_ieq(a, "SHA1") ? HASH_SHA1 : w_ieq(a, "SHA256") ? HASH_SHA256 : w_ieq(a, "SHA384") ? HASH_SHA384 : w_ieq(a, "SHA512") ? HASH_SHA512 : HASH_NONE; }
-static u32 WINAPI NCryptSignHash(u64 h, void *pad, const u8 *hash, u32 hl, u8 *out, u32 cb, u32 *res, u32 flags)
+static u32 WINAPI NCryptSignHash(uptr h, void *pad, const u8 *hash, u32 hl, u8 *out, u32 cb, u32 *res, u32 flags)
 {
     nobj *o = obj(h, NKEY_MAGIC);
     if (!o) return NTE_INVALID_HANDLE;
@@ -215,7 +215,7 @@ static u32 WINAPI NCryptSignHash(u64 h, void *pad, const u8 *hash, u32 hl, u8 *o
     if (*(const u32 *)((const u8 *)pad + 8) != hl) return NTE_NOT_SUPPORTED;         /* a salt as long as the hash */
     return rsa_pss_sign(k->rsa, id, hash, out) ? NTE_BAD_DATA : 0;
 }
-static u32 WINAPI NCryptGetProperty(u64 h, const wchar *prop, u8 *out, u32 cb, u32 *res, u32 flags)
+static u32 WINAPI NCryptGetProperty(uptr h, const wchar *prop, u8 *out, u32 cb, u32 *res, u32 flags)
 {
     (void)flags;
     nobj *o = obj(h, NKEY_MAGIC);
@@ -241,7 +241,7 @@ static u32 WINAPI NCryptGetProperty(u64 h, const wchar *prop, u8 *out, u32 cb, u
     memcpy(out, src, n);
     return 0;
 }
-static u32 WINAPI NCryptExportKey(u64 h) { return obj(h, NKEY_MAGIC) ? NTE_NOT_SUPPORTED : NTE_INVALID_HANDLE; }
+static u32 WINAPI NCryptExportKey(uptr h, uptr key, const wchar *type, void *params, u8 *out, u32 cb, u32 *res, u32 fl) { (void)key; (void)type; (void)params; (void)out; (void)cb; (void)res; (void)fl; return obj(h, NKEY_MAGIC) ? NTE_NOT_SUPPORTED : NTE_INVALID_HANDLE; }
 
 #define E(n) { #n, (void *)n }
 static const export_t ncrypt_exports[] = {

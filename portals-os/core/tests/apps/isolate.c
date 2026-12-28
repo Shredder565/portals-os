@@ -24,13 +24,28 @@ static int try_access(void (*fn)(void)) {
     if (__builtin_setjmp(jb) == 0) { fn(); return 0; }
     return 1;                                  /* the handler jumped back: it faulted */
 }
-static void rd_low(void)    { (void)*(volatile char *)0x100000; }               /* kernel identity map */
+#ifdef _WIN64
+#define LOW 0x100000                           /* the kernel's identity map */
+#define LOW2 0x200000
+#else
+#define LOW 0x1000                             /* (above 64 KB is the program's) */
+#define LOW2 0x2000
+#endif
+static void rd_low(void)    { (void)*(volatile char *)LOW; }
+#ifdef _WIN64
 static void wr_dmap(void)   { *(volatile char *)0xFFFF800000100000ull = 1; }   /* kernel direct map */
+#else
+static void wr_dmap(void)   { *(volatile char *)0xFFFF1000 = 1; }              /* the end of the 4 GB */
+#endif
 static void rd_kimg(void)   { (void)*(volatile long long *)0x80000000ull; }      /* framebuffer / below user space */
 static void do_cli(void)    { __asm__ volatile("cli"); }
 static void do_hlt(void)    { __asm__ volatile("hlt"); }
 static void do_wrmsr(void)  { __asm__ volatile("wrmsr" : : "c"(0x1B), "a"(0), "d"(0)); }
+#ifdef _WIN64
 static void do_mov_cr3(void){ __asm__ volatile("mov %%cr3, %%rax" ::: "rax"); }
+#else
+static void do_mov_cr3(void){ __asm__ volatile("mov %%cr3, %%eax" ::: "eax"); }
+#endif
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "victim")) {
@@ -48,7 +63,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         RemoveVectoredExceptionHandler(handle);
         if (faults != 7) return 3;
-        *(volatile int *)0x200000 = 0xBAD;     /* unhandled: only this process ends */
+        *(volatile int *)LOW2 = 0xBAD;     /* unhandled: only this process ends */
         return 4;
     }
     shared = 0x1234;

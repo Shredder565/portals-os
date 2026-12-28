@@ -215,7 +215,7 @@ static void WINAPI s3_wake_c(u64 arg)
     __asm__ volatile("mov %0, %%cr4" : : "r"(wake_cr4));
     __asm__ volatile("mov %0, %%cr0" : : "r"(wake_cr0));
     cpu_set_rsp0(current_thread()->kstack_top);
-    wrmsr(MSR_KERNEL_GS_BASE, current_thread()->teb);
+    thread_load_user(current_thread());
     __asm__ volatile("fninit; fxrstor %0" : : "m"(wake_fpu));
     tsc_forward();
     s3_wake_return(wake_rsp);

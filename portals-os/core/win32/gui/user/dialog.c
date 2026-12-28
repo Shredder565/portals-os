@@ -11,7 +11,7 @@
  * width / 4 and height / 8, like Windows). The dialog window is of class
  * "#32770" (DefDlgProc) unless the template names another; it keeps the
  * dialog procedure in its extra bytes (DWLP_DLGPROC, DWLP_MSGRESULT,
- * DWLP_USER at 8, 0, 16, like Windows x64). Controls: BUTTON, EDIT,
+ * DWLP_USER at 8, 0, 16, like Windows x64; at 4, 0, 8 for i386). Controls: BUTTON, EDIT,
  * STATIC (with SS_ICON / SS_BITMAP from resources), LISTBOX, COMBOBOX,
  * SCROLLBAR (controls2.c), the common controls (win32/comctl32) and every
  * class the program registered; a class that does not exist becomes an
@@ -27,8 +27,8 @@
 #define DS_CENTERMOUSE 0x1000
 #define DS_CONTROL 0x0400
 #define DWLP_MSGRESULT 0
-#define DWLP_DLGPROC 8
-#define DWLP_USER 16
+#define DWLP_DLGPROC ON64(8, 4)
+#define DWLP_USER ON64(16, 8)
 #define DLGWINDOWEXTRA 30
 #define WM_NEXTDLGCTL 0x0028
 #define DM_GETDEFID 0x0400
@@ -53,8 +53,8 @@ static int dlg_slot(HWND h, int make)
     return -1;
 }
 
-static LONG_PTR getl(HWND h, int i) { return (LONG_PTR)SYS(NtGetLong, h, (u64)(s64)i, 8); }
-static void setl(HWND h, int i, LONG_PTR v) { SYS(NtSetLong, h, (u64)(s64)i, v, 8, 1); }
+static LONG_PTR getl(HWND h, int i) { return (LONG_PTR)SYS(NtGetLong, h, KA((s64)i), LONGSIZE(i)); }
+static void setl(HWND h, int i, LONG_PTR v) { SYS(NtSetLong, h, KA((s64)i), v, LONGSIZE(i), 1); }
 
 /* ---- DefDlgProc ------------------------------------------------------------------- */
 static HWND first_tab(HWND dlg);
@@ -78,7 +78,7 @@ static LRESULT dlg_default(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case DM_GETDEFID: {
         HWND kids[128];
-        int n = (int)SYS(NtListWindows, h, kids, 128);
+        int n = list_windows(h, kids, 128);
         for (int i = 0; i < n; i++) {
             wnd_info w;
             if (SYS(NtWndInfo, kids[i], &w) && (w.style & 0xF) == BS_DEFPUSHBUTTON && (w.style & WS_CHILD)) {
@@ -178,7 +178,7 @@ static const u16 *align4(const u16 *p) { return (const u16 *)(((ULONG_PTR)p + 3)
 static HWND first_tab(HWND dlg)
 {
     HWND kids[128];
-    int n = (int)SYS(NtListWindows, dlg, kids, 128);
+    int n = list_windows(dlg, kids, 128);
     for (int i = 0; i < n; i++) {
         wnd_info w;
         if (SYS(NtWndInfo, kids[i], &w) && (w.style & WS_TABSTOP) && (w.style & WS_VISIBLE) && !(w.style & WS_DISABLED)) return kids[i];

@@ -128,8 +128,8 @@ static BOOL WINAPI SetWindowSubclass(HWND h, SUBCLASSPROC fn, UINT_PTR id, ULONG
         if (!s) return FALSE;
         memset(s, 0, sizeof *s);
         s->h = h;
-        s->orig = (WNDPROC)SYS(NtGetLong, h, (u64)(s64)-4, 8);
-        SYS(NtSetLong, h, (u64)(s64)-4, (u64)SubclassThunk, 8, 1);
+        s->orig = (WNDPROC)SYS(NtGetLong, h, KA((s64)-4), 8);
+        SYS(NtSetLong, h, KA((s64)-4), KA(SubclassThunk), 8, 1);
         s->depth = -1;
     }
     for (int i = 0; i < s->n; i++) if (s->s[i].fn == fn && s->s[i].id == id) { s->s[i].ref = ref; return TRUE; }
@@ -150,7 +150,7 @@ static BOOL WINAPI RemoveWindowSubclass(HWND h, SUBCLASSPROC fn, UINT_PTR id)
     for (int i = 0; i < s->n; i++) if (s->s[i].fn == fn && s->s[i].id == id) {
         memmove(&s->s[i], &s->s[i + 1], (size_t)(s->n - i - 1) * sizeof s->s[0]);
         s->n--;
-        if (!s->n && s->depth < 0) { SYS(NtSetLong, h, (u64)(s64)-4, (u64)s->orig, 8, 1); s->h = NULL; }
+        if (!s->n && s->depth < 0) { SYS(NtSetLong, h, KA((s64)-4), KA(s->orig), 8, 1); s->h = NULL; }
         return TRUE;
     }
     return FALSE;
@@ -572,7 +572,7 @@ static LRESULT WINAPI ProgressProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case PBM_GETSTATE: return p->state;
     case PBM_SETMARQUEE:
         p->marquee = wp != 0;
-        if (p->marquee) SYS(NtTimer, 0, h, 1, lp ? (u64)lp : 30, 0); else SYS(NtTimer, 1, h, 1);
+        if (p->marquee) SYS(NtTimer, 0, h, 1, lp ? KA(lp) : 30, 0); else SYS(NtTimer, 1, h, 1);
         cc_inval(h);
         return TRUE;
     default: return DefWindowProcW(h, msg, wp, lp);
@@ -794,8 +794,8 @@ static void ud_set_buddy(HWND h, ud_t *u, wnd_info *wi, HWND b)
     if (!b) return;
     if (wi->style & UDS_ARROWKEYS) {
         SYS(NtProp, 0, b, (const wchar *)L"PortalsUpDown", h);
-        u->buddy_proc = (WNDPROC)SYS(NtGetLong, b, (u64)(s64)-4, 8);
-        if (u->buddy_proc != BuddyProc) SYS(NtSetLong, b, (u64)(s64)-4, (u64)BuddyProc, 8, 1);
+        u->buddy_proc = (WNDPROC)SYS(NtGetLong, b, KA((s64)-4), 8);
+        if (u->buddy_proc != BuddyProc) SYS(NtSetLong, b, KA((s64)-4), KA(BuddyProc), 8, 1);
     }
     if (wi->style & (UDS_ALIGNRIGHT | UDS_ALIGNLEFT)) {
         RECT br;
@@ -1075,7 +1075,7 @@ static void tt_text(HWND h, tt_t *s, int i, wchar *out, int n)
 }
 static int tt_hit(tt_t *s, POINT sp)
 {
-    HWND under = (HWND)SYS(NtQuery, Q_FROMPOINT, 0, (u64)(u32)sp.x | (u64)(u32)sp.y << 32);
+    HWND under = (HWND)SYS(NtQuery, Q_FROMPOINT, 0, KA((u32)sp.x) | KA((u32)sp.y) << 32);
     for (int i = 0; i < s->n; i++) {
         if (s->t[i].flags & TTF_TRACK) continue;
         if (s->t[i].flags & TTF_IDISHWND) { if (under == (HWND)s->t[i].id) return i; continue; }

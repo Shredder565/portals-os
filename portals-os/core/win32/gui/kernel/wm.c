@@ -654,7 +654,7 @@ void wm_caret_get(int *x, int *y) { *x = caret_x; *y = caret_y; }
 int wm_cursor_kind_from_handle(HCURSOR h)
 {
     ULONG_PTR v = (ULONG_PTR)h;
-    if ((v & 0xFFFF0000) != 0x00C70000) return -1;
+    if ((v & 0xFFFF0000) != CURSOR_TAG) return -1;
     switch (v & 0xFFFF) {
     case 32512: return CUR_ARROW;  case 32513: return CUR_IBEAM;  case 32514: return CUR_WAIT;
     case 32515: return CUR_CROSS;  case 32516: return CUR_UPARROW; case 32642: return CUR_SIZENWSE;

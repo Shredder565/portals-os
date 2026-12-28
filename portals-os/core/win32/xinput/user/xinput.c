@@ -26,13 +26,13 @@ static u32 last_motors[4];
 static u32 slot_state(u32 i, pad_state *s)
 {
     if (i >= 4) return ERROR_BAD_ARGUMENTS_;
-    return XiGamepad((u64)PADOP_XINPUT, (u64)i, s, 0ull) ? ERROR_DEVICE_NOT_CONNECTED_ : 0;
+    return KCALL(XiGamepad, KA(PADOP_XINPUT), KA(i), s, 0ull) ? ERROR_DEVICE_NOT_CONNECTED_ : 0;
 }
 static int slot_info(u32 i, pad_info *inf)
 {
-    u64 id = i < 4 ? XiGamepad((u64)PADOP_XSLOT, (u64)i, 0ull, 0ull) : 0;
+    u64 id = i < 4 ? KCALL(XiGamepad, KA(PADOP_XSLOT), KA(i), 0ull, 0ull) : 0;
     if (!id) return 0;
-    for (u64 k = 0; XiGamepad((u64)PADOP_ENUM, k, inf, 0ull) == 0; k++) if (inf->id == (u32)(id - 1)) return 1;
+    for (u64 k = 0; KCALL(XiGamepad, KA(PADOP_ENUM), k, inf, 0ull) == 0; k++) if (inf->id == (u32)(id - 1)) return 1;
     return 0;
 }
 static u32 get_state(u32 i, XSTATE *st, u16 mask)
@@ -50,9 +50,9 @@ static u32 get_state(u32 i, XSTATE *st, u16 mask)
 static u32 WINAPI XInputGetState(u32 i, void *state) { return get_state(i, state, 0xF3FF); }
 static u32 motors(u32 i, u32 v)
 {
-    u64 id = XiGamepad((u64)PADOP_XSLOT, (u64)i, 0ull, 0ull);
+    u64 id = KCALL(XiGamepad, KA(PADOP_XSLOT), KA(i), 0ull, 0ull);
     if (!id) return ERROR_DEVICE_NOT_CONNECTED_;
-    XiGamepad((u64)PADOP_RUMBLE, id - 1, (u64)v, 0ull);
+    KCALL(XiGamepad, KA(PADOP_RUMBLE), id - 1, KA(v), 0ull);
     return 0;
 }
 static u32 WINAPI XInputSetState(u32 i, const void *vib)
@@ -172,7 +172,7 @@ const char *xinput_ordinal_name(const char *dll, u16 ord)
 }
 
 /* for Settings > Controllers: the kernel's list and states as they are (gamepad_abi.h) */
-static u64 WINAPI PortalsGamepad(u64 op, u64 a, void *b, u64 c) { return XiGamepad(op, a, b, c); }
+static uptr WINAPI PortalsGamepad(uptr op, uptr a, void *b, uptr c) { return KCALL(XiGamepad, op, a, b, c); }
 
 #define E(n) { #n, (void *)n }
 static const export_t xinput_exports[] = {

@@ -314,8 +314,9 @@ static int manifest_admin(const u8 *exe, u64 size)
     }
 }
 
-/* manifest: the program's RT_MANIFEST resource (image.c), NULL if it has none */
-u32 se_process_setup(process_t *p, token_t *tok, const u8 *manifest, u64 size)
+/* manifest: the program's RT_MANIFEST resource (image.c), NULL if it has none; old_setup: it looks like a setup program
+ * that does not know about elevation (process.c) - then an account that could be elevated is asked, as in Windows */
+u32 se_process_setup(process_t *p, token_t *tok, const u8 *manifest, u64 size, int old_setup)
 {
     if (!se_ready) { se_token_drop(tok); return 0; }
     if (!tok) {
@@ -324,7 +325,8 @@ u32 se_process_setup(process_t *p, token_t *tok, const u8 *manifest, u64 size)
         if (tok) tok->type = 1;
     }
     if (!tok) return 8;
-    if (!tok_elevated(tok) && manifest && manifest_admin(manifest, size)) { se_token_drop(tok); return ERROR_ELEVATION_REQUIRED; }
+    if (old_setup && manifest && find_bytes(manifest, size, "requestedExecutionLevel")) old_setup = 0;
+    if (!tok_elevated(tok) && (old_setup || (manifest && manifest_admin(manifest, size)))) { se_token_drop(tok); return ERROR_ELEVATION_REQUIRED; }
     p->token = tok;
     u8 sd[512];
     u32 len = default_sd(tok, 1, sd, sizeof sd);
@@ -593,10 +595,13 @@ static u64 sys_open_token(u64 h, u64 is_thread, u64 access, u64 uout, u64 a5, u6
     return e;
 }
 
+/* The answers have addresses in them: as wide as those of the program that asks. */
+static u32 ptr_size(void) { return current_process()->wow ? 4 : 8; }
+static void put_addr(u8 *at, u64 v) { if (ptr_size() == 4) *(u32 *)at = (u32)v; else *(u64 *)at = v; }
 static u32 put_sid_attr(u8 *tmp, u32 at, u32 *off, u64 base, const void *sid, u32 attr)
 {
-    *(u64 *)(tmp + at) = base + *off;
-    *(u32 *)(tmp + at + 8) = attr;
+    put_addr(tmp + at, base + *off);
+    *(u32 *)(tmp + at + ptr_size()) = attr;
     memcpy(tmp + *off, sid, se_sid_len(sid));
     *off += (se_sid_len(sid) + 7) & ~7u;
     return 0;
@@ -608,24 +613,25 @@ static u64 sys_token_query(u64 h, u64 cls, u64 ubuf, u64 len, u64 uret, u64 a6)
     if (!t) return ERROR_INVALID_HANDLE;
     u8 *tmp = kzalloc(2048);
     u32 need = 0, e = 0;
-    u64 base = ubuf;
+    const u64 base = ubuf;
+    const u32 ps = ptr_size();
     if (!tmp) { kobj_unref(&t->x.h); return 8; }
     switch (cls) {
-    case 1: need = 16; put_sid_attr(tmp, 0, &need, base, t->user, 0); break;             /* TokenUser */
+    case 1: need = 2 * ps; put_sid_attr(tmp, 0, &need, base, t->user, 0); break;             /* TokenUser */
     case 4: case 5: {                                                                     /* TokenOwner / TokenPrimaryGroup */
         const void *s = cls == 4 && t->admin && tok_elevated(t) ? (const void *)se_sid_admins : (const void *)t->user;
-        *(u64 *)tmp = base + 8;
+        put_addr(tmp, base + 8);
         memcpy(tmp + 8, s, se_sid_len(s));
         need = 8 + se_sid_len(s);
         break;
     }
     case 2: {                                                                             /* TokenGroups (+ the integrity label) */
-        u32 n = (u32)t->ngroups + 1, off = 8 + 16 * n;
+        u32 n = (u32)t->ngroups + 1, off = ps + 2 * ps * n;
         se_sid il;
         se_sid_build(&il, 16, 1, t->il);
         *(u32 *)tmp = n;
-        for (int i = 0; i < t->ngroups; i++) put_sid_attr(tmp, 8 + 16 * (u32)i, &off, base, t->gsid[i], t->gattr[i]);
-        put_sid_attr(tmp, 8 + 16 * (u32)t->ngroups, &off, base, &il, SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED);
+        for (int i = 0; i < t->ngroups; i++) put_sid_attr(tmp, ps + 2 * ps * (u32)i, &off, base, t->gsid[i], t->gattr[i]);
+        put_sid_attr(tmp, ps + 2 * ps * (u32)t->ngroups, &off, base, &il, SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED);
         need = off;
         break;
     }
@@ -646,7 +652,7 @@ static u64 sys_token_query(u64 h, u64 cls, u64 ubuf, u64 len, u64 uret, u64 a6)
         se_sd_view v;
         need = 8;
         if (sl && !se_sd_parse(sd, sl, &v) && v.dacl) {
-            *(u64 *)tmp = base + 8;
+            put_addr(tmp, base + 8);
             memcpy(tmp + 8, v.dacl, se_acl_size(v.dacl));
             need = 8 + se_acl_size(v.dacl);
         }
@@ -672,10 +678,10 @@ static u64 sys_token_query(u64 h, u64 cls, u64 ubuf, u64 len, u64 uret, u64 a6)
             made = l = tok_make_user(t->name, rid, 1, 0, t->logon_id);
         }
         if (!l) { e = 1312; break; }                                                      /* ERROR_NO_SUCH_LOGON_SESSION */
-        need = 8;
-        if (len >= 8) {
+        need = ps;
+        if (len >= ps) {
             token_t *d = tok_dup(l);
-            if (d) { d->type = 2; u64 hv = handle_add_access(current_process(), &d->x.h, se_map_token.all); *(u64 *)tmp = hv; kobj_unref(&d->x.h); e = hv ? 0 : 4; }
+            if (d) { d->type = 2; u64 hv = handle_add_access(current_process(), &d->x.h, se_map_token.all); put_addr(tmp, hv); kobj_unref(&d->x.h); e = hv ? 0 : 4; }
             else e = 8;
         }
         se_token_drop(made);
@@ -686,9 +692,9 @@ static u64 sys_token_query(u64 h, u64 cls, u64 ubuf, u64 len, u64 uret, u64 a6)
     case 25: {                                                                            /* TokenIntegrityLevel */
         se_sid il;
         se_sid_build(&il, 16, 1, t->il);
-        need = 16;
+        need = 2 * ps;
         put_sid_attr(tmp, 0, &need, base, &il, SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED);
-        need = 16 + se_sid_len(&il);
+        need = 2 * ps + se_sid_len(&il);
         break;
     }
     case 27: *(u32 *)tmp = 1; need = 4; break;                                            /* TokenMandatoryPolicy: NO_WRITE_UP */

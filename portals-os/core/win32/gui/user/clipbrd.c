@@ -28,7 +28,7 @@
 GUI_SYSCALL(NtClipboard, 0x10D0);
 GUI_SYSCALL(NtDragDrop, 0x10D1);
 
-typedef void *HGLOBAL;
+typedef khandle HGLOBAL;
 #define GMEM_MOVEABLE 2
 #define GMEM_ZEROINIT 0x40
 typedef HGLOBAL (WINAPI *galloc_fn)(UINT, size_t);

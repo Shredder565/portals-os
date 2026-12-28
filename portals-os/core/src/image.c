@@ -53,6 +53,14 @@ typedef struct {
     u32 LoaderFlags, NumberOfRvaAndSizes; data_dir dir[16];
 } opt_header64;
 typedef struct { u32 Signature; file_header fh; opt_header64 oh; } nt_headers;
+typedef struct {                               /* PE32: a 32-bit program */
+    u16 Magic; u8 MajorLinker, MinorLinker; u32 SizeOfCode, SizeOfInitData, SizeOfUninitData;
+    u32 AddressOfEntryPoint, BaseOfCode, BaseOfData, ImageBase, SectionAlignment, FileAlignment;
+    u16 MajorOS, MinorOS, MajorImage, MinorImage, MajorSubsys, MinorSubsys;
+    u32 Win32Version, SizeOfImage, SizeOfHeaders, CheckSum; u16 Subsystem, DllCharacteristics;
+    u32 SizeOfStackReserve, SizeOfStackCommit, SizeOfHeapReserve, SizeOfHeapCommit;
+    u32 LoaderFlags, NumberOfRvaAndSizes; data_dir dir[16];
+} opt_header32;
 typedef struct { char Name[8]; u32 VirtualSize, VirtualAddress, SizeOfRawData, PointerToRawData;
                  u32 PtrReloc, PtrLines; u16 NReloc, NLines; u32 Characteristics; } section_header;
 #pragma pack(pop)
@@ -78,6 +86,11 @@ struct image {
     const u8 *mem;                             /* its contents in memory */
     u64 fsize;
     u8 *hdr; u32 hdrsize, nt_off;
+    int is32;                                  /* PE32, i386 */
+    u16 fch, subsystem, dllch;                 /* what the headers say, whichever kind they are */
+    u32 entry, ndirs; data_dir dir[16];
+    u64 pref, stack_reserve;
+    u32 base_field, base_len;                  /* where ImageBase is (an RVA), and its size */
     int nsec; img_sec sec[MAX_SECTIONS];
     u32 size, npages;                          /* SizeOfImage, rounded up */
     u64 *pages;                                /* frame of each page, 0 = not in memory */
@@ -164,10 +177,9 @@ static u64 cached_page(image_t *im, u32 pg, int *err)
 static int reloc_load(image_t *im)                                /* 0, or a Win32 error */
 {
     if (im->relpage) return 0;
-    const nt_headers *nt = (const nt_headers *)(im->hdr + im->nt_off);
-    const data_dir *d = &nt->oh.dir[DIR_RELOC];
-    if (nt->fh.Characteristics & 1) return 193;                   /* IMAGE_FILE_RELOCS_STRIPPED */
-    u32 size = nt->oh.NumberOfRvaAndSizes > DIR_RELOC ? d->Size : 0;
+    const data_dir *d = &im->dir[DIR_RELOC];
+    if (im->fch & 1) return 193;                                  /* IMAGE_FILE_RELOCS_STRIPPED */
+    u32 size = im->ndirs > DIR_RELOC ? d->Size : 0;
     if (size > MAX_RELOC || (u64)d->VirtualAddress + size > im->size) return 193;
     u8 *r = kmalloc((u64)size + 16);
     u32 *map = kzalloc((u64)im->npages * sizeof *map);
@@ -190,13 +202,13 @@ static int reloc_load(image_t *im)                                /* 0, or a Win
 /* Does page pg change when the image moves? (a value may begin on the page before) */
 static int page_has_relocs(image_t *im, u32 pg)
 {
-    u32 field = im->nt_off + __builtin_offsetof(nt_headers, oh.ImageBase);
-    if (field / 4096 == pg || (field + 7) / 4096 == pg || im->relpage[pg]) return 1;
+    u32 field = im->base_field;
+    if (field / 4096 == pg || (field + im->base_len - 1) / 4096 == pg || im->relpage[pg]) return 1;
     if (!pg || !im->relpage[pg - 1]) return 0;
     const u8 *b = im->reloc + im->relpage[pg - 1] - 1;
     for (u32 i = 0, n = (*(u32 *)(b + 4) - 8) / 2; i < n; i++) {
         u16 e = ((const u16 *)(b + 8))[i];
-        if ((e >> 12) == 10 && (e & 4095) > 4088) return 1;
+        if (((e >> 12) == 10 && (e & 4095) > 4088) || ((e >> 12) == 3 && (e & 4095) > 4092)) return 1;
     }
     return 0;
 }
@@ -240,8 +252,8 @@ static int relocate_page(image_t *im, u32 pg, u8 *buf, s64 delta)
             o += (bsize + 3) & ~3u;
         }
     }
-    u32 field = im->nt_off + __builtin_offsetof(nt_headers, oh.ImageBase);        /* the header says where it is, like on Windows */
-    if (!err && (field / 4096 == pg || (field + 7) / 4096 == pg)) err = fix_value(im, pg, buf, field, 8, (u64)delta);
+    u32 field = im->base_field;                                   /* the header says where it is, like on Windows */
+    if (!err && (field / 4096 == pg || (field + im->base_len - 1) / 4096 == pg)) err = fix_value(im, pg, buf, field, im->base_len, (u64)delta);
     return err;
 }
 
@@ -357,27 +369,50 @@ static int image_parse(image_t *im, const char *name)
     memset(nt, 0, sizeof *nt);
     if (im->fsize < sizeof dos || read_at(im, 0, &dos, sizeof dos) || dos.e_magic != 0x5A4D) { kfree(nt); BAD("not an executable (no MZ header)"); }
     if (im->fsize < sizeof *nt || dos.e_lfanew > im->fsize - sizeof *nt || dos.e_lfanew > MAX_HEADERS || (dos.e_lfanew & 3) ||
-        read_at(im, dos.e_lfanew, nt, sizeof *nt)) { kfree(nt); BAD("bad PE header offset"); }
+        read_at(im, dos.e_lfanew, nt, sizeof *nt)) {
+        u16 sig = 0;
+        if (im->fsize >= sizeof dos && dos.e_lfanew < im->fsize - 2) read_at(im, dos.e_lfanew, &sig, 2);
+        kfree(nt);
+        if (sig == 0x454E) BAD("a 16-bit Windows program: they do not run on 64-bit systems");
+        BAD("bad PE header offset");
+    }
     file_header fh = nt->fh;
     opt_header64 oh = nt->oh;
+    opt_header32 o32 = *(const opt_header32 *)&nt->oh;
     u32 sig = nt->Signature;
     kfree(nt);
+    if ((u16)sig == 0x454E) BAD("a 16-bit Windows program: they do not run on 64-bit systems");
     if (sig != 0x00004550) BAD("no PE signature");
-    if (fh.Machine != 0x8664 || oh.Magic != 0x20B) BAD("not a 64-bit x86-64 program (machine 0x%x); only PE32+ x64 is supported", fh.Machine);
+    if (fh.Machine == 0x14C && oh.Magic == 0x10B) {
+        im->is32 = 1;
+        oh.AddressOfEntryPoint = o32.AddressOfEntryPoint; oh.ImageBase = o32.ImageBase;      /* (what lies elsewhere in this kind) */
+        oh.SizeOfStackReserve = o32.SizeOfStackReserve;
+        oh.NumberOfRvaAndSizes = o32.NumberOfRvaAndSizes; memcpy(oh.dir, o32.dir, sizeof oh.dir);
+        if (fh.Characteristics & 0x1000) BAD("a driver, not a program");
+    } else if (fh.Machine != 0x8664 || oh.Magic != 0x20B) BAD("a program for another processor (machine 0x%x)", fh.Machine);
     u32 sect = dos.e_lfanew + 24 + fh.SizeOfOptionalHeader, sa = oh.SectionAlignment, fa = oh.FileAlignment;
     if (!oh.SizeOfImage || oh.SizeOfImage > MAX_IMAGE || !oh.SizeOfHeaders || oh.SizeOfHeaders > im->fsize || oh.SizeOfHeaders > MAX_HEADERS ||
-        oh.SizeOfHeaders > oh.SizeOfImage || fh.SizeOfOptionalHeader < 112 || fh.NumberOfSections > MAX_SECTIONS ||
+        oh.SizeOfHeaders > oh.SizeOfImage || fh.SizeOfOptionalHeader < (im->is32 ? 96 : 112) || fh.NumberOfSections > MAX_SECTIONS ||
         (u64)sect + fh.NumberOfSections * sizeof(section_header) > oh.SizeOfHeaders ||
         !sa || (sa & (sa - 1)) || !fa || (fa & (fa - 1)) || fa > sa || oh.AddressOfEntryPoint >= oh.SizeOfImage) BAD("bad image size");
     im->hdrsize = oh.SizeOfHeaders;
     im->nt_off = dos.e_lfanew;
     im->npages = (oh.SizeOfImage + 4095) / 4096;
     im->size = im->npages * 4096;
+    im->fch = fh.Characteristics; im->subsystem = oh.Subsystem; im->dllch = oh.DllCharacteristics;
+    im->entry = oh.AddressOfEntryPoint; im->pref = oh.ImageBase; im->stack_reserve = oh.SizeOfStackReserve;
+    /* the directories there are: as many as the header says, and as fit into it */
+    u32 dirs_at = im->is32 ? 96 : 112, room = (fh.SizeOfOptionalHeader - dirs_at) / 8;
+    im->ndirs = oh.NumberOfRvaAndSizes > 16 ? 16 : oh.NumberOfRvaAndSizes;
+    if (im->ndirs > room) im->ndirs = room;
+    memcpy(im->dir, oh.dir, im->ndirs * sizeof(data_dir));
+    im->base_field = im->nt_off + 24 + (im->is32 ? 28 : 24);
+    im->base_len = im->is32 ? 4 : 8;
     im->hdr = kmalloc(im->hdrsize < sizeof(nt_headers) + dos.e_lfanew ? sizeof(nt_headers) + dos.e_lfanew : im->hdrsize);
     im->pages = kzalloc((u64)im->npages * 8);
     if (!im->hdr || !im->pages) return 8;
     if (read_at(im, 0, im->hdr, im->hdrsize)) return 30;             /* ERROR_READ_FAULT */
-    if (oh.NumberOfRvaAndSizes > 16) ((nt_headers *)(im->hdr + im->nt_off))->oh.NumberOfRvaAndSizes = 16;
+    if (oh.NumberOfRvaAndSizes > 16) *(u32 *)(im->hdr + im->nt_off + 24 + dirs_at - 4) = 16;
     const section_header *h = (const section_header *)(im->hdr + sect);
     u32 end = 0;
     for (int i = 0; i < fh.NumberOfSections; i++) {
@@ -429,24 +464,45 @@ int image_open(const char *path, const u8 *mem, u64 size, image_t **out)
 }
 
 /* ---- mapping ------------------------------------------------------------------------------- */
-int image_map(process_t *p, image_t *im, int is_exe, image_info *ii)
+/* Where a 32-bit program or DLL goes that says it may go anywhere (IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE): not always to the same
+ * place, so that nobody can know its addresses beforehand. 256 places for programs, 4096 for DLLs; 0 = no luck. */
+static u64 random_base(process_t *p, image_t *im, int is_exe)
+{
+    for (int tries = 0; tries < 8; tries++) {
+        u64 r = rdtsc_() * 0x9E3779B97F4A7C15ull >> 40, a = is_exe ? 0x00400000 + (r & 0xFF) * 0x10000 : 0x60000000 + (r & 0xFFF) * 0x10000;
+        a = uvm_alloc(p, WOW_BASE + a, im->size, MEM_RESERVE | MEM_COMMIT, 0x02, MEM_IMAGE);
+        if (a) return a;
+    }
+    return 0;
+}
+
+int image_is32(image_t *im) { return im->is32; }
+
+int image_map(process_t *p, image_t *im, int flags, image_info *ii)
 {
     const char *name = im->path;
+    int is_exe = flags & IMAGE_IS_EXE;
     for (const char *q = im->path; *q; q++) if (*q == '\\' || *q == '/' || *q == ':') name = q + 1;
-    const nt_headers *nt = (const nt_headers *)(im->hdr + im->nt_off);
-    if (is_exe && (nt->fh.Characteristics & 0x2000)) BAD("is a DLL, not a program");
-    if (is_exe && nt->oh.Subsystem != 3 && nt->oh.Subsystem != 2) BAD("subsystem %u is not a Windows program", nt->oh.Subsystem);
+    if (is_exe && (im->fch & 0x2000)) BAD("is a DLL, not a program");
+    if (is_exe && im->subsystem != 3 && im->subsystem != 2) BAD("subsystem %u is not a Windows program", im->subsystem);
+    if (im->is32 != p->wow && !(flags & IMAGE_ANY_KIND)) return 193;    /* a 32-bit DLL in a 64-bit program, or the other way round */
     struct image_view *v = kzalloc(sizeof *v);
     if (!v) return 8;
     /* at the preferred address if possible, else anywhere (needs relocations) */
-    u64 pref = nt->oh.ImageBase, base = 0;
-    if (pref >= user_min && pref + im->size <= USER_TOP && pref + im->size > pref && !(pref & 0xFFFF))
+    u64 pref = im->pref + (p->wow ? WOW_BASE : 0), base = 0;
+    if (p->wow && im->is32 && (im->dllch & 0x40) && !(im->fch & 1) && im->ndirs > DIR_RELOC && im->dir[DIR_RELOC].Size && !(flags & IMAGE_FIXED)) {
+        lock();
+        int e = reloc_load(im);
+        unlock();
+        if (!e) base = random_base(p, im, is_exe);
+    }
+    if (!base && pref >= p->va_min && pref + im->size <= p->va_max && pref + im->size > pref && !(pref & 0xFFFF))
         base = uvm_alloc(p, pref, im->size, MEM_RESERVE | MEM_COMMIT, 0x02, MEM_IMAGE);
     if (!base) {
         lock();
         int e = reloc_load(im);
         unlock();
-        if (e == 193) { kfree(v); BAD("cannot load at its preferred address 0x%llx and has no relocations", pref); }
+        if (e == 193) { kfree(v); BAD("cannot load at its preferred address 0x%llx and has no relocations", im->pref); }
         base = e ? 0 : uvm_alloc(p, 0, im->size, MEM_RESERVE | MEM_COMMIT, 0x02, MEM_IMAGE);
         if (!base) { kfree(v); kprintf("[portals] %s: out of memory\n", name); return e ? e : 8; }
     }
@@ -462,8 +518,10 @@ int image_map(process_t *p, image_t *im, int is_exe, image_info *ii)
     }
     ii->base = base;
     ii->size = im->size;
-    ii->entry = nt->oh.AddressOfEntryPoint ? base + nt->oh.AddressOfEntryPoint : 0;
-    ii->stack_reserve = nt->oh.SizeOfStackReserve;
+    ii->entry = im->entry ? base + im->entry : 0;
+    ii->stack_reserve = im->stack_reserve;
+    ii->is32 = im->is32;
+    ii->large = (im->fch & 0x20) != 0;
     return 0;
 }
 
@@ -517,10 +575,9 @@ static u32 rsrc_u32(image_t *im, u32 rva, int *bad)
 /* The program's RT_MANIFEST resource, kmalloc'd; NULL if it has none. */
 u8 *image_manifest(image_t *im, u32 *size)
 {
-    const nt_headers *nt = (const nt_headers *)(im->hdr + im->nt_off);
-    const data_dir *d = &nt->oh.dir[DIR_RESOURCE];
+    const data_dir *d = &im->dir[DIR_RESOURCE];
     *size = 0;
-    if (nt->oh.NumberOfRvaAndSizes <= DIR_RESOURCE || !d->Size) return NULL;
+    if (im->ndirs <= DIR_RESOURCE || !d->Size) return NULL;
     u8 *out = NULL;
     int bad = 0;
     lock();

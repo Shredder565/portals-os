@@ -54,7 +54,7 @@ typedef struct { const WCHAR *key; comp_t *c; const WCHAR *name, *ver; int attr,
 typedef struct txn txn;
 typedef struct session {
     obj o;
-    wdb *db; prop *p; int ui; WCHAR code[40]; int machine, installed, uninstalling, nested;
+    wdb *db; prop *p; int ui; WCHAR code[40]; int machine, installed, uninstalling, nested, x64;
     dir_t *dir; int ndir; feat_t *feat; int nfeat; comp_t *comp; int ncomp; file_t *file; int nfile;
     txn *tx; int own_tx; int inscript;                      /* between InstallInitialize and InstallFinalize */
     WCHAR *stream_src; int err, reboot, costed, depth; WCHAR *errtext; WCHAR *onlydata;

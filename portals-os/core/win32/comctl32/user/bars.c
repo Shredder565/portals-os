@@ -26,7 +26,7 @@ static void textrun(HDC dc, const RECT *r, u32 c, const wchar *t, UINT fmt)
 static void parent_client(HWND h, RECT *r) { HWND p = GetParent(h); memset(r, 0, sizeof *r); if (p) GetClientRect(p, r); }
 
 /* ==== ToolbarWindow32 ======================================================== */
-typedef struct { int iBitmap, idCommand; BYTE fsState, fsStyle; BYTE pad[6]; DWORD_PTR_ dwData; LONG_PTR iString; } TBBUTTON_;
+typedef struct { int iBitmap, idCommand; BYTE fsState, fsStyle; BYTE pad[ON64(6, 2)]; DWORD_PTR_ dwData; LONG_PTR iString; } TBBUTTON_;
 typedef struct { UINT cbSize; DWORD dwMask; int idCommand, iImage; BYTE fsState, fsStyle; WORD cx; DWORD_PTR_ lParam; void *pszText; int cchText; } TBBUTTONINFO_;
 typedef struct { NMHDR hdr; int iItem; TBBUTTON_ btn; int cchText; void *pszText; RECT rc; } NMTOOLBAR_;
 typedef struct { TBBUTTON_ b; wchar *text; int cx; RECT r; } tbtn;
@@ -441,7 +441,7 @@ static LRESULT WINAPI ToolbarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case 0x435: return (LRESULT)t->hotil;
     case 0x437: return (LRESULT)t->disil;
     case 0x432: t->std = 1; return 15;                        /* TB_LOADIMAGES */
-    case 0x438: SYS(NtSetLong, h, (u64)(s64)-16, (u64)((wi.style & 0xFFFF0000u) | (UINT)(lp & 0xFFFF)), 4, 1); tb_layout(h, t); cc_inval(h); return 0;
+    case 0x438: SYS(NtSetLong, h, KA((s64)-16), KA(((wi.style & 0xFFFF0000u) | (UINT)(lp & 0xFFFF))), 4, 1); tb_layout(h, t); cc_inval(h); return 0;
     case 0x439: return (LRESULT)(wi.style & 0xFFFF);
     case 0x43A: return (LRESULT)((u32)t->bw & 0xFFFF) | (LRESULT)t->bh << 16;
     case 0x43B: t->minw = x; t->maxw = y; tb_layout(h, t); cc_inval(h); return TRUE;

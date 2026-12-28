@@ -28,7 +28,7 @@ static int run_modal(HWND dlg, HWND owner, mstate *st)
             if (m.wParam == VK_RETURN) { send_msg(dlg, WM_COMMAND, 1, 0); continue; }
             if (m.wParam == VK_TAB) {
                 HWND kids[64], list[64], f = GetFocus();
-                int n = (int)SYS(NtListWindows, dlg, kids, 64), k = 0, cur = 0;
+                int n = list_windows(dlg, kids, 64), k = 0, cur = 0;
                 for (int i = 0; i < n; i++) { wnd_info w; if (SYS(NtWndInfo, kids[i], &w) && (w.style & WS_TABSTOP) && !(w.style & WS_DISABLED)) { if (kids[i] == f) cur = k; list[k++] = kids[i]; } }
                 if (k) SetFocus(list[(cur + ((SYS(NtKeyState, 0, VK_SHIFT) & 0x8000) ? k - 1 : 1)) % k]);
                 continue;
@@ -38,9 +38,9 @@ static int run_modal(HWND dlg, HWND owner, mstate *st)
         DispatchMessageW(&m);
     }
     if (owner_enabled && IsWindow(owner)) EnableWindow(owner, TRUE);
-    if (IsWindow(dlg)) { SYS(NtSetLong, dlg, (u64)(s64)-21, 0, 8, 1); DestroyWindow(dlg); }
+    if (IsWindow(dlg)) { SYS(NtSetLong, dlg, KA((s64)-21), 0, 8, 1); DestroyWindow(dlg); }
     if (owner && IsWindow(owner)) { SYS(NtFocus, FOC_SETACTIVE, owner); deliver_sent(); }
-    if (quit) SYS(NtPostMessage, 0, WM_QUIT, (u64)(s64)qc, 0, 2);
+    if (quit) SYS(NtPostMessage, 0, WM_QUIT, KA((s64)qc), 0, 2);
     return st->result;
 }
 static HWND make_dialog(const wchar *cls, WNDPROC proc, const wchar *title, HWND owner, int cw, int ch, void *state)
@@ -69,7 +69,7 @@ static HWND make_dialog(const wchar *cls, WNDPROC proc, const wchar *title, HWND
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     HWND h = CreateWindowExW(0, cls, title, WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, ww, wh, owner, NULL, NULL, NULL);
-    if (h) SYS(NtSetLong, h, (u64)(s64)-21, state, 8, 1);
+    if (h) SYS(NtSetLong, h, KA((s64)-21), state, 8, 1);
     return h;
 }
 static HWND child(HWND p, const char *cls, const char *text, DWORD style, int x, int y, int w, int h, int id)
@@ -109,7 +109,7 @@ static void SetWindowTextA_(HWND h, const char *a) { wchar w[32]; a2w(a, w, 32);
 static int edit_int(HWND h) { wchar w[16]; w[0] = 0; send_msg(h, WM_GETTEXT, 16, (LPARAM)w); int v = 0; for (int i = 0; w[i] >= '0' && w[i] <= '9'; i++) v = v * 10 + (w[i] - '0'); return v > 255 ? 255 : v; }
 static LRESULT WINAPI ColorProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    ccstate *c = (ccstate *)SYS(NtGetLong, h, (u64)(s64)-21, 8);
+    ccstate *c = (ccstate *)SYS(NtGetLong, h, KA((s64)-21), 8);
     switch (msg) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -235,7 +235,7 @@ static void cf_update(HWND h, cfstate *c)
 }
 static LRESULT WINAPI FontProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    cfstate *c = (cfstate *)SYS(NtGetLong, h, (u64)(s64)-21, 8);
+    cfstate *c = (cfstate *)SYS(NtGetLong, h, KA((s64)-21), 8);
     switch (msg) {
     case WM_PAINT: {
         PAINTSTRUCT ps;

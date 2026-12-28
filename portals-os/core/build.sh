@@ -63,6 +63,17 @@ if x86_64-w64-mingw32-objdump -p "$OUT/portals.dll" 2>/dev/null | grep -q "DLL N
 fi
 echo "   $OUT/portals.dll: $(stat -c %s "$OUT/portals.dll") bytes"
 
+# ---- 1b. portals32.dll: the same sources for 32-bit programs (WoW64, README "32-bit programs") ----
+# C:\PORTALS\SYSWOW64: with it the DLLs of ours that are files. Optional: without the i386 compilers 32-bit programs do not run.
+CC32=${CC32:-i686-w64-mingw32-gcc}; CXX32=${CXX32:-i686-w64-mingw32-g++}
+if [ "${WOW64:-1}" = 1 ] && command -v "$CC32" >/dev/null && command -v "$CXX32" >/dev/null; then
+    echo "== building portals32.dll and C:\\PORTALS\\SYSWOW64"
+    tools/wow64.sh "$OUT"
+else
+    rm -rf "$OUT/syswow64"
+    echo "   ! no 32-bit programs: $CC32, $CXX32 missing (apt-get install gcc-mingw-w64-i686 g++-mingw-w64-i686)"
+fi
+
 # ---- 2. the core: a freestanding PE32+ EFI application --------------------
 # It starts as a UEFI application (boot.c), leaves boot services and then
 # runs as its own kernel. -mgeneral-regs-only is not used: interrupt entry
@@ -297,6 +308,7 @@ make_fat() {
     if ls "$OUT"/system/*.exe >/dev/null 2>&1; then mcopy -i "$img" "$OUT"/system/*.exe ::/PORTALS/SYSTEM/; fi   # explorer.exe
     if [ -f "$OUT/system/certs.pem" ]; then mcopy -i "$img" "$OUT/system/certs.pem" ::/PORTALS/SYSTEM/; fi
     if [ -f "$OUT/system/portalsboot.efi" ]; then mcopy -i "$img" "$OUT/system/portalsboot.efi" ::/PORTALS/SYSTEM/; fi
+    if ls "$OUT"/syswow64/*.dll >/dev/null 2>&1; then mmd -i "$img" ::/PORTALS/SYSWOW64; mcopy -i "$img" "$OUT"/syswow64/* ::/PORTALS/SYSWOW64/; fi
     mcopy -i "$img" "$startup" ::/PORTALS/STARTUP.TXT
     for extra in "$@"; do mcopy -i "$img" "$extra" ::/PORTALS/APPS/; done
     if ls "$OUT"/fonts/*.ttf >/dev/null 2>&1; then mmd -i "$img" ::/PORTALS/FONTS; mcopy -i "$img" "$OUT"/fonts/* ::/PORTALS/FONTS/; fi

@@ -9,7 +9,7 @@
 #define PORTALS_MEDIA_H
 #include "../ole32/com.h"
 
-typedef void *HANDLE;
+typedef khandle HANDLE;
 typedef u16 WORD;
 typedef s64 REFERENCE_TIME;              /* 100 ns units */
 typedef u64 QWORD;

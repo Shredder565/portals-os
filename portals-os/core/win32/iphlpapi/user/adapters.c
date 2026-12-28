@@ -7,11 +7,13 @@
 #include "../iphlp_abi.h"
 typedef u32 DWORD;
 USER_SYSCALL(ipa_sys, 0x1E10);
-static int list(iphlp_if *ifs) { s64 n = (s64)ipa_sys((u64)IPH_LIST, (u64)ifs, 16); return n < 0 ? 0 : n > 16 ? 16 : (int)n; }
+static int list(iphlp_if *ifs) { s64 n = (s64)KCALL(ipa_sys, KA(IPH_LIST), KA(ifs), 16); return n < 0 ? 0 : n > 16 ? 16 : (int)n; }
 static u8 *put_sa(u8 *d, u32 ip) { memset(d, 0, 16); d[0] = 2; u32 b = __builtin_bswap32(ip); memcpy(d + 4, &b, 4); return d + 16; }
 static wchar *put_name(u8 **p, const char *s) { wchar *w = (wchar *)*p; size_t i = 0; do w[i] = (u8)s[i]; while (s[i++]); *p += (i * 2 + 7) & ~7ull; return w; }
 #define U32(p, o) (*(u32 *)((p) + (o)))
 #define U64(p, o) (*(u64 *)((p) + (o)))
+#define PTR(p, o64, o32) (*(uptr *)((p) + ON64(o64, o32)))
+#define AT(o64, o32) ON64(o64, o32)
 static DWORD WINAPI GetAdaptersAddresses(DWORD fam, DWORD fl, void *res, u8 *out, DWORD *size)
 {
     (void)res;
@@ -27,35 +29,35 @@ static DWORD WINAPI GetAdaptersAddresses(DWORD fam, DWORD fl, void *res, u8 *out
         u8 *a = p;
         int lo = (ifs[i].flags & 2) != 0;
         char t[140];
-        p += 448;
-        if (prev) U64(prev, 8) = (u64)a;
+        p += AT(448, 376);
+        if (prev) PTR(prev, 8, 8) = (uptr)a;
         prev = a;
-        U32(a, 0) = 448; U32(a, 4) = ifs[i].ifindex; U32(a, 108) = ifs[i].ifindex;
+        U32(a, 0) = AT(448, 376); U32(a, 4) = ifs[i].ifindex; U32(a, AT(108, 72)) = ifs[i].ifindex;
         fmt_snprintf(t, sizeof t, "{PORTALS-%s}", ifs[i].name);
-        strcpy((char *)p, t); U64(a, 16) = (u64)p; p += (strlen(t) + 8) & ~7ull;
-        U64(a, 56) = (u64)put_name(&p, "");
+        strcpy((char *)p, t); PTR(a, 16, 12) = (uptr)p; p += (strlen(t) + 8) & ~7ull;
+        PTR(a, 56, 32) = (uptr)put_name(&p, "");
         fmt_snprintf(t, sizeof t, "%s (%s)", ifs[i].driver[0] ? ifs[i].driver : "network adapter", ifs[i].name);
-        U64(a, 64) = (u64)put_name(&p, t);
-        U64(a, 72) = (u64)put_name(&p, lo ? "Loopback Pseudo-Interface 1" : ifs[i].name);
-        if (!lo) { memcpy(a + 80, ifs[i].mac, 6); U32(a, 88) = 6; }
-        U32(a, 92) = 0x80 | (ifs[i].flags & 4 ? 4 : 0);    /* IPv4 enabled, DHCP */
-        U32(a, 96) = lo ? 0xFFFFFFFF : 1500;
-        U32(a, 100) = lo ? 24 : 6;
-        U32(a, 104) = lo || (ifs[i].flags & 1) ? 1 : 2;    /* IfOperStatusUp, Down */
-        U64(a, 184) = U64(a, 192) = 1000000000ull;
-        U32(a, 216) = 25; U32(a, 220) = 25;
-        U64(a, 224) = (u64)(lo ? 24 : 6) << 48 | (u64)ifs[i].ifindex << 24;
-        U32(a, 248) = 1;
+        PTR(a, 64, 36) = (uptr)put_name(&p, t);
+        PTR(a, 72, 40) = (uptr)put_name(&p, lo ? "Loopback Pseudo-Interface 1" : ifs[i].name);
+        if (!lo) { memcpy(a + AT(80, 44), ifs[i].mac, 6); U32(a, AT(88, 52)) = 6; }
+        U32(a, AT(92, 56)) = 0x80 | (ifs[i].flags & 4 ? 4 : 0);    /* IPv4 enabled, DHCP */
+        U32(a, AT(96, 60)) = lo ? 0xFFFFFFFF : 1500;
+        U32(a, AT(100, 64)) = lo ? 24 : 6;
+        U32(a, AT(104, 68)) = lo || (ifs[i].flags & 1) ? 1 : 2;    /* IfOperStatusUp, Down */
+        U64(a, AT(184, 144)) = U64(a, AT(192, 152)) = 1000000000ull;
+        U32(a, AT(216, 168)) = 25; U32(a, AT(220, 172)) = 25;
+        U64(a, AT(224, 176)) = (u64)(lo ? 24 : 6) << 48 | (u64)ifs[i].ifindex << 24;
+        U32(a, AT(248, 192)) = 1;
         if (fam != 23 && ifs[i].ip && !(fl & 1)) {
-            u8 *u = p; p += 64;
-            U64(a, 24) = (u64)u;
-            U32(u, 0) = 64; U64(u, 16) = (u64)p; U32(u, 24) = 16; p = put_sa(p, ifs[i].ip);
-            U32(u, 32) = lo ? 2 : 3; U32(u, 36) = lo ? 2 : 3; U32(u, 40) = 4;      /* preferred */
-            U32(u, 44) = U32(u, 48) = U32(u, 52) = 0xFFFFFFFF;
-            for (u32 m = ifs[i].mask; m; m <<= 1) u[56]++;
+            u8 *u = p; p += AT(64, 48);
+            PTR(a, 24, 16) = (uptr)u;
+            U32(u, 0) = AT(64, 48); PTR(u, 16, 12) = (uptr)p; U32(u, AT(24, 16)) = 16; p = put_sa(p, ifs[i].ip);
+            U32(u, AT(32, 20)) = lo ? 2 : 3; U32(u, AT(36, 24)) = lo ? 2 : 3; U32(u, AT(40, 28)) = 4;      /* preferred */
+            U32(u, AT(44, 32)) = U32(u, AT(48, 36)) = U32(u, AT(52, 40)) = 0xFFFFFFFF;
+            for (u32 m = ifs[i].mask; m; m <<= 1) u[AT(56, 44)]++;
         }
-        if (fam != 23 && ifs[i].dns && !(fl & 8)) { u8 *u = p; p += 32; U64(a, 48) = (u64)u; U32(u, 0) = 32; U64(u, 16) = (u64)p; U32(u, 24) = 16; p = put_sa(p, ifs[i].dns); }
-        if (fam != 23 && ifs[i].gw && (fl & 0x80)) { u8 *u = p; p += 32; U64(a, 208) = (u64)u; U32(u, 0) = 32; U64(u, 16) = (u64)p; U32(u, 24) = 16; p = put_sa(p, ifs[i].gw); }
+        if (fam != 23 && ifs[i].dns && !(fl & 8)) { u8 *u = p; p += AT(32, 24); PTR(a, 48, 28) = (uptr)u; U32(u, 0) = AT(32, 24); PTR(u, 16, 12) = (uptr)p; U32(u, AT(24, 16)) = 16; p = put_sa(p, ifs[i].dns); }
+        if (fam != 23 && ifs[i].gw && (fl & 0x80)) { u8 *u = p; p += AT(32, 24); PTR(a, 208, 164) = (uptr)u; U32(u, 0) = AT(32, 24); PTR(u, 16, 12) = (uptr)p; U32(u, AT(24, 16)) = 16; p = put_sa(p, ifs[i].gw); }
     }
     *size = need;
     return 0;
@@ -64,7 +66,7 @@ static DWORD WINAPI if_nametoindex(const char *s) { iphlp_if ifs[16]; int n = li
 static char *WINAPI if_indextoname(DWORD x, char *o) { iphlp_if ifs[16]; int n = list(ifs); for (int i = 0; o && i < n; i++) if (ifs[i].ifindex == x) return strcpy(o, ifs[i].name); return NULL; }
 static DWORD WINAPI ConvertInterfaceIndexToLuid(DWORD x, u64 *l) { iphlp_if ifs[16]; int n = list(ifs); for (int i = 0; l && i < n; i++) if (ifs[i].ifindex == x) { *l = (u64)(ifs[i].flags & 2 ? 24 : 6) << 48 | (u64)x << 24; return 0; } return 2; }
 static DWORD WINAPI ConvertInterfaceLuidToIndex(const u64 *l, DWORD *x) { if (!l || !x) return 87; *x = (DWORD)(*l >> 24) & 0xFFFFFF; return 0; }
-static DWORD WINAPI ConvertInterfaceLuidToNameW(const u64 *l, wchar *o, u64 n) { char b[64]; if (!l || !o || !if_indextoname((DWORD)(*l >> 24) & 0xFFFFFF, b)) return 87; size_t k = strlen(b); if (k >= n) return 8; for (size_t i = 0; i <= k; i++) o[i] = (u8)b[i]; return 0; }
+static DWORD WINAPI ConvertInterfaceLuidToNameW(const u64 *l, wchar *o, uptr n) { char b[64]; if (!l || !o || !if_indextoname((DWORD)(*l >> 24) & 0xFFFFFF, b)) return 87; size_t k = strlen(b); if (k >= n) return 8; for (size_t i = 0; i <= k; i++) o[i] = (u8)b[i]; return 0; }
 static DWORD WINAPI NotifyIpInterfaceChange(u32 fam, void *cb, void *ctx, u8 first, void **h) { (void)fam; (void)cb; (void)ctx; (void)first; if (h) *h = (void *)1; return 0; }
 static DWORD WINAPI CancelMibChangeNotify2(void *h) { (void)h; return 0; }
 static DWORD WINAPI GetBestRoute2(void) { return 50; }

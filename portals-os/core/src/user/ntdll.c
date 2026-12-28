@@ -21,7 +21,7 @@ static process cur_proc;
 process *cur = &cur_proc;
 u64 g_tsc_hz;
 
-u32 current_tid_u(void) { return (u32)*(u64 *)(teb() + 0x48); }
+u32 current_tid_u(void) { return (u32)TEB_TID(teb()); }
 
 
 /* ---- futex mutex (Drepper's "mutex 2") ------------------------------------------ */
@@ -44,7 +44,7 @@ void uunlock(ulock_t *l)
 /* ---- console ------------------------------------------------------------------- */
 void con_write(const char *s, size_t n) { proc_flush_stdout(); sys_write(2, s, n); }      /* always the console: the loader's messages */
 void con_puts(const char *s) { con_write(s, strlen(s)); }
-int  con_readline(char *buf, int size) { proc_flush_stdout(); return (int)sys_readline(buf, (u64)size); }
+int  con_readline(char *buf, int size) { proc_flush_stdout(); return (int)sys_readline(buf, KA(size)); }
 void con_set_attr(u8 a) { sys_console(0, a, NULL); }
 u8   con_get_attr(void) { return (u8)sys_console(1, 0, NULL); }
 void con_get_size(int *c, int *r, int *x, int *y) { int v[4] = { 80, 25, 0, 0 }; sys_console(2, 0, v); *c = v[0]; *r = v[1]; *x = v[2]; *y = v[3]; }
@@ -62,7 +62,7 @@ void proc_write(int fd, const char *s, size_t n)
 {
     proc_flush_stdout();
     u64 h = std_handle(fd);
-    if (h == 0x104 || h == 0x108) sys_write((u64)fd, s, n);
+    if (h == 0x104 || h == 0x108) sys_write(KA(fd), s, n);
     else if (h) kio_write_all(h, s, (u32)n);
 }
 
@@ -96,6 +96,9 @@ typedef struct { u32 magic; u16 cls, set; u64 req; } bhead;
 typedef struct hblock {
     size_t size;                  /* whole block incl. header; big blocks: bytes mapped */
     struct hblock *next;
+#ifdef __i386__
+    u32 pad[2];
+#endif
     bhead h;
 } hblock;                         /* 32 bytes */
 _Static_assert(sizeof(hblock) == 32 && sizeof(bhead) == 16, "heap headers");
@@ -164,7 +167,7 @@ static void *small_alloc(size_t size)
 
 void *proc_alloc(size_t size)
 {
-    if (size > (1ull << 46)) return NULL;
+    if (size > ON64(1ull << 46, 0xF0000000u)) return NULL;
     if (size <= SMALL_MAX) return small_alloc(size);
     if (size >= BIG_LIMIT) {
         size_t bytes = (size + sizeof(hblock) + 4095) & ~4095ull;
@@ -218,7 +221,7 @@ void proc_free(void *p)
         return;
     }
     hblock *b = (hblock *)p - 1;
-    if (h->magic == MAGIC_BIG) { h->magic = 0; sys_vm_free((u64)b, 0, 0x8000); return; }
+    if (h->magic == MAGIC_BIG) { h->magic = 0; sys_vm_free(KA(b), 0, 0x8000); return; }
     if (h->magic != MAGIC_MID) return;                     /* not ours: ignore, like a forgiving heap */
     ulock(&heap_lock);
     insert_free(b);
@@ -234,7 +237,7 @@ size_t proc_size(void *p)
 int proc_owns(void *p)
 {
     bhead *h = (bhead *)p - 1;
-    return p && !((u64)p & 15) && (h->magic == MAGIC_SMALL || h->magic == MAGIC_MID || h->magic == MAGIC_BIG);
+    return p && !((uptr)p & 15) && (h->magic == MAGIC_SMALL || h->magic == MAGIC_MID || h->magic == MAGIC_BIG);
 }
 
 /* Change the size without moving the block, if it has the room: 1, else 0. */
@@ -274,17 +277,18 @@ void proc_exit(int code)
         ldr_process_detach();                                      /* TLS callbacks, DllMain(DLL_PROCESS_DETACH) */
     }
     proc_flush_stdout();
-    sys_exit_process((u64)(u32)code);
+    sys_exit_process(KA((u32)code));
 }
 
 /* ---- PE helpers ------------------------------------------------------------------ */
 typedef struct { u32 VirtualAddress, Size; } data_dir;
 static u8 *nt_of(u8 *base) { return base + *(u32 *)(base + 0x3C); }
-static data_dir *dir_of(u8 *base, int i)
+static __attribute__((unused)) data_dir *dir_of(u8 *base, int i)
 {
     u8 *nt = nt_of(base);
-    if (*(u32 *)(nt + 0x84) <= (u32)i) return NULL;         /* NumberOfRvaAndSizes */
-    data_dir *d = (data_dir *)(nt + 0x88 + 8 * i);
+    int pe32 = *(u16 *)(nt + 24) == 0x10B;                  /* the directories of a 32-bit file begin 16 bytes earlier */
+    if (*(u32 *)(nt + (pe32 ? 0x74 : 0x84)) <= (u32)i) return NULL;         /* NumberOfRvaAndSizes */
+    data_dir *d = (data_dir *)(nt + (pe32 ? 0x78 : 0x88) + 8 * i);
     return d->Size ? d : NULL;
 }
 static u32 image_size_of(u8 *base) { return *(u32 *)(nt_of(base) + 0x50); }
@@ -380,7 +384,11 @@ static void split_args(process *p)
     p->wargv[p->argc] = NULL;
 }
 
-void KiUserExceptionDispatcher(void);                     /* sys.S */
+void KiUserExceptionDispatcher(void);                     /* sys.S, sys32.S */
+#ifdef __i386__
+u32 WINAPI RtlUnwind(void *frame, void *target, EXCEPTION_RECORD_ *rec, void *retval);     /* i386.c */
+void WINAPI RtlRaiseException(EXCEPTION_RECORD_ *rec);
+#endif
 void k32_init(void);
 void crt_init(void);
 void WINAPI ExitProcess(u32 code);
@@ -388,16 +396,16 @@ void WINAPI ExitProcess(u32 code);
 /* The first code of every process (ring 3). rcx = program image, rdx = PEB. */
 void WINAPI ldr_start(u8 *image, u8 *peb)
 {
-    sys_set_entries((u64)thread_start, (u64)KiUserExceptionDispatcher, 0);
+    sys_set_entries(KA(thread_start), KA(KiUserExceptionDispatcher), 0);
     g_tsc_hz = sys_time(2);
     cur->image = image;
     cur->image_size = image_size_of(image);
     cur->peb = peb;
-    cur->pid = (u32)*(u64 *)(teb() + 0x40);
-    u8 *params = *(u8 **)(peb + 0x20);
+    cur->pid = (u32)TEB_PID(teb());
+    u8 *params = PEB_PARAMS(peb);
     /* command line (UTF-16 in the process parameters) and image path */
-    u16 cl = *(u16 *)(params + 0x70);
-    wchar *cw = *(wchar **)(params + 0x78);
+    u16 cl = PP_LEN(params, PP_CMDLINE);
+    wchar *cw = PP_BUF(params, PP_CMDLINE);
     size_t n = cl / 2, k = utf16_to_utf8(cw, n, NULL, 0);
     cur->cmdlineW = proc_alloc((n + 1) * 2);
     cur->cmdline = proc_alloc(k + 1);
@@ -406,14 +414,14 @@ void WINAPI ldr_start(u8 *image, u8 *peb)
     cur->cmdlineW[n] = 0;
     utf16_to_utf8(cur->cmdlineW, n, cur->cmdline, k + 1);
     cur->cmdline[k] = 0;
-    u16 il = *(u16 *)(params + 0x60);
-    k = utf16_to_utf8(*(wchar **)(params + 0x68), il / 2, cur->path, sizeof cur->path - 1);
+    u16 il = PP_LEN(params, PP_PATH);
+    k = utf16_to_utf8(PP_BUF(params, PP_PATH), il / 2, cur->path, sizeof cur->path - 1);
     cur->path[k] = 0;
     const char *b = cur->path;
     for (const char *s = cur->path; *s; s++) if (*s == '\\') b = s + 1;
     strncpy(cur->name, b, sizeof cur->name - 1);
     split_args(cur);
-    *(u64 *)(peb + 0x30) = 0x48454150;                     /* ProcessHeap: our handle "HEAP" */
+    PEB_HEAP(peb) = 0x48454150;                     /* ProcessHeap: our handle "HEAP" */
     k32_init();
     crt_init();
 
@@ -430,7 +438,13 @@ void WINAPI ldr_start(u8 *image, u8 *peb)
     proc_exit(r);                                          /* returning from the entry point = ExitProcess */
 }
 
-/* ============================== exceptions ============================== */
+/* ============================== exceptions ==============================
+ * Here: 64-bit programs, whose functions have unwind tables, and what both kinds share (vectored handlers, the
+ * filter for unhandled ones). 32-bit programs keep a chain of handlers on the stack: i386.c. */
+typedef struct { EXCEPTION_RECORD_ *rec; CONTEXT_ *ctx; } EXCEPTION_POINTERS_;
+typedef long (WINAPI *vectored_fn)(EXCEPTION_POINTERS_ *);
+int dispatch_frames(EXCEPTION_RECORD_ *rec, CONTEXT_ *orig);
+#ifndef __i386__
 typedef struct { u32 BeginAddress, EndAddress, UnwindData; } RUNTIME_FUNCTION;
 typedef struct DISPATCHER_CONTEXT {
     u64 ControlPc, ImageBase;
@@ -443,8 +457,6 @@ typedef struct DISPATCHER_CONTEXT {
     u32 ScopeIndex, Fill0;
 } DISPATCHER_CONTEXT;
 typedef int (WINAPI *exc_handler_fn)(EXCEPTION_RECORD_ *, u64, CONTEXT_ *, DISPATCHER_CONTEXT *);
-typedef struct { EXCEPTION_RECORD_ *rec; CONTEXT_ *ctx; } EXCEPTION_POINTERS_;
-typedef long (WINAPI *vectored_fn)(EXCEPTION_POINTERS_ *);
 
 #define UNW_FLAG_NHANDLER 0
 #define UNW_FLAG_EHANDLER 1
@@ -521,7 +533,7 @@ RUNTIME_FUNCTION *WINAPI RtlLookupFunctionEntry(u64 pc, u64 *base, void *history
     return NULL;
 }
 
-u8 WINAPI RtlAddFunctionTable(RUNTIME_FUNCTION *t, u32 count, u64 base) { return t && dyn_add((dyn_table){ t, count, base, 0, (u64)t, NULL, NULL }) != 0; }
+u8 WINAPI RtlAddFunctionTable(RUNTIME_FUNCTION *t, u32 count, uptr base) { return t && dyn_add((dyn_table){ t, count, base, 0, (u64)t, NULL, NULL }) != 0; }
 u8 WINAPI RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
 {
     u8 r = 0;
@@ -530,13 +542,13 @@ u8 WINAPI RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
     uunlock(&dyn_lock);
     return r;
 }
-u8 WINAPI RtlInstallFunctionTableCallback(u64 id, u64 base, u32 len, rf_callback cb, void *ctx, const wchar *dll)
+u8 WINAPI RtlInstallFunctionTableCallback(uptr id, uptr base, u32 len, rf_callback cb, void *ctx, const wchar *dll)
 {
     (void)dll;
     if ((id & 3) != 3 || !cb) return 0;
     return dyn_add((dyn_table){ NULL, 0, base, base + len, id, cb, ctx }) != 0;
 }
-static u32 WINAPI RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t, u32 n, u32 max, u64 lo, u64 hi)
+static u32 WINAPI RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t, u32 n, u32 max, uptr lo, uptr hi)
 {
     (void)max;
     int i = dyn_add((dyn_table){ t, n, lo, hi, (u64)t, NULL, NULL });
@@ -698,8 +710,10 @@ static void unwind_frame(u32 type, DISPATCHER_CONTEXT *d, CONTEXT_ *c)
 static int frame_ok(u64 frame)
 {
     u8 *t = teb();
-    return !(frame & 7) && frame >= *(u64 *)(t + 0x1478) && frame <= *(u64 *)(t + 0x08);
+    return !(frame & 7) && frame >= TEB_DEALLOC(t) && frame <= TEB_STACK_BASE(t);
 }
+
+#endif
 
 /* Vectored exception and continue handlers. The handle is the entry's address. */
 struct vh { vectored_fn fn; };
@@ -755,9 +769,10 @@ u32 WINAPI RemoveVectoredExceptionHandler(void *h) { return vec_remove(0, h); }
 void *WINAPI AddVectoredContinueHandler(u32 first, vectored_fn fn) { return vec_add(1, first, fn); }
 u32 WINAPI RemoveVectoredContinueHandler(void *h) { return vec_remove(1, h); }
 
+#ifndef __i386__
 /* Look for a handler: vectored handlers, then each frame's language handler.
  * Returns 1 if the exception was handled and ctx should continue. */
-static int dispatch_frames(EXCEPTION_RECORD_ *rec, CONTEXT_ *orig)
+int dispatch_frames(EXCEPTION_RECORD_ *rec, CONTEXT_ *orig)
 {
     CONTEXT_ ctx = *orig;
     DISPATCHER_CONTEXT d;
@@ -791,12 +806,14 @@ static int dispatch_frames(EXCEPTION_RECORD_ *rec, CONTEXT_ *orig)
                 goto again;
             } else if (r != ExceptionContinueSearch) break;
         }
-        if (!ctx.Rip || ctx.Rsp >= *(u64 *)(teb() + 0x08)) break;
+        if (!ctx.Rip || ctx.Rsp >= TEB_STACK_BASE(teb())) break;
     }
     return 0;
 }
 
-static int dispatch_exception(EXCEPTION_RECORD_ *rec, CONTEXT_ *orig)
+#endif
+
+int dispatch_exception(EXCEPTION_RECORD_ *rec, CONTEXT_ *orig)
 {
     EXCEPTION_POINTERS_ ep = { rec, orig };
     int r = vec_call(0, &ep) || dispatch_frames(rec, orig);
@@ -806,10 +823,14 @@ static int dispatch_exception(EXCEPTION_RECORD_ *rec, CONTEXT_ *orig)
 
 static void *unhandled_filter;
 void *WINAPI SetUnhandledExceptionFilter(void *f) { void *o = unhandled_filter; unhandled_filter = f; return o; }
-long WINAPI UnhandledExceptionFilter(EXCEPTION_POINTERS_ *ep) { (void)ep; return 1; }   /* EXCEPTION_EXECUTE_HANDLER */
+/* What a program's own last __except asks (Microsoft's startup code does): the filter it set, else "end it". */
+long WINAPI UnhandledExceptionFilter(EXCEPTION_POINTERS_ *ep)
+{
+    return unhandled_filter ? ((long (WINAPI *)(EXCEPTION_POINTERS_ *))unhandled_filter)(ep) : 1;      /* EXCEPTION_EXECUTE_HANDLER */
+}
 
 /* Nobody handled it: the program's top-level filter, then the end. */
-static void unhandled(EXCEPTION_RECORD_ *rec, CONTEXT_ *ctx)
+void unhandled(EXCEPTION_RECORD_ *rec, CONTEXT_ *ctx)
 {
     proc_flush_stdout();
     if (unhandled_filter) {
@@ -837,6 +858,7 @@ u32 WINAPI NtRaiseException(EXCEPTION_RECORD_ *rec, CONTEXT_ *ctx, u8 first)
 }
 u32 WINAPI NtContinue(CONTEXT_ *ctx, u8 alert) { (void)alert; RtlRestoreContext(ctx, NULL); }
 
+#ifndef __i386__
 void WINAPI RtlRaiseException(EXCEPTION_RECORD_ *rec)
 {
     CONTEXT_ ctx;
@@ -852,7 +874,7 @@ void WINAPI RtlRaiseException(EXCEPTION_RECORD_ *rec)
     unhandled(rec, &ctx);
 }
 
-void WINAPI RaiseException(u32 code, u32 flags, u32 n, const u64 *args)
+void WINAPI RaiseException(u32 code, u32 flags, u32 n, const uptr *args)
 {
     EXCEPTION_RECORD_ rec;
     memset(&rec, 0, sizeof rec);
@@ -875,7 +897,7 @@ void WINAPI RaiseException(u32 code, u32 flags, u32 n, const u64 *args)
 
 /* Unwind the stack up to end_frame, calling termination handlers, then
  * continue at target_ip with RAX = retval. */
-void WINAPI RtlUnwindEx(u64 end_frame, u64 target_ip, EXCEPTION_RECORD_ *rec, u64 retval, CONTEXT_ *context, void *table)
+void WINAPI RtlUnwindEx(uptr end_frame, uptr target_ip, EXCEPTION_RECORD_ *rec, uptr retval, CONTEXT_ *context, void *table)
 {
     EXCEPTION_RECORD_ record;
     DISPATCHER_CONTEXT d;
@@ -937,7 +959,7 @@ void WINAPI RtlUnwindEx(u64 end_frame, u64 target_ip, EXCEPTION_RECORD_ *rec, u6
     RtlRestoreContext(context, rec);
 }
 
-void WINAPI RtlUnwind(u64 frame, u64 target, EXCEPTION_RECORD_ *rec, u64 retval)
+void WINAPI RtlUnwind(uptr frame, uptr target, EXCEPTION_RECORD_ *rec, uptr retval)
 {
     CONTEXT_ ctx;
     RtlUnwindEx(frame, target, rec, retval, &ctx, NULL);
@@ -948,7 +970,7 @@ typedef struct { u32 Begin, End, Handler, Target; } scope_entry;
 typedef long (WINAPI *filter_fn)(EXCEPTION_POINTERS_ *, u64);
 typedef void (WINAPI *finally_fn)(u8, u64);
 
-int WINAPI __C_specific_handler(EXCEPTION_RECORD_ *rec, u64 frame, CONTEXT_ *ctx, DISPATCHER_CONTEXT *d)
+int WINAPI __C_specific_handler(EXCEPTION_RECORD_ *rec, uptr frame, CONTEXT_ *ctx, DISPATCHER_CONTEXT *d)
 {
     u32 *table = (u32 *)d->HandlerData;
     u32 count = table[0];
@@ -980,16 +1002,18 @@ int WINAPI __C_specific_handler(EXCEPTION_RECORD_ *rec, u64 frame, CONTEXT_ *ctx
     }
     return ExceptionContinueSearch;
 }
-
+#endif
 
 /* ---- ntdll export table ---------------------------------------------------------------- */
 #define E(f) { #f, (void *)f }
 const export_t ntdll_exports[] = {
-    E(RtlCaptureContext), E(RtlLookupFunctionEntry), E(RtlVirtualUnwind), E(RtlUnwindEx), E(RtlUnwind),
-    E(RtlRestoreContext), E(RtlRaiseException), E(RtlAddFunctionTable), E(RtlInstallFunctionTableCallback), E(RtlAddGrowableFunctionTable), E(RtlGrowFunctionTable),
-    E(RtlDeleteGrowableFunctionTable), E(NtContinue), E(NtRaiseException),
-    E(KiUserExceptionDispatcher),
-    E(RtlDeleteFunctionTable), E(__C_specific_handler), E(AddVectoredExceptionHandler),
+#ifndef __i386__
+    E(RtlLookupFunctionEntry), E(RtlVirtualUnwind), E(RtlUnwindEx), E(RtlRestoreContext),
+    E(RtlAddFunctionTable), E(RtlInstallFunctionTableCallback), E(RtlAddGrowableFunctionTable), E(RtlGrowFunctionTable),
+    E(RtlDeleteGrowableFunctionTable), E(RtlDeleteFunctionTable), E(__C_specific_handler),
+#endif
+    E(RtlCaptureContext), E(RtlUnwind), E(RtlRaiseException), E(NtContinue), E(NtRaiseException),
+    E(KiUserExceptionDispatcher), E(AddVectoredExceptionHandler),
     E(RemoveVectoredExceptionHandler), { "RtlAddVectoredExceptionHandler", (void *)AddVectoredExceptionHandler },
     { "RtlRemoveVectoredExceptionHandler", (void *)RemoveVectoredExceptionHandler },
     { "RtlAddVectoredContinueHandler", (void *)AddVectoredContinueHandler }, { "RtlRemoveVectoredContinueHandler", (void *)RemoveVectoredContinueHandler },

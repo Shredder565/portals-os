@@ -60,7 +60,7 @@ static int info(HWND h, wnd_info *i) { return h && (int)SYS(NtWndInfo, h, i); }
 static LONG GetWindowLongW_(HWND h);
 static void SetWindowPos_(HWND h, int x, int y, int cx, int cy)
 {
-    SYS(NtSetWindowPos, h, 0, (u64)(u32)x | (u64)(u32)y << 32, (u64)(u32)cx | (u64)(u32)cy << 32, 4 | 0x10);
+    SYS(NtSetWindowPos, h, 0, KA((u32)x) | KA((u32)y) << 32, KA((u32)cx) | KA((u32)cy) << 32, 4 | 0x10);
     deliver_sent();
 }
 static void inval(HWND h) { InvalidateRect(h, NULL, TRUE); }
@@ -150,7 +150,7 @@ static void sb_show(HWND h, int bar, int show)
     UINT bits = bar == SB_BOTH ? (WS_VSCROLL | WS_HSCROLL) : bar == SB_VERT ? WS_VSCROLL : WS_HSCROLL;
     UINT st = show ? (i.style | bits) : (i.style & ~bits);
     if (st == i.style) return;
-    SYS(NtSetLong, h, (u64)(s64)-16, st, 4, 1);
+    SYS(NtSetLong, h, KA((s64)-16), st, 4, 1);
     deliver_sent();
     if (sb_size_depth < 4 && info(h, &i)) {
         sb_size_depth++;
@@ -507,13 +507,21 @@ static int lb_strings(UINT st) { return !(st & (LBS_OWNERDRAWFIXED | LBS_OWNERDR
 static int lb_multi(UINT st) { return (st & (LBS_MULTIPLESEL | LBS_EXTENDEDSEL)) != 0; }
 static int lb_vis(lb_t *l, wnd_info *wi) { int v = wi->client_cy / (l->ih > 0 ? l->ih : 16); return v < 1 ? 1 : v; }
 
+/* The height of item i from the owner. LBS_OWNERDRAWVARIABLE: asked for each item as it comes in, never before there is one
+ * (Delphi's lists look it up); all items here are as high as the highest. */
+static void lb_measure(HWND h, lb_t *l, wnd_info *wi, int i)
+{
+    MEASUREITEMSTRUCT mi = { ODT_LISTBOX, (UINT)wi->id, (UINT)i, (UINT)wi->client_cx, (UINT)l->ih, l->n > i ? l->it[i].data : 0 };
+    if (wi->parent) send_msg(wi->parent, WM_MEASUREITEM, mi.CtlID, (LPARAM)&mi);
+    if (IsWindow(h) && mi.itemHeight > 0 && mi.itemHeight < 256 && (l->n <= 1 || (int)mi.itemHeight > l->ih)) l->ih = (int)mi.itemHeight;
+}
 static void lb_metrics(HWND h, lb_t *l, wnd_info *wi)
 {
     HDC dc = GetDC(h);
     int fh = pd_widths(dc)[95];
     ReleaseDC(h, dc);
     l->ih = fh + 4;
-    if (wi->style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) {
+    if ((wi->style & LBS_OWNERDRAWFIXED) || (l->combo && (wi->style & LBS_OWNERDRAWVARIABLE))) {
         MEASUREITEMSTRUCT mi = { ODT_LISTBOX, (UINT)wi->id, 0, (UINT)wi->client_cx, (UINT)l->ih, 0 };
         HWND to = wi->parent;
         if (l->combo) { wnd_info ci; if (info(l->combo, &ci)) { mi.CtlType = ODT_COMBOBOX; mi.CtlID = (UINT)ci.id; to = ci.parent; } }
@@ -574,6 +582,7 @@ static int lb_insert(HWND h, lb_t *l, wnd_info *wi, int idx, const wchar *t, ULO
     l->n++;
     if (l->cur >= idx) l->cur++;
     if (l->caret >= idx && l->n > 1) l->caret++;
+    if ((wi->style & LBS_OWNERDRAWVARIABLE) && !l->combo) { lb_measure(h, l, wi, idx); if (!IsWindow(h)) return idx; }
     lb_scrollbar(h, l, wi);
     if (!(wi->style & LBS_NOREDRAW)) inval(h);
     return idx;
@@ -1148,7 +1157,7 @@ static LRESULT WINAPI ComboBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     int type = cb_type(st);
     switch (msg) {
     case WM_NCCREATE:                                                /* WS_VSCROLL / WS_HSCROLL belong to the list, not the field */
-        if (wi.style & (WS_VSCROLL | WS_HSCROLL)) SYS(NtSetLong, h, (u64)(s64)-16, wi.style & ~(WS_VSCROLL | WS_HSCROLL), 4, 1);
+        if (wi.style & (WS_VSCROLL | WS_HSCROLL)) SYS(NtSetLong, h, KA((s64)-16), wi.style & ~(WS_VSCROLL | WS_HSCROLL), 4, 1);
         return DefWindowProcW(h, msg, wp, lp);
     case WM_CREATE: {
         const CREATESTRUCTW *cs = (const CREATESTRUCTW *)lp;
@@ -1170,7 +1179,7 @@ static LRESULT WINAPI ComboBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             c->list = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, (const wchar *)L"ComboLBox", NULL, WS_POPUP | WS_BORDER | lst,
                                       0, 0, 100, 100, top, NULL, NULL, (void *)h);
             /* the field is one line high; the template's height is the dropped list's */
-            SYS(NtSetWindowPos, h, 0, 0, (u64)(u32)wi.cx | (u64)(u32)c->field_h << 32, 2 | 4 | 0x10);
+            SYS(NtSetWindowPos, h, 0, 0, KA((u32)wi.cx) | KA((u32)c->field_h) << 32, 2 | 4 | 0x10);
             deliver_sent();
         }
         if (type != CBS_DROPDOWNLIST) {
@@ -1178,11 +1187,11 @@ static LRESULT WINAPI ComboBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             c->edit = CreateWindowExW(0, (const wchar *)L"EDIT", cs && cs->lpszName && !IS_INTRES(cs->lpszName) ? cs->lpszName : NULL, est,
                                       6, 3, 50, 20, h, (HMENU)1001, NULL, NULL);
             if (c->edit) {
-                c->edit_proc = (WNDPROC)SYS(NtGetLong, c->edit, (u64)(s64)-4, 8);
-                SYS(NtSetLong, c->edit, (u64)(s64)-4, (u64)ComboEditProc, 8, 1);
+                c->edit_proc = (WNDPROC)SYS(NtGetLong, c->edit, KA((s64)-4), 8);
+                SYS(NtSetLong, c->edit, KA((s64)-4), KA(ComboEditProc), 8, 1);
             }
         }
-        HFONT f = (HFONT)SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_FONT, 8);
+        HFONT f = (HFONT)SYS(NtGetLong, h, KA((s64)GWLP_PORTALS_FONT), 8);
         if (f) { if (c->edit) send_msg(c->edit, WM_SETFONT, (WPARAM)f, 0); if (c->list) send_msg(c->list, WM_SETFONT, (WPARAM)f, 0); }
         info(h, &wi);
         cb_layout(h, c, &wi);
@@ -1196,7 +1205,7 @@ static LRESULT WINAPI ComboBoxProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         if (c->ready && type != CBS_SIMPLE && wi.cy != c->field_h) {    /* a new height is the dropped list's; the field stays one line */
             c->drop_h = wi.cy;
-            SYS(NtSetWindowPos, h, 0, 0, (u64)(u32)wi.cx | (u64)(u32)c->field_h << 32, 2 | 4 | 0x10);
+            SYS(NtSetWindowPos, h, 0, 0, KA((u32)wi.cx) | KA((u32)c->field_h) << 32, 2 | 4 | 0x10);
             deliver_sent();
             return 0;
         }

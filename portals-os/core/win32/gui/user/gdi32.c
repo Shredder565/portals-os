@@ -46,7 +46,7 @@ static HDC WINAPI CreateDCW(const wchar *a, const wchar *b, const wchar *c, cons
 static HDC WINAPI CreateDCA(const char *a, const char *b, const char *c, const void *d) { (void)a; (void)b; (void)c; (void)d; return (HDC)SYS(NtGetDC, 0, 2); }
 static BOOL WINAPI DeleteDC(HDC dc) { return (BOOL)SYS(NtDeleteDC, dc); }
 static int WINAPI SaveDC(HDC dc) { return (int)SYS(NtSaveRestoreDC, dc, 0); }
-static BOOL WINAPI RestoreDC(HDC dc, int n) { return (BOOL)SYS(NtSaveRestoreDC, dc, 1, (u64)(s64)n); }
+static BOOL WINAPI RestoreDC(HDC dc, int n) { return (BOOL)SYS(NtSaveRestoreDC, dc, 1, KA((s64)n)); }
 
 /* ==== objects ============================================================ */
 HGDIOBJ WINAPI GetStockObject(int i) { return (HGDIOBJ)SYS(NtStock, 0, i); }
@@ -135,21 +135,25 @@ static HBITMAP WINAPI CreateDIBSection(HDC dc, const BITMAPINFO *bi, UINT usage,
     void *mem = (void *)sys_vm_alloc(0, size, 0x3000, 0x04);           /* MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE */
     if (!mem) { TEB_LAST_ERROR(teb()) = 8; return NULL; }
     HBITMAP b = (HBITMAP)SYS(NtCreateObj, CO_DIB, bi, mem);
-    if (!b) { sys_vm_free((u64)mem, 0, 0x8000); return NULL; }
+    if (!b) { sys_vm_free(KA(mem), 0, 0x8000); return NULL; }
     if (bits) *bits = mem;
     return b;
 }
 static HRGN WINAPI CreateRectRgn(int l, int t, int r, int b) { RECT rc = { l, t, r, b }; return (HRGN)SYS(NtCreateObj, CO_RGN, &rc); }
 static HRGN WINAPI CreateRectRgnIndirect(const RECT *r) { return r ? CreateRectRgn(r->left, r->top, r->right, r->bottom) : NULL; }
 
+#ifdef __i386__
+int WINAPI GetObjectW(HGDIOBJ h, int size, void *out) { return gui_get_object(h, size, out); }
+#else
 int WINAPI GetObjectW(HGDIOBJ h, int size, void *out) { return (int)SYS(NtGetObject, h, size, out, 0); }
+#endif
 static BOOL WINAPI DeleteObject(HGDIOBJ h)
 {
     BITMAP bm;
     void *dib = NULL;
     if (SYS(NtObjInfo, 0, h) == 7 && GetObjectW(h, sizeof bm, &bm) == sizeof bm) dib = bm.bmBits;   /* OBJ_BITMAP */
     BOOL r = (BOOL)SYS(NtDeleteObject, h);
-    if (r && dib) sys_vm_free((u64)dib, 0, 0x8000);                     /* the DIB section's pixels */
+    if (r && dib) sys_vm_free(KA(dib), 0, 0x8000);                     /* the DIB section's pixels */
     return r;
 }
 HGDIOBJ WINAPI SelectObject(HDC dc, HGDIOBJ h) { return (HGDIOBJ)SYS(NtSelectObject, dc, h); }
@@ -183,21 +187,21 @@ static COLORREF WINAPI SetDCBrushColor(HDC dc, COLORREF c) { return (COLORREF)SY
 static COLORREF WINAPI SetDCPenColor(HDC dc, COLORREF c) { return (COLORREF)SYS(NtDCAttr, dc, DA_DCPEN, c); }
 static int WINAPI SetROP2(HDC dc, int r) { return (int)SYS(NtDCAttr, dc, DA_ROP2, r); }
 static int WINAPI GetROP2(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_ROP2); }
-static BOOL WINAPI SetViewportOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_VIEWPORT, (u64)(s64)x, (u64)(s64)y, old); }
-static BOOL WINAPI SetWindowOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_WINDOWORG, (u64)(s64)x, (u64)(s64)y, old); }
-static BOOL WINAPI OffsetViewportOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_OFFSETVIEWPORT, (u64)(s64)x, (u64)(s64)y, old); }
+static BOOL WINAPI SetViewportOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_VIEWPORT, KA((s64)x), KA((s64)y), old); }
+static BOOL WINAPI SetWindowOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_WINDOWORG, KA((s64)x), KA((s64)y), old); }
+static BOOL WINAPI OffsetViewportOrgEx(HDC dc, int x, int y, POINT *old) { return (BOOL)SYS(NtDCAttr, dc, DA_OFFSETVIEWPORT, KA((s64)x), KA((s64)y), old); }
 static BOOL WINAPI GetCurrentPositionEx(HDC dc, POINT *p) { return (BOOL)SYS(NtDCAttr, dc, DA_GETPOS, 0, 0, p); }
 int gdi_path_add(HDC dc, int op, const POINT *p, int n);
-static BOOL WINAPI MoveToEx(HDC dc, int x, int y, POINT *old) { POINT p_ = { x, y }; gdi_path_add(dc, 0, &p_, 1); return (BOOL)SYS(NtDCAttr, dc, DA_MOVETO, (u64)(s64)x, (u64)(s64)y, old); }
+static BOOL WINAPI MoveToEx(HDC dc, int x, int y, POINT *old) { POINT p_ = { x, y }; gdi_path_add(dc, 0, &p_, 1); return (BOOL)SYS(NtDCAttr, dc, DA_MOVETO, KA((s64)x), KA((s64)y), old); }
 static int WINAPI SetStretchBltMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_STRETCHMODE, m); }
 static int WINAPI GetStretchBltMode(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_STRETCHMODE); }
-static int WINAPI SetMapMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_MAPMODE, (u64)(s64)m); }
+static int WINAPI SetMapMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_MAPMODE, KA((s64)m)); }
 static int WINAPI GetMapMode(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_MAPMODE); }
-static int WINAPI SetGraphicsMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_GRAPHICSMODE, (u64)(s64)m); }
+static int WINAPI SetGraphicsMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_GRAPHICSMODE, KA((s64)m)); }
 static int WINAPI GetGraphicsMode(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_GRAPHICSMODE); }
-static BOOL WINAPI SetBrushOrgEx(HDC dc, int x, int y, POINT *p) { return (BOOL)SYS(NtDCAttr, dc, DA_BRUSHORG, (u64)(s64)x, (u64)(s64)y, p); }
+static BOOL WINAPI SetBrushOrgEx(HDC dc, int x, int y, POINT *p) { return (BOOL)SYS(NtDCAttr, dc, DA_BRUSHORG, KA((s64)x), KA((s64)y), p); }
 static BOOL WINAPI GetBrushOrgEx(HDC dc, POINT *p) { return p && (BOOL)SYS(NtDCAttr, dc, DA_GET_BRUSHORG, 0, 0, p); }
-static int WINAPI SetPolyFillMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_POLYFILL, (u64)(s64)m); }
+static int WINAPI SetPolyFillMode(HDC dc, int m) { return (int)SYS(NtDCAttr, dc, DA_POLYFILL, KA((s64)m)); }
 static int WINAPI GetPolyFillMode(HDC dc) { return (int)SYS(NtDCAttr, dc, DA_GET_POLYFILL); }
 static COLORREF WINAPI GetDCBrushColor(HDC dc) { return (COLORREF)SYS(NtDCAttr, dc, DA_GET_DCBRUSH); }
 static COLORREF WINAPI GetDCPenColor(HDC dc) { return (COLORREF)SYS(NtDCAttr, dc, DA_GET_DCPEN); }
@@ -226,9 +230,9 @@ BOOL WINAPI DrawEdge(HDC dc, RECT *r, UINT edge, UINT flags)
 /* between BeginPath and EndPath the figures are recorded instead of drawn (gdimore.c) */
 int gdi_path_add(HDC dc, int op, const POINT *p, int n);
 static BOOL WINAPI LineTo(HDC dc, int x, int y) { int a[2] = { x, y }; if (gdi_path_add(dc, 1, (const POINT *)a, 1)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_LINETO, a, 2); }
-static BOOL WINAPI Polyline(HDC dc, const POINT *p, int n) { if (gdi_path_add(dc, 2, p, n)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_POLYLINE, p, (u64)(s64)n * 2); }
-static BOOL WINAPI PolylineTo(HDC dc, const POINT *p, DWORD n) { if (gdi_path_add(dc, 1, p, (int)n)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_POLYLINETO, p, (u64)n * 2); }
-static BOOL WINAPI Polygon(HDC dc, const POINT *p, int n) { if (gdi_path_add(dc, 3, p, n)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_POLYGON, p, (u64)(s64)n * 2); }
+static BOOL WINAPI Polyline(HDC dc, const POINT *p, int n) { if (gdi_path_add(dc, 2, p, n)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_POLYLINE, p, KA((s64)n) * 2); }
+static BOOL WINAPI PolylineTo(HDC dc, const POINT *p, DWORD n) { if (gdi_path_add(dc, 1, p, (int)n)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_POLYLINETO, p, KA(n) * 2); }
+static BOOL WINAPI Polygon(HDC dc, const POINT *p, int n) { if (gdi_path_add(dc, 3, p, n)) return TRUE; return (BOOL)SYS(NtDraw, dc, DR_POLYGON, p, KA((s64)n) * 2); }
 static BOOL WINAPI Rectangle(HDC dc, int l, int t, int r, int b) { int a[4] = { l, t, r, b }; return (BOOL)SYS(NtDraw, dc, DR_RECTANGLE, a, 4); }
 static BOOL WINAPI RoundRect(HDC dc, int l, int t, int r, int b, int w, int h) { int a[6] = { l, t, r, b, w, h }; return (BOOL)SYS(NtDraw, dc, DR_ROUNDRECT, a, 6); }
 static BOOL WINAPI Ellipse(HDC dc, int l, int t, int r, int b) { int a[4] = { l, t, r, b }; return (BOOL)SYS(NtDraw, dc, DR_ELLIPSE, a, 4); }
@@ -364,7 +368,7 @@ static BOOL WINAPI ExtTextOutA(HDC dc, int x, int y, UINT opts, const RECT *rc, 
 }
 static BOOL WINAPI TextOutA(HDC dc, int x, int y, const char *s, int n) { return ExtTextOutA(dc, x, y, 0, NULL, s, (UINT)n, NULL); }
 
-int WINAPI DrawTextW(HDC dc, const wchar *s, int n, RECT *r, UINT fmt) { return (s && r) ? (int)SYS(NtDrawText, dc, s, (u64)(s64)n, r, fmt) : 0; }
+int WINAPI DrawTextW(HDC dc, const wchar *s, int n, RECT *r, UINT fmt) { return (s && r) ? (int)SYS(NtDrawText, dc, s, KA((s64)n), r, fmt) : 0; }
 int WINAPI DrawTextA(HDC dc, const char *s, int n, RECT *r, UINT fmt)
 {
     if (!s) return 0;
@@ -377,7 +381,7 @@ int WINAPI DrawTextA(HDC dc, const char *s, int n, RECT *r, UINT fmt)
 }
 int WINAPI DrawTextExW(HDC dc, wchar *s, int n, RECT *r, UINT fmt, void *p) { (void)p; return DrawTextW(dc, s, n, r, fmt); }
 
-static BOOL WINAPI GetTextExtentPoint32W(HDC dc, const wchar *s, int n, SIZE *sz) { return sz && (BOOL)SYS(NtTextExtent, dc, s, (u64)(s64)n, sz); }
+static BOOL WINAPI GetTextExtentPoint32W(HDC dc, const wchar *s, int n, SIZE *sz) { return sz && (BOOL)SYS(NtTextExtent, dc, s, KA((s64)n), sz); }
 static BOOL WINAPI GetTextExtentPoint32A(HDC dc, const char *s, int n, SIZE *sz)
 {
     int wn;
@@ -458,8 +462,8 @@ void pd_icon(HDC dc, int x, int y, int size, int kind, const char *name)
     a2w(name ? name : "A", w, 40);
     SYS(NtPortalsDraw, dc, PD_ICON, a, w, wlen(w));
 }
-void pd_text(HDC dc, int x, int y, u32 c, const wchar *t, int n) { int a[16] = { x, y, (int)c }; SYS(NtPortalsDraw, dc, PD_TEXT, a, t, (u64)(s64)n); }
-void pd_text_ex(HDC dc, int x, int y, u32 c, const wchar *t, int n, int flags) { int a[16] = { x, y, (int)c, flags }; SYS(NtPortalsDraw, dc, PD_TEXT, a, t, (u64)(s64)n); }
+void pd_text(HDC dc, int x, int y, u32 c, const wchar *t, int n) { int a[16] = { x, y, (int)c }; SYS(NtPortalsDraw, dc, PD_TEXT, a, t, KA((s64)n)); }
+void pd_text_ex(HDC dc, int x, int y, u32 c, const wchar *t, int n, int flags) { int a[16] = { x, y, (int)c, flags }; SYS(NtPortalsDraw, dc, PD_TEXT, a, t, KA((s64)n)); }
 int pd_layout(HDC dc, const wchar *t, int n, int flags, int *out)
 {
     tl_args a = { .hdc = dc, .s = t, .n = n, .flags = flags, .out = out };

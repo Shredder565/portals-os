@@ -55,7 +55,7 @@ static int wname_is(const wchar *w, const char *s) { return w && w_ieq(w, s); }
 
 static const alg_t *get_alg(void *h)
 {
-    u64 v = (u64)h;
+    u64 v = (uptr)h;
     if (v && v < 0x400 && (v & 0xF) == 1) {     /* Windows 10 pseudo-handles */
         int i = (int)(v >> 4);
         static const struct { int kind, hash, hmac; } map[16] = {
@@ -104,7 +104,7 @@ static NTSTATUS WINAPI BCryptCloseAlgorithmProvider(void *h, u32 flags)
 {
     (void)flags;
     alg_t *a = h;
-    if ((u64)h < 0x400) return STATUS_SUCCESS;
+    if ((uptr)h < 0x400) return STATUS_SUCCESS;
     if (!a || a->magic != ALG_MAGIC) return STATUS_INVALID_HANDLE;
     a->magic = 0;
     proc_free(a);
@@ -162,7 +162,7 @@ static NTSTATUS WINAPI BCryptSetProperty(void *h, const wchar *prop, const u8 *i
     (void)flags; (void)cb;
     alg_t *a = (alg_t *)get_alg(h);
     bkey_t *k = h;
-    int *mode = a && a->kind == A_AES && (u64)h >= 0x400 ? &a->mode : (k && k->magic == KEY_MAGIC ? &k->mode : NULL);
+    int *mode = a && a->kind == A_AES && (uptr)h >= 0x400 ? &a->mode : (k && k->magic == KEY_MAGIC ? &k->mode : NULL);
     if (wname_is(prop, "ChainingMode") && mode) {
         const wchar *v = (const wchar *)in;
         if (wname_is(v, "ChainingModeGCM")) *mode = M_GCM;

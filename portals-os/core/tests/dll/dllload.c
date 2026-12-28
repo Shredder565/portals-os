@@ -89,7 +89,7 @@ int main(void)
     HMODULE s = LoadLibraryA("sysdll.dll");
     char path[MAX_PATH] = "";
     if (s) GetModuleFileNameA(s, path, sizeof path);
-    if (!s || _stricmp(path, "C:\\PORTALS\\SYSTEM\\sysdll.dll")) { printf("sysdll: %p %s\n", (void *)s, path); fails++; }
+    if (!s || _stricmp(path, sizeof(void *) == 4 ? "C:\\PORTALS\\SYSWOW64\\sysdll.dll" : "C:\\PORTALS\\SYSTEM\\sysdll.dll")) { printf("sysdll: %p %s\n", (void *)s, path); fails++; }
 
     printf("RESULT dllload %s unloaded=%d relocated=%d forwarders=%d delayload=%d\n", fails ? "FAIL" : "OK",
            unloaded, relocated, fwd_ok, delay_ok);

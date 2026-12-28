@@ -10,8 +10,8 @@
  * Files over 2 MB (RAMDISK_MAX_FILE) are listed but not copied: they run from
  * the disk (every program does when a storage driver found it; the copies are
  * for machines whose disk we cannot drive).
- * Started from a CD or a live ISO (boot.live), \PORTALS\SYSTEM and FONTS are
- * read too: drivers/setup/live.c makes a C: drive in memory from all of it.
+ * Started from a CD or a live ISO (boot.live), \PORTALS\SYSTEM, FONTS and
+ * SYSWOW64 are read too: drivers/setup/live.c makes a C: drive in memory from all of it.
  * After boot the files are read-only memory: fs_find() returns them.
  */
 #include "core.h"
@@ -189,6 +189,7 @@ int ramdisk_load(EFI_HANDLE image, EFI_BOOT_SERVICES *boot_services)
     if (boot.live) {
         load_dir((const CHAR16 *)u"\\PORTALS\\SYSTEM", "\\PORTALS\\SYSTEM");
         load_dir((const CHAR16 *)u"\\PORTALS\\FONTS", "\\PORTALS\\FONTS");
+        load_dir((const CHAR16 *)u"\\PORTALS\\SYSWOW64", "\\PORTALS\\SYSWOW64");       /* 32-bit programs */
         /* "Install Portals" copies the core from C:; the live ISO has it as SYSTEM\core.efi, our own CD is started from it */
         if (cd && !fs_find("\\PORTALS\\SYSTEM\\core.efi")) load_file((const CHAR16 *)u"\\EFI\\BOOT\\BOOTX64.EFI", "\\PORTALS\\SYSTEM\\core.efi");
     }

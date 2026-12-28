@@ -275,7 +275,7 @@ static LRESULT WINAPI DateProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     dfield f[32]; int n, i;
     #define FIELDS() do { HDC d_ = GetDC(h); n = dt_fields(t, &wi, d_, f, 32); ReleaseDC(h, d_); if (t->cur >= n || t->cur < 0 || !f[t->cur].k) { t->cur = 0; while (t->cur < n && !f[t->cur].k) t->cur++; } } while (0)
     switch (msg) {
-    case WM_CREATE: now(&t->t); if ((wi.style & 0xC) == 8) SYS(NtSetLong, h, (u64)(s64)-16, wi.style | 1, 4, 1); return 0;
+    case WM_CREATE: now(&t->t); if ((wi.style & 0xC) == 8) SYS(NtSetLong, h, KA((s64)-16), wi.style | 1, 4, 1); return 0;
     case WM_NCDESTROY: if (t->cal) { DestroyWindow(t->cal); t->cal = NULL; } break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: dt_paint(h, t, &wi); return 0;

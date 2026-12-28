@@ -126,6 +126,7 @@ static u32 full_path(const char *in, char *out)
     return (u32)vfs_full_path(cwd_of(), in, out, VFS_PATH_MAX);
 }
 
+void wow_redirect(char *path, size_t max);                /* src/wow.c: C:\PORTALS\SYSTEM for 32-bit programs */
 /* User path -> kernel buffer with the absolute path. */
 static u32 user_path(u64 u, char *out)
 {
@@ -133,6 +134,7 @@ static u32 user_path(u64 u, char *out)
     if (!tmp) return ERROR_NOT_ENOUGH_MEMORY;
     u32 e = user_str(u, tmp);
     if (!e) e = full_path(tmp, out);
+    if (!e) wow_redirect(out, VFS_PATH_MAX);
     kfree(tmp);
     return e;
 }
@@ -935,7 +937,8 @@ static void watch_complete(watch_t *w, u32 status)
     }
     if (!status) w->overflow = 0;
     u64 io[2] = { status, n };                                 /* OVERLAPPED.Internal, InternalHigh */
-    uvm_write(w->ap, w->aovl, io, 16);
+    uvm_write(w->ap, w->aovl, &io[0], iosb_word(w->ap));
+    uvm_write(w->ap, w->aovl + iosb_word(w->ap), &io[1], iosb_word(w->ap));
     if (w->aev) { kevent_set(w->aev); kobj_unref((kobj *)w->aev); }
     if (w->o->x.port) kport_post(w->o->x.port, w->o->x.port_key, w->aovl, status, n);
     kobj_unref(&w->ap->h);

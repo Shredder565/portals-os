@@ -13,7 +13,7 @@
 void   crtf_init(void *iob);                    /* from crt_init: descriptors, stdin/stdout/stderr */
 void   crtf_flush_console(void);
 u32    crtf_pack(u8 *out, u32 max);             /* the descriptors a child inherits (lpReserved2) */
-int    WINAPI crtf__close(int fd);
+int    CRTAPI crtf__close(int fd);
 void  *crtf_fopen(const char *name, const char *mode);
 int    crtf_fclose(void *f);
 size_t crtf_fwrite(const void *p, size_t sz, size_t n, void *f);

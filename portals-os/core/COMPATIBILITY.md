@@ -1,7 +1,8 @@
 # Programs of others on Portals Core
 
-What happened when ordinary 64-bit Windows programs that we did not write were started on Portals
-Core. All of them are unchanged binaries from PyPI, npm and conda-forge. They are test subjects
+What happened when ordinary Windows programs that we did not write were started on Portals Core (64-bit ones unless
+it says otherwise). All of them are unchanged binaries from PyPI, npm and conda-forge, the 32-bit ones from their projects'
+releases on GitHub. They are test subjects
 only: they ran nowhere but in QEMU (no KVM, 2 CPUs, 1 GB unless noted), and none is part of this
 repository or of an image. "Works" means that the listed commands ran, ended with the expected exit
 code and printed what they should; it does **not** mean that every feature of the program was tried.
@@ -65,13 +66,25 @@ Not tried yet: .NET, Electron, games.
 | Windows Installer packages (`.msi`), made by us with `wixl` (msitools) | install, repair, add and remove features, a major upgrade, one that fails at the end (the old version comes back), another folder, actions in DLLs and programs, a cabinet beside the package, an LZX cabinet, conditions, INI files, environment, shortcuts, registry; damaged packages and packages whose names point out of their folder are refused; with our window, the consent prompt and removal from Settings | works (auto: `tests/msi/run.sh`) |
 | CC Switch 4.0.47, a real package (WiX 3.14, x64, per user, 21 MB MSZIP cabinet), from npm | installed silently and through our window, removed | works (auto), **with `WVRTINSTALLED=1`**: otherwise the package downloads Microsoft's WebView2 with PowerShell, which Portals does not have, and the installation is undone. Its program was not started for the same reason |
 | NSIS 3.09, 64-bit installers made by us (LZMA, zlib, bzip2; the plug-ins nsExec, System, UserInfo, nsDialogs) | silent (`/S /D=`), for the computer and for one user; every page of the Modern UI (welcome, licence, components, folder, progress, finish) and the uninstaller, from Settings | works (auto) |
-| Inno Setup | | **cannot run**: every setup program that Inno Setup makes starts with a 32-bit program, also those for 64-bit Windows; no 64-bit build of that program could be found |
+| NSIS, 32-bit installers made by us (x86-unicode with LZMA and bzip2, x86-ansi with zlib) | silent, started from 32- and 64-bit programs; every page, the consent prompt and removal in Settings | works (auto: `tests/wow64/run.sh`) |
+| Inno Setup 6.3.3 (32-bit, Delphi) | its own setup program silently; its compiler makes a setup program of ours, whose wizard is answered with the keyboard; Pascal script, tasks, registry, `[Run]`; the uninstaller | works (auto) |
+| 7-Zip 24.09, 32-bit | its own setup program (`/S`), `7z a`, `7z t`, uninstalled | works (auto) |
+| Notepad++ 8.7.1, 32-bit (NSIS) | installed silently, uninstalled. It registers a 64-bit shell extension, which our Explorer cannot load; that fails without a message | works (auto) |
 
-**The 32-bit limit matters most here.** Portals Core runs no 32-bit programs, and most setup programs on the internet are
-32-bit even when what they install is 64-bit: NSIS uses its x86 stubs unless the author chose `Target amd64-unicode`,
-Inno Setup always, many WiX bundles (`.exe`) too. Those say "not a valid application". `.msi` files do not have the
-problem, except for actions in 32-bit DLLs: a few well-known ones of WiX 3 are done by our own code, any other
-stops the installation with a message that says so. MSIX packages are not supported.
+WiX bundles (`.exe`) were not tried. Actions of a package in 32-bit DLLs: a few well-known ones of WiX 3 are done by our
+own code; any other stops the installation of a package with a message that says so when the 64-bit `msiexec` runs it.
+MSIX packages are not supported.
+
+## 32-bit programs
+
+| Program | Version | Toolchain | What was tried | Result |
+| --- | --- | --- | --- | --- |
+| Notepad++ | 8.7.1 | MSVC C++ | its window with tool bar, tabs and Scintilla, its three plug-ins; typed, saved with Ctrl+S, closed | works (auto) |
+| 7-Zip (`7z.exe`) | 24.09 | MSVC C++, `msvcrt.dll` | see above | works (auto) |
+| ripgrep | 14.1.1 | Rust (i686 MSVC) | version, a search with two threads | works (auto) |
+| jq | 1.7.1 | mingw-w64 | an expression | works (auto) |
+
+They live beside the 64-bit ones as in Windows (README, "32-bit programs"). OpenGL and Direct3D are missing for them.
 
 ## What programs will miss
 
@@ -96,7 +109,7 @@ Known limits of the Windows side that a program can run into:
   command lists; DirectWrite lays out horizontal text only (`win32/d2d1`, `win32/dwrite`).
 - Windows Installer: no script actions (VBScript, JScript), patches, transforms, advertising, network installs or
   administrative installs; the dialogs of a package are not drawn, our own window asks for the licence and the folder.
-- 32-bit programs do not run at all.
+- 16-bit programs do not run. 32-bit programs have no OpenGL and no Direct3D.
 - Of the old CryptoAPI only random numbers work (`CryptGenRandom`), hashes and keys report an error; CNG
   (`bcrypt`) works.
 - A program that calls a function we do not have stops with a line that names it

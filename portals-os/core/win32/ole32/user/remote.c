@@ -47,7 +47,6 @@ USER_SYSCALL(com_lpc_check, 0x1B49);
 USER_SYSCALL(com_thread_token, 0x1B04);
 USER_SYSCALL(com_create_sd, 0x1B13);
 USER_SYSCALL(com_se_info, 0x1B11);
-#define U(x) ((u64)(x))
 
 #define RPC_E_DISCONNECTED ((HRESULT)0x80010108)
 #define RPC_E_SERVER_DIED ((HRESULT)0x80010007)
@@ -64,7 +63,7 @@ DEFINE_GUID_(IID_PortalsProxy_, 0x9D2C7A10, 0x51B4, 0x4E0A, 0xA3, 0x5E, 0x10, 0x
 int  com_apartment_model(u32 tid);                         /* 1 STA, 2 MTA, 0 not initialised */
 int  com_reg_string(const wchar *sub, const wchar *name, wchar *out, int cch);
 
-typedef void *HANDLE;
+typedef khandle HANDLE;
 typedef struct { u8 *data; u32 len, cap, pos; HRESULT err; } PORTALS_BUF;
 typedef HRESULT (WINAPI *ps_stub_fn)(IUnknown *itf, u32 method, PORTALS_BUF *in, PORTALS_BUF *out);
 typedef struct { u32 cbSize, methods; const void *const *proxy_vtbl; ps_stub_fn stub; } PORTALS_PS;
@@ -188,9 +187,9 @@ static char acc_sddl[400];                                  /* AppID AccessPermi
 u32 se_sd_to_rel(const void *sd, u8 *buf, u32 max);         /* src/user/security.c */
 static u64 port_create(const char *name, HANDLE *port)
 {
-    if (acc_sdlen) com_create_sd(U(acc_sd), U(acc_sdlen));  /* the port's descriptor (SE_SYS_CREATE_SD) */
-    u64 e = com_lpc_create(U(name), U(port), U(!acc_sdlen && acc_sddl[0] ? acc_sddl : NULL));
-    if (acc_sdlen) com_create_sd(0, 0);
+    if (acc_sdlen) KCALL(com_create_sd, U(acc_sd), U(acc_sdlen));  /* the port's descriptor (SE_SYS_CREATE_SD) */
+    u64 e = OUT_HANDLE(port, KCALL(com_lpc_create, U(name), U(&wide_), U(!acc_sdlen && acc_sddl[0] ? acc_sddl : NULL)));
+    if (acc_sdlen) KCALL(com_create_sd, 0, 0);
     return e;
 }
 HRESULT com_init_security(void *sd, u32 caps)
@@ -210,7 +209,7 @@ HRESULT com_impersonate_client(void)
 {
     int i = call_slot(current_tid_u());
     if (i < 0) return (HRESULT)0x80010117;                  /* RPC_E_CALL_COMPLETE: not inside a call */
-    u64 e = com_lpc_impersonate(U(calls[i].port), U(calls[i].conn));
+    u64 e = KCALL(com_lpc_impersonate, U(calls[i].port), U(calls[i].conn));
     if (e) return (HRESULT)(0x80070000u | (u32)e);
     calls[i].imp = 1;
     return S_OK;
@@ -219,7 +218,7 @@ HRESULT com_revert(void)
 {
     int i = call_slot(current_tid_u());
     if (i >= 0) calls[i].imp = 0;
-    com_thread_token(0, 0);                                 /* SetThreadToken(NULL, NULL) */
+    KCALL(com_thread_token, 0, 0);                                 /* SetThreadToken(NULL, NULL) */
     return S_OK;
 }
 HRESULT WINAPI com_query_client_blanket(u32 *authn, u32 *authz, wchar **server, u32 *level, u32 *imp, void **privs, u32 *caps)
@@ -228,7 +227,7 @@ HRESULT WINAPI com_query_client_blanket(u32 *authn, u32 *authz, wchar **server, 
     int i = call_slot(current_tid_u());
     lpc_peer pr;
     if (i < 0) return (HRESULT)0x80010117;
-    if (com_lpc_peer(U(calls[i].port), U(calls[i].conn), U(&pr))) return RPC_E_DISCONNECTED;
+    if (KCALL(com_lpc_peer, U(calls[i].port), U(calls[i].conn), U(&pr))) return RPC_E_DISCONNECTED;
     if (authn) *authn = 10;                                 /* RPC_C_AUTHN_WINNT */
     if (authz) *authz = 0;
     if (server) *server = NULL;
@@ -278,7 +277,7 @@ static void apt_run_pending(apt *a);
 /* the hidden window of an STA: its message loop runs the queued calls */
 typedef struct { u32 size, style; void *proc; int clsx, wndx; void *inst, *icon, *cursor, *brush; const wchar *menu, *name; void *iconsm; } WNDCLASSEXW_;
 typedef u64 (WINAPI *wndproc_fn)(void *, u32, u64, u64);
-static u64 WINAPI com_wndproc(void *h, u32 msg, u64 wp, u64 lp)
+static uptr WINAPI com_wndproc(void *h, u32 msg, uptr wp, uptr lp)
 {
     if (msg == 0x0400) { apt *a = apt_find(current_tid_u()); if (a) apt_run_pending(a); return 0; }       /* WM_USER */
     DLLFN(def, "user32.dll", "DefWindowProcW", wndproc_fn);
@@ -312,8 +311,8 @@ static void poke_quit(const char *name)
     u32 rl;
     memset(&h, 0, sizeof h);
     h.kind = RQ_QUIT;
-    if (com_lpc_connect(U(name), U(&c), U(0))) return;
-    com_lpc_call(U(c), U(&h), U(sizeof h), U(rep), U(sizeof rep), U(&rl));
+    if (OUT_HANDLE(&c, KCALL(com_lpc_connect, U(name), U(&wide_), U(0)))) return;
+    KCALL(com_lpc_call, U(c), U(&h), U(sizeof h), U(rep), U(sizeof rep), U(&rl));
     sys_close(U(c));
 }
 
@@ -394,7 +393,7 @@ static HANDLE conn_get(u32 pid, u32 aptid)
     if (!h) {
         char name[64];
         apt_port_name(pid, aptid, name);
-        u64 ce = com_lpc_connect(U(name), U(&h), U(0));
+        u64 ce = OUT_HANDLE(&h, KCALL(com_lpc_connect, U(name), U(&wide_), U(0)));
         conn_denied = ce == 5;
         if (ce == 0) {
             int put = 0;
@@ -426,16 +425,16 @@ static HRESULT transact(u32 pid, u32 aptid, const u8 *req, u32 len, u8 **reply, 
     u32 rl = 0;
     u64 e;
     apt *mine = cur_apt_id() ? apt_find(cur_apt_id()) : NULL;
-    if (!mine) e = com_lpc_call(U(c), U(req), U(len), U(rb), U(LPC_MAX_MSG), U(&rl));
+    if (!mine) e = KCALL(com_lpc_call, U(c), U(req), U(len), U(rb), U(LPC_MAX_MSG), U(&rl));
     else {
         u64 id = 0, ev = sys_create_event(1, 0);
-        e = com_lpc_send(U(c), U(req), U(len), U(ev), U(&id));
+        e = KCALL(com_lpc_send, U(c), U(req), U(len), U(ev), U(&id));
         while (!e) {
-            u64 hs[2] = { ev, (u64)mine->ev };
+            u64 hs[2] = { ev, KA(mine->ev) };
             u64 w = sys_wait(2, hs, 0, 0xFFFFFFFF);
             if (w == 1) { apt_run_pending(mine); continue; }
             if (w != 0) { e = 995; break; }
-            e = com_lpc_result(U(c), U(id), U(rb), U(LPC_MAX_MSG), U(&rl));
+            e = KCALL(com_lpc_result, U(c), U(id), U(rb), U(LPC_MAX_MSG), U(&rl));
             break;
         }
         sys_close(ev);
@@ -659,7 +658,7 @@ static HRESULT WINAPI PortalsBufReadInterface(PORTALS_BUF *b, const IID *iid, vo
 }
 
 /* ---- VARIANTs --------------------------------------------------------------------------------- */
-typedef struct { u16 vt, r1, r2, r3; union { s64 i8; u64 u8_; double r8; float r4; s32 i4; s16 i2; wchar *bstr; IUnknown *unk; void *p; } v; u64 pad; } VARIANT_;
+typedef struct { u16 vt, r1, r2, r3; union { s64 i8; u64 u8_; double r8; float r4; s32 i4; s16 i2; wchar *bstr; IUnknown *unk; void *p; } v; PAD64(e1) PAD64(e2) } VARIANT_;
 static void WINAPI PortalsBufWriteVariant(PORTALS_BUF *b, const VARIANT_ *v)
 {
     u16 vt = v ? v->vt : 0;
@@ -736,7 +735,7 @@ static HRESULT WINAPI cf_stub(IUnknown *itf, u32 method, PORTALS_BUF *in, PORTAL
 }
 
 typedef struct { VARIANT_ *args; s32 *named; u32 cargs, cnamed; } DISPPARAMS_;
-typedef struct { u16 code, res; u32 pad; wchar *source, *desc, *help; u32 helpctx, pad2; void *r, *deferred; HRESULT scode; u32 pad3; } EXCEPINFO_;
+typedef struct { u16 code, res; PAD64(pad) wchar *source, *desc, *help; u32 helpctx; PAD64(pad2) void *r, *deferred; HRESULT scode; PAD64(pad3) } EXCEPINFO_;
 typedef struct IDispatch_ IDispatch_;
 typedef struct {
     HRESULT (WINAPI *QueryInterface)(IDispatch_ *, const IID *, void **);
@@ -867,7 +866,7 @@ static void reply_hr(apt *a, u64 id, HRESULT hr, const PORTALS_BUF *out)
     if (!r) return;
     *(HRESULT *)r = hr; *(u32 *)(r + 4) = 0;
     if (n) memcpy(r + 8, out->data, n);
-    com_lpc_reply(U(a->port), U(id), U(r), U(8 + n));
+    KCALL(com_lpc_reply, U(a->port), U(id), U(r), U(8 + n));
     proc_free(r);
 }
 static void run_item(item *it)
@@ -887,7 +886,7 @@ static void run_item(item *it)
         uunlock(&com_lk);
         if (n) rlog("[com] a client of process %u went away: %d object(s) released\n", my_pid(), n);
         for (int i = 0; i < n; i++) gone[i]->lpVtbl->Release(gone[i]);
-    } else if (it->m.type == LPC_REQUEST && it->m.pid != my_pid() && com_lpc_check(U(a->port), U(it->m.conn))) {
+    } else if (it->m.type == LPC_REQUEST && it->m.pid != my_pid() && KCALL(com_lpc_check, U(a->port), U(it->m.conn))) {
         /* the caller's token against the access permission, again at every call */
         rlog("[com] call from process %u refused: access denied\n", it->m.pid);
         reply_hr(a, it->m.id, E_ACCESSDENIED, NULL);
@@ -925,7 +924,7 @@ static void run_item(item *it)
                 itf->lpVtbl->Release(itf);
             }
         }
-        if (slot >= 0) { if (calls[slot].imp) com_thread_token(0, 0); calls[slot].tid = 0; }   /* the call is over: never keep the client's token */
+        if (slot >= 0) { if (calls[slot].imp) KCALL(com_thread_token, 0, 0); calls[slot].tid = 0; }   /* the call is over: never keep the client's token */
         reply_hr(a, it->m.id, hr, &out);
         PortalsBufFree(&out);
         if (obj) obj->lpVtbl->Release(obj);
@@ -956,11 +955,11 @@ static u32 WINAPI listener(void *arg)
         u8 *buf = proc_alloc(LPC_MAX_MSG);
         if (!it || !buf) return 1;
         memset(it, 0, sizeof *it);
-        u64 e = com_lpc_receive(U(port), U(&it->m), U(buf), U(LPC_MAX_MSG), U(0xFFFFFFFF));
+        u64 e = KCALL(com_lpc_receive, U(port), U(&it->m), U(buf), U(LPC_MAX_MSG), U(0xFFFFFFFF));
         if (e) { proc_free(it); proc_free(buf); return 0; }
         if (it->m.type == LPC_REQUEST && it->m.pid == my_pid() && it->m.len >= sizeof(req_hdr) && ((req_hdr *)buf)->kind == RQ_QUIT) {
             u64 z[2] = { 0, 0 };                              /* the apartment is gone (CoUninitialize) */
-            com_lpc_reply(U(port), U(it->m.id), U(z), U(8));
+            KCALL(com_lpc_reply, U(port), U(it->m.id), U(z), U(8));
             proc_free(it); proc_free(buf);
             ulock(&com_lk);
             HANDLE ev = a->ev;
@@ -1058,12 +1057,12 @@ HRESULT WINAPI com_CoWaitForMultipleHandles(u32 flags, u32 ms, u32 n, void *cons
     if (!index || !h || !n || n > 62) return E_INVALIDARG;
     apt *mine = cur_apt_id() ? apt_find(cur_apt_id()) : NULL;
     u64 hs[64], start = tick_ms();
-    for (u32 i = 0; i < n; i++) hs[i] = (u64)h[i];
+    for (u32 i = 0; i < n; i++) hs[i] = KA(h[i]);
     for (;;) {
         u32 left = ms;
         if (ms != 0xFFFFFFFF) { u64 el = tick_ms() - start; left = el >= ms ? 0 : (u32)(ms - el); }
         u64 w;
-        if (mine && !(flags & 1)) { hs[n] = (u64)mine->ev; w = sys_wait(n + 1, hs, 0, left); }
+        if (mine && !(flags & 1)) { hs[n] = KA(mine->ev); w = sys_wait(n + 1, hs, 0, left); }
         else if (mine) {                                      /* COWAIT_WAITALL: poll, the queue in between */
             w = sys_wait(n, hs, 1, left < 50 ? left : 50);
             if (w == 0x102 && left > 50) { apt_run_pending(mine); continue; }
@@ -1092,12 +1091,12 @@ static u32 WINAPI class_listener(void *arg)
     u8 *buf = proc_alloc(4096);
     for (;;) {
         lpc_msg m;
-        if (!buf || com_lpc_receive(U(port), U(&m), U(buf), U(4096), U(0xFFFFFFFF))) break;
+        if (!buf || KCALL(com_lpc_receive, U(port), U(&m), U(buf), U(4096), U(0xFFFFFFFF))) break;
         if (m.type != LPC_REQUEST) continue;
         req_hdr *h = (req_hdr *)buf;
         if (m.pid == my_pid() && m.len >= sizeof *h && h->kind == RQ_QUIT) {      /* CoRevokeClassObject */
             u64 z = 0;
-            com_lpc_reply(U(port), U(m.id), U(&z), U(8));
+            KCALL(com_lpc_reply, U(port), U(m.id), U(&z), U(8));
             r->port = NULL;
             break;
         }
@@ -1128,7 +1127,7 @@ static u32 WINAPI class_listener(void *arg)
             }
         }
         *(HRESULT *)rep = hr;
-        com_lpc_reply(U(port), U(m.id), U(rep), U(sizeof rep));
+        KCALL(com_lpc_reply, U(port), U(m.id), U(rep), U(sizeof rep));
         if (SUCCEEDED(hr) && (r->flags & 3) == 0) {           /* REGCLS_SINGLEUSE: one client, then the class is gone */
             r->live = 0; r->port = NULL;
             break;
@@ -1195,11 +1194,11 @@ HRESULT com_local_class(const CLSID *clsid, const IID *iid, void **out)
     wchar key[80], g[40], cmd[600];
     HANDLE c = NULL, proc = NULL;
     class_port_name(clsid, name);
-    u64 ce = com_lpc_connect(U(name), U(&c), U(0));
+    u64 ce = OUT_HANDLE(&c, KCALL(com_lpc_connect, U(name), U(&wide_), U(0)));
     if (ce == 5) { rlog("[com] %s: access denied by the server's access permission\n", name + 9); return E_ACCESSDENIED; }
     if (ce) {
         char lp[400];
-        if (appid_value(clsid, "LaunchPermission", lp, sizeof lp) && com_se_info(3, U(lp), 1)) {
+        if (appid_value(clsid, "LaunchPermission", lp, sizeof lp) && KCALL(com_se_info, 3, U(lp), 1)) {
             rlog("[com] %s: the caller has no launch permission\n", name + 9);
             return E_ACCESSDENIED;
         }
@@ -1223,9 +1222,9 @@ HRESULT com_local_class(const CLSID *clsid, const IID *iid, void **out)
         sys_close(U(pi.hThread));
         proc = pi.hProcess;
         for (int i = 0; i < 600; i++) {                       /* until it has registered its class (30 s) */
-            if (com_lpc_connect(U(name), U(&c), U(0)) == 0) break;
+            if (OUT_HANDLE(&c, KCALL(com_lpc_connect, U(name), U(&wide_), U(0))) == 0) break;
             c = NULL;
-            u64 ph = (u64)proc;
+            u64 ph = KA(proc);
             if (sys_wait(1, &ph, 0, 50) == 0) break;          /* it ended without registering */
         }
         sys_close(U(proc));
@@ -1236,7 +1235,7 @@ HRESULT com_local_class(const CLSID *clsid, const IID *iid, void **out)
     u32 rl = 0;
     memset(&h, 0, sizeof h);
     h.kind = RQ_GETCLASS; h.iid = *iid;
-    u64 e = com_lpc_call(U(c), U(&h), U(sizeof h), U(rep), U(sizeof rep), U(&rl));
+    u64 e = KCALL(com_lpc_call, U(c), U(&h), U(sizeof h), U(rep), U(sizeof rep), U(&rl));
     sys_close(U(c));
     if (e || rl < sizeof rep) return RPC_E_SERVER_DIED;
     if (FAILED(*(HRESULT *)rep)) return *(HRESULT *)rep;

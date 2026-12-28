@@ -336,15 +336,16 @@ static u64 sys_proc_info(u64 op, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 
 /* Map a PE file (a DLL) into the calling process: process.c reads it
  * through the VFS (or the RAM disk) and maps it like a program. */
-int process_map_image(process_t *p, const char *path, u64 *base, u64 *size);
-static u64 sys_map_image(u64 upath, u64 uout, u64 a3, u64 a4, u64 a5, u64 a6)
+int process_map_image(process_t *p, const char *path, int any_kind, u64 *base, u64 *size);
+static u64 sys_map_image(u64 upath, u64 uout, u64 data, u64 a4, u64 a5, u64 a6)
 {
-    (void)a3; (void)a4; (void)a5; (void)a6;
+    (void)a4; (void)a5; (void)a6;
     char path[520];
     if (strncpy_from_user(path, (const char *)upath, sizeof path) < 0) return 87;
     path[sizeof path - 1] = 0;
+    wow_redirect(path, sizeof path);
     u64 out[2] = { 0, 0 };
-    int r = process_map_image(P(), path, &out[0], &out[1]);
+    int r = process_map_image(P(), path, data == 1, &out[0], &out[1]);
     if (r) return (u64)r;
     if (copy_to_user((void *)uout, out, sizeof out) < 0) { uvm_free(P(), out[0], 0, MEM_RELEASE); return 998; }
     return 0;
@@ -469,20 +470,21 @@ static u64 sys_futex_wake(u64 addr, u64 all, u64 a3, u64 a4, u64 a5, u64 a6)
 }
 
 /* ---- exceptions -------------------------------------------------------------------------------- */
-static void crash_report(thread_t *t, u32 code, u64 rip)
+void crash_report(thread_t *t, u32 code, u64 rip)
 {
     process_t *p = t->proc;
+    u64 image = p->wow ? (u32)p->image_base : p->image_base;
     if (t->fault_code == code && t->fault_vector < 32) {
-        kprintf("\n[portals] %s crashed: CPU exception %d (%s) at RIP=0x%llx", p->name, (int)t->fault_vector,
-                cpu_exception_name((int)t->fault_vector), t->fault_rip);
-        if (t->fault_rip >= p->image_base && t->fault_rip < p->image_base + p->image_size)
-            kprintf(" (image+0x%llx)", t->fault_rip - p->image_base);
-        if (t->fault_vector == 14) kprintf(", address 0x%llx", t->fault_addr);
+        kprintf("\n[portals] %s crashed: CPU exception %d (%s) at %s=0x%llx", p->name, (int)t->fault_vector,
+                cpu_exception_name((int)t->fault_vector), p->wow ? "EIP" : "RIP", t->fault_rip);
+        if (t->fault_rip >= image && t->fault_rip < image + p->image_size)
+            kprintf(" (image+0x%llx)", t->fault_rip - image);
+        if (t->fault_vector == 14) kprintf(", address 0x%llx", p->wow ? (u32)t->fault_addr : t->fault_addr);
         if (code == STATUS_STACK_OVERFLOW) kprintf(" (stack overflow)");
         kprintf("\n");
     } else {
         kprintf("\n[portals] %s: unhandled exception 0x%08X at 0x%llx", p->name, code, rip);
-        if (rip >= p->image_base && rip < p->image_base + p->image_size) kprintf(" (image+0x%llx)", rip - p->image_base);
+        if (rip >= image && rip < image + p->image_size) kprintf(" (image+0x%llx)", rip - image);
         kprintf("\n");
     }
 }
@@ -491,8 +493,25 @@ static u64 sys_fatal(u64 urec, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
 {
     (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
     EXCEPTION_RECORD_ rec;
-    if (copy_from_user(&rec, (void *)urec, sizeof rec) < 0) { rec.ExceptionCode = STATUS_ACCESS_VIOLATION; rec.ExceptionAddress = 0; }
+    if (P()->wow) {
+        EXCEPTION_RECORD32 r32;
+        if (copy_from_user(&r32, (void *)urec, sizeof r32) < 0) { r32.ExceptionCode = STATUS_ACCESS_VIOLATION; r32.ExceptionAddress = 0; }
+        rec.ExceptionCode = r32.ExceptionCode;
+        rec.ExceptionAddress = r32.ExceptionAddress;
+    } else if (copy_from_user(&rec, (void *)urec, sizeof rec) < 0) { rec.ExceptionCode = STATUS_ACCESS_VIOLATION; rec.ExceptionAddress = 0; }
     thread_t *t = current_thread();
+#ifdef WOW_TRACE                                     /* make a build with -DWOW_TRACE to see where a 32-bit program was: return addresses on its stack */
+    if (P()->wow) {
+        CONTEXT32 *c = kzalloc(sizeof *c);
+        u32 w, n = 0;
+        if (c && !copy_from_user(c, (void *)a2, sizeof *c)) {
+            kprintf("[wow] eax %x ebx %x ecx %x edx %x esi %x edi %x ebp %x esp %x:", c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
+            for (u32 i = 0; i < 600 && n < 24 && !copy_from_user(&w, (void *)(WOW_BASE + c->Esp + 4ull * i), 4); i++) if ((w >= 0x77001000 && w < 0x77400000) || (w - (u32)P()->image_base < P()->image_size)) { kprintf(" %x", w); n++; }
+            kprintf("\n");
+        }
+        kfree(c);
+    }
+#endif
     crash_report(t, rec.ExceptionCode, rec.ExceptionAddress);
     process_terminate(t->proc, rec.ExceptionCode);
     sched_exit_current();
@@ -505,6 +524,7 @@ void exception_from_user(intr_frame *f, u64 cr2, u8 *fx)
     u32 code;
     EXCEPTION_RECORD_ rec;
     memset(&rec, 0, sizeof rec);
+    if (p->wow && !(cr2 >> 32)) cr2 += WOW_BASE;            /* the program's address -> ours (mm.c as_create) */
     if (f->vector == 14) {
         int why;
         if (uvm_fault(p, cr2, f->error, &why)) return;          /* the page is there now: retry */
@@ -524,6 +544,7 @@ void exception_from_user(intr_frame *f, u64 cr2, u8 *fx)
         case 4: code = STATUS_INTEGER_OVERFLOW; break;
         case 5: code = STATUS_ARRAY_BOUNDS_EXCEEDED; break;
         case 6: code = STATUS_ILLEGAL_INSTRUCTION; break;
+        case 7: code = STATUS_ILLEGAL_INSTRUCTION; break;
         case 13: code = (f->error == 0) ? STATUS_PRIVILEGED_INSTRUCTION : STATUS_ACCESS_VIOLATION;
                  if (code == STATUS_ACCESS_VIOLATION) { rec.NumberParameters = 2; rec.ExceptionInformation[1] = ~0ull; }
                  break;
@@ -541,6 +562,7 @@ void exception_from_user(intr_frame *f, u64 cr2, u8 *fx)
     t->fault_code = code;
     rec.ExceptionCode = code;
     rec.ExceptionAddress = f->rip;
+    if (p->wow) { wow_exception(f, &rec, fx); return; }
 
     /* Build the CONTEXT and hand everything to portals.dll's
      * KiUserExceptionDispatcher, Windows style: RSP = the CONTEXT, followed by
@@ -594,18 +616,22 @@ static const sys_fn table[SYS_COUNT] = {
     [SYS_MAP_IMAGE] = sys_map_image,
 };
 
+u64 syscall_call(u32 nr, const u64 a[6])
+{
+    sys_fn fn = NULL;
+    if (nr < SYS_COUNT) fn = table[nr];
+    else if (nr >= 0x1000 && nr < 0x2000) fn = (sys_fn)ext_table[nr - 0x1000];
+    return fn ? fn(a[0], a[1], a[2], a[3], a[4], a[5]) : (u64)-1;
+}
+
 void syscall_dispatch(intr_frame *f)
 {
     thread_t *t = current_thread();
     t->uframe = f;
     t->ufx = NULL;
-    u64 nr = f->rax & 0xFFFFFFFF, a5 = 0, a6 = 0;
-    u64 stk[2];
-    if (copy_from_user(stk, (void *)(f->rsp + 0x28), 16) == 0) { a5 = stk[0]; a6 = stk[1]; }
-    sys_fn fn = NULL;
-    if (nr < SYS_COUNT) fn = table[nr];
-    else if (nr >= 0x1000 && nr < 0x2000) fn = (sys_fn)ext_table[nr - 0x1000];
-    u64 r = fn ? fn(f->r10, f->rdx, f->r8, f->r9, a5, a6) : (u64)-1;
+    u64 a[6] = { f->r10, f->rdx, f->r8, f->r9, 0, 0 };
+    if (copy_from_user(&a[4], (void *)(f->rsp + 0x28), 16)) a[4] = a[5] = 0;
+    u64 r = syscall_call((u32)f->rax, a);
     if (f->vector == VEC_SYSCALL) f->rax = r;               /* (not if SetThreadContext gave it new registers meanwhile) */
     user_return_work(f);
 }

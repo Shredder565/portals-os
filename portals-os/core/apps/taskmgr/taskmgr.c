@@ -17,7 +17,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 
-typedef struct { DWORD pid, threads, handles; WCHAR name[64]; ULONGLONG cpu_100ns, ws, priv; int cpu_x10, seen; } Proc;   /* cpu_x10: tenths of a percent */
+typedef struct { DWORD pid, threads, handles; WCHAR name[64]; ULONGLONG cpu_100ns, ws, priv; int cpu_x10, seen, bits32; } Proc;   /* cpu_x10: tenths of a percent */
 static Proc procs[256];
 static int nprocs, order[256], sel_pid = -1, sort_col = 0, sort_desc, scroll, hot = -1, tab, hot_tab = -1, hot_btn;
 static ULONGLONG last_tick;
@@ -45,6 +45,13 @@ static unsigned long long list_sig;
 static char *u8(const WCHAR *w) { static char b[4][200]; static int k; k = (k + 1) & 3; WideCharToMultiByte(CP_UTF8, 0, w, -1, b[k], 200, NULL, NULL); b[k][199] = 0; return b[k]; }
 
 typedef LONG (WINAPI *nqsi_fn)(ULONG, void *, ULONG, ULONG *);
+static int is_32bit(DWORD pid)                                /* a 32-bit program: "(32 bit)" behind its name */
+{
+    BOOL w = FALSE;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h) { IsWow64Process(h, &w); CloseHandle(h); }
+    return w;
+}
 static void sample(void)
 {
     static nqsi_fn nq;
@@ -60,7 +67,7 @@ static void sample(void)
             ULONGLONG cpu = *(ULONGLONG *)(e + 0x28) + *(ULONGLONG *)(e + 0x30);
             int at = -1;
             for (int i = 0; i < nprocs; i++) if (procs[i].pid == pid) at = i;
-            if (at < 0 && nprocs < 256) { at = nprocs++; ZeroMemory(&procs[at], sizeof procs[at]); procs[at].pid = pid; procs[at].cpu_100ns = cpu; }
+            if (at < 0 && nprocs < 256) { at = nprocs++; ZeroMemory(&procs[at], sizeof procs[at]); procs[at].pid = pid; procs[at].cpu_100ns = cpu; procs[at].bits32 = is_32bit(pid); }
             if (at >= 0) {
                 Proc *p = &procs[at];
                 const WCHAR *nm = *(const WCHAR **)(e + 0x40);
@@ -230,7 +237,7 @@ static void log_list(void)
     ui_log("[taskmgr] %d processes, cpu %d%%, memory %d%%\n", nprocs, cpu_now, mem_now);
     for (int i = scroll; i < nprocs && i < scroll + rows_vis(); i++) {
         Proc *p = &procs[order[i]];
-        ui_log("[taskmgr] process %s pid %u at %d,%d\n", u8(p->name), (unsigned)p->pid, (int)(o.x + NAV_W + 120), (int)(o.y + TOP_H + HEAD_H + (i - scroll) * ROW_H + ROW_H / 2));
+        ui_log("[taskmgr] process %s%s pid %u at %d,%d\n", u8(p->name), p->bits32 ? " (32 bit)" : "", (unsigned)p->pid, (int)(o.x + NAV_W + 120), (int)(o.y + TOP_H + HEAD_H + (i - scroll) * ROW_H + ROW_H / 2));
     }
     ui_log("[taskmgr] button endtask at %d,%d\n", (int)(o.x + (rc_end.left + rc_end.right) / 2), (int)(o.y + (rc_end.top + rc_end.bottom) / 2));
     static const char *tid[NTAB] = { "processes", "performance", "services" };
@@ -320,7 +327,9 @@ static void draw(void)
             WCHAR app[64];
             ui_app_title(p->name, app, 64);
             ui_icon(&cv, ui_icon_for_exe(p->name), (float)(col_r[0].left + 12), (float)(ry + 4), 20, T.text, app);
-            cv_text_in(&cv, f, col_r[0].left + 44, ry + 5, col_r[0].right - col_r[0].left - 50, 20, p->name, T.text, DT_SINGLELINE | DT_END_ELLIPSIS);
+            WCHAR shown[80];
+            wsprintfW(shown, L"%s%s", p->name, p->bits32 ? L" (32 bit)" : L"");
+            cv_text_in(&cv, f, col_r[0].left + 44, ry + 5, col_r[0].right - col_r[0].left - 50, 20, shown, T.text, DT_SINGLELINE | DT_END_ELLIPSIS);
             wsprintfW(t, L"%u", (unsigned)p->pid);
             cv_text_in(&cv, f, col_r[1].left, ry + 5, 78, 20, t, T.dim, DT_RIGHT | DT_SINGLELINE);
             wsprintfW(t, L"%d.%d%%", p->cpu_x10 / 10, p->cpu_x10 % 10);

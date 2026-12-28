@@ -9,8 +9,8 @@ static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
 static void *u32f(const char *n) { return find_export(find_dll("user32.dll"), n); }
 #define W(name, ...) static __typeof__(__VA_ARGS__) name##_; if (!name##_) name##_ = (__VA_ARGS__)u32f(#name)
 #define E_INVALIDARG_ ((int)0x80070057)
-static LONG style_of(HWND h) { return (LONG)SYS(NtGetLong, h, (u64)(s64)-16, 4); }
-static LONG exstyle_of(HWND h) { return (LONG)SYS(NtGetLong, h, (u64)(s64)-20, 4); }
+static LONG style_of(HWND h) { return (LONG)SYS(NtGetLong, h, KA((s64)-16), 4); }
+static LONG exstyle_of(HWND h) { return (LONG)SYS(NtGetLong, h, KA((s64)-20), 4); }
 
 /* ==== hooks: of the threads of this program (another program's are refused in ../../logon/user/logonapi.c) ======== */
 typedef LRESULT (WINAPI *HOOKPROC_)(int, WPARAM, LPARAM);
@@ -118,7 +118,8 @@ static int mouse_msg(MSG *m)
         if (h != m->hwnd) { POINT c = s; SYS(NtMapPoints, 0, h, &c, 1); m->hwnd = h; m->lParam = (LPARAM)((u32)(u16)c.x | (u32)(u16)c.y << 16); }
         if (down) {                                        /* WM_PARENTNOTIFY goes up to the top */
             HWND p[32];
-            const int n = (int)SYS(NtUserMisc, UM_PARENTS, h, p, 32);
+            u64 w[32];
+            const int n = wide_list((int)SYS(NtUserMisc, UM_PARENTS, h, w, 32), w, p, 32);
             for (int i = 1; i < n && !(exstyle_of(p[i - 1]) & 4); i++) { POINT c = s; SYS(NtMapPoints, 0, p[i], &c, 1); send_msg(p[i], 0x210, m->message, (LPARAM)((u32)(u16)c.x | (u32)(u16)c.y << 16)); }
         }
         send_msg(h, WM_SETCURSOR, (WPARAM)h, (LPARAM)((u32)(u16)ht | (u32)m->message << 16));
@@ -354,7 +355,7 @@ static void WINAPI hover_tick(HWND h, UINT m, UINT_PTR id, DWORD t)
     if (p.x - hov.p.x > 2 || hov.p.x - p.x > 2 || p.y - hov.p.y > 2 || hov.p.y - p.y > 2) { hov.p = p; return; }
     SYS(NtTimer, 1, h, id);
     hov.h = NULL;
-    if ((HWND)SYS(NtQuery, Q_FROMPOINT, 0, (u64)(u32)p.x | (u64)(u32)p.y << 32) != h) return;
+    if ((HWND)SYS(NtQuery, Q_FROMPOINT, 0, KA((u32)p.x) | KA((u32)p.y) << 32) != h) return;
     SYS(NtMapPoints, 0, h, &p, 1);
     PostMessageW(h, 0x2A1, 0, (LPARAM)((u32)(u16)p.x | (u32)(u16)p.y << 16));
 }
@@ -373,8 +374,8 @@ static int WINAPI GetMouseMovePointsEx(UINT cb, void *in, void *out, int n, DWOR
 static void WINAPI mouse_event(DWORD f, DWORD x, DWORD y, DWORD data, ULONG_PTR extra)
 {
     W(SendInput, UINT (WINAPI *)(UINT, void *, int));
-    struct { u32 type, pad; s32 dx, dy; u32 data, flags, time, pad2; u64 extra; } in = { 0, 0, (s32)x, (s32)y, data, f, 0, 0, extra };
-    SendInput_(1, &in, 40);
+    struct { u32 type; PAD64(pad) s32 dx, dy; u32 data, flags, time; PAD64(pad2) uptr extra; } in = { .dx = (s32)x, .dy = (s32)y, .data = data, .flags = f, .extra = extra };
+    SendInput_(1, &in, sizeof in);
 }
 
 /* ==== DeferWindowPos ================================================================================================ */
@@ -386,20 +387,20 @@ static HANDLE WINAPI BeginDeferWindowPos(int n)
     d->magic = 0x50574444; d->n = 0; d->cap = n > 8 ? n : 8;
     d->e = proc_alloc((size_t)d->cap * sizeof *d->e);
     if (!d->e) { proc_free(d); set_err(8); return NULL; }
-    return d;
+    return (void *)d;
 }
 static HANDLE WINAPI DeferWindowPos(HANDLE hd, HWND h, HWND after, int x, int y, int cx, int cy, UINT fl)
 {
-    dwp *d = hd;
+    dwp *d = (void *)hd;
     if (!d || d->magic != 0x50574444) { set_err(1405); return NULL; }              /* ERROR_INVALID_DWP_HANDLE */
     if (!IsWindow(h)) { set_err(1400); return NULL; }
     if (d->n == d->cap) { void *p = proc_realloc(d->e, (size_t)(d->cap *= 2) * sizeof *d->e); if (!p) { set_err(8); return NULL; } d->e = p; }
     d->e[d->n].h = h; d->e[d->n].after = after; d->e[d->n].x = x; d->e[d->n].y = y; d->e[d->n].cx = cx; d->e[d->n].cy = cy; d->e[d->n++].fl = fl;
-    return d;
+    return (void *)d;
 }
 static BOOL WINAPI EndDeferWindowPos(HANDLE hd)
 {
-    dwp *d = hd;
+    dwp *d = (void *)hd;
     if (!d || d->magic != 0x50574444) { set_err(1405); return FALSE; }
     W(SetWindowPos, BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT));
     BOOL ok = TRUE;
@@ -413,13 +414,13 @@ static BOOL WINAPI EndDeferWindowPos(HANDLE hd)
 static HWND WINAPI FindWindowExW(HWND par, HWND after, const wchar *cls, const wchar *title)
 {
     HWND k[256];
-    const int n = (int)SYS(NtListWindows, par, k, 256);
+    const int n = list_windows(par, k, 256);
     int i = 0;
     if (after) { while (i < n && k[i] != after) i++; if (i == n) return NULL; i++; }
     W(GetClassNameW, int (WINAPI *)(HWND, wchar *, int));
     for (; i < n; i++) {
         wchar c[64], t[256];
-        if (cls && IS_INTRES(cls)) { if ((SYS(NtClassLong, k[i], (u64)(s64)-32, 0, 0) & 0xFFFF) != ((ULONG_PTR)cls & 0xFFFF)) continue; }
+        if (cls && IS_INTRES(cls)) { if ((SYS(NtClassLong, k[i], KA((s64)-32), 0, 0) & 0xFFFF) != ((ULONG_PTR)cls & 0xFFFF)) continue; }
         else if (cls && (!GetClassNameW_(k[i], c, 64) || wicmp(c, cls))) continue;
         if (title) { t[0] = 0; SYS(NtText, 0, k[i], t, 256); if (wicmp(t, title)) continue; }
         return k[i];

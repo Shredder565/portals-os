@@ -15,8 +15,7 @@
 
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
-#define U(x) ((u64)(x))
+typedef khandle HANDLE;
 USER_SYSCALL(k_process, 0x1F0E);
 
 static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
@@ -137,24 +136,25 @@ static u32 program_of(const char *cmd, char *out, u32 size)
 
 typedef struct { HANDLE hProcess, hThread; DWORD dwProcessId, dwThreadId; } PROCESS_INFORMATION;
 typedef struct {
-    u32 cb, pad0; wchar *reserved, *desktop, *title;
+    u32 cb; PAD64(pad0) wchar *reserved, *desktop, *title;
     u32 x, y, xs, ys, xc, yc, fill, flags;
-    u16 show, cb2; u32 pad1; u8 *reserved2; HANDLE in, out, err;
+    u16 show, cb2; PAD64(pad1) u8 *reserved2; HANDLE in, out, err;
     struct attr_list *attrs;                                      /* STARTUPINFOEXW */
 } STARTUPINFOW_;
-_Static_assert(__builtin_offsetof(STARTUPINFOW_, attrs) == 104, "STARTUPINFO size");
-typedef struct attr_list { u32 size, max, count, pad; struct { u64 attr, size; void *value; } a[]; } attr_list;
+#define SI_BYTES __builtin_offsetof(STARTUPINFOW_, attrs)         /* STARTUPINFO */
+_Static_assert(SI_BYTES == ON64(104, 68), "STARTUPINFO size");
+typedef struct attr_list { u32 size, max, count, pad; struct { uptr attr, size; void *value; } a[]; } attr_list;
 
-static BOOL WINAPI InitializeProcThreadAttributeList(attr_list *l, DWORD n, DWORD flags, u64 *size)
+static BOOL WINAPI InitializeProcThreadAttributeList(attr_list *l, DWORD n, DWORD flags, uptr *size)
 {
-    u64 need = sizeof *l + n * sizeof l->a[0];
+    uptr need = sizeof *l + n * sizeof l->a[0];
     (void)flags;
     if (!l || *size < need) { *size = need; return fail(122); }
     *size = need;
     l->size = (u32)need; l->max = n; l->count = 0;
     return 1;
 }
-static BOOL WINAPI UpdateProcThreadAttribute(attr_list *l, DWORD flags, u64 attr, void *value, u64 size, void *prev, u64 *ret)
+static BOOL WINAPI UpdateProcThreadAttribute(attr_list *l, DWORD flags, uptr attr, void *value, uptr size, void *prev, uptr *ret)
 {
     (void)flags; (void)prev; (void)ret;
     u32 i = 0;
@@ -197,6 +197,7 @@ static BOOL WINAPI CreateProcessW(const wchar *app, wchar *cmd, void *psa, void 
         if (!find_file("cmd.exe", NULL, prog, sizeof prog)) e = 2;
     }
     kio_process *r = proc_alloc(sizeof *r);
+    u64 *wide = NULL;                                          /* the handle list, 64 bits each */
     if (!r) e = 8;
     if (!e) {
         memset(r, 0, sizeof *r);
@@ -214,20 +215,26 @@ static BOOL WINAPI CreateProcessW(const wchar *app, wchar *cmd, void *psa, void 
         r->env = U(envw); r->env_len = (u32)en;
         r->app = U(prog); r->cwd = U(d8);
         r->flags = flags; r->inherit = inherit != 0;
-        for (int i = 0; i < 3; i++) r->std[i] = std_handle(i);
+        for (int i = 0; i < 3; i++) r->std[i] = KA((HANDLE)std_handle(i));
         if (si) {
             r->si_flags = si->flags; r->show = si->show;
             if (si->flags & 0x100) { r->use_std = 1; r->std[0] = U(si->in); r->std[1] = U(si->out); r->std[2] = U(si->err); }   /* STARTF_USESTDHANDLES */
             if (si->title) { r->title = U(si->title); r->title_len = (u32)wcslen(si->title); if (r->title_len > 1023) r->title_len = 1023; }
             if (si->cb2 && si->reserved2) { r->crt = U(si->reserved2); r->crt_len = si->cb2; }
-            if ((flags & 0x80000) && si->cb >= 112 && si->attrs)   /* EXTENDED_STARTUPINFO_PRESENT */
+            if ((flags & 0x80000) && si->cb >= sizeof(STARTUPINFOW_) && si->attrs)   /* EXTENDED_STARTUPINFO_PRESENT */
                 for (u32 i = 0; i < si->attrs->count; i++) {
-                    if (si->attrs->a[i].attr == ATTR_HANDLE_LIST) { r->hlist = U(si->attrs->a[i].value); r->n_hlist = (u32)(si->attrs->a[i].size / 8); }
-                    if (si->attrs->a[i].attr == ATTR_JOB_LIST && si->attrs->a[i].size) r->job = *(u64 *)si->attrs->a[i].value;
+                    if (si->attrs->a[i].attr == ATTR_HANDLE_LIST) {
+                        const HANDLE *hs = si->attrs->a[i].value;
+                        r->n_hlist = (u32)(si->attrs->a[i].size / sizeof *hs);
+                        if ((wide = proc_alloc(r->n_hlist * sizeof *wide + 8))) for (u32 k = 0; k < r->n_hlist; k++) wide[k] = KA(hs[k]); else e = 8;
+                        r->hlist = U(wide);
+                    }
+                    if (si->attrs->a[i].attr == ATTR_JOB_LIST && si->attrs->a[i].size) r->job = KA(*(HANDLE *)si->attrs->a[i].value);
                 }
         }
         int pushed = se_sa_push(psa);
-        e = (u32)k_process(U(r));
+        if (!e) e = (u32)KCALL(k_process, U(r));
+        proc_free(wide);
         if (pushed) se_sa_pop();
         if (!e) {
             if (sa_inherits(psa)) kio_inherit(r->out[0]);
@@ -247,7 +254,7 @@ static BOOL WINAPI CreateProcessA(const char *app, char *cmd, void *psa, void *t
     STARTUPINFOW_ s;
     if (si) {
         memset(&s, 0, sizeof s);
-        memcpy(&s, si, (flags & 0x80000) && si->cb >= 112 ? 112 : 104);
+        memcpy(&s, si, (flags & 0x80000) && si->cb >= sizeof s ? sizeof s : SI_BYTES);
         if (s.title) s.title = t = a2w((const char *)s.title);
     }
     BOOL r = CreateProcessW(a, c, psa, tsa, inherit, flags, env, d, si ? &s : NULL, pi);
@@ -261,7 +268,7 @@ static u32 WINAPI WinExec(const char *cmd, u32 show)
     STARTUPINFOW_ si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
-    si.cb = 104; si.flags = 1; si.show = (u16)show;
+    si.cb = SI_BYTES; si.flags = 1; si.show = (u16)show;
     if (!CreateProcessA(NULL, (char *)cmd, NULL, NULL, 0, 0, NULL, NULL, &si, &pi)) return TEB_LAST_ERROR(teb()) == 3 ? 3 : 2;
     sys_close(U(pi.hProcess)); sys_close(U(pi.hThread));
     return 33;
@@ -273,7 +280,7 @@ BOOL proc_spawn(const char *app, char *cmd, const char *env, u64 *process)
     STARTUPINFOW_ si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof si);
-    si.cb = 104;
+    si.cb = SI_BYTES;
     u8 *fds = proc_alloc(4 + 256 * 9);
     if (fds) { si.cb2 = (u16)crtf_pack(fds, 4 + 256 * 9); si.reserved2 = fds; }
     BOOL r = CreateProcessA(app, cmd, NULL, NULL, 1, 0, (void *)env, NULL, &si, &pi);

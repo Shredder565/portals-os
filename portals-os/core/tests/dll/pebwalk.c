@@ -9,11 +9,20 @@
 #include <wchar.h>
 #include <winternl.h>
 
+#ifdef _WIN64
+#define PEB_ __readgsqword(0x60)
+#define PEB_LDR_AT 0x18
+#define LDR_MEM_AT 0x20
+#else
+#define PEB_ __readfsdword(0x30)
+#define PEB_LDR_AT 0x0C
+#define LDR_MEM_AT 0x14
+#endif
 typedef struct { LIST_ENTRY load, mem, init; void *base, *entry; ULONG size; UNICODE_STRING full, name; } ENTRY;
 
 static void *find_export(unsigned char *b, const char *name)
 {
-    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
     IMAGE_DATA_DIRECTORY *d = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + d->VirtualAddress);
     DWORD *names = (DWORD *)(b + ed->AddressOfNames), *funcs = (DWORD *)(b + ed->AddressOfFunctions);
@@ -34,14 +43,14 @@ static int in_list(LIST_ENTRY *head, int off, const wchar_t *name)
 
 int main(void)
 {
-    unsigned char *peb = (unsigned char *)__readgsqword(0x60);
-    unsigned char *ldr = *(unsigned char **)(peb + 0x18);
-    LIST_ENTRY *mem = (LIST_ENTRY *)(ldr + 0x20);
+    unsigned char *peb = (unsigned char *)PEB_;
+    unsigned char *ldr = *(unsigned char **)(peb + PEB_LDR_AT);
+    LIST_ENTRY *mem = (LIST_ENTRY *)(ldr + LDR_MEM_AT);
     int n = 0, fails = 0;
     void *k32 = NULL;
     wchar_t order[3][32];
     for (LIST_ENTRY *e = mem->Flink; e != mem; e = e->Flink, n++) {
-        ENTRY *m = (ENTRY *)((char *)e - 0x10);
+        ENTRY *m = (ENTRY *)((char *)e - 2 * sizeof(void *));
         if (n < 3) { wcsncpy(order[n], m->name.Buffer, 31); order[n][31] = 0; }
         if (n == 0 && m->base != GetModuleHandleA(NULL)) fails++;
         if (!_wcsicmp(m->name.Buffer, L"kernel32.dll")) k32 = m->base;
@@ -59,8 +68,8 @@ int main(void)
     typedef int (*add_fn)(int, int);
     add_fn add = t ? (add_fn)gpa(t, "tdll_add") : NULL;
     if (!add || add(1, 2) != 3) fails++;
-    int lists = in_list((LIST_ENTRY *)(ldr + 0x10), 0, L"tdll.dll") + in_list(mem, 0x10, L"tdll.dll") +
-                in_list((LIST_ENTRY *)(ldr + 0x30), 0x20, L"tdll.dll");
+    int lists = in_list((LIST_ENTRY *)(ldr + LDR_MEM_AT - 2 * sizeof(void *)), 0, L"tdll.dll") + in_list(mem, 2 * sizeof(void *), L"tdll.dll") +
+                in_list((LIST_ENTRY *)(ldr + LDR_MEM_AT + 2 * sizeof(void *)), 4 * sizeof(void *), L"tdll.dll");
     if (lists != 3) fails++;
 
     HMODULE from = NULL;

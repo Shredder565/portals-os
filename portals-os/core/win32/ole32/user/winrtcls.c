@@ -43,7 +43,7 @@ static HRESULT WINAPI GetRuntimeClassName(face *t, void **o) { HRESULT (WINAPI *
 static HRESULT WINAPI GetTrustLevel(face *t, int *o) { (void)t; if (!o) return E_POINTER; *o = 0; return S_OK; }
 #define INSP (void *)QI, (void *)AddRef, (void *)Release, (void *)GetIids, (void *)GetRuntimeClassName, (void *)GetTrustLevel
 static HRESULT WINAPI add_ev(face *t, void *h, u64 *tok) { (void)t; (void)h; if (!tok) return E_POINTER; *tok = 1; return S_OK; }
-static HRESULT WINAPI rem_ev(face *t, u64 tok) { (void)t; (void)tok; return S_OK; }
+static HRESULT WINAPI rem_ev(face *t, s64 tok) { (void)t; (void)tok; return S_OK; }
 static HRESULT WINAPI no_async(face *t, void **o) { (void)t; if (o) *o = NULL; return E_NOTIMPL; }
 
 /* ==== DisplayInformation ======================================================== */

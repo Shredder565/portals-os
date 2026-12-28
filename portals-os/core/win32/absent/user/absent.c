@@ -53,3 +53,20 @@ USER_DLL(mscms, "mscms.dll", mscms);
 static HR WINAPI MFEnumDeviceSources(void *at, void ***l, u32 *n) { (void)at; if (l) *l = NULL; if (n) *n = 0; return 0; }           /* cameras and microphones: none */
 static const export_t mfdll[] = { E(MFEnumDeviceSources), S("MFCreateMediaSession", notimpl), S("MFCreateTopology", notimpl), { NULL, NULL } };
 USER_DLL(mfdll, "mf.dll", mfdll);
+
+/* signatures of files: nobody checks them here, so no file has one */
+static s32 WINAPI WinVerifyTrust(khandle h, const void *action, void *data) { (void)h; (void)action; (void)data; err(0x800B0100u); return (s32)0x800B0100u; }      /* TRUST_E_NOSIGNATURE */
+static const export_t trust[] = { E(WinVerifyTrust), S("WinVerifyTrustEx", WinVerifyTrust), S("WTHelperProvDataFromStateData", no), S("WTHelperGetProvSignerFromChain", no), S("WTHelperGetProvCertFromChain", no), { NULL, NULL } };
+USER_DLL(wintrust, "wintrust.dll", trust);
+/* sensapi: is there a network? */
+static int WINAPI IsNetworkAlive(u32 *f) { u32 st = 0; int (WINAPI *g)(u32 *, u32) = (int (WINAPI *)(u32 *, u32))find_export(find_dll("wininet.dll"), "InternetGetConnectedState"); const int r = g ? g(&st, 0) : 0; if (f) *f = r ? 1 : 0; err(0); return r; }
+static const export_t sens[] = { E(IsNetworkAlive), S("IsDestinationReachableA", no), S("IsDestinationReachableW", no), { NULL, NULL } };
+USER_DLL(sensapi, "sensapi.dll", sens);
+static u32 WINAPI WNetEnumResourceW(void *h, u32 *n, void *b, u32 *z) { (void)h; (void)b; (void)z; if (n) *n = 0; return 1222; }
+static u32 WINAPI WNetCloseEnum(void *h) { (void)h; return 0; }
+static const export_t mpr2[] = { E(WNetEnumResourceW), S("WNetEnumResourceA", WNetEnumResourceW), E(WNetCloseEnum), { NULL, NULL } };
+USER_DLL(mpr2, "mpr.dll", mpr2);
+/* sfc: Windows' own files, protected against setup programs. The rights of the files do that here. */
+static int WINAPI SfcIsFileProtected(void *rpc, const wchar *f) { (void)rpc; (void)f; return 0; }
+static const export_t sfc[] = { E(SfcIsFileProtected), S("SfcIsKeyProtected", no), { NULL, NULL } };
+USER_DLL(sfc, "sfc.dll", sfc);

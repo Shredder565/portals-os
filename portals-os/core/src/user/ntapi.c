@@ -29,10 +29,10 @@ typedef u32 NTSTATUS;
 #define STATUS_SOME_NOT_MAPPED      0x00000107u
 #define STATUS_INVALID_PAGE_PROTECTION 0xC0000045u
 
-typedef struct { u16 Length, MaximumLength; u32 pad; wchar *Buffer; } USTR;
-typedef struct { u16 Length, MaximumLength; u32 pad; char *Buffer; } ASTR;
-#define CUR_PROCESS ((u64)~0ull)
-#define CUR_THREAD  ((u64)~1ull)
+typedef struct { u16 Length, MaximumLength; PAD64(pad) wchar *Buffer; } USTR;
+typedef struct { u16 Length, MaximumLength; PAD64(pad) char *Buffer; } ASTR;
+#define CUR_PROCESS (~(uptr)0)
+#define CUR_THREAD  (~(uptr)1)
 
 /* kernel32 functions this file reuses (they are static in kernel32.c) */
 typedef void (WINAPI *v1)(void *);
@@ -69,16 +69,16 @@ u32 WINAPI RtlNtStatusToDosErrorNoTeb(NTSTATUS st)
     for (size_t i = 0; i < sizeof st_map / sizeof st_map[0]; i++) if (st_map[i].st == st) return st_map[i].err;
     return 317;                                            /* ERROR_MR_MID_NOT_FOUND */
 }
-#define TEB_LAST_STATUS(t) (*(u32 *)((t) + 0x1250))
+#define TEB_LAST_STATUS(t) (*(u32 *)((t) + ON64(0x1250, 0xBF4)))
 u32 WINAPI RtlNtStatusToDosError(NTSTATUS st) { TEB_LAST_STATUS(teb()) = st; return RtlNtStatusToDosErrorNoTeb(st); }
 static NTSTATUS WINAPI RtlGetLastNtStatus(void) { return TEB_LAST_STATUS(teb()); }
 static void WINAPI RtlSetLastWin32ErrorAndNtStatusFromNtStatus(NTSTATUS st) { TEB_LAST_ERROR(teb()) = RtlNtStatusToDosError(st); }
 
 /* ==== process, thread and system information ================================== */
-typedef struct { u32 ExitStatus, pad; void *PebBaseAddress; u64 AffinityMask; s32 BasePriority, pad2; u64 UniqueProcessId, InheritedFromUniqueProcessId; } PBI;
-typedef struct { u32 ExitStatus, pad; void *TebBaseAddress; u64 pid, tid; u64 AffinityMask; s32 Priority, BasePriority; } TBI;
+typedef struct { u32 ExitStatus; PAD64(pad) void *PebBaseAddress; uptr AffinityMask; s32 BasePriority; PAD64(pad2) uptr UniqueProcessId, InheritedFromUniqueProcessId; } PBI;
+typedef struct { u32 ExitStatus; PAD64(pad) void *TebBaseAddress; uptr pid, tid; uptr AffinityMask; s32 Priority, BasePriority; } TBI;
 
-static u64 cpu_mask(void) { u64 n = sys_proc_info(0); return n >= 64 ? ~0ull : (1ull << n) - 1; }
+static uptr cpu_mask(void) { u64 n = sys_proc_info(0); return n >= 8 * sizeof(uptr) ? ~(uptr)0 : ((uptr)1 << n) - 1; }
 
 static NTSTATUS put_info(void *buf, u32 len, u32 *ret, const void *src, u32 n)
 {
@@ -105,10 +105,11 @@ static NTSTATUS image_name(void *buf, u32 len, u32 *ret, int win32)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS WINAPI NtQueryInformationProcess(u64 h, u32 cls, void *buf, u32 len, u32 *ret)
+int kproc_wow(khandle p);                                 /* kio.c */
+NTSTATUS WINAPI NtQueryInformationProcess(uptr h, u32 cls, void *buf, u32 len, u32 *ret)
 {
     int self = h == CUR_PROCESS || (u32)sys_get_id(h) == cur->pid;
-    u64 zero = 0;
+    uptr zero = 0;
     switch (cls) {
     case 0: {                                              /* ProcessBasicInformation */
         PBI b;
@@ -129,16 +130,16 @@ NTSTATUS WINAPI NtQueryInformationProcess(u64 h, u32 cls, void *buf, u32 len, u3
         u64 t[4] = { filetime_now() - tick_ms() * 10000, 0, 0, 0 };
         return put_info(buf, len, ret, t, sizeof t);
     }
-    case 7: return put_info(buf, len, ret, &zero, 8);      /* ProcessDebugPort: no debugger */
+    case 7: return put_info(buf, len, ret, &zero, sizeof zero);      /* ProcessDebugPort: no debugger */
     case 12: case 29: case 33: case 20: {                  /* HardErrorMode, BreakOnTermination, IoPriority, HandleCount */
         u32 v = cls == 33 ? 2 : cls == 20 ? 16 : 0;
         return put_info(buf, len, ret, &v, 4);
     }
     case 24: { u32 s = 1; return put_info(buf, len, ret, &s, 4); }   /* ProcessSessionInformation */
-    case 26: return put_info(buf, len, ret, &zero, 8);     /* ProcessWow64Information: not WOW64 */
+    case 26: { const int is = kproc_wow((khandle)h); if (is < 0) return 0xC0000008u; uptr w = (uptr)is; return put_info(buf, len, ret, &w, sizeof w); }     /* ProcessWow64Information: the 32-bit PEB (here: not 0), 0 = a 64-bit program */
     case 27: return image_name(buf, len, ret, 0);          /* ProcessImageFileName */
     case 43: return image_name(buf, len, ret, 1);          /* ProcessImageFileNameWin32 */
-    case 30: if (ret) *ret = 8; return STATUS_PORT_NOT_SET; /* ProcessDebugObjectHandle */
+    case 30: if (ret) *ret = sizeof(uptr); return STATUS_PORT_NOT_SET; /* ProcessDebugObjectHandle */
     case 31: { u32 f = 1; return put_info(buf, len, ret, &f, 4); }   /* ProcessDebugFlags: NoDebugInherit */
     case 34: { u32 f = 0x2 | 0x8 | 0x20; return put_info(buf, len, ret, &f, 4); }   /* ProcessExecuteFlags: NX on, permanent */
     case 36: { u32 c = (u32)(rdtsc_() ^ (rdtsc_() >> 17) ^ 0x5A17C0DEu); return put_info(buf, len, ret, &c, 4); }   /* ProcessCookie */
@@ -146,9 +147,9 @@ NTSTATUS WINAPI NtQueryInformationProcess(u64 h, u32 cls, void *buf, u32 len, u3
     return STATUS_INVALID_INFO_CLASS;
 }
 
-NTSTATUS WINAPI NtSetInformationProcess(u64 h, u32 cls, void *buf, u32 len) { (void)h; (void)cls; (void)buf; (void)len; return STATUS_SUCCESS; }
+NTSTATUS WINAPI NtSetInformationProcess(uptr h, u32 cls, void *buf, u32 len) { (void)h; (void)cls; (void)buf; (void)len; return STATUS_SUCCESS; }
 
-NTSTATUS WINAPI NtQueryInformationThread(u64 h, u32 cls, void *buf, u32 len, u32 *ret)
+NTSTATUS WINAPI NtQueryInformationThread(uptr h, u32 cls, void *buf, u32 len, u32 *ret)
 {
     int self = h == CUR_THREAD || (u32)sys_get_id(h) == current_tid_u();
     switch (cls) {
@@ -169,22 +170,22 @@ NTSTATUS WINAPI NtQueryInformationThread(u64 h, u32 cls, void *buf, u32 len, u32
         return put_info(buf, len, ret, &b, sizeof b);
     }
     case 9: {                                              /* ThreadQuerySetWin32StartAddress */
-        u64 a = 0;
-        return put_info(buf, len, ret, &a, 8);
+        uptr a = 0;
+        return put_info(buf, len, ret, &a, sizeof a);
     }
     case 12: { u32 v = 1; return put_info(buf, len, ret, &v, 4); }   /* ThreadAmILastThread */
     case 17: { u8 v = 0; return put_info(buf, len, ret, &v, 1); }    /* ThreadHideFromDebugger */
     }
     return STATUS_INVALID_INFO_CLASS;
 }
-NTSTATUS WINAPI NtSetInformationThread(u64 h, u32 cls, void *buf, u32 len) { (void)h; (void)cls; (void)buf; (void)len; return STATUS_SUCCESS; }
+NTSTATUS WINAPI NtSetInformationThread(uptr h, u32 cls, void *buf, u32 len) { (void)h; (void)cls; (void)buf; (void)len; return STATUS_SUCCESS; }
 
 typedef struct {
     u32 Reserved, TimerResolution, PageSize, NumberOfPhysicalPages, LowestPhysicalPageNumber, HighestPhysicalPageNumber,
-        AllocationGranularity, pad;
-    u64 MinimumUserModeAddress, MaximumUserModeAddress, ActiveProcessorsAffinityMask;
-    u8 NumberOfProcessors, pad2[7];
-} SBI;                                                     /* 64 bytes */
+        AllocationGranularity; PAD64(pad)
+    uptr MinimumUserModeAddress, MaximumUserModeAddress, ActiveProcessorsAffinityMask;
+    u8 NumberOfProcessors, pad2[sizeof(uptr) - 1];
+} SBI;                                                     /* 64 bytes (44) */
 
 NTSTATUS WINAPI NtQuerySystemInformation(u32 cls, void *buf, u32 len, u32 *ret)
 {
@@ -196,13 +197,13 @@ NTSTATUS WINAPI NtQuerySystemInformation(u32 cls, void *buf, u32 len, u32 *ret)
         b.NumberOfPhysicalPages = (u32)sys_proc_info(2);
         b.LowestPhysicalPageNumber = 1; b.HighestPhysicalPageNumber = b.NumberOfPhysicalPages;
         b.AllocationGranularity = 65536;
-        b.MinimumUserModeAddress = 0x10000; b.MaximumUserModeAddress = 0x7FFFFFFEFFFFull;
+        b.MinimumUserModeAddress = 0x10000; b.MaximumUserModeAddress = ON64(0x7FFFFFFEFFFFull, 0x7FFEFFFFu);
         b.ActiveProcessorsAffinityMask = cpu_mask();
         b.NumberOfProcessors = (u8)sys_proc_info(0);
         return put_info(buf, len, ret, &b, sizeof b);
     }
     case 1: {                                              /* SystemProcessorInformation */
-        u16 p[6] = { 9, 6, 0, 0, 0, 0 };                   /* AMD64, level 6 */
+        u16 p[6] = { ON64(9, 0), 6, 0, 0, 0, 0 };          /* AMD64 (INTEL), level 6 */
         u32 a, b2, c, d;
         __asm__ volatile("cpuid" : "=a"(a), "=b"(b2), "=c"(c), "=d"(d) : "a"(1), "c"(0));
         p[1] = (u16)(((a >> 8) & 15) == 15 ? ((a >> 8) & 15) + ((a >> 20) & 0xFF) : (a >> 8) & 15);
@@ -236,7 +237,7 @@ NTSTATUS WINAPI NtQuerySystemInformation(u32 cls, void *buf, u32 len, u32 *ret)
         memset(buf, 0, need);
         u64 up = tick_ms() * 10000, shared = sys_proc_info(4) * 10000 / (n ? n : 1);
         for (u32 i = 0; i < n; i++) {
-            u64 idle = sys_proc_info(6, (u64)i);           /* this processor's own idle time (ms) */
+            u64 idle = sys_proc_info(6, KA(i));           /* this processor's own idle time (ms) */
             idle = idle == (u64)-1 ? shared : idle * 10000;
             if (idle > up) idle = up;
             *(u64 *)((u8 *)buf + i * 48 + 0) = idle;       /* IdleTime */
@@ -251,37 +252,39 @@ NTSTATUS WINAPI NtQuerySystemInformation(u32 cls, void *buf, u32 len, u32 *ret)
         long long c = (long long)sys_proc_info(5, k, 256);
         int n = c < 0 ? 0 : c > 256 ? 256 : (int)c;
         u32 need = 0;
-        for (int i = 0; i < n; i++) need += 0x100 + ((((u32)strlen(k[i].name) + 1) * 2 + 7) & ~7u);
+        enum { HEAD = ON64(0x100, 0xB8) };                 /* SYSTEM_PROCESS_INFORMATION */
+        for (int i = 0; i < n; i++) need += HEAD + ((((u32)strlen(k[i].name) + 1) * 2 + 7) & ~7u);
         if (ret) *ret = need;
         if (len < need || !buf) { proc_free(k); return STATUS_INFO_LENGTH_MISMATCH; }
         memset(buf, 0, need);
         u8 *e = buf;
         u64 boot = filetime_now() - tick_ms() * 10000;
+#define PTR_AT(a64, a32) (*(uptr *)(e + ON64(a64, a32)))
         for (int i = 0; i < n; i++) {
-            u32 nl = (u32)strlen(k[i].name), size = 0x100 + (((nl + 1) * 2 + 7) & ~7u);
+            u32 nl = (u32)strlen(k[i].name), size = HEAD + (((nl + 1) * 2 + 7) & ~7u);
             *(u32 *)(e + 0x00) = i == n - 1 ? 0 : size;    /* NextEntryOffset */
             *(u32 *)(e + 0x04) = 0;                        /* NumberOfThreads in the array that follows: none */
             *(u64 *)(e + 0x20) = boot + k[i].start_ms * 10000;   /* CreateTime */
             *(u64 *)(e + 0x28) = k[i].cpu_ms * 10000;      /* UserTime */
-            wchar *nm = (wchar *)(e + 0x100);
+            wchar *nm = (wchar *)(e + HEAD);
             size_t wl = utf8_to_utf16(k[i].name, nl, nm, nl);
-            *(u16 *)(e + 0x38) = (u16)(wl * 2); *(u16 *)(e + 0x3A) = (u16)(wl * 2 + 2); *(u64 *)(e + 0x40) = (u64)nm;   /* ImageName */
-            *(u32 *)(e + 0x48) = k[i].prio;                /* BasePriority */
-            *(u64 *)(e + 0x50) = k[i].pid;                 /* UniqueProcessId */
-            *(u64 *)(e + 0x58) = k[i].parent_pid;          /* InheritedFromUniqueProcessId */
-            *(u32 *)(e + 0x60) = (u32)k[i].handles;        /* HandleCount */
-            *(u64 *)(e + 0x80) = k[i].commit_pages << 12;  /* VirtualSize */
-            *(u64 *)(e + 0x90) = k[i].ws_pages << 12;      /* PeakWorkingSetSize */
-            *(u64 *)(e + 0x98) = k[i].ws_pages << 12;      /* WorkingSetSize */
-            *(u64 *)(e + 0xB8) = k[i].commit_pages << 12;  /* PagefileUsage */
-            *(u64 *)(e + 0xC8) = k[i].commit_pages << 12;  /* PrivatePageCount */
+            *(u16 *)(e + 0x38) = (u16)(wl * 2); *(u16 *)(e + 0x3A) = (u16)(wl * 2 + 2); PTR_AT(0x40, 0x3C) = (uptr)nm;   /* ImageName */
+            *(u32 *)(e + ON64(0x48, 0x40)) = k[i].prio;    /* BasePriority */
+            PTR_AT(0x50, 0x44) = k[i].pid;                 /* UniqueProcessId */
+            PTR_AT(0x58, 0x48) = k[i].parent_pid;          /* InheritedFromUniqueProcessId */
+            *(u32 *)(e + ON64(0x60, 0x4C)) = (u32)k[i].handles;        /* HandleCount */
+            PTR_AT(0x80, 0x5C) = (uptr)(k[i].commit_pages << 12);      /* VirtualSize */
+            PTR_AT(0x90, 0x64) = (uptr)(k[i].ws_pages << 12);          /* PeakWorkingSetSize */
+            PTR_AT(0x98, 0x68) = (uptr)(k[i].ws_pages << 12);          /* WorkingSetSize */
+            PTR_AT(0xB8, 0x7C) = (uptr)(k[i].commit_pages << 12);      /* PagefileUsage */
+            PTR_AT(0xC8, 0x84) = (uptr)(k[i].commit_pages << 12);      /* PrivatePageCount */
             e += size;
         }
         proc_free(k);
         return STATUS_SUCCESS;
     }
     case 35: { u8 kd[2] = { 0, 1 }; return put_info(buf, len, ret, kd, 2); }   /* SystemKernelDebuggerInformation */
-    case 50: { u64 r = 0xFFFF800000000000ull; return put_info(buf, len, ret, &r, 8); }   /* SystemRangeStartInformation */
+    case 50: { uptr r = ON64(0xFFFF800000000000ull, 0x80000000u); return put_info(buf, len, ret, &r, sizeof r); }   /* SystemRangeStartInformation */
     case 103: { u32 ci[2] = { 8, 1 }; return put_info(buf, len, ret, ci, 8); }   /* SystemCodeIntegrityInformation */
     case 149: { u8 kd[3] = { 0, 1, 0 }; return put_info(buf, len, ret, kd, 3); }   /* SystemKernelDebuggerInformationEx */
     }
@@ -295,14 +298,14 @@ static NTSTATUS WINAPI NtQuerySystemInformationEx(u32 cls, void *in, u32 inlen, 
 }
 
 /* ==== virtual memory ========================================================== */
-static int self_process(u64 h) { return h == CUR_PROCESS || (u32)sys_get_id(h) == cur->pid; }
+static int self_process(uptr h) { return h == CUR_PROCESS || (u32)sys_get_id(h) == cur->pid; }
 
-NTSTATUS WINAPI NtAllocateVirtualMemory(u64 h, void **base, u64 zero_bits, u64 *size, u32 type, u32 prot)
+NTSTATUS WINAPI NtAllocateVirtualMemory(uptr h, void **base, uptr zero_bits, uptr *size, u32 type, u32 prot)
 {
     (void)zero_bits;
     if (!self_process(h)) return STATUS_INVALID_HANDLE;
     if (!base || !size || !*size) return STATUS_INVALID_PARAMETER;
-    u64 want = (u64)*base;
+    u64 want = (uptr)*base;
     u64 r = sys_vm_alloc(want, *size, type, prot);
     if (!r) return want ? STATUS_CONFLICTING_ADDRESSES : STATUS_NO_MEMORY;
     u64 end = (want + *size + 4095) & ~4095ull;
@@ -310,47 +313,50 @@ NTSTATUS WINAPI NtAllocateVirtualMemory(u64 h, void **base, u64 zero_bits, u64 *
     else { *size = want ? end - r : (*size + 4095) & ~4095ull; *base = (void *)r; }
     return STATUS_SUCCESS;
 }
-NTSTATUS WINAPI NtFreeVirtualMemory(u64 h, void **base, u64 *size, u32 type)
+NTSTATUS WINAPI NtFreeVirtualMemory(uptr h, void **base, uptr *size, u32 type)
 {
     if (!self_process(h)) return STATUS_INVALID_HANDLE;
     if (!base) return STATUS_INVALID_PARAMETER;
     u64 sz = size ? *size : 0;
-    if (sys_vm_free((u64)*base, sz, type) == ~0ull) return STATUS_MEMORY_NOT_ALLOCATED;
+    if (sys_vm_free(KA(*base), sz, type) == ~0ull) return STATUS_MEMORY_NOT_ALLOCATED;
     if (size && !*size) {
         u8 mbi[48];
         *size = 0;
         (void)mbi;
     }
-    *base = (void *)((u64)*base & ~4095ull);
+    *base = (void *)((uptr)*base & ~4095ull);
     return STATUS_SUCCESS;
 }
-NTSTATUS WINAPI NtProtectVirtualMemory(u64 h, void **base, u64 *size, u32 prot, u32 *old)
+NTSTATUS WINAPI NtProtectVirtualMemory(uptr h, void **base, uptr *size, u32 prot, u32 *old)
 {
     if (!self_process(h)) return STATUS_INVALID_HANDLE;
     if (!base || !size) return STATUS_INVALID_PARAMETER;
     u32 o = 0;
-    if (sys_vm_protect((u64)*base, *size, prot, &o) == ~0ull) return STATUS_INVALID_PAGE_PROTECTION;
+    if (sys_vm_protect(KA(*base), *size, prot, &o) == ~0ull) return STATUS_INVALID_PAGE_PROTECTION;
     if (old) *old = o;
-    u64 b = (u64)*base & ~4095ull, e = ((u64)*base + *size + 4095) & ~4095ull;
+    u64 b = (uptr)*base & ~4095ull, e = ((uptr)*base + *size + 4095) & ~4095ull;
     *base = (void *)b; *size = e - b;
     return STATUS_SUCCESS;
 }
-NTSTATUS WINAPI NtQueryVirtualMemory(u64 h, void *addr, u32 cls, void *buf, u64 len, u64 *ret)
+int mbi_out(const u64 *k, void *out);                      /* kernel32.c */
+NTSTATUS WINAPI NtQueryVirtualMemory(uptr h, void *addr, u32 cls, void *buf, uptr len, uptr *ret)
 {
     if (!self_process(h)) return STATUS_INVALID_HANDLE;
     if (cls != 0) return STATUS_INVALID_INFO_CLASS;        /* MemoryBasicInformation only */
-    if (ret) *ret = 48;
-    if (len < 48) return STATUS_INFO_LENGTH_MISMATCH;
-    if (sys_vm_query((u64)addr, buf) == ~0ull) return STATUS_INVALID_PARAMETER;
+    if (ret) *ret = ON64(48, 28);
+    if (len < ON64(48, 28)) return STATUS_INFO_LENGTH_MISMATCH;
+    u64 b[6];
+    if (sys_vm_query(KA(addr), b) == ~0ull) return STATUS_INVALID_PARAMETER;
+    mbi_out(b, buf);
     return STATUS_SUCCESS;
 }
-static NTSTATUS WINAPI NtFlushInstructionCache(u64 h, void *a, u64 n) { (void)h; (void)a; (void)n; return STATUS_SUCCESS; }
-static NTSTATUS WINAPI NtLockVirtualMemory(u64 h, void **b, u64 *s, u32 t) { (void)h; (void)b; (void)s; (void)t; return STATUS_SUCCESS; }
+static NTSTATUS WINAPI NtFlushInstructionCache(uptr h, void *a, uptr n) { (void)h; (void)a; (void)n; return STATUS_SUCCESS; }
+static NTSTATUS WINAPI NtLockVirtualMemory(uptr h, void **b, uptr *s, u32 t) { (void)h; (void)b; (void)s; (void)t; return STATUS_SUCCESS; }
 
 /* ==== handles, waits, events ===================================================== */
-NTSTATUS WINAPI NtClose(u64 h)
+NTSTATUS WINAPI NtClose(uptr h)
 {
-    if (h == 0x100 || h == 0x104 || h == 0x108 || h == 0x48454150 || h >= ~1ull) return STATUS_SUCCESS;
+    if (h == 0x100 || h == 0x104 || h == 0x108 || h == 0x48454150 || h >= ~(uptr)1) return STATUS_SUCCESS;
     return sys_close(h) == ~0ull ? STATUS_INVALID_HANDLE : STATUS_SUCCESS;
 }
 
@@ -369,18 +375,21 @@ static NTSTATUS wait_status(u64 r)
     if (r == 258) return STATUS_TIMEOUT;
     return (NTSTATUS)r;                                    /* WAIT_OBJECT_0 + i / WAIT_ABANDONED + i = STATUS_* */
 }
-NTSTATUS WINAPI NtWaitForSingleObject(u64 h, u8 alertable, const s64 *timeout)
+NTSTATUS WINAPI NtWaitForSingleObject(uptr h, u8 alertable, const s64 *timeout)
 {
     (void)alertable;
     proc_flush_stdout();
-    return wait_status(sys_wait(1, &h, 0, nt_timeout_ms(timeout)));
+    u64 w = h;
+    return wait_status(sys_wait(1, &w, 0, nt_timeout_ms(timeout)));
 }
-NTSTATUS WINAPI NtWaitForMultipleObjects(u32 n, const u64 *hs, u32 wait_type, u8 alertable, const s64 *timeout)
+NTSTATUS WINAPI NtWaitForMultipleObjects(u32 n, const uptr *hs, u32 wait_type, u8 alertable, const s64 *timeout)
 {
     (void)alertable;
     if (!n || n > 64) return STATUS_INVALID_PARAMETER;
     proc_flush_stdout();
-    return wait_status(sys_wait(n, hs, wait_type == 0, nt_timeout_ms(timeout)));   /* WaitAll = 0, WaitAny = 1 */
+    u64 w[64];
+    for (u32 i = 0; i < n; i++) w[i] = hs[i];
+    return wait_status(sys_wait(n, w, wait_type == 0, nt_timeout_ms(timeout)));   /* WaitAll = 0, WaitAny = 1 */
 }
 NTSTATUS WINAPI NtDelayExecution(u8 alertable, const s64 *interval)
 {
@@ -392,7 +401,7 @@ NTSTATUS WINAPI NtDelayExecution(u8 alertable, const s64 *interval)
 }
 static NTSTATUS WINAPI NtYieldExecution(void) { sys_sleep(0); return STATUS_SUCCESS; }
 
-static NTSTATUS WINAPI NtCreateEvent(u64 *h, u32 access, void *attr, u32 type, u8 initial)
+static NTSTATUS WINAPI NtCreateEvent(uptr *h, u32 access, void *attr, u32 type, u8 initial)
 {
     (void)access; (void)attr;
     u64 e = sys_create_event(type == 0, initial);          /* NotificationEvent = manual reset */
@@ -401,11 +410,11 @@ static NTSTATUS WINAPI NtCreateEvent(u64 *h, u32 access, void *attr, u32 type, u
     return STATUS_SUCCESS;
 }
 static NTSTATUS ev(u64 h, u64 op, s32 *prev) { if (prev) *prev = 0; return sys_event_op(h, op) == ~0ull ? STATUS_INVALID_HANDLE : 0; }
-static NTSTATUS WINAPI NtSetEvent(u64 h, s32 *prev) { return ev(h, 0, prev); }
-static NTSTATUS WINAPI NtResetEvent(u64 h, s32 *prev) { return ev(h, 1, prev); }
-static NTSTATUS WINAPI NtClearEvent(u64 h) { return ev(h, 1, NULL); }
-static NTSTATUS WINAPI NtPulseEvent(u64 h, s32 *prev) { return ev(h, 2, prev); }
-static NTSTATUS WINAPI NtCreateMutant(u64 *h, u32 access, void *attr, u8 owned)
+static NTSTATUS WINAPI NtSetEvent(uptr h, s32 *prev) { return ev(h, 0, prev); }
+static NTSTATUS WINAPI NtResetEvent(uptr h, s32 *prev) { return ev(h, 1, prev); }
+static NTSTATUS WINAPI NtClearEvent(uptr h) { return ev(h, 1, NULL); }
+static NTSTATUS WINAPI NtPulseEvent(uptr h, s32 *prev) { return ev(h, 2, prev); }
+static NTSTATUS WINAPI NtCreateMutant(uptr *h, u32 access, void *attr, u8 owned)
 {
     (void)access; (void)attr;
     u64 m = sys_create_mutex(owned);
@@ -413,17 +422,17 @@ static NTSTATUS WINAPI NtCreateMutant(u64 *h, u32 access, void *attr, u8 owned)
     *h = m;
     return STATUS_SUCCESS;
 }
-static NTSTATUS WINAPI NtReleaseMutant(u64 h, s32 *prev) { if (prev) *prev = 0; return sys_release_mutex(h) == ~0ull ? 0xC0000046u : 0; }
-static NTSTATUS WINAPI NtCreateSemaphore(u64 *h, u32 access, void *attr, s32 initial, s32 max)
+static NTSTATUS WINAPI NtReleaseMutant(uptr h, s32 *prev) { if (prev) *prev = 0; return sys_release_mutex(h) == ~0ull ? 0xC0000046u : 0; }
+static NTSTATUS WINAPI NtCreateSemaphore(uptr *h, u32 access, void *attr, s32 initial, s32 max)
 {
     (void)access; (void)attr;
-    u64 s = sys_create_sem((u64)initial, (u64)max);
+    u64 s = sys_create_sem(KA(initial), KA(max));
     if (!s) return STATUS_INVALID_PARAMETER;
     *h = s;
     return STATUS_SUCCESS;
 }
-static NTSTATUS WINAPI NtReleaseSemaphore(u64 h, s32 n, s32 *prev) { return sys_release_sem(h, (u64)n, prev) == ~0ull ? 0xC0000047u : 0; }
-static NTSTATUS WINAPI NtDuplicateObject(u64 sp, u64 h, u64 dp, u64 *out, u32 access, u32 attr, u32 options)
+static NTSTATUS WINAPI NtReleaseSemaphore(uptr h, s32 n, s32 *prev) { return sys_release_sem(h, KA(n), prev) == ~0ull ? 0xC0000047u : 0; }
+static NTSTATUS WINAPI NtDuplicateObject(uptr sp, uptr h, uptr dp, uptr *out, u32 access, u32 attr, u32 options)
 {
     (void)access; (void)attr;
     u64 o = 0;
@@ -432,13 +441,13 @@ static NTSTATUS WINAPI NtDuplicateObject(u64 sp, u64 h, u64 dp, u64 *out, u32 ac
     if (out) *out = o;
     return STATUS_SUCCESS;
 }
-static NTSTATUS WINAPI NtTerminateProcess(u64 h, NTSTATUS code)
+static NTSTATUS WINAPI NtTerminateProcess(uptr h, NTSTATUS code)
 {
     if (!h || h == CUR_PROCESS) { cur->exiting = 1; proc_flush_stdout(); sys_exit_process(code); }
     return sys_terminate(h, code) == ~0ull ? STATUS_INVALID_HANDLE : STATUS_SUCCESS;
 }
 void WINAPI thread_exit_current(u32 code);
-static NTSTATUS WINAPI NtTerminateThread(u64 h, NTSTATUS code)
+static NTSTATUS WINAPI NtTerminateThread(uptr h, NTSTATUS code)
 {
     if (!h || h == CUR_THREAD) sys_exit_thread(code);
     return sys_terminate(h, code) == ~0ull ? STATUS_INVALID_HANDLE : STATUS_SUCCESS;
@@ -636,7 +645,7 @@ static NTSTATUS WINAPI RtlAppendUnicodeStringToString(USTR *d, const USTR *s)
     if (d->Length + 2 <= d->MaximumLength) d->Buffer[d->Length / 2] = 0;
     return 0;
 }
-static s32 WINAPI RtlCompareUnicodeStrings(const wchar *a, u64 na, const wchar *b, u64 nb, u8 ci)
+static s32 WINAPI RtlCompareUnicodeStrings(const wchar *a, uptr na, const wchar *b, uptr nb, u8 ci)
 {
     u64 n = na < nb ? na : nb;
     for (u64 i = 0; i < n; i++) {
@@ -728,26 +737,26 @@ static NTSTATUS WINAPI RtlUnicodeStringToInteger(const USTR *u, u32 base, u32 *v
 /* ==== heaps (kernel32.c) ============================ */
 #define HEAP_ZERO_MEMORY 0x08
 #define HEAP_REALLOC_IN_PLACE_ONLY 0x10
-typedef void *(WINAPI *ha_fn)(void *, u32, u64);
-typedef void *(WINAPI *hr_fn)(void *, u32, void *, u64);
+typedef void *(WINAPI *ha_fn)(void *, u32, size_t);
+typedef void *(WINAPI *hr_fn)(void *, u32, void *, size_t);
 typedef int (WINAPI *hf_fn)(void *, u32, void *);
-typedef u64 (WINAPI *hs_fn)(void *, u32, void *);
-static void *WINAPI RtlAllocateHeap(void *heap, u32 flags, u64 n) { K32(HeapAlloc, ha_fn); return HeapAlloc_p(heap, flags, n); }
+typedef size_t (WINAPI *hs_fn)(void *, u32, void *);
+static void *WINAPI RtlAllocateHeap(void *heap, u32 flags, uptr n) { K32(HeapAlloc, ha_fn); return HeapAlloc_p(heap, flags, n); }
 static u8 WINAPI RtlFreeHeap(void *heap, u32 flags, void *p) { K32(HeapFree, hf_fn); return (u8)HeapFree_p(heap, flags, p); }
-static void *WINAPI RtlReAllocateHeap(void *heap, u32 flags, void *p, u64 n) { K32(HeapReAlloc, hr_fn); return p ? HeapReAlloc_p(heap, flags, p, n) : NULL; }
-static u64 WINAPI RtlSizeHeap(void *heap, u32 flags, void *p) { K32(HeapSize, hs_fn); return p ? HeapSize_p(heap, flags, p) : ~0ull; }
-static void *WINAPI RtlCreateHeap(u32 flags, void *base, u64 reserve, u64 commit, void *lock, void *params)
+static void *WINAPI RtlReAllocateHeap(void *heap, u32 flags, void *p, uptr n) { K32(HeapReAlloc, hr_fn); return p ? HeapReAlloc_p(heap, flags, p, n) : NULL; }
+static uptr WINAPI RtlSizeHeap(void *heap, u32 flags, void *p) { K32(HeapSize, hs_fn); return p ? HeapSize_p(heap, flags, p) : ~(uptr)0; }
+static void *WINAPI RtlCreateHeap(u32 flags, void *base, uptr reserve, uptr commit, void *lock, void *params)
 {
     (void)base; (void)commit; (void)lock; (void)params;
-    typedef void *(WINAPI *hc_fn)(u32, u64, u64);
+    typedef void *(WINAPI *hc_fn)(u32, size_t, size_t);
     K32(HeapCreate, hc_fn);
     return HeapCreate_p(flags, 0, flags & 2 ? 0 : reserve);
 }
 static void *WINAPI RtlDestroyHeap(void *h) { typedef int (WINAPI *hd_fn)(void *); K32(HeapDestroy, hd_fn); return HeapDestroy_p(h) ? NULL : h; }
 static u8 WINAPI RtlValidateHeap(void *h, u32 f, void *p) { K32(HeapValidate, hf_fn); return (u8)HeapValidate_p(h, f, p); }
-static u64 WINAPI RtlCompactHeap(void *h, u32 f) { (void)h; (void)f; return 0x10000; }
+static uptr WINAPI RtlCompactHeap(void *h, u32 f) { (void)h; (void)f; return 0x10000; }
 static u32 WINAPI RtlGetProcessHeaps(u32 n, void **heaps) { if (n) heaps[0] = (void *)0x48454150; return 1; }
-static NTSTATUS WINAPI RtlSetHeapInformation(void *h, u32 c, void *i, u64 l) { (void)h; (void)c; (void)i; (void)l; return 0; }
+static NTSTATUS WINAPI RtlSetHeapInformation(void *h, u32 c, void *i, uptr l) { (void)h; (void)c; (void)i; (void)l; return 0; }
 
 /* ==== versions ===================================================================== */
 #define VER_MAJOR 10
@@ -826,17 +835,17 @@ NTSTATUS WINAPI RtlVerifyVersionInfo(const OSVIEXW *v, u32 type, u64 mask)
 }
 
 /* ==== memory helpers ================================================================ */
-static void WINAPI RtlZeroMemory(void *d, u64 n) { memset(d, 0, n); }
-static void WINAPI RtlFillMemory(void *d, u64 n, u8 c) { memset(d, c, n); }
-static void WINAPI RtlMoveMemory(void *d, const void *s, u64 n) { memmove(d, s, n); }
-static u64 WINAPI RtlCompareMemory(const void *a, const void *b, u64 n)
+static void WINAPI RtlZeroMemory(void *d, uptr n) { memset(d, 0, n); }
+static void WINAPI RtlFillMemory(void *d, uptr n, u8 c) { memset(d, c, n); }
+static void WINAPI RtlMoveMemory(void *d, const void *s, uptr n) { memmove(d, s, n); }
+static uptr WINAPI RtlCompareMemory(const void *a, const void *b, uptr n)
 {
     const u8 *x = a, *y = b;
     u64 i = 0;
     while (i < n && x[i] == y[i]) i++;
     return i;
 }
-static u64 WINAPI RtlCompareMemoryUlong(const void *a, u64 n, u32 v)
+static uptr WINAPI RtlCompareMemoryUlong(const void *a, uptr n, u32 v)
 {
     const u32 *p = a;
     u64 i = 0;
@@ -857,64 +866,71 @@ static u32 WINAPI RtlComputeCrc32(u32 crc, const u8 *p, u32 n)
     while (n--) { crc ^= *p++; for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & -(crc & 1)); }
     return ~crc;
 }
-static void *WINAPI RtlEncodePointer(void *p) { return (void *)((u64)p ^ 0x5A5A5A5A5A5A5A5Aull); }
-static void *WINAPI RtlDecodePointer(void *p) { return (void *)((u64)p ^ 0x5A5A5A5A5A5A5A5Aull); }
+static void *WINAPI RtlEncodePointer(void *p) { return (void *)((uptr)p ^ (uptr)0x5A5A5A5A5A5A5A5Aull); }
+static void *WINAPI RtlDecodePointer(void *p) { return (void *)((uptr)p ^ (uptr)0x5A5A5A5A5A5A5A5Aull); }
 static void *WINAPI RtlEncodeSystemPointer(void *p) { return p; }
 
 /* ==== SLists (also kernel32's Interlocked*SList) ====================================
  * SLIST_HEADER: low u64 = depth (16 bits) | sequence (48 bits), high u64 =
  * the first entry (16-byte aligned, so its low 4 bits are free); updated
- * together with cmpxchg16b like Windows does. */
-typedef struct __attribute__((aligned(16))) { volatile u64 lo, hi; } SLH;
+ * together with cmpxchg16b like Windows does. In 32-bit programs all of it has 8 bytes: the first entry, the depth
+ * (16 bits), the sequence (16 bits). SL_HEAD / SL_MAKE take the two forms apart. */
 typedef struct SLE { struct SLE *Next; } SLE;
-static int cas16(SLH *h, u64 olo, u64 ohi, u64 nlo, u64 nhi)
+#ifdef __i386__
+typedef struct __attribute__((aligned(8))) { volatile u64 v; } SLH;
+typedef struct { u64 v; } sl_val;
+static sl_val sl_read(const SLH *h) { return (sl_val){ __atomic_load_n(&h->v, __ATOMIC_SEQ_CST) }; }
+static SLE *sl_first(sl_val s) { return (SLE *)(u32)s.v; }
+static u16 sl_depth(sl_val s) { return (u16)(s.v >> 32); }
+static int sl_put(SLH *h, sl_val was, SLE *first, u16 depth)
+{
+    return __atomic_compare_exchange_n(&h->v, &was.v, (u32)first | (u64)depth << 32 | ((was.v >> 48) + 1) << 48, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+#else
+typedef struct __attribute__((aligned(16))) { volatile u64 lo, hi; } SLH;
+typedef struct { u64 lo, hi; } sl_val;
+static sl_val sl_read(const SLH *h) { u64 lo = h->lo, hi = h->hi; return (sl_val){ lo, hi }; }
+static SLE *sl_first(sl_val s) { return (SLE *)(s.hi & ~15ull); }
+static u16 sl_depth(sl_val s) { return (u16)s.lo; }
+static int sl_put(SLH *h, sl_val was, SLE *first, u16 depth)
 {
     u8 ok;
-    __asm__ volatile("lock cmpxchg16b %1; setz %0" : "=q"(ok), "+m"(*h), "+a"(olo), "+d"(ohi) : "b"(nlo), "c"(nhi) : "memory", "cc");
+    u64 nlo = ((was.lo + 0x10000) & ~0xFFFFull) | depth;
+    __asm__ volatile("lock cmpxchg16b %1; setz %0" : "=q"(ok), "+m"(*h), "+a"(was.lo), "+d"(was.hi) : "b"(nlo), "c"((u64)first) : "memory", "cc");
     return ok;
 }
-void WINAPI RtlInitializeSListHead(SLH *h) { h->lo = 0; h->hi = 0; }
-SLE *WINAPI RtlFirstEntrySList(const SLH *h) { return (SLE *)(h->hi & ~15ull); }
-u16 WINAPI RtlQueryDepthSList(SLH *h) { return (u16)h->lo; }
-SLE *WINAPI RtlInterlockedPushEntrySList(SLH *h, SLE *e)
+#endif
+void WINAPI RtlInitializeSListHead(SLH *h) { memset(h, 0, sizeof *h); }
+SLE *WINAPI RtlFirstEntrySList(const SLH *h) { return sl_first(sl_read(h)); }
+u16 WINAPI RtlQueryDepthSList(SLH *h) { return sl_depth(sl_read(h)); }
+SLE *WINAPI RtlInterlockedPushListSListEx(SLH *h, SLE *first, SLE *last, u32 count)
 {
     for (;;) {
-        u64 lo = h->lo, hi = h->hi;
-        e->Next = (SLE *)(hi & ~15ull);
-        u64 nlo = ((lo + 0x10000) & ~0xFFFFull) | ((lo + 1) & 0xFFFF);
-        if (cas16(h, lo, hi, nlo, (u64)e)) return (SLE *)(hi & ~15ull);
+        sl_val s = sl_read(h);
+        last->Next = sl_first(s);
+        if (sl_put(h, s, first, (u16)(sl_depth(s) + count))) return last->Next;
     }
 }
+SLE *WINAPI RtlInterlockedPushEntrySList(SLH *h, SLE *e) { return RtlInterlockedPushListSListEx(h, e, e, 1); }
 SLE *WINAPI RtlInterlockedPopEntrySList(SLH *h)
 {
     for (;;) {
-        u64 lo = h->lo, hi = h->hi;
-        SLE *f = (SLE *)(hi & ~15ull);
+        sl_val s = sl_read(h);
+        SLE *f = sl_first(s);
         if (!f) return NULL;
-        SLE *next;
         /* f may be freed by another thread meanwhile: the read can fault; the
          * sequence number makes the CAS fail then (Windows has the same race,
          * resolved in its fault handler; ours just retries). */
-        next = *(SLE *volatile *)&f->Next;
-        u64 nlo = ((lo + 0x10000) & ~0xFFFFull) | ((lo - 1) & 0xFFFF);
-        if (cas16(h, lo, hi, nlo, (u64)next)) return f;
+        SLE *next = *(SLE *volatile *)&f->Next;
+        if (sl_put(h, s, next, (u16)(sl_depth(s) - 1))) return f;
     }
 }
 SLE *WINAPI RtlInterlockedFlushSList(SLH *h)
 {
     for (;;) {
-        u64 lo = h->lo, hi = h->hi;
-        if (!(hi & ~15ull)) return NULL;
-        if (cas16(h, lo, hi, (lo + 0x10000) & ~0xFFFFull, 0)) return (SLE *)(hi & ~15ull);
-    }
-}
-SLE *WINAPI RtlInterlockedPushListSListEx(SLH *h, SLE *first, SLE *last, u32 count)
-{
-    for (;;) {
-        u64 lo = h->lo, hi = h->hi;
-        last->Next = (SLE *)(hi & ~15ull);
-        u64 nlo = ((lo + 0x10000) & ~0xFFFFull) | ((lo + count) & 0xFFFF);
-        if (cas16(h, lo, hi, nlo, (u64)first)) return (SLE *)(hi & ~15ull);
+        sl_val s = sl_read(h);
+        if (!sl_first(s)) return NULL;
+        if (sl_put(h, s, NULL, 0)) return sl_first(s);
     }
 }
 
@@ -955,6 +971,22 @@ static u8 WINAPI RtlTimeToSecondsSince1970(const s64 *t, u32 *s)
 static void WINAPI RtlSecondsSince1970ToTime(u32 s, s64 *t) { *t = (s64)s * 10000000 + 116444736000000000ll; }
 
 /* ==== stack back traces ================================================================ */
+#ifdef __i386__
+/* 32-bit code has no unwind tables: along the saved ebp, as far as that leads. */
+u16 WINAPI RtlCaptureStackBackTrace(u32 skip, u32 count, void **out, u32 *hash)
+{
+    u32 n = 0, h = 0, *bp = __builtin_frame_address(0), lo = TEB_DEALLOC(teb()), hi = TEB_STACK_BASE(teb());
+    for (int depth = 0; depth < 256 && n < count && (u32)bp >= lo && (u32)bp + 8 <= hi && !((u32)bp & 3); depth++) {
+        if (!bp[1]) break;
+        if (skip) skip--;
+        else { out[n++] = (void *)bp[1]; h += bp[1]; }
+        if (*bp <= (u32)bp) break;
+        bp = (u32 *)*bp;
+    }
+    if (hash) *hash = h;
+    return (u16)n;
+}
+#else
 void *WINAPI RtlLookupFunctionEntry(u64 pc, u64 *base, void *history);
 void *WINAPI RtlVirtualUnwind(u32 type, u64 base, u64 pc, void *f, CONTEXT_ *ctx, void **hd, u64 *frame, void *cp);
 u16 WINAPI RtlCaptureStackBackTrace(u32 skip, u32 count, void **out, u32 *hash)
@@ -962,7 +994,7 @@ u16 WINAPI RtlCaptureStackBackTrace(u32 skip, u32 count, void **out, u32 *hash)
     CONTEXT_ ctx;
     RtlCaptureContext(&ctx);
     u32 n = 0, h = 0;
-    u64 lo = *(u64 *)(teb() + 0x1478), hi = *(u64 *)(teb() + 0x08);
+    u64 lo = TEB_DEALLOC(teb()), hi = TEB_STACK_BASE(teb());
     skip++;                                                /* this function */
     for (int depth = 0; depth < 256 && n < count; depth++) {
         u64 base = 0, frame = 0;
@@ -978,6 +1010,7 @@ u16 WINAPI RtlCaptureStackBackTrace(u32 skip, u32 count, void **out, u32 *hash)
     if (hash) *hash = h;
     return (u16)n;
 }
+#endif
 
 /* ==== debugging output ===================================================================== */
 static void dbg_out(const char *s)
@@ -1052,9 +1085,9 @@ static NTSTATUS WINAPI RtlSleepConditionVariableSRW(void *cv, void *l, const s64
     K32(SleepConditionVariableSRW, f);
     return SleepConditionVariableSRW_p(cv, l, nt_timeout_ms(t), flags) ? 0 : STATUS_TIMEOUT;
 }
-static NTSTATUS WINAPI RtlWaitOnAddress(volatile void *a, void *cmp, u64 size, const s64 *t)
+static NTSTATUS WINAPI RtlWaitOnAddress(volatile void *a, void *cmp, uptr size, const s64 *t)
 {
-    typedef int (WINAPI *f)(volatile void *, void *, u64, u32);
+    typedef int (WINAPI *f)(volatile void *, void *, size_t, u32);
     K32(WaitOnAddress, f);
     return WaitOnAddress_p(a, cmp, size, nt_timeout_ms(t)) ? 0 : STATUS_TIMEOUT;
 }
@@ -1064,7 +1097,7 @@ static NTSTATUS WINAPI RtlRunOnceExecuteOnce(void *o, void *fn, void *param, voi
     K32(InitOnceExecuteOnce, f);
     return InitOnceExecuteOnce_p(o, fn, param, ctx) ? 0 : STATUS_UNSUCCESSFUL;
 }
-static void WINAPI RtlRunOnceInitialize(u64 *o) { *o = 0; }
+static void WINAPI RtlRunOnceInitialize(uptr *o) { *o = 0; }
 static u32 WINAPI RtlGetCurrentProcessorNumber(void) { return (u32)sys_proc_info(1); }
 
 /* ==== export table ============================================================================ */

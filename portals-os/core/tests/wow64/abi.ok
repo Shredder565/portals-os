@@ -1,0 +1,85 @@
+# Differences that abi.py finds and that are right as they are.
+AbortSystemShutdownA            # does nothing with the string
+CreateICA                       # the same
+DrawStatusText                  # the header's macro for one of the two kinds
+ILCreateFromPath
+LoadUserProfileA                # reads the user name only as an "is there one"
+RemoveFontResourceExA           # no private fonts to remove
+SetupDiGetClassDevsA            # ignores the enumerator
+StartServiceCtrlDispatcherA     # reads the function only
+CreateProcessA                  # STARTUPINFO: and STARTUPINFOEX's attribute list, when the flag is there
+CreateProcessW
+GetProcessMemoryInfo            # PROCESS_MEMORY_COUNTERS_EX: by its size
+K32GetProcessMemoryInfo
+AcquireSRWLockExclusive         # SRWLOCK: two halves of 16 bits
+AcquireSRWLockShared
+InitializeSRWLock
+ReleaseSRWLockExclusive
+ReleaseSRWLockShared
+SleepConditionVariableSRW
+TryAcquireSRWLockExclusive
+TryAcquireSRWLockShared
+GetNativeSystemInfo             # unions: another member first
+GetSystemInfo
+DispGetParam
+PropVariantClear
+PropVariantCopy
+VariantChangeType
+VariantChangeTypeEx
+VariantClear
+VariantCopy
+VariantCopyInd
+VariantInit
+HidP_GetSpecificValueCaps
+HidP_GetValueCaps
+timeGetSystemTime
+waveInGetPosition
+waveOutGetPosition
+WlanEnumInterfaces              # the list's first entry
+BufferedPaintInit               # (another function of the same name in another file)
+BufferedPaintUnInit
+IsCompositionActive
+KiUserExceptionDispatcher       # not a function to call
+_atof_l                         # the locale is not looked at: cdecl, the caller cleans up
+_atoi_l
+_atol_l
+_strcoll_l
+_strtoi64_l
+_strtol_l
+_strtoui64_l
+_strtoul_l
+FreeAddrInfoW                   # (declarations without prototypes)
+InetNtopA
+closesocket
+connect
+freeaddrinfo
+getaddrinfo
+inet_ntop
+recv
+select
+send
+setsockopt
+socket
+fegetenv                        # MinGW's own fenv_t; Microsoft's is two unsigned longs
+fegetexceptflag
+feholdexcept
+fesetenv
+fesetexceptflag
+feupdateenv
+lldiv                           # the hidden pointer to the result
+wcstok                          # ucrtbase's takes three; msvcrt.dll gets its own
+# structures of ours that are only the part we use (the callers give a size, or they are ours alone), or name the fields otherwise
+struct:IMAGELISTDRAWPARAMS our own shorter or longer form
+struct:LVCOLUMNW_ our own shorter or longer form
+struct:LVCOLUMN_ our own shorter or longer form
+struct:LVITEMW_ our own shorter or longer form
+struct:LVITEM_ our own shorter or longer form
+struct:MSGBOXPARAMSW_ our own shorter or longer form
+struct:NMLVDISPINFO_ our own shorter or longer form
+struct:NOTIFYICONDATAA_ our own shorter or longer form
+struct:NOTIFYICONDATAW_ our own shorter or longer form
+struct:PROPVARIANT_ our own shorter or longer form
+struct:STARTUPINFOW_ our own shorter or longer form
+struct:VARIANT our own shorter or longer form
+struct:VARIANT_ our own shorter or longer form
+struct:lvitem our own shorter or longer form

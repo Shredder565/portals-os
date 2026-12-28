@@ -160,12 +160,13 @@ int fmt_vformat(fmt_out_fn out, void *ctx, const char *f, va_list ap)
         for (;; f++) {
             if (*f == 'h') lng = (lng == -1) ? -2 : -1;
             else if (*f == 'l') lng = (lng == 1) ? 2 : 1;
-            else if (*f == 'z' || *f == 'j' || *f == 't' || *f == 'q') lng = 2;
+            else if (*f == 'j' || *f == 'q') lng = 2;
+            else if (*f == 'z' || *f == 't') lng = sizeof(size_t) == 8 ? 2 : 0;
             else if (*f == 'L') lng = 3;
             else if (*f == 'I') {
                 if (f[1] == '6' && f[2] == '4') { lng = 2; f += 2; }
                 else if (f[1] == '3' && f[2] == '2') { lng = 0; f += 2; }
-                else lng = 2;
+                else lng = sizeof(size_t) == 8 ? 2 : 0;
             } else break;
         }
         if (left) zero = 0;
@@ -174,7 +175,7 @@ int fmt_vformat(fmt_out_fn out, void *ctx, const char *f, va_list ap)
         switch (c) {
         case 'd': case 'i': case 'u': case 'x': case 'X': case 'o': case 'p': {
             u64 v; int neg = 0;
-            if (c == 'p') { v = (u64)va_arg(ap, void *); prec = 16; lng = 2; }
+            if (c == 'p') { v = (u64)(size_t)va_arg(ap, void *); prec = 2 * (int)sizeof(void *); lng = 2; }
             else if (c == 'd' || c == 'i') {
                 long long sv = lng >= 2 ? va_arg(ap, long long) : (long long)va_arg(ap, int);
                 if (lng == -1) sv = (short)sv; else if (lng == -2) sv = (signed char)sv;

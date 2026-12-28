@@ -25,6 +25,25 @@ static const char *u8(const wchar_t *w)            /* for printf: UTF-8 (the con
 }
 typedef HRESULT (WINAPI *install_fn)(BOOL, LPCWSTR);
 
+/* A 64-bit DLL in the 32-bit regsvr32 or the other way round (setup programs are 32-bit, their shell extensions 64-bit):
+ * as in Windows, the other regsvr32 does it, with the same command line. */
+static int other_kind(int *rc)
+{
+    const wchar_t *exe = sizeof(void *) == 4 ? L"C:\\PORTALS\\APPS\\regsvr32.exe" : L"C:\\PORTALS\\SYSWOW64\\regsvr32.exe";
+    wchar_t b[2];
+    if (GetEnvironmentVariableW(L"REGSVR32_OTHER", b, 2) || GetLastError() != ERROR_ENVVAR_NOT_FOUND) return 0;      /* we are the other one already */
+    SetEnvironmentVariableW(L"REGSVR32_OTHER", L"1");
+    STARTUPINFOW si = { .cb = sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 3;
+    if (!CreateProcessW(exe, GetCommandLineW(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { SetLastError(ERROR_BAD_EXE_FORMAT); return 0; }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    *rc = (int)code;
+    return 1;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     int unreg = 0, silent = 0, install = 0, noreg = 0, done = 0, rc = 0;
@@ -42,6 +61,7 @@ int wmain(int argc, wchar_t **argv)
         }
         done = 1;
         HMODULE h = LoadLibraryExW(a, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!h && GetLastError() == ERROR_BAD_EXE_FORMAT && other_kind(&rc)) return rc;
         if (!h) { printf("regsvr32: the module \"%s\" failed to load (error %lu)\n", u8(a), GetLastError()); rc = 3; continue; }
         HRESULT r = S_OK;
         if (!noreg) {

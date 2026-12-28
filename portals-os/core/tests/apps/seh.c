@@ -6,6 +6,11 @@
  *   - an int3 breakpoint caught the same way (RIP moved past it). */
 #include <stdio.h>
 #include <windows.h>
+#ifdef _WIN64
+#define IP Rip
+#else
+#define IP Eip
+#endif
 #include <excpt.h>
 
 static DWORD filter_code;
@@ -33,7 +38,7 @@ static LONG WINAPI veh(EXCEPTION_POINTERS *ep)
 {
     DWORD c = ep->ExceptionRecord->ExceptionCode;
     if (c == 0xE0001234) { veh_calls++; return EXCEPTION_CONTINUE_EXECUTION; }
-    if (c == EXCEPTION_BREAKPOINT) { veh_calls++; ep->ContextRecord->Rip++; return EXCEPTION_CONTINUE_EXECUTION; }
+    if (c == EXCEPTION_BREAKPOINT) { veh_calls++; ep->ContextRecord->IP++; return EXCEPTION_CONTINUE_EXECUTION; }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

@@ -20,13 +20,13 @@
 USER_SYSCALL(RiGamepad, 0x1E60);
 
 typedef struct { u16 page, usage; u32 flags; HANDLE hwnd; } RID;          /* RAWINPUTDEVICE */
-typedef struct { u32 type, size; HANDLE dev; u64 wparam; } RHDR;          /* RAWINPUTHEADER: 24 bytes */
+typedef struct { u32 type, size; HANDLE dev; uptr wparam; } RHDR;         /* RAWINPUTHEADER: 24 bytes (16) */
 typedef struct { RHDR h; union {
     struct { u16 flags, pad; u16 bflags, bdata; u32 raw; s32 x, y; u32 extra; } m;
     struct { u16 make, flags, res, vkey; u32 msg, extra; } k;
     struct { u32 size, count; u8 data[80]; } hid;
 } u; } RINPUT;
-_Static_assert(sizeof(RHDR) == 24 && sizeof(((RINPUT *)0)->u.m) == 24, "raw input structures");
+_Static_assert(sizeof(RHDR) == ON64(24, 16) && sizeof(((RINPUT *)0)->u.m) == 24, "raw input structures");
 #define RIDEV_REMOVE 1
 #define RIDEV_EXCLUDE 0x10
 #define RIDEV_PAGEONLY 0x20
@@ -36,10 +36,10 @@ _Static_assert(sizeof(RHDR) == 24 && sizeof(((RINPUT *)0)->u.m) == 24, "raw inpu
 #define DEV_MOUSE ((HANDLE)0x00010003ull)
 #define DEV_KBD   ((HANDLE)0x00010005ull)
 #define DEV_PAD(id) ((HANDLE)(0x01000000ull + (u64)(id) * 2 + 1))
-#define PAD_OF(h) (((u64)(h) - 0x01000001ull) / 2)
-#define IS_PAD(h) ((u64)(h) >= 0x01000001ull && (u64)(h) < 0xFFFF0000ull && ((u64)(h) & 1))
+#define PAD_OF(h) (((uptr)(h) - 0x01000001ull) / 2)
+#define IS_PAD(h) ((uptr)(h) >= 0x01000001ull && (uptr)(h) < 0xFFFF0000ull && ((uptr)(h) & 1))
 
-typedef BOOL (WINAPI *post_fn)(HANDLE, UINT, u64, s64);
+typedef BOOL (WINAPI *post_fn)(HANDLE, UINT, uptr, sptr);
 typedef HANDLE (WINAPI *hwnd_fn)(void);
 typedef u32 (WINAPI *wpid_fn)(HANDLE, u32 *);
 typedef void (WINAPI *sle_fn)(u32);
@@ -55,7 +55,7 @@ static volatile int running;
 
 int rawin_pad_info(u32 id, pad_info *inf)
 {
-    for (u64 k = 0; RiGamepad((u64)PADOP_ENUM, k, inf, 0ull) == 0; k++) if (inf->id == id) return 1;
+    for (u64 k = 0; KCALL(RiGamepad, KA(PADOP_ENUM), k, inf, 0ull) == 0; k++) if (inf->id == id) return 1;
     return 0;
 }
 
@@ -94,7 +94,7 @@ static void deliver(const raw_rec *e)
     if (!m || !post) return;
     int fg = e->fg == cur->pid;
     HANDLE w = r.hwnd ? r.hwnd : fg && fgw ? fgw() : NULL;
-    if (e->type == RAW_CHANGE) { if ((r.flags & RIDEV_DEVNOTIFY) && w) post(w, 0x00FE, e->down ? 1 : 2, (s64)DEV_PAD(e->dev)); return; }
+    if (e->type == RAW_CHANGE) { if ((r.flags & RIDEV_DEVNOTIFY) && w) post(w, 0x00FE, e->down ? 1 : 2, (sptr)DEV_PAD(e->dev)); return; }
     if (!w || (!fg && !((r.flags & RIDEV_INPUTSINK) && r.hwnd))) return;
     RINPUT x;
     memset(&x, 0, sizeof x);
@@ -135,7 +135,7 @@ static u32 WINAPI reader(void *arg)
     (void)arg;
     u64 cursor = ~0ull;
     raw_rec e;
-    while (nreg) if (RiGamepad((u64)PADOP_RAW, &cursor, &e, 500ull) == 1) deliver(&e);
+    while (nreg) if (KCALL(RiGamepad, KA(PADOP_RAW), &cursor, &e, 500ull) == 1) deliver(&e);
     running = 0;
     return 0;
 }
@@ -176,7 +176,7 @@ static UINT WINAPI GetRegisteredRawInputDevices(RID *d, UINT *n, UINT cb)
 static UINT WINAPI GetRawInputData(HANDLE h, UINT cmd, void *out, UINT *size, UINT hdr)
 {
     if (!size || hdr != sizeof(RHDR) || (cmd != 0x10000003 && cmd != 0x10000005)) { set_err(87); return (UINT)-1; }
-    u32 n = (u32)((u64)h - 0x40000000ull);
+    u32 n = (u32)((uptr)h - 0x40000000ull);
     RINPUT r;
     u32 sz = 0;
     ulock(&lk);
@@ -221,7 +221,7 @@ static UINT WINAPI GetRawInputDeviceList(RIDLIST *l, UINT *n, UINT cb)
     UINT have = 2, cap = *n;
     if (l && cap >= 1) { l[0].h = DEV_KBD; l[0].type = 1; }
     if (l && cap >= 2) { l[1].h = DEV_MOUSE; l[1].type = 0; }
-    for (u64 k = 0; RiGamepad((u64)PADOP_ENUM, k, &i, 0ull) == 0; k++) {
+    for (u64 k = 0; KCALL(RiGamepad, KA(PADOP_ENUM), k, &i, 0ull) == 0; k++) {
         if (!i.hid) continue;                                             /* Xbox pads: no HID reports to give (XInput has them) */
         if (l && have < cap) { l[have].h = DEV_PAD(i.id); l[have].type = 2; }
         have++;
@@ -271,7 +271,7 @@ static UINT device_info(HANDLE h, UINT cmd, void *out, UINT *size, int wide)
         if (*size < need) { *size = need; set_err(122); return (UINT)-1; }
         u8 *d = proc_alloc(4096);
         if (!d) { set_err(8); return (UINT)-1; }
-        u32 n = (u32)RiGamepad((u64)PADOP_RDESC, (u64)i.id, d, 4096ull);
+        u32 n = (u32)KCALL(RiGamepad, KA(PADOP_RDESC), KA(i.id), d, 4096ull);
         int ok = n && n <= 4096 && hidp_preparse(d, (int)n, out);
         proc_free(d);
         if (!ok) { set_err(31); return (UINT)-1; }
@@ -282,7 +282,7 @@ static UINT device_info(HANDLE h, UINT cmd, void *out, UINT *size, int wide)
 }
 static UINT WINAPI GetRawInputDeviceInfoA(HANDLE h, UINT cmd, void *out, UINT *size) { return device_info(h, cmd, out, size, 0); }
 static UINT WINAPI GetRawInputDeviceInfoW(HANDLE h, UINT cmd, void *out, UINT *size) { return device_info(h, cmd, out, size, 1); }
-static s64 WINAPI DefRawInputProc(void **in, int n, UINT hdr) { (void)in; (void)n; return hdr == sizeof(RHDR) ? 0 : -1; }
+static sptr WINAPI DefRawInputProc(void **in, int n, UINT hdr) { (void)in; (void)n; return hdr == sizeof(RHDR) ? 0 : -1; }
 
 #define E(n) { #n, (void *)n }
 static const export_t rawin_exports[] = {

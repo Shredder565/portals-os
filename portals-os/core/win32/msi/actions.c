@@ -612,7 +612,7 @@ static WCHAR *find_sig(session *s, const WCHAR *sig, int depth)
     if (depth > 10) return NULL;
     if ((t = T("CompLocator")) && (r = w_find(s->db, t, sig))) { extern WCHAR *comp_path(const WCHAR *, const WCHAR *); v = comp_path(W(t, r, "ComponentId"), NULL); if (v && w_int(s->db, t, r, "Type", 1) == 0) { WCHAR *e = wcsrchr(v, '\\'); if (e) e[1] = 0; } if (v) return v; }
     if ((t = T("RegLocator")) && (r = w_find(s->db, t, sig))) {
-        const int type = w_int(s->db, t, r, "Type", 1) & 15; const WCHAR *pre; HKEY root = root_of(s, w_int(s->db, t, r, "Root", 2), &pre); WCHAR *k0 = s_format(s, W(t, r, "Key"), NULL), *k = wfmt(L"%s%s", pre, k0), *n = s_format(s, W(t, r, "Name"), NULL);
+        const int type = w_int(s->db, t, r, "Type", 1) & 15; const WCHAR *pre; HKEY root = root_of(s, w_int(s->db, t, r, "Root", 2), &pre); WCHAR *k0 = s_format(s, W(t, r, "Key"), NULL), *k = key32(root, wfmt(L"%s%s", pre, k0), w_int(s->db, t, r, "Type", 1) & 16), *n = s_format(s, W(t, r, "Name"), NULL);
         v = reg_str(root, k, n, type == 2); free(k0); free(k); free(n);
         if (v && type != 2) {                                 /* a folder (0) or a file (1) named by the value */
             WCHAR *p = v[0] == '"' ? wd(v + 1) : wd(v), *e; if (v[0] == '"' && (e = wcschr(p, '"'))) *e = 0;
@@ -802,11 +802,22 @@ static BYTE *reg_value(session *s, HKEY root, const WCHAR *key, const WCHAR *nam
     *n = (DWORD)(wcslen(v) + 1) * 2;
     return (BYTE *)wd(v);
 }
+WCHAR *key32(HKEY root, WCHAR *k, int is64)
+{
+    static const WCHAR *const shared[] = { L"WOW6432Node", L"Classes", L"Clients", L"Policies", L"RegisteredApplications", L"Microsoft\\Windows\\CurrentVersion\\App Paths",
+        L"Microsoft\\Windows\\CurrentVersion\\Policies", L"Microsoft\\Windows NT\\CurrentVersion\\Fonts", L"Microsoft\\SystemCertificates", L"Microsoft\\EnterpriseCertificates" };
+    if (is64 || root != HKEY_LOCAL_MACHINE || _wcsnicmp(k, L"SOFTWARE\\", 9)) return k;
+    for (unsigned i = 0; i < sizeof shared / sizeof *shared; i++) { const size_t n = wcslen(shared[i]); if (!_wcsnicmp(k + 9, shared[i], n) && (!k[9 + n] || k[9 + n] == '\\')) return k; }
+    WCHAR *o = wfmt(L"SOFTWARE\\WOW6432Node\\%s", k + 9);
+    free(k);
+    return o;
+}
+#define COMP_64 0x100                                         /* msidbComponentAttributes64bit */
 static UINT a_regwrite(session *s)
 {
     db_table *t = T("Registry"); UINT e = 0;
     EACHC(t, r, c) if (!e && c->act == ST_LOCAL) {
-        const WCHAR *pre; HKEY root = root_of(s, w_int(s->db, t, r, "Root", 2), &pre); WCHAR *k0 = s_format(s, W(t, r, "Key"), NULL), *k = wfmt(L"%s%s", pre, k0), *n = s_format(s, W(t, r, "Name"), NULL), *v = s_format(s, W(t, r, "Value"), NULL); DWORD type, z;
+        const WCHAR *pre; HKEY root = root_of(s, w_int(s->db, t, r, "Root", 2), &pre); WCHAR *k0 = s_format(s, W(t, r, "Key"), NULL), *k = key32(root, wfmt(L"%s%s", pre, k0), c->attr & COMP_64), *n = s_format(s, W(t, r, "Name"), NULL), *v = s_format(s, W(t, r, "Value"), NULL); DWORD type, z;
         const int none = !W(t, r, "Value")[0];
         if (none && (!wcscmp(n, L"+") || !wcscmp(n, L"*"))) e = q_reg(s, root, k, NULL, (DWORD)-1, NULL, 0);
         else if (none && !wcscmp(n, L"-")) ;                  /* only for the removal */
@@ -819,13 +830,13 @@ static UINT a_regremove(session *s)
 {
     db_table *t = T("Registry"); UINT e = 0;
     EACHC(t, r, c) if (!e && going(c)) {
-        const WCHAR *pre; HKEY root = root_of(s, w_int(s->db, t, r, "Root", 2), &pre); WCHAR *k0 = s_format(s, W(t, r, "Key"), NULL), *k = wfmt(L"%s%s", pre, k0), *n = s_format(s, W(t, r, "Name"), NULL); const int none = !W(t, r, "Value")[0];
+        const WCHAR *pre; HKEY root = root_of(s, w_int(s->db, t, r, "Root", 2), &pre); WCHAR *k0 = s_format(s, W(t, r, "Key"), NULL), *k = key32(root, wfmt(L"%s%s", pre, k0), c->attr & COMP_64), *n = s_format(s, W(t, r, "Name"), NULL); const int none = !W(t, r, "Value")[0];
         if (none && (!wcscmp(n, L"-") || !wcscmp(n, L"*"))) e = q_regtree(s, root, k); else if (!(none && !wcscmp(n, L"+"))) e = q_regdel(s, root, k, n[0] ? n : NULL); else e = q_regdel(s, root, k, L"\1");         /* (a value that cannot be: only the empty keys go) */
         free(k0); free(k); free(n);
     }
     t = T("RemoveRegistry");
     EACHC(t, r, c) if (!e && c->act == ST_LOCAL) {
-        const WCHAR *pre; HKEY root = root_of(s, w_int(s->db, t, r, "Root", 2), &pre); WCHAR *k0 = s_format(s, W(t, r, "Key"), NULL), *k = wfmt(L"%s%s", pre, k0), *n = s_format(s, W(t, r, "Name"), NULL);
+        const WCHAR *pre; HKEY root = root_of(s, w_int(s->db, t, r, "Root", 2), &pre); WCHAR *k0 = s_format(s, W(t, r, "Key"), NULL), *k = key32(root, wfmt(L"%s%s", pre, k0), c->attr & COMP_64), *n = s_format(s, W(t, r, "Name"), NULL);
         e = !wcscmp(n, L"-") ? q_regtree(s, root, k) : q_regdel(s, root, k, n[0] ? n : NULL); free(k0); free(k); free(n);
     }
     return e;

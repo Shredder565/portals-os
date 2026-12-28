@@ -19,10 +19,9 @@
 
 typedef int BOOL;
 typedef u32 DWORD, NTSTATUS;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define TRUE 1
 #define FALSE 0
-#define U(x) ((u64)(x))
 #define INVALID ((HANDLE)~0ull)
 #define ST_INVALID_HANDLE   0xC0000008u
 #define ST_INVALID_PARAM    0xC000000Du
@@ -63,9 +62,9 @@ USER_SYSCALL(nt_object, 0x1F12);
 USER_SYSCALL(nt_alert, 0x1F13);
 _Static_assert(WF_RENAME_H == 0x191E && WF_SECTION_CREATE == 0x1920 && KIO_ALERT == 0x1F13, "system call numbers");
 
-typedef struct { u16 Length, MaximumLength; u32 pad; wchar *Buffer; } USTR;
-typedef struct { u32 Length, pad; u64 RootDirectory; USTR *ObjectName; u32 Attributes, pad2; void *sd, *qos; } OBJ_ATTR;
-typedef struct { u64 Status, Information; } IOSB;
+typedef struct { u16 Length, MaximumLength; PAD64(pad) wchar *Buffer; } USTR;
+typedef struct { u32 Length; PAD64(pad) uptr RootDirectory; USTR *ObjectName; u32 Attributes; PAD64(pad2) void *sd, *qos; } OBJ_ATTR;
+typedef struct { uptr Status, Information; } IOSB;
 
 static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
 static BOOL fail(u32 e) { set_err(e); return FALSE; }
@@ -109,8 +108,8 @@ static u32 dir_next(u64 h, int restart, const char *pattern, cursor **out)
     while (c && c->h != h) c = c->next;
     if (!c) {
         char p[WF_PATH_MAX + 260];
-        if (nt_wf_kind(h) != 2) return nt_wf_kind(h) ? 87 : 6;
-        u32 e = (u32)nt_wf_path(h, U(p));
+        if (KCALL(nt_wf_kind, h) != 2) return KCALL(nt_wf_kind, h) ? 87 : 6;
+        u32 e = (u32)KCALL(nt_wf_path, h, U(p));
         if (e) return e;
         c = proc_alloc(sizeof *c);
         if (!c) return 8;
@@ -181,7 +180,7 @@ static u32 list_dir(u64 h, u32 cls, void *buf, u32 len, int restart, int single,
 static u32 to_nt_name(u64 h, wchar *out, u32 max, u32 *bytes)   /* the path without its drive: "\\dir\\file" */
 {
     char p[WF_PATH_MAX];
-    u32 e = (u32)nt_wf_path(h, U(p));
+    u32 e = (u32)KCALL(nt_wf_path, h, U(p));
     if (e) return e;
     const char *q = p[1] == ':' ? p + 2 : p;
     size_t n = utf8_to_utf16(q, strlen(q), NULL, 0);
@@ -191,7 +190,7 @@ static u32 to_nt_name(u64 h, wchar *out, u32 max, u32 *bytes)   /* the path with
     return 0;
 }
 
-NTSTATUS WINAPI NtQueryInformationFile(u64 h, IOSB *io, void *buf, u32 len, u32 cls)
+NTSTATUS WINAPI NtQueryInformationFile(uptr h, IOSB *io, void *buf, u32 len, u32 cls)
 {
     f_info i;
     u8 *o = buf;
@@ -205,15 +204,15 @@ NTSTATUS WINAPI NtQueryInformationFile(u64 h, IOSB *io, void *buf, u32 len, u32 
     }
     if ((e = f_fstat((HANDLE)h, &i))) {
         u32 pi[8];
-        pipe = nt_pipe(U(KP_INFO), h, U(pi)) == 0;
-        if (!pipe && !(nt_object(h) & 2)) return is_con(h) ? ST_BAD_DEVICE_REQ : ST_INVALID_HANDLE;
+        pipe = KCALL(nt_pipe, U(KP_INFO), h, U(pi)) == 0;
+        if (!pipe && !(KCALL(nt_object, h) & 2)) return is_con(h) ? ST_BAD_DEVICE_REQ : ST_INVALID_HANDLE;
         memset(&i, 0, sizeof i);
         i.attr = 0x80; i.nlinks = 1;
         if (cls == 24) {                                         /* FilePipeLocalInformation */
             u32 out[3] = { 0, 0, 0 };
             memset(o, 0, 40);
             u32 *w = (u32 *)o;
-            nt_pipe(U(KP_PEEK), h, U(0), U(0), U(out));
+            KCALL(nt_pipe, U(KP_PEEK), h, U(0), U(0), U(out));
             w[0] = pi[0] >> 2 & 1; w[1] = 2; w[2] = pi[4]; w[3] = pi[5]; w[4] = pi[3]; w[5] = out[1]; w[6] = pi[2]; w[7] = pi[2]; w[8] = pi[6] == 0 ? 2 : pi[6] == 1 ? 3 : 4; w[9] = pi[0] & 1;
             io->Status = 0; io->Information = 40;
             return 0;
@@ -227,7 +226,7 @@ NTSTATUS WINAPI NtQueryInformationFile(u64 h, IOSB *io, void *buf, u32 len, u32 
     case 6: *(u64 *)o = i.index; break;                                                                                                      /* Internal */
     case 7: case 17: break;                                                                                                                 /* Ea, Alignment */
     case 8: *(u32 *)o = 0x1F01FF; break;                                                                                                    /* Access */
-    case 14: { u64 pos = 0; nt_wf_seek(h, U(0), U(1), U(&pos)); *(u64 *)o = pos; break; }                                                   /* Position */
+    case 14: { u64 pos = 0; KCALL(nt_wf_seek, h, U(0), U(1), U(&pos)); *(u64 *)o = pos; break; }                                                   /* Position */
     case 16: *(u32 *)o = 0x20; break;                                                                                                       /* Mode: synchronous */
     case 34: { u64 v[6] = { i.ctime, i.atime ? i.atime : i.mtime, i.mtime, i.mtime, (i.size + 4095) & ~4095ull, i.size }; memcpy(o, v, 48); *(u32 *)(o + 48) = i.attr; break; }   /* NetworkOpen */
     case 35: *(u32 *)o = i.attr; break;                                                                                                     /* AttributeTag */
@@ -238,7 +237,7 @@ NTSTATUS WINAPI NtQueryInformationFile(u64 h, IOSB *io, void *buf, u32 len, u32 
         if (len < 8) return ST_LENGTH_MISMATCH;
         if (pipe) {
             char nm[256], full[300];
-            nt_pipe(U(KP_NAME), h, U(nm), U(sizeof nm));
+            KCALL(nt_pipe, U(KP_NAME), h, U(nm), U(sizeof nm));
             fmt_snprintf(full, sizeof full, "\\%s", nm);
             n = (u32)utf8_to_utf16(full, strlen(full), NULL, 0) * 2;
             if (n + 4 > len) return ST_BUFFER_OVERFLOW;
@@ -256,7 +255,7 @@ NTSTATUS WINAPI NtQueryInformationFile(u64 h, IOSB *io, void *buf, u32 len, u32 
         memcpy(o, v, 32); *(u32 *)(o + 32) = i.attr;
         *(u64 *)(o + 40) = (i.size + 4095) & ~4095ull; *(u64 *)(o + 48) = i.size; *(u32 *)(o + 56) = i.nlinks ? i.nlinks : 1; o[61] = (u8)dir;
         *(u64 *)(o + 64) = i.index; *(u32 *)(o + 76) = 0x1F01FF;
-        nt_wf_seek(h, U(0), U(1), U(&pos)); *(u64 *)(o + 80) = pos;
+        KCALL(nt_wf_seek, h, U(0), U(1), U(&pos)); *(u64 *)(o + 80) = pos;
         *(u32 *)(o + 88) = 0x20;
         u8 nm[1030];
         IOSB io2;
@@ -286,12 +285,12 @@ static NTSTATUS nt_path(const OBJ_ATTR *a, char *out, int *kind)      /* kind: 0
     if (e) return st_of(e);
     if (a->RootDirectory) {
         u32 pi[8];
-        if (nt_pipe(U(KP_INFO), a->RootDirectory, U(pi)) == 0) {        /* relative to a pipe: its other end */
+        if (KCALL(nt_pipe, U(KP_INFO), a->RootDirectory, U(pi)) == 0) {        /* relative to a pipe: its other end */
             *kind = 1;
-            return n[0] ? 0xC0000034u : (NTSTATUS)nt_pipe(U(KP_NAME), a->RootDirectory, U(out), U(256));
+            return n[0] ? 0xC0000034u : (NTSTATUS)KCALL(nt_pipe, U(KP_NAME), a->RootDirectory, U(out), U(256));
         }
-        if (nt_object(a->RootDirectory) & 2) { *kind = 1; strcpy(out, n); return 0; }     /* \Device\NamedPipe\ (opened as such: below) */
-        e = (u32)nt_wf_path(a->RootDirectory, U(out));
+        if (KCALL(nt_object, a->RootDirectory) & 2) { *kind = 1; strcpy(out, n); return 0; }     /* \Device\NamedPipe\ (opened as such: below) */
+        e = (u32)KCALL(nt_wf_path, a->RootDirectory, U(out));
         if (e) return st_of(e);
         size_t l = strlen(out);
         if (l + strlen(n) + 2 > WF_PATH_MAX) return 0xC0000106u;
@@ -329,7 +328,7 @@ USER_SYSCALL(nt_null, 0x1F15);
 #define OPT_SYNC       0x00000020
 #define OPT_NONDIR     0x00000040
 #define OPT_DELETE     0x00001000
-NTSTATUS WINAPI NtCreateFile(u64 *h, u32 access, OBJ_ATTR *a, IOSB *io, s64 *alloc, u32 attr, u32 share, u32 disp, u32 opt, void *ea, u32 ealen)
+NTSTATUS WINAPI NtCreateFile(uptr *h, u32 access, OBJ_ATTR *a, IOSB *io, s64 *alloc, u32 attr, u32 share, u32 disp, u32 opt, void *ea, u32 ealen)
 {
     (void)alloc; (void)ea; (void)ealen;
     char p[WF_PATH_MAX];
@@ -338,20 +337,22 @@ NTSTATUS WINAPI NtCreateFile(u64 *h, u32 access, OBJ_ATTR *a, IOSB *io, s64 *all
     if (st) return st;
     int async = !(opt & (OPT_SYNC | OPT_SYNC_ALERT));
     if (kind == 1) {
-        st = (NTSTATUS)nt_pipe(U(KP_OPEN), U(p), U((access & 0x80000001 ? 1 : 0) | (access & 0x40000002 ? 2 : 0)), U(async ? 0x40000000u : 0), U(h));
+        u64 got = 0;
+        st = (NTSTATUS)KCALL(nt_pipe, U(KP_OPEN), U(p), U((access & 0x80000001 ? 1 : 0) | (access & 0x40000002 ? 2 : 0)), U(async ? 0x40000000u : 0), U(&got));
+        *h = (uptr)got;
         if (!st && (a->Attributes & 2)) kio_inherit(*h);
         io->Status = st; io->Information = 1;
         return st;
     }
     if (kind == 2 || kind == 4) {                               /* the pipe file system's root is only used to name pipes */
-        *h = nt_null();
+        *h = KCALL(nt_null);
         io->Status = 0; io->Information = 1;
         return *h ? 0 : ST_NO_MEMORY;
     }
     if (kind == 3) {                                            /* the socket driver: only for IOCTL_AFD_POLL */
-        *h = nt_sockobj((u64)SO_AFD);
+        *h = KCALL(nt_sockobj, KA(SO_AFD));
         io->Status = 0; io->Information = 1;
-        return *h && (s64)*h > 0 ? 0 : 0xC0000034u;
+        return *h && (sptr)*h > 0 ? 0 : 0xC0000034u;
     }
     if (kind >= 5) { *h = kind == 5 ? 0x100 : 0x104; io->Status = 0; io->Information = 1; return 0; }
     static const u8 disps[6] = { 2, 3, 1, 4, 5, 2 };             /* SUPERSEDE, OPEN, CREATE, OPEN_IF, OVERWRITE, OVERWRITE_IF -> CreateFile's */
@@ -361,7 +362,7 @@ NTSTATUS WINAPI NtCreateFile(u64 *h, u32 access, OBJ_ATTR *a, IOSB *io, s64 *all
     if (opt & OPT_DIRECTORY) {
         if (!have && !(i.attr & 0x10)) return 0xC0000103u;       /* STATUS_NOT_A_DIRECTORY */
         if (!have && disp == 2) return 0xC0000035u;
-        if (have && disp != 1) { u32 e = (u32)nt_wf_mkdir(U(p)); if (e) return st_of(e); }
+        if (have && disp != 1) { u32 e = (u32)KCALL(nt_wf_mkdir, U(p)); if (e) return st_of(e); }
     } else if (!have && (i.attr & 0x10) && (opt & OPT_NONDIR)) return 0xC00000BAu;     /* STATUS_FILE_IS_A_DIRECTORY */
     int is_dir = (opt & OPT_DIRECTORY) || (!have && (i.attr & 0x10));
     u32 e0 = TEB_LAST_ERROR(teb());
@@ -369,12 +370,12 @@ NTSTATUS WINAPI NtCreateFile(u64 *h, u32 access, OBJ_ATTR *a, IOSB *io, s64 *all
     u32 e = TEB_LAST_ERROR(teb());
     TEB_LAST_ERROR(teb()) = e0;
     if (f == INVALID) return st_of(e);
-    *h = U(f);
+    *h = (uptr)f;
     if (a->Attributes & 2) kio_inherit(*h);                     /* OBJ_INHERIT */
     io->Status = 0; io->Information = have ? 2 : disp == 1 || disp == 3 ? 1 : 3;   /* FILE_CREATED, OPENED, OVERWRITTEN */
     return 0;
 }
-NTSTATUS WINAPI NtOpenFile(u64 *h, u32 access, OBJ_ATTR *a, IOSB *io, u32 share, u32 opt) { return NtCreateFile(h, access, a, io, NULL, 0, share, 1, opt, NULL, 0); }
+NTSTATUS WINAPI NtOpenFile(uptr *h, u32 access, OBJ_ATTR *a, IOSB *io, u32 share, u32 opt) { return NtCreateFile(h, access, a, io, NULL, 0, share, 1, opt, NULL, 0); }
 
 static NTSTATUS rw(u64 h, u64 ev, void *apc, void *ctx, IOSB *io, void *buf, u32 len, s64 *off, int write)
 {
@@ -386,29 +387,29 @@ static NTSTATUS rw(u64 h, u64 ev, void *apc, void *ctx, IOSB *io, void *buf, u32
         return 0;
     }
     u64 at = off && *off >= 0 ? (u64)*off : ~0ull;               /* NULL, or -2 FILE_USE_FILE_POINTER_POSITION; -1 = the end: for appending */
-    if (off && *off == -1 && write) nt_wf_seek(h, U(0), U(2), U(0));
+    if (off && *off == -1 && write) KCALL(nt_wf_seek, h, U(0), U(2), U(0));
     kio_req r = { .h = h, .event = ev, .apc = U(apc), .ctx = U(ctx), .iosb = U(io), .buf = U(buf), .off = at, .len = len, .op = write ? KIO_WRITE : KIO_READ };
     return (NTSTATUS)sys_io(&r);
 }
-NTSTATUS WINAPI NtReadFile(u64 h, u64 ev, void *apc, void *ctx, IOSB *io, void *buf, u32 len, s64 *off, u32 *key) { (void)key; return rw(h, ev, apc, ctx, io, buf, len, off, 0); }
-NTSTATUS WINAPI NtWriteFile(u64 h, u64 ev, void *apc, void *ctx, IOSB *io, void *buf, u32 len, s64 *off, u32 *key) { (void)key; return rw(h, ev, apc, ctx, io, buf, len, off, 1); }
-static NTSTATUS WINAPI NtLockFile(u64 h, u64 ev, u64 apc, u64 ctx, IOSB *io, const s64 *at, const s64 *len, u32 key, u8 now, u8 excl)
+NTSTATUS WINAPI NtReadFile(uptr h, uptr ev, void *apc, void *ctx, IOSB *io, void *buf, u32 len, s64 *off, u32 *key) { (void)key; return rw(h, ev, apc, ctx, io, buf, len, off, 0); }
+NTSTATUS WINAPI NtWriteFile(uptr h, uptr ev, void *apc, void *ctx, IOSB *io, void *buf, u32 len, s64 *off, u32 *key) { (void)key; return rw(h, ev, apc, ctx, io, buf, len, off, 1); }
+static NTSTATUS WINAPI NtLockFile(uptr h, uptr ev, uptr apc, uptr ctx, IOSB *io, const s64 *at, const s64 *len, u32 key, u8 now, u8 excl)
 {
     (void)apc; (void)ctx; (void)key;
-    u64 ov[4] = { 0, 0, (u64)*at, ev };
-    u32 e = k32f_LockFileEx((HANDLE)h, (now ? 1 : 0) | (excl ? 2 : 0), 0, (u32)*len, (u32)((u64)*len >> 32), ov) ? 0 : TEB_LAST_ERROR(teb());
+    struct { uptr st, info; u64 at; HANDLE ev; } ov = { 0, 0, (u64)*at, (HANDLE)ev };           /* OVERLAPPED */
+    u32 e = k32f_LockFileEx((HANDLE)h, (now ? 1 : 0) | (excl ? 2 : 0), 0, (u32)*len, (u32)((u64)*len >> 32), &ov) ? 0 : TEB_LAST_ERROR(teb());
     io->Information = 0;
     return io->Status = e == 33 ? 0xC0000055 : st_of(e);           /* STATUS_LOCK_NOT_GRANTED */
 }
-static NTSTATUS WINAPI NtUnlockFile(u64 h, IOSB *io, const s64 *at, const s64 *len, u32 key)
+static NTSTATUS WINAPI NtUnlockFile(uptr h, IOSB *io, const s64 *at, const s64 *len, u32 key)
 {
     (void)key;
     io->Information = 0;
     return io->Status = k32f_UnlockFile((HANDLE)h, (u32)*at, (u32)((u64)*at >> 32), (u32)*len, (u32)((u64)*len >> 32)) ? 0 : st_of(TEB_LAST_ERROR(teb()));
 }
-static NTSTATUS WINAPI NtFlushBuffersFile(u64 h, IOSB *io) { io->Status = 0; io->Information = 0; return k32f_FlushFileBuffers((HANDLE)h) ? 0 : st_of(TEB_LAST_ERROR(teb())); }
-static NTSTATUS WINAPI NtCancelIoFileEx(u64 h, IOSB *which, IOSB *io) { NTSTATUS st = (NTSTATUS)nt_cancel(h, U(which), U(0)); io->Status = st; io->Information = 0; return st; }
-static NTSTATUS WINAPI NtCancelIoFile(u64 h, IOSB *io) { NTSTATUS st = (NTSTATUS)nt_cancel(h, U(0), U(1)); if (st == 0xC0000225u) st = 0; io->Status = st; io->Information = 0; return st; }
+static NTSTATUS WINAPI NtFlushBuffersFile(uptr h, IOSB *io) { io->Status = 0; io->Information = 0; return k32f_FlushFileBuffers((HANDLE)h) ? 0 : st_of(TEB_LAST_ERROR(teb())); }
+static NTSTATUS WINAPI NtCancelIoFileEx(uptr h, IOSB *which, IOSB *io) { NTSTATUS st = (NTSTATUS)KCALL(nt_cancel, h, U(which), U(0)); io->Status = st; io->Information = 0; return st; }
+static NTSTATUS WINAPI NtCancelIoFile(uptr h, IOSB *io) { NTSTATUS st = (NTSTATUS)KCALL(nt_cancel, h, U(0), U(1)); if (st == 0xC0000225u) st = 0; io->Status = st; io->Information = 0; return st; }
 
 static u32 set_info(u64 h, u32 cls, const void *buf, u32 len)     /* FILE_INFORMATION_CLASS; a Win32 error */
 {
@@ -420,57 +421,58 @@ static u32 set_info(u64 h, u32 cls, const void *buf, u32 len)     /* FILE_INFORM
         if (len < 36) return 24;
         u64 v[3] = { t[0], t[1], t[2] };
         for (int k = 0; k < 3; k++) if (v[k] == ~0ull || v[k] == ~1ull) v[k] = 0;
-        if ((v[0] || v[1] || v[2]) && (e = (u32)nt_wf_set_times(h, U(v)))) return e;
+        if ((v[0] || v[1] || v[2]) && (e = (u32)KCALL(nt_wf_set_times, h, U(v)))) return e;
         u32 attr = *(const u32 *)((const u8 *)buf + 32);
-        if (attr) { if ((e = (u32)nt_wf_path(h, U(p)))) return e; return (u32)nt_wf_set_attr(U(p), U(attr & 0x27 ? attr & 0x27 : 0x80)); }
+        if (attr) { if ((e = (u32)KCALL(nt_wf_path, h, U(p)))) return e; return (u32)KCALL(nt_wf_set_attr, U(p), U(attr & 0x27 ? attr & 0x27 : 0x80)); }
         return 0;
     }
-    case 13: return len < 1 ? 24 : (u32)nt_wf_set_delete(h, U(*(const u8 *)buf != 0));     /* Disposition */
-    case 64: return len < 4 ? 24 : (u32)nt_wf_set_delete(h, U(*(const u32 *)buf & 1));     /* DispositionEx */
-    case 14: return len < 8 ? 24 : (u32)nt_wf_seek(h, *(const u64 *)buf, U(0), U(0));      /* Position */
+    case 13: return len < 1 ? 24 : (u32)KCALL(nt_wf_set_delete, h, U(*(const u8 *)buf != 0));     /* Disposition */
+    case 64: return len < 4 ? 24 : (u32)KCALL(nt_wf_set_delete, h, U(*(const u32 *)buf & 1));     /* DispositionEx */
+    case 14: return len < 8 ? 24 : (u32)KCALL(nt_wf_seek, h, *(const u64 *)buf, U(0), U(0));      /* Position */
     case 20: case 19: {                                          /* EndOfFile, Allocation */
         u64 pos = 0;
         if (len < 8) return 24;
         if (cls == 19) { f_info i; if ((e = f_fstat((HANDLE)h, &i))) return e; if (*(const u64 *)buf >= i.size) return 0; }    /* (more room than the file has is no change we can keep) */
-        if ((e = (u32)nt_wf_seek(h, U(0), U(1), U(&pos))) || (e = (u32)nt_wf_seek(h, *(const u64 *)buf, U(0), U(0)))) return e;
+        if ((e = (u32)KCALL(nt_wf_seek, h, U(0), U(1), U(&pos))) || (e = (u32)KCALL(nt_wf_seek, h, *(const u64 *)buf, U(0), U(0)))) return e;
         e = k32f_SetEndOfFile((HANDLE)h) ? 0 : TEB_LAST_ERROR(teb());
-        nt_wf_seek(h, pos, U(0), U(0));
+        KCALL(nt_wf_seek, h, pos, U(0), U(0));
         return e;
     }
     case 10: case 65: {                                          /* Rename, RenameEx: flags or ReplaceIfExists, RootDirectory, FileNameLength, FileName */
         const u8 *b = buf;
-        if (len < 20) return 24;
-        u32 nl = *(const u32 *)(b + 16), n = nl / 2;
-        const wchar *w = (const wchar *)(b + 20);
-        u64 root = *(const u64 *)(b + 8);
-        if (20 + (u64)nl > len + 2) return 24;
+        enum { HEAD = ON64(20, 12) };
+        if (len < HEAD) return 24;
+        u32 nl = *(const u32 *)(b + HEAD - 4), n = nl / 2;
+        const wchar *w = (const wchar *)(b + HEAD);
+        u64 root = *(const uptr *)(b + sizeof(uptr));
+        if (HEAD + (u64)nl > len + 2) return 24;
         char name[WF_PATH_MAX];
         if ((e = to8(w, n, name))) return e;
         if (root || (!strchr(name, '\\') && !strchr(name, ':'))) {   /* a bare name: in the same folder */
-            if ((e = (u32)nt_wf_path(root ? root : h, U(p)))) return e;
+            if ((e = (u32)KCALL(nt_wf_path, root ? root : h, U(p)))) return e;
             char *sl = strrchr(p, '\\');
             if (root) { size_t l = strlen(p); if (l && p[l - 1] != '\\') strcat(p, "\\"); } else if (sl) sl[1] = 0;
             if (strlen(p) + strlen(name) >= sizeof p) return 206;
             strcat(p, name);
         } else strcpy(p, name);
-        return (u32)nt_wf_rename_h(h, U(p), U(cls == 65 ? *(const u32 *)b & 1 : b[0] != 0));
+        return (u32)KCALL(nt_wf_rename_h, h, U(p), U(cls == 65 ? *(const u32 *)b & 1 : b[0] != 0));
     }
-    case 23: { u32 mode = ((const u32 *)buf)[0] ? 2 : 0; if (((const u32 *)buf)[1]) mode |= 1; return kio_status_error((u32)nt_pipe(U(KP_SET_STATE), h, U(mode))); }   /* Pipe */
-    case 30: return kio_status_error((u32)nt_port_assoc(h, ((const u64 *)buf)[0], ((const u64 *)buf)[1]));    /* Completion: port, key */
-    case 41: return kio_status_error((u32)nt_modes(h, U(*(const u32 *)buf)));                                 /* IoCompletionNotification */
+    case 23: { u32 mode = ((const u32 *)buf)[0] ? 2 : 0; if (((const u32 *)buf)[1]) mode |= 1; return kio_status_error((u32)KCALL(nt_pipe, U(KP_SET_STATE), h, U(mode))); }   /* Pipe */
+    case 30: return kio_status_error((u32)KCALL(nt_port_assoc, h, ((const uptr *)buf)[0], ((const uptr *)buf)[1]));    /* Completion: port, key */
+    case 41: return kio_status_error((u32)KCALL(nt_modes, h, U(*(const u32 *)buf)));                                 /* IoCompletionNotification */
     case 43: case 16: return 0;                                  /* IoPriorityHint, Mode */
     case 11: case 72: return 1;                                  /* Link: FAT has none (ERROR_INVALID_FUNCTION) */
     }
     return 87;
 }
-NTSTATUS WINAPI NtSetInformationFile(u64 h, IOSB *io, const void *buf, u32 len, u32 cls)
+NTSTATUS WINAPI NtSetInformationFile(uptr h, IOSB *io, const void *buf, u32 len, u32 cls)
 {
     u32 e = set_info(h, cls, buf, len);
     io->Information = 0;
     io->Status = e == 1 ? ST_BAD_DEVICE_REQ : e == 87 ? ST_INVALID_CLASS : e == 24 ? ST_LENGTH_MISMATCH : st_of(e);
     return (NTSTATUS)io->Status;
 }
-static NTSTATUS WINAPI NtQueryDirectoryFileEx(u64 h, u64 ev, void *apc, void *ctx, IOSB *io, void *buf, u32 len, u32 cls, u32 flags, USTR *mask)
+static NTSTATUS WINAPI NtQueryDirectoryFileEx(uptr h, uptr ev, void *apc, void *ctx, IOSB *io, void *buf, u32 len, u32 cls, u32 flags, USTR *mask)
 {
     (void)apc; (void)ctx;
     char pat[260] = "";
@@ -482,7 +484,7 @@ static NTSTATUS WINAPI NtQueryDirectoryFileEx(u64 h, u64 ev, void *apc, void *ct
     if (ev) sys_event_op(ev, 0);
     return st;
 }
-static NTSTATUS WINAPI NtQueryDirectoryFile(u64 h, u64 ev, void *apc, void *ctx, IOSB *io, void *buf, u32 len, u32 cls, u8 single, USTR *mask, u8 restart)
+static NTSTATUS WINAPI NtQueryDirectoryFile(uptr h, uptr ev, void *apc, void *ctx, IOSB *io, void *buf, u32 len, u32 cls, u8 single, USTR *mask, u8 restart)
 {
     return NtQueryDirectoryFileEx(h, ev, apc, ctx, io, buf, len, cls, (restart ? 1 : 0) | (single ? 2 : 0), mask);
 }
@@ -513,7 +515,7 @@ static NTSTATUS WINAPI NtDeleteFile(OBJ_ATTR *a)
     NTSTATUS st = nt_path(a, p, &kind);
     return st ? st : k32f_DeleteFileA(p) ? 0 : st_of(TEB_LAST_ERROR(teb()));
 }
-static NTSTATUS WINAPI NtQueryVolumeInformationFile(u64 h, IOSB *io, void *buf, u32 len, u32 cls)
+static NTSTATUS WINAPI NtQueryVolumeInformationFile(uptr h, IOSB *io, void *buf, u32 len, u32 cls)
 {
     u8 *o = buf;
     u32 need = 0;
@@ -521,15 +523,15 @@ static NTSTATUS WINAPI NtQueryVolumeInformationFile(u64 h, IOSB *io, void *buf, 
     if (cls == 4) {                                              /* FileFsDeviceInformation: DeviceType, Characteristics */
         if (len < 8) return ST_LENGTH_MISMATCH;
         u32 pi[8];
-        u32 type = is_con(h) ? 0x50 : nt_wf_kind(h) ? 7 : nt_pipe(U(KP_INFO), h, U(pi)) == 0 ? 0x11 : nt_object(h) & 2 ? 0x15 : 0;
+        u32 type = is_con(h) ? 0x50 : KCALL(nt_wf_kind, h) ? 7 : KCALL(nt_pipe, U(KP_INFO), h, U(pi)) == 0 ? 0x11 : KCALL(nt_object, h) & 2 ? 0x15 : 0;
         if (!type) return ST_INVALID_HANDLE;
         ((u32 *)o)[0] = type; ((u32 *)o)[1] = type == 7 ? 0x20 : 0;
         io->Status = 0; io->Information = 8;
         return 0;
     }
-    if (nt_wf_path(h, U(p))) return ST_INVALID_HANDLE;
+    if (KCALL(nt_wf_path, h, U(p))) return ST_INVALID_HANDLE;
     wf_volinfo v;
-    u32 e = (u32)nt_wf_volume(U(p[0]), U(&v));
+    u32 e = (u32)KCALL(nt_wf_volume, U(p[0]), U(&v));
     if (e) return st_of(e);
     u32 cs = v.cluster_size ? v.cluster_size : 4096;
     switch (cls) {
@@ -572,7 +574,7 @@ static NTSTATUS WINAPI NtQueryVolumeInformationFile(u64 h, IOSB *io, void *buf, 
 }
 
 /* ---- pipes and devices --------------------------------------------------------------------- */
-static NTSTATUS WINAPI NtCreateNamedPipeFile(u64 *h, u32 access, OBJ_ATTR *a, IOSB *io, u32 share, u32 disp, u32 opt, u32 type, u32 readmode, u32 nowait,
+static NTSTATUS WINAPI NtCreateNamedPipeFile(uptr *h, u32 access, OBJ_ATTR *a, IOSB *io, u32 share, u32 disp, u32 opt, u32 type, u32 readmode, u32 nowait,
                                              u32 max, u32 in, u32 out, s64 *timeout)
 {
     (void)access; (void)disp;
@@ -585,27 +587,27 @@ static NTSTATUS WINAPI NtCreateNamedPipeFile(u64 *h, u32 access, OBJ_ATTR *a, IO
                    .max_instances = max, .out_size = out, .in_size = in, .timeout = timeout && *timeout < 0 ? (u32)(-*timeout / 10000) : 50 };
     /* share access is from the client's side: FILE_SHARE_READ = the client may read (outbound), WRITE = inbound */
     p.open_mode = (p.open_mode & ~3u) | (share & 2 ? 1 : 0) | (share & 1 ? 2 : 0);
-    st = (NTSTATUS)nt_pipe(U(KP_CREATE), U(&p));
-    if (!st) { *h = p.handle; if (a && (a->Attributes & 2)) kio_inherit(*h); }
+    st = (NTSTATUS)KCALL(nt_pipe, U(KP_CREATE), U(&p));
+    if (!st) { *h = (uptr)p.handle; if (a && (a->Attributes & 2)) kio_inherit(*h); }
     io->Status = st; io->Information = 2;
     return st;
 }
-static NTSTATUS WINAPI NtFsControlFile(u64 h, u64 ev, void *apc, void *ctx, IOSB *io, u32 code, void *in, u32 inlen, void *out, u32 outlen)
+static NTSTATUS WINAPI NtFsControlFile(uptr h, uptr ev, void *apc, void *ctx, IOSB *io, u32 code, void *in, u32 inlen, void *out, u32 outlen)
 {
     (void)in; (void)inlen; (void)out; (void)outlen;
     if (code == 0x110008) {                                      /* FSCTL_PIPE_LISTEN */
         kio_req r = { .h = h, .event = ev, .apc = U(apc), .ctx = U(ctx), .iosb = U(io), .off = ~0ull, .op = KIO_LISTEN };
         return (NTSTATUS)sys_io(&r);
     }
-    if (code == 0x110004) return (NTSTATUS)nt_pipe(U(KP_DISCONNECT), h);
+    if (code == 0x110004) return (NTSTATUS)KCALL(nt_pipe, U(KP_DISCONNECT), h);
     return ST_BAD_DEVICE_REQ;
 }
-static NTSTATUS WINAPI NtDeviceIoControlFile(u64 h, u64 ev, void *apc, void *ctx, IOSB *io, u32 code, void *in, u32 inlen, void *out, u32 outlen)
+static NTSTATUS WINAPI NtDeviceIoControlFile(uptr h, uptr ev, void *apc, void *ctx, IOSB *io, u32 code, void *in, u32 inlen, void *out, u32 outlen)
 {
-    if (code == 0x12024 && in && out && inlen >= 32) {           /* IOCTL_AFD_POLL: on \\Device\\Afd, or on a socket */
+    if (sizeof(uptr) == 8 && code == 0x12024 && in && out && inlen >= 32) {           /* IOCTL_AFD_POLL: on \\Device\\Afd, or on a socket */
         static u64 afd;
-        if (nt_sockobj((u64)SO_IS, h) == 1) {
-            if (!afd) { u64 n = nt_sockobj((u64)SO_AFD), z = 0; if ((s64)n > 0 && !__atomic_compare_exchange_n(&afd, &z, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) sys_close(n); }
+        if (KCALL(nt_sockobj, KA(SO_IS), h) == 1) {
+            if (!afd) { u64 n = KCALL(nt_sockobj, KA(SO_AFD)), z = 0; if ((s64)n > 0 && !__atomic_compare_exchange_n(&afd, &z, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) sys_close(n); }
             if (ctx && !ev && !apc) return ST_BAD_DEVICE_REQ;     /* the answer would have to go to the socket's port */
             h = afd;
         }
@@ -618,27 +620,39 @@ static NTSTATUS WINAPI NtDeviceIoControlFile(u64 h, u64 ev, void *apc, void *ctx
 }
 
 /* ---- completion ports ------------------------------------------------------------------------- */
-static NTSTATUS WINAPI NtCreateIoCompletion(u64 *h, u32 access, OBJ_ATTR *a, u32 threads) { (void)access; (void)a; (void)threads; *h = nt_port_create(); return *h ? 0 : ST_NO_MEMORY; }
-static NTSTATUS WINAPI NtSetIoCompletion(u64 h, u64 key, u64 ctx, u32 st, u64 info) { return (NTSTATUS)nt_port_post(h, key, ctx, U(st), info); }
+static NTSTATUS WINAPI NtCreateIoCompletion(uptr *h, u32 access, OBJ_ATTR *a, u32 threads) { (void)access; (void)a; (void)threads; *h = KCALL(nt_port_create); return *h ? 0 : ST_NO_MEMORY; }
+static NTSTATUS WINAPI NtSetIoCompletion(uptr h, uptr key, uptr ctx, u32 st, uptr info) { return (NTSTATUS)KCALL(nt_port_post, h, key, ctx, U(st), info); }
 static u64 ms_of(const s64 *t) { return !t ? ~0ull : *t < 0 ? (u64)((-*t + 9999) / 10000) : *t > (s64)filetime_now() ? (u64)(*t - (s64)filetime_now()) / 10000 : 0; }
-static NTSTATUS WINAPI NtRemoveIoCompletionEx(u64 h, kio_packet *out, u32 max, u32 *n, s64 *timeout, u8 alertable)
+static NTSTATUS port_get(uptr h, kio_packet *out, u32 max, u32 *n, s64 *timeout, u8 alertable)
 {
     *n = 0;
-    NTSTATUS st = (NTSTATUS)nt_port_get(h, U(out), U(max), ms_of(timeout), U(alertable), U(n));
+    NTSTATUS st = (NTSTATUS)KCALL(nt_port_get, h, U(out), U(max), ms_of(timeout), U(alertable), U(n));
     if (st == 0xC0) kio_run_apcs();
     return st;
 }
-static NTSTATUS WINAPI NtRemoveIoCompletion(u64 h, u64 *key, u64 *ctx, IOSB *io, s64 *timeout)
+typedef struct { uptr key, ctx, status, info; } IO_COMPLETION_INFO;                      /* (kio_packet in a 64-bit program) */
+static NTSTATUS WINAPI NtRemoveIoCompletionEx(uptr h, IO_COMPLETION_INFO *out, u32 max, u32 *n, s64 *timeout, u8 alertable)
+{
+#ifdef __i386__
+    kio_packet k[64];
+    NTSTATUS st = port_get(h, k, max < 64 ? max : 64, n, timeout, alertable);
+    for (u32 i = 0; i < *n; i++) out[i] = (IO_COMPLETION_INFO){ (uptr)k[i].key, (uptr)k[i].ctx, (uptr)k[i].status, (uptr)k[i].info };
+    return st;
+#else
+    return port_get(h, (kio_packet *)out, max, n, timeout, alertable);
+#endif
+}
+static NTSTATUS WINAPI NtRemoveIoCompletion(uptr h, uptr *key, uptr *ctx, IOSB *io, s64 *timeout)
 {
     kio_packet k;
     u32 n;
-    NTSTATUS st = NtRemoveIoCompletionEx(h, &k, 1, &n, timeout, 0);
+    NTSTATUS st = port_get(h, &k, 1, &n, timeout, 0);
     if (!st) { *key = k.key; *ctx = k.ctx; io->Status = k.status; io->Information = k.info; }
     return st;
 }
 
 /* ---- sections ------------------------------------------------------------------------------------ */
-static NTSTATUS WINAPI NtCreateSection(u64 *h, u32 access, OBJ_ATTR *a, s64 *size, u32 prot, u32 attr, u64 file)
+static NTSTATUS WINAPI NtCreateSection(uptr *h, u32 access, OBJ_ATTR *a, s64 *size, u32 prot, u32 attr, uptr file)
 {
     (void)access;
     char n[256] = "";
@@ -648,32 +662,36 @@ static NTSTATUS WINAPI NtCreateSection(u64 *h, u32 access, OBJ_ATTR *a, s64 *siz
         const char *b = strrchr(f, '\\');
         strncpy(n, b ? b + 1 : f, sizeof n - 1);
     }
-    u32 e = (u32)nt_section_create(file, U(prot | (attr & 0x01000000)), U(size ? *size : 0), U(n[0] ? n : NULL), U(h));
+    u64 got = 0;
+    u32 e = (u32)KCALL(nt_section_create, file, U(prot | (attr & 0x01000000)), U(size ? *size : 0), U(n[0] ? n : NULL), U(&got));
+    *h = (uptr)got;
     return e == 183 ? 0x40000000u : st_of(e);                   /* STATUS_OBJECT_NAME_EXISTS */
 }
-static NTSTATUS WINAPI NtMapViewOfSection(u64 sec, u64 p, u64 *base, u64 zero, u64 commit, s64 *off, u64 *size, u32 inherit, u32 type, u32 prot)
+static NTSTATUS WINAPI NtMapViewOfSection(uptr sec, uptr p, uptr *base, uptr zero, uptr commit, s64 *off, uptr *size, u32 inherit, u32 type, u32 prot)
 {
     (void)zero; (void)commit; (void)inherit; (void)type;
-    if (p != ~0ull) return ST_NOT_SUPPORTED;
+    if (p != ~(uptr)0) return ST_NOT_SUPPORTED;
     u32 x = prot & 0xF0, acc = (x ? 0x20 : 0) | ((prot & 0x44) ? 2 : (prot & 0x88) ? 1 : 4);
     u64 o = off ? (u64)*off & ~0xFFFFull : 0, n = size ? *size + (off ? (u64)*off - o : 0) : 0;
-    u32 e = (u32)nt_map_view(sec, U(acc), o, size && *size ? n : 0, U(base));
+    u64 got = *base;
+    u32 e = (u32)KCALL(nt_map_view, sec, U(acc), o, size && *size ? n : 0, U(&got));
     if (e) return st_of(e);
+    *base = (uptr)got;
     u8 m[48];
-    if (size && sys_vm_query(*base, m) != ~0ull) *size = *(u64 *)(m + 24);
+    if (size && sys_vm_query(*base, m) != ~0ull) *size = (uptr)*(u64 *)(m + 24);
     if (off) *off = (s64)o;
     return 0;
 }
-static NTSTATUS WINAPI NtUnmapViewOfSection(u64 p, u64 at)
+static NTSTATUS WINAPI NtUnmapViewOfSection(uptr p, uptr at)
 {
-    if (p != ~0ull) return ST_NOT_SUPPORTED;
-    return nt_unmap_view(at) ? 0xC0000019u : 0;                 /* STATUS_NOT_MAPPED_VIEW */
+    if (p != ~(uptr)0) return ST_NOT_SUPPORTED;
+    return KCALL(nt_unmap_view, at) ? 0xC0000019u : 0;                 /* STATUS_NOT_MAPPED_VIEW */
 }
 
 /* ---- objects, threads ------------------------------------------------------------------------------ */
-static NTSTATUS WINAPI NtQueryObject(u64 h, u32 cls, void *buf, u32 len, u32 *ret)
+static NTSTATUS WINAPI NtQueryObject(uptr h, u32 cls, void *buf, u32 len, u32 *ret)
 {
-    u64 k = is_con(h) ? 1ull | 6ull << 32 : nt_object(h);
+    u64 k = is_con(h) ? 1ull | 6ull << 32 : KCALL(nt_object, h);
     if (!k) return ST_INVALID_HANDLE;
     static const wchar *const types[] = { L"", L"Event", L"Mutant", L"Semaphore", L"Process", L"Thread", L"File", L"Timer", L"IoCompletion" };
     if (cls == 0) {                                              /* ObjectBasicInformation */
@@ -690,7 +708,7 @@ static NTSTATUS WINAPI NtQueryObject(u64 h, u32 cls, void *buf, u32 len, u32 *re
     if (cls == 2) { const wchar *w = types[t < 9 ? t : 0]; while (w[n]) { name[n] = w[n]; n++; } }
     else {                                                        /* ObjectNameInformation: \Device\HarddiskVolume1\x */
         char p[WF_PATH_MAX], f[WF_PATH_MAX + 40];
-        if (nt_wf_path(h, U(p)) == 0) { fmt_snprintf(f, sizeof f, "\\Device\\HarddiskVolume%d%s", p[0] - 'C' + 1, p + 2); n = utf8_to_utf16(f, strlen(f), name, WF_PATH_MAX); }
+        if (KCALL(nt_wf_path, h, U(p)) == 0) { fmt_snprintf(f, sizeof f, "\\Device\\HarddiskVolume%d%s", p[0] - 'C' + 1, p + 2); n = utf8_to_utf16(f, strlen(f), name, WF_PATH_MAX); }
     }
     u32 head = cls == 2 ? 104 : 16, need = head + (u32)(n ? n * 2 + 2 : 0);
     if (ret) *ret = need;
@@ -700,14 +718,14 @@ static NTSTATUS WINAPI NtQueryObject(u64 h, u32 cls, void *buf, u32 len, u32 *re
     if (n) { u->Length = (u16)(n * 2); u->MaximumLength = (u16)(n * 2 + 2); u->Buffer = (wchar *)((u8 *)buf + head); memcpy(u->Buffer, name, n * 2); }
     return 0;
 }
-static NTSTATUS WINAPI NtAlertThreadByThreadId(u64 tid) { return (NTSTATUS)nt_alert(U(0), tid); }
-static NTSTATUS WINAPI NtWaitForAlertByThreadId(void *addr, s64 *timeout) { (void)addr; return (NTSTATUS)nt_alert(U(1), U(0), ms_of(timeout)); }
+static NTSTATUS WINAPI NtAlertThreadByThreadId(uptr tid) { return (NTSTATUS)KCALL(nt_alert, U(0), tid); }
+static NTSTATUS WINAPI NtWaitForAlertByThreadId(void *addr, s64 *timeout) { (void)addr; return (NTSTATUS)KCALL(nt_alert, U(1), U(0), ms_of(timeout)); }
 
 /* Keyed events (old lock implementations): one rendezvous per key, on the futex. */
 static struct { ulock_t l; u64 key; volatile u32 waiting, given; } keyed[64];
 static u32 keyed_slot(u64 key) { return (u32)((key >> 2) * 0x9E3779B1u) >> 26; }
-static NTSTATUS WINAPI NtCreateKeyedEvent(u64 *h, u32 access, OBJ_ATTR *a, u32 flags) { (void)access; (void)a; (void)flags; *h = sys_create_event(0, 0); return *h ? 0 : ST_NO_MEMORY; }
-static NTSTATUS WINAPI NtWaitForKeyedEvent(u64 h, u64 key, u8 alertable, s64 *timeout)
+static NTSTATUS WINAPI NtCreateKeyedEvent(uptr *h, u32 access, OBJ_ATTR *a, u32 flags) { (void)access; (void)a; (void)flags; *h = sys_create_event(0, 0); return *h ? 0 : ST_NO_MEMORY; }
+static NTSTATUS WINAPI NtWaitForKeyedEvent(uptr h, uptr key, u8 alertable, s64 *timeout)
 {
     (void)h; (void)alertable;
     u32 s = keyed_slot(key);
@@ -721,7 +739,7 @@ static NTSTATUS WINAPI NtWaitForKeyedEvent(u64 h, u64 key, u8 alertable, s64 *ti
         sys_futex_wait(&keyed[s].given, 0, 4, left);
     }
 }
-static NTSTATUS WINAPI NtReleaseKeyedEvent(u64 h, u64 key, u8 alertable, s64 *timeout)
+static NTSTATUS WINAPI NtReleaseKeyedEvent(uptr h, uptr key, u8 alertable, s64 *timeout)
 {
     (void)h; (void)alertable; (void)timeout;
     u32 s = keyed_slot(key);
@@ -838,7 +856,7 @@ static BOOL WINAPI DeviceIoControl(HANDLE h, DWORD code, void *in, DWORD nin, vo
 {
     (void)in; (void)nin; (void)out; (void)nout; (void)ovl;
     if (got) *got = 0;
-    if (!is_con(U(h)) && !nt_object(U(h))) return fail(6);
+    if (!is_con(U(h)) && !KCALL(nt_object, U(h))) return fail(6);
     if (code == 0x900A8) return fail(4390);                      /* FSCTL_GET_REPARSE_POINT: ERROR_NOT_A_REPARSE_POINT */
     return fail(1);                                              /* ERROR_INVALID_FUNCTION */
 }
@@ -863,7 +881,24 @@ static u32 WINAPI GetSystemDirectoryW(wchar *b, u32 n) { return put_w(SYS_DIR, b
 static u32 WINAPI GetSystemDirectoryA(char *b, u32 n) { return put_a(SYS_DIR, b, n); }
 static u32 WINAPI GetWindowsDirectoryW(wchar *b, u32 n) { return put_w(WIN_DIR, b, n); }
 static u32 WINAPI GetWindowsDirectoryA(char *b, u32 n) { return put_a(WIN_DIR, b, n); }
-static u32 WINAPI GetSystemWow64DirectoryW(wchar *b, u32 n) { (void)b; (void)n; set_err(120); return 0; }      /* no 32-bit programs */
+#define WOW_DIR "C:\\PORTALS\\SYSWOW64"
+static u32 WINAPI GetSystemWow64DirectoryW(wchar *b, u32 n) { return put_w(WOW_DIR, b, n); }
+static u32 WINAPI GetSystemWow64DirectoryA(char *b, u32 n) { return put_a(WOW_DIR, b, n); }
+static u32 WINAPI GetSystemWow64Directory2W(wchar *b, u32 n, u16 machine) { if (machine != 0 && machine != 0x14C) { set_err(87); return 0; } return put_w(WOW_DIR, b, n); }
+static u32 WINAPI GetSystemWow64Directory2A(char *b, u32 n, u16 machine) { if (machine != 0 && machine != 0x14C) { set_err(87); return 0; } return put_a(WOW_DIR, b, n); }
+/* 32-bit programs: C:\PORTALS\SYSTEM as it is, for this thread (src/wow.c) */
+USER_SYSCALL(nt_wow_raw, 0x1F16);
+static int WINAPI Wow64DisableWow64FsRedirection(void **old)
+{
+    if (sizeof(void *) == 8) { set_err(1); return 0; }        /* ERROR_INVALID_FUNCTION */
+    if (!old) { set_err(87); return 0; }
+    *old = (void *)(uptr)KCALL(nt_wow_raw, U(1));
+    return 1;
+}
+static int WINAPI Wow64RevertWow64FsRedirection(void *old) { if (sizeof(void *) == 8) { set_err(1); return 0; } KCALL(nt_wow_raw, U((uptr)old != 0)); return 1; }
+static u8 WINAPI Wow64EnableWow64FsRedirection(u8 on) { if (sizeof(void *) == 8) { set_err(1); return 0; } KCALL(nt_wow_raw, U(on == 0)); return 1; }
+static u16 WINAPI Wow64SetThreadDefaultGuestMachine(u16 m) { (void)m; return 0x14C; }
+static s32 WINAPI IsWow64GuestMachineSupported(u16 m, int *yes) { if (!yes) return (s32)0x80070057; *yes = m == 0x14C; return 0; }
 static BOOL WINAPI NeedCurrentDirectoryForExePathW(const wchar *e) { (void)e; return TRUE; }
 static BOOL WINAPI NeedCurrentDirectoryForExePathA(const char *e) { (void)e; return TRUE; }
 static BOOL WINAPI GetBinaryTypeW(const wchar *name, DWORD *type)
@@ -884,7 +919,7 @@ static BOOL WINAPI GetBinaryTypeW(const wchar *name, DWORD *type)
 static DWORD WINAPI QueryDosDeviceW(const wchar *dev, wchar *out, DWORD n)
 {
     char d[64], r[64];
-    u32 m = (u32)nt_wf_drives();
+    u32 m = (u32)KCALL(nt_wf_drives);
     if (!dev) {                                                  /* all names */
         u32 o = 0;
         for (int i = 0; i < 26; i++) if (m & (1u << i)) { if (o + 4 > n) { set_err(122); return 0; } out[o++] = (wchar)('A' + i); out[o++] = ':'; out[o++] = 0; }
@@ -924,7 +959,7 @@ static BOOL WINAPI GetVolumeNameForVolumeMountPointW(const wchar *mp, wchar *out
     char r[64];
     int l = mp ? (mp[0] | 32) - 'a' : -1;
     wf_volinfo v;
-    if (l < 0 || l > 25 || nt_wf_volume(U('A' + l), U(&v))) return fail(2);
+    if (l < 0 || l > 25 || KCALL(nt_wf_volume, U('A' + l), U(&v))) return fail(2);
     fmt_snprintf(r, sizeof r, "\\\\?\\Volume{%07x%x-0000-0000-0000-0000%08x}\\", 0x506F727, l & 15, v.serial);
     return put_w(r, out, n) >= n ? fail(206) : TRUE;
 }
@@ -989,7 +1024,8 @@ static const export_t ntfile_k32[] = {
     E(GetFileInformationByHandleEx), E(SetFileInformationByHandle), E(CreateFile2), E(CopyFileExW), E(CopyFile2), E(MoveFileWithProgressW),
     E(ReplaceFileW), E(CreateHardLinkA), E(CreateHardLinkW), E(CreateSymbolicLinkW), E(DeviceIoControl), E(GetSystemDirectoryA),
     E(GetSystemDirectoryW), E(GetWindowsDirectoryA), E(GetWindowsDirectoryW), { "GetSystemWindowsDirectoryW", (void *)GetWindowsDirectoryW },
-    { "GetSystemWindowsDirectoryA", (void *)GetWindowsDirectoryA }, E(GetSystemWow64DirectoryW), E(NeedCurrentDirectoryForExePathA),
+    { "GetSystemWindowsDirectoryA", (void *)GetWindowsDirectoryA }, E(GetSystemWow64DirectoryW), E(GetSystemWow64DirectoryA), E(GetSystemWow64Directory2W), E(GetSystemWow64Directory2A), E(Wow64DisableWow64FsRedirection),
+    E(Wow64RevertWow64FsRedirection), E(Wow64EnableWow64FsRedirection), E(Wow64SetThreadDefaultGuestMachine), E(IsWow64GuestMachineSupported), E(NeedCurrentDirectoryForExePathA),
     E(NeedCurrentDirectoryForExePathW), E(GetBinaryTypeW), E(QueryDosDeviceW), E(GetVolumePathNameW), E(GetVolumePathNamesForVolumeNameW),
     E(GetVolumeNameForVolumeMountPointW), E(GetFinalPathNameByHandleA), E(GetCompressedFileSizeW), E(GetLongPathNameA),
     { "GetShortPathNameA", (void *)GetLongPathNameA }, E(FindFirstStreamW), E(FindNextStreamW),

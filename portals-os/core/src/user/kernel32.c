@@ -16,7 +16,7 @@
 
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define TRUE  1
 #define FALSE 0
 
@@ -60,7 +60,7 @@ static BOOL WINAPI Beep(DWORD freq, DWORD ms)
 {
     proc_flush_stdout();
     if (freq < 37 || freq > 32767) { set_err(87); return FALSE; }
-    if (NtPortalsBeep((u64)freq, (u64)ms, 0) != 0) sys_sleep(ms);
+    if (KCALL(NtPortalsBeep, KA(freq), KA(ms), 0) != 0) sys_sleep(ms);
     return TRUE;
 }
 static void WINAPI GetSystemTimeAsFileTime(u64 *ft) { *ft = filetime_now(); }
@@ -98,7 +98,7 @@ static BOOL WINAPI SetStdHandle(DWORD n, HANDLE h)
     int i = -10 - (int)n;
     if (i < 0 || i > 2) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     proc_flush_stdout();
-    STD_HANDLE(i) = (u64)h;
+    STD_HANDLE(i) = (uptr)h;
     return TRUE;
 }
 static BOOL WINAPI SetStdHandleEx(DWORD n, HANDLE h, HANDLE *old) { if (old) *old = GetStdHandle(n); return SetStdHandle(n, h); }
@@ -112,7 +112,7 @@ static BOOL WINAPI WriteConsoleA(HANDLE h, const void *buf, DWORD n, DWORD *writ
     if (written) *written = 0;
     if (!fd) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     proc_flush_stdout();
-    sys_write((u64)fd, buf, n);
+    sys_write(KA(fd), buf, n);
     if (written) *written = n;
     return TRUE;
 }
@@ -132,7 +132,7 @@ static BOOL WINAPI WriteConsoleW(HANDLE h, const wchar *buf, DWORD n, DWORD *wri
         if (high) { w[k++] = high; high = 0; }
         while (i < n && k < 256) w[k++] = buf[i++];
         if (w[k - 1] >= 0xD800 && w[k - 1] < 0xDC00) high = w[--k];
-        if (k) sys_write((u64)fd, tmp, utf16_to_utf8(w, k, tmp, sizeof tmp));
+        if (k) sys_write(KA(fd), tmp, utf16_to_utf8(w, k, tmp, sizeof tmp));
     }
     if (written) *written = n;
     return TRUE;
@@ -163,9 +163,9 @@ void ntfile_closed(u64 h);                                 /* ntfile.c */
 static BOOL WINAPI CloseHandle(HANDLE h)
 {
     if (h == H_STDIN || h == H_STDOUT || h == H_STDERR || h == (HANDLE)0x10C || h == H_HEAP || h == (HANDLE)~0ull || h == (HANDLE)~1ull) return TRUE;
-    if ((u64)h >= 0x100000 && toolhelp_close && toolhelp_close(h)) return TRUE;   /* a toolhelp snapshot (win32/psapi) */
-    ntfile_closed((u64)h);
-    if (sys_close((u64)h) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
+    if ((uptr)h >= 0x100000 && toolhelp_close && toolhelp_close(h)) return TRUE;   /* a toolhelp snapshot (win32/psapi) */
+    ntfile_closed((uptr)h);
+    if (sys_close(KA(h)) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
 
@@ -177,7 +177,7 @@ void WINAPI ExitProcess(u32 code) { proc_exit((int)code); }
 static BOOL WINAPI TerminateProcess(HANDLE h, u32 code)
 {
     if (h == (HANDLE)~0ull) { cur->exiting = 1; proc_flush_stdout(); sys_exit_process(code); }
-    if (sys_terminate((u64)h, code) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
+    if (sys_terminate(KA(h), code) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
 
@@ -187,8 +187,8 @@ static DWORD  WINAPI GetLastError(void) { return TEB_LAST_ERROR(teb()); }
 static void   WINAPI SetLastError(DWORD e) { set_err(e); }
 static HANDLE WINAPI GetCurrentProcess(void) { return (HANDLE)~0ull; }
 static HANDLE WINAPI GetCurrentThread(void) { return (HANDLE)~1ull; }
-static DWORD  WINAPI GetCurrentProcessId(void) { return (DWORD)*(u64 *)(teb() + 0x40); }
-static DWORD  WINAPI GetCurrentThreadId(void) { return (DWORD)*(u64 *)(teb() + 0x48); }
+static DWORD  WINAPI GetCurrentProcessId(void) { return (DWORD)TEB_PID(teb()); }
+static DWORD  WINAPI GetCurrentThreadId(void) { return (DWORD)TEB_TID(teb()); }
 static BOOL   WINAPI IsDebuggerPresent(void) { return FALSE; }
 static void  *WINAPI EncodePointer(void *p) { return p; }
 static void  *WINAPI DecodePointer(void *p) { return p; }
@@ -197,27 +197,27 @@ void *WINAPI SetUnhandledExceptionFilter(void *f);
 long  WINAPI UnhandledExceptionFilter(void *e);
 
 typedef struct {
-    u32 cb; u32 pad0; char *lpReserved, *lpDesktop, *lpTitle;
+    u32 cb; PAD64(pad0) char *lpReserved, *lpDesktop, *lpTitle;
     u32 dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
-    u16 wShowWindow, cbReserved2; u32 pad1; u8 *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError;
+    u16 wShowWindow, cbReserved2; PAD64(pad1) u8 *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError;
 } STARTUPINFO;                                   /* same layout for A and W */
 static void startup_info(STARTUPINFO *si)
 {
-    u8 *pp = *(u8 **)(cur->peb + 0x20);        /* what CreateProcess was given */
+    u8 *pp = PEB_PARAMS(cur->peb);        /* what CreateProcess was given */
     memset(si, 0, sizeof *si);
     si->cb = sizeof *si;
-    si->dwFlags = *(u32 *)(pp + 0xA4);
-    si->wShowWindow = (u16)*(u32 *)(pp + 0xA8);
-    si->cbReserved2 = *(u16 *)(pp + 0xE0);
-    si->lpReserved2 = *(u8 **)(pp + 0xE8);
+    si->dwFlags = PP_FLAGS(pp);
+    si->wShowWindow = (u16)PP_SHOW(pp);
+    si->cbReserved2 = PP_LEN(pp, PP_RUNTIME);
+    si->lpReserved2 = (u8 *)PP_BUF(pp, PP_RUNTIME);
     si->hStdInput = (HANDLE)std_handle(0); si->hStdOutput = (HANDLE)std_handle(1); si->hStdError = (HANDLE)std_handle(2);
 }
 static void WINAPI GetStartupInfoW(STARTUPINFO *si)
 {
-    u8 *pp = *(u8 **)(cur->peb + 0x20);
+    u8 *pp = PEB_PARAMS(cur->peb);
     static const wchar none[1];
     startup_info(si);
-    wchar *t = *(wchar **)(pp + 0xB8);
+    wchar *t = PP_BUF(pp, PP_TITLE);
     si->lpTitle = t ? (char *)t : (char *)cur->cmdlineW;
     si->lpDesktop = (char *)L"WinSta0\\Default";
     si->lpReserved = (char *)none;
@@ -226,7 +226,7 @@ static void WINAPI GetStartupInfoA(STARTUPINFO *si)
 {
     startup_info(si);
     static char *title;                                    /* the same as GetStartupInfoW's, in UTF-8 */
-    const wchar *t = *(const wchar **)(*(u8 **)(cur->peb + 0x20) + 0xB8);
+    const wchar *t = PP_BUF(PEB_PARAMS(cur->peb), PP_TITLE);
     if (t && !title) { size_t n = wcslen(t), k = utf16_to_utf8(t, n, NULL, 0); char *c = proc_alloc(k + 1); if (c) { utf16_to_utf8(t, n, c, k); c[k] = 0; title = c; } }
     si->lpTitle = title ? title : cur->path; si->lpDesktop = (char *)"WinSta0\\Default"; si->lpReserved = (char *)"";
 }
@@ -238,10 +238,15 @@ static HANDLE WINAPI GetProcessHeap(void) { return H_HEAP; }
 /* A private heap is a list of blocks of the process heap, so that HeapDestroy can free them all. */
 #define PH_MAGIC 0x50414548u
 #define PB_MAGIC 0x4B4C4250504F5254ull
-typedef struct pblock { struct pblock *next, *prev; struct pheap *heap; u64 magic; } pblock;     /* in front of each block: 32 bytes */
+typedef struct pblock { struct pblock *next, *prev; struct pheap *heap; u64 magic;
+#ifdef __i386__
+                        u64 pad;
+#endif
+                      } pblock;     /* in front of each block: 32 bytes */
+_Static_assert(sizeof(pblock) == 32, "heap blocks");
 typedef struct pheap { u32 magic, flags; ulock_t lock; pblock *first; size_t used, max; } pheap;
-static pheap *private_heap(HANDLE h) { pheap *ph = h; return h && h != H_HEAP && !((u64)h & 15) && (u64)h > 0x100000 && ph->magic == PH_MAGIC ? ph : NULL; }
-static pblock *block_of(pheap *ph, void *p) { pblock *b = (pblock *)p - 1; return p && !((u64)p & 15) && b->magic == PB_MAGIC && b->heap == ph ? b : NULL; }
+static pheap *private_heap(HANDLE h) { pheap *ph = (pheap *)h; return h && h != H_HEAP && !(KA(h) & 15) && KA(h) > 0x100000 && ph->magic == PH_MAGIC ? ph : NULL; }
+static pblock *block_of(pheap *ph, void *p) { pblock *b = (pblock *)p - 1; return p && !((uptr)p & 15) && b->magic == PB_MAGIC && b->heap == ph ? b : NULL; }
 static void ph_link(pheap *ph, pblock *b)
 {
     b->heap = ph; b->magic = PB_MAGIC; b->prev = NULL;
@@ -266,7 +271,7 @@ static HANDLE WINAPI HeapCreate(DWORD o, size_t i, size_t m)
     if (!ph) { set_err(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     memset(ph, 0, sizeof *ph);
     ph->magic = PH_MAGIC; ph->flags = o; ph->max = m;
-    return ph;
+    return (HANDLE)ph;
 }
 static BOOL WINAPI HeapDestroy(HANDLE h)
 {
@@ -309,8 +314,8 @@ static size_t WINAPI HeapSize(HANDLE h, DWORD f, void *p)
 {
     (void)f;
     pheap *ph = private_heap(h);
-    if (ph) { pblock *b = block_of(ph, p); return b ? proc_size(b) - sizeof *b : ~0ull; }
-    return proc_owns(p) ? proc_size(p) : ~0ull;
+    if (ph) { pblock *b = block_of(ph, p); return b ? proc_size(b) - sizeof *b : ~(size_t)0; }
+    return proc_owns(p) ? proc_size(p) : ~(size_t)0;
 }
 static void *WINAPI HeapReAlloc(HANDLE h, DWORD flags, void *p, size_t n)
 {
@@ -327,7 +332,7 @@ static void *WINAPI HeapReAlloc(HANDLE h, DWORD flags, void *p, size_t n)
     if ((flags & 0x8) && n > old) memset((u8 *)q + old, 0, n - old);
     return q;
 }
-static BOOL   WINAPI HeapValidate(HANDLE h, DWORD f, void *p) { (void)f; return !p || HeapSize(h, 0, p) != ~0ull; }
+static BOOL   WINAPI HeapValidate(HANDLE h, DWORD f, void *p) { (void)f; return !p || HeapSize(h, 0, p) != ~(size_t)0; }
 static BOOL   WINAPI HeapSetInformation(HANDLE h, int c, void *i, size_t l) { (void)h; (void)c; (void)i; (void)l; return TRUE; }
 
 static void *WINAPI LocalAlloc(u32 flags, size_t n) { return HeapAlloc(H_HEAP, (flags & 0x40) ? 8 : 0, n); }
@@ -339,7 +344,7 @@ static void *WINAPI VirtualAlloc(void *addr, size_t size, DWORD type, DWORD prot
 {
     if (type & 0x01080000) return addr;                                      /* MEM_RESET, MEM_RESET_UNDO: a hint */
     if (type & 0x20000000) { set_err(1314); return NULL; }                   /* MEM_LARGE_PAGES: needs a privilege nobody has here */
-    u64 r = sys_vm_alloc((u64)addr, size, type & 0x3000, prot & 0x1FF);
+    u64 r = sys_vm_alloc(KA(addr), size, type & 0x3000, prot & 0x1FF);
     if (!r && !addr && (type & 0x1000)) { set_err(1455); return NULL; }     /* ERROR_COMMITMENT_LIMIT */
     if (!r) set_err(addr ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
     return (void *)r;
@@ -347,7 +352,7 @@ static void *WINAPI VirtualAlloc(void *addr, size_t size, DWORD type, DWORD prot
 
 static BOOL WINAPI VirtualFree(void *addr, size_t size, DWORD type)
 {
-    if (sys_vm_free((u64)addr, size, type) == ~0ull) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sys_vm_free(KA(addr), size, type) == ~0ull) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 
@@ -355,19 +360,34 @@ static BOOL WINAPI VirtualFree(void *addr, size_t size, DWORD type)
 static BOOL WINAPI VirtualProtect(void *a, size_t n, DWORD prot, DWORD *old)
 {
     u32 o = 0;
-    if (sys_vm_protect((u64)a, n, prot, &o) == ~0ull) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sys_vm_protect(KA(a), n, prot, &o) == ~0ull) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
     if (old) *old = o;
     return TRUE;
 }
 
 typedef struct {
-    void *BaseAddress, *AllocationBase; u32 AllocationProtect; u16 PartitionId, pad;
-    size_t RegionSize; u32 State, Protect, Type, pad2;
+    void *BaseAddress, *AllocationBase; u32 AllocationProtect; PAD64(PartitionId)
+    size_t RegionSize; u32 State, Protect, Type; PAD64(pad2)
 } MBI;
+_Static_assert(sizeof(MBI) == ON64(48, 28), "MEMORY_BASIC_INFORMATION size");
+/* MEMORY_BASIC_INFORMATION for the program: 1 = done (also VirtualQueryEx, NtQueryVirtualMemory) */
+int mbi_out(const u64 *k, void *out)                                /* k: as the kernel gives it, the 64-bit layout */
+{
+    MBI *m = out;
+#ifdef __i386__
+    m->BaseAddress = (void *)k[0]; m->AllocationBase = (void *)k[1]; m->AllocationProtect = (u32)k[2];
+    m->RegionSize = (u32)k[3]; m->State = (u32)k[4]; m->Protect = (u32)(k[4] >> 32); m->Type = (u32)k[5];
+#else
+    memcpy(m, k, sizeof *m);
+#endif
+    return 1;
+}
 static size_t WINAPI VirtualQuery(const void *addr, MBI *m, size_t len)
 {
     if (len < sizeof(MBI)) { set_err(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (sys_vm_query((u64)addr, m) == ~0ull) { set_err(ERROR_INVALID_PARAMETER); return 0; }
+    u64 b[6];
+    if (sys_vm_query(KA(addr), b) == ~0ull) { set_err(ERROR_INVALID_PARAMETER); return 0; }
+    mbi_out(b, m);
     return sizeof *m;
 }
 
@@ -379,15 +399,15 @@ static size_t WINAPI VirtualQuery(const void *addr, MBI *m, size_t len)
 #define TLS_MAX (64 + 1024)
 static u64 tls_used[TLS_MAX / 64];        /* 64 slots in the TEB, 1024 more in TlsExpansionSlots */
 static ulock_t tls_lock;
-static u64 *tls_slot(u8 *t, u32 i, int make)
+static uptr *tls_slot(u8 *t, u32 i, int make)
 {
-    if (i < 64) return (u64 *)(t + 0x1480) + i;                              /* TEB.TlsSlots */
-    u64 **x = (u64 **)(t + 0x1780);                                         /* TEB.TlsExpansionSlots */
-    if (!*x && make) { u64 *n = proc_alloc(1024 * 8); if (n) memset(n, 0, 1024 * 8); *x = n; }
+    if (i < 64) return (uptr *)(t + ON64(0x1480, 0xE10)) + i;               /* TEB.TlsSlots */
+    uptr **x = (uptr **)(t + ON64(0x1780, 0xF94));                          /* TEB.TlsExpansionSlots */
+    if (!*x && make) { uptr *n = proc_alloc(1024 * sizeof *n); if (n) memset(n, 0, 1024 * sizeof *n); *x = n; }
     return *x ? *x + (i - 64) : NULL;
 }
-void tls_thread_exit(void) { u64 **x = (u64 **)(teb() + 0x1780), *p = *x; *x = NULL; proc_free(p); }
-static void tls_zero(u8 *t, void *i) { u64 *s = tls_slot(t, *(u32 *)i, 0); if (s) *s = 0; }
+void tls_thread_exit(void) { uptr **x = (uptr **)(teb() + ON64(0x1780, 0xF94)), *p = *x; *x = NULL; proc_free(p); }
+static void tls_zero(u8 *t, void *i) { uptr *s = tls_slot(t, *(u32 *)i, 0); if (s) *s = 0; }
 
 static DWORD WINAPI TlsAlloc(void)
 {
@@ -407,16 +427,16 @@ static DWORD WINAPI TlsAlloc(void)
 static void *WINAPI TlsGetValue(DWORD i)
 {
     if (i >= TLS_MAX) { set_err(ERROR_INVALID_PARAMETER); return NULL; }
-    u64 *s = tls_slot(teb(), i, 0);
+    uptr *s = tls_slot(teb(), i, 0);
     set_err(0);
     return s ? (void *)*s : NULL;
 }
-static void *WINAPI TlsGetValue2(DWORD i) { u64 *s = i < TLS_MAX ? tls_slot(teb(), i, 0) : NULL; return s ? (void *)*s : NULL; }
+static void *WINAPI TlsGetValue2(DWORD i) { uptr *s = i < TLS_MAX ? tls_slot(teb(), i, 0) : NULL; return s ? (void *)*s : NULL; }
 static BOOL WINAPI TlsSetValue(DWORD i, void *v)
 {
-    u64 *s = i < TLS_MAX ? tls_slot(teb(), i, 1) : NULL;
+    uptr *s = i < TLS_MAX ? tls_slot(teb(), i, 1) : NULL;
     if (!s) { set_err(i < TLS_MAX ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE; }
-    *s = (u64)v;
+    *s = (uptr)v;
     return TRUE;
 }
 static BOOL WINAPI TlsFree(DWORD i)
@@ -435,10 +455,11 @@ typedef struct {
     void *DebugInfo;
     volatile s32 LockCount;               /* our futex word: 0 free, 1 locked, 2 locked + waiters */
     s32 RecursionCount;
-    volatile u64 OwningThread;            /* thread id */
+    volatile uptr OwningThread;           /* thread id */
     void *LockSemaphore;
-    u64 SpinCount;
+    uptr SpinCount;
 } CRITICAL_SECTION;
+_Static_assert(sizeof(CRITICAL_SECTION) == ON64(40, 24), "CRITICAL_SECTION size");
 
 static void WINAPI InitializeCriticalSection(CRITICAL_SECTION *cs) { memset(cs, 0, sizeof *cs); }
 static BOOL WINAPI InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD spin) { InitializeCriticalSection(cs); cs->SpinCount = spin; return TRUE; }
@@ -474,25 +495,31 @@ static BOOL WINAPI TryEnterCriticalSection(CRITICAL_SECTION *cs)
 }
 
 /* SRW lock: one pointer, 0 = free. v: the writer's bit or the number of readers; w: threads
- * that wait (they sleep on v). */
-typedef struct { volatile u32 v, w; } SRWLOCK;
+ * that wait (they sleep on v). In 32-bit programs each has 16 bits. */
+#ifdef __i386__
+typedef u16 srw_t;
+#define SRW_WRITER ((srw_t)0x8000u)
+#else
+typedef u32 srw_t;
 #define SRW_WRITER 0x80000000u
+#endif
+typedef struct { volatile srw_t v, w; } SRWLOCK;
 static void WINAPI InitializeSRWLock(SRWLOCK *l) { l->v = 0; l->w = 0; }
 static BOOL WINAPI TryAcquireSRWLockExclusive(SRWLOCK *l)
 {
-    u32 z = 0;
+    srw_t z = 0;
     return __atomic_compare_exchange_n(&l->v, &z, SRW_WRITER, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 static BOOL WINAPI TryAcquireSRWLockShared(SRWLOCK *l)
 {
-    u32 v = l->v;
-    while (!(v & SRW_WRITER)) if (__atomic_compare_exchange_n(&l->v, &v, v + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return TRUE;
+    srw_t v = l->v;
+    while (!(v & SRW_WRITER)) if (__atomic_compare_exchange_n(&l->v, &v, (srw_t)(v + 1), 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return TRUE;
     return FALSE;
 }
 static void srw_wait(SRWLOCK *l, u32 busy)          /* until v changes, if it is still as it was */
 {
     __atomic_add_fetch(&l->w, 1, __ATOMIC_SEQ_CST);
-    sys_futex_wait(&l->v, busy, 4, INFINITE);
+    sys_futex_wait(&l->v, busy, sizeof l->v, INFINITE);
     __atomic_sub_fetch(&l->w, 1, __ATOMIC_SEQ_CST);
 }
 static void WINAPI AcquireSRWLockExclusive(SRWLOCK *l)
@@ -522,8 +549,8 @@ static void WINAPI ReleaseSRWLockShared(SRWLOCK *l)
 }
 
 /* Condition variable: a sequence number to wait on. */
-typedef struct { volatile u32 seq; u32 pad; } CONDITION_VARIABLE;
-static void WINAPI InitializeConditionVariable(CONDITION_VARIABLE *c) { c->seq = 0; c->pad = 0; }
+typedef struct { volatile u32 seq; PAD64(pad) } CONDITION_VARIABLE;
+static void WINAPI InitializeConditionVariable(CONDITION_VARIABLE *c) { memset(c, 0, sizeof *c); }
 static BOOL cv_wait(CONDITION_VARIABLE *c, DWORD ms, void (*unlock)(void *), void (*lock)(void *), void *l)
 {
     u32 seq = c->seq;
@@ -568,24 +595,24 @@ static void WINAPI WakeByAddressSingle(void *addr) { sys_futex_wake(addr, 0); }
 static void WINAPI WakeByAddressAll(void *addr) { sys_futex_wake(addr, 1); }
 
 /* InitOnce: 0 = not done, 1 = running, 2 = done (the context is stored above) */
-typedef struct { volatile u64 v; } INIT_ONCE;
+typedef struct { volatile uptr v; } INIT_ONCE;
 typedef BOOL (WINAPI *init_once_fn)(INIT_ONCE *, void *, void **);
 static void WINAPI InitOnceInitialize(INIT_ONCE *o) { o->v = 0; }
 static BOOL WINAPI InitOnceExecuteOnce(INIT_ONCE *o, init_once_fn fn, void *param, void **ctx)
 {
     for (;;) {
-        u64 v = o->v;
-        if ((v & 3) == 2) { if (ctx) *ctx = (void *)(v & ~3ull); return TRUE; }
-        u64 z = 0;
+        uptr v = o->v;
+        if ((v & 3) == 2) { if (ctx) *ctx = (void *)(v & ~(uptr)3); return TRUE; }
+        uptr z = 0;
         if (v == 0 && __atomic_compare_exchange_n(&o->v, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             void *c = NULL;
             BOOL ok = fn(o, param, &c);
-            __atomic_store_n(&o->v, ok ? (((u64)c & ~3ull) | 2) : 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&o->v, ok ? (((uptr)c & ~(uptr)3) | 2) : 0, __ATOMIC_RELEASE);
             sys_futex_wake((void *)&o->v, 1);
             if (ok && ctx) *ctx = c;
             return ok;
         }
-        if ((v & 3) == 1) sys_futex_wait(&o->v, v, 8, INFINITE);
+        if ((v & 3) == 1) sys_futex_wait(&o->v, v, sizeof o->v, INFINITE);
     }
 }
 
@@ -593,17 +620,17 @@ static BOOL WINAPI InitOnceExecuteOnce(INIT_ONCE *o, init_once_fn fn, void *para
 static BOOL WINAPI InitOnceBeginInitialize(INIT_ONCE *o, DWORD flags, BOOL *pending, void **ctx)
 {
     for (;;) {
-        u64 v = o->v, z = 0;
-        if ((v & 3) == 2) { *pending = FALSE; if (ctx) *ctx = (void *)(v & ~3ull); return TRUE; }
+        uptr v = o->v, z = 0;
+        if ((v & 3) == 2) { *pending = FALSE; if (ctx) *ctx = (void *)(v & ~(uptr)3); return TRUE; }
         if (flags & 1) { set_err(31); return FALSE; }                    /* INIT_ONCE_CHECK_ONLY: not done */
         if (flags & 2) { *pending = TRUE; return TRUE; }                 /* INIT_ONCE_ASYNC: whoever completes first wins */
         if (v == 0 && __atomic_compare_exchange_n(&o->v, &z, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { *pending = TRUE; return TRUE; }
-        if ((v & 3) == 1) sys_futex_wait(&o->v, v, 8, INFINITE);
+        if ((v & 3) == 1) sys_futex_wait(&o->v, v, sizeof o->v, INFINITE);
     }
 }
 static BOOL WINAPI InitOnceComplete(INIT_ONCE *o, DWORD flags, void *ctx)
 {
-    u64 done = flags & 4 ? 0 : (((u64)ctx & ~3ull) | 2), was = flags & 2 ? 0 : 1;      /* INIT_ONCE_INIT_FAILED, INIT_ONCE_ASYNC */
+    uptr done = flags & 4 ? 0 : (((uptr)ctx & ~(uptr)3) | 2), was = flags & 2 ? 0 : 1;      /* INIT_ONCE_INIT_FAILED, INIT_ONCE_ASYNC */
     if (!__atomic_compare_exchange_n(&o->v, &was, done, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) { set_err(31); return FALSE; }
     sys_futex_wake((void *)&o->v, 1);
     return TRUE;
@@ -616,9 +643,9 @@ typedef u32 (WINAPI *thread_fn)(void *);
 static HANDLE WINAPI CreateThread(void *sa, size_t stack, thread_fn fn, void *param, DWORD flags, DWORD *tid)
 {
     u32 t = 0;
-    u64 dflt = *(u64 *)(cur->image + *(u32 *)(cur->image + 0x3C) + 24 + 72);      /* the program's SizeOfStackReserve */
+    u64 dflt = *(uptr *)(cur->image + *(u32 *)(cur->image + 0x3C) + 24 + 72);      /* the program's SizeOfStackReserve */
     if (!(flags & 0x10000) || !stack) stack = stack > dflt ? stack : dflt;          /* STACK_SIZE_PARAM_IS_A_RESERVATION */
-    u64 h = create_thread((u64)fn, (u64)param, stack, flags, &t);
+    u64 h = create_thread(KA(fn), KA(param), stack, flags, &t);
     if (h && sa_inherits(sa)) kio_inherit(h);
     if (!h) { set_err(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (tid) *tid = t;
@@ -627,29 +654,31 @@ static HANDLE WINAPI CreateThread(void *sa, size_t stack, thread_fn fn, void *pa
 static void WINAPI ExitThread(DWORD code) { thread_exit_current(code); }
 static BOOL WINAPI TerminateThread(HANDLE h, DWORD code)
 {
-    if (sys_terminate((u64)h, code) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
+    if (sys_terminate(KA(h), code) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
 static BOOL WINAPI GetExitCodeThread(HANDLE h, DWORD *code)
 {
-    if (sys_exit_code((u64)h, code) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
+    if (sys_exit_code(KA(h), code) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
-static DWORD WINAPI GetThreadId(HANDLE h) { return h == (HANDLE)~1ull ? GetCurrentThreadId() : (DWORD)sys_get_id((u64)h); }
-static DWORD WINAPI GetProcessId(HANDLE h) { return h == (HANDLE)~0ull ? GetCurrentProcessId() : (DWORD)sys_get_id((u64)h); }
-static DWORD WINAPI ResumeThread(HANDLE h) { return (DWORD)sys_suspend((u64)h, 1); }
-static DWORD WINAPI SuspendThread(HANDLE h) { return (DWORD)sys_suspend((u64)h, 0); }
-static BOOL WINAPI SetThreadPriority(HANDLE h, int prio) { return sys_priority((u64)h, 1, prio) != ~0ull; }
-static int WINAPI GetThreadPriority(HANDLE h) { return (int)(s64)sys_priority((u64)h, 0, 0); }
+static DWORD WINAPI GetThreadId(HANDLE h) { return h == (HANDLE)~1ull ? GetCurrentThreadId() : (DWORD)sys_get_id(KA(h)); }
+static DWORD WINAPI GetProcessId(HANDLE h) { return h == (HANDLE)~0ull ? GetCurrentProcessId() : (DWORD)sys_get_id(KA(h)); }
+static DWORD WINAPI ResumeThread(HANDLE h) { return (DWORD)sys_suspend(KA(h), 1); }
+static DWORD WINAPI SuspendThread(HANDLE h) { return (DWORD)sys_suspend(KA(h), 0); }
+static BOOL WINAPI SetThreadPriority(HANDLE h, int prio) { return sys_priority(KA(h), 1, prio) != ~0ull; }
+static int WINAPI GetThreadPriority(HANDLE h) { return (int)(s64)sys_priority(KA(h), 0, 0); }
 static DWORD WINAPI GetCurrentProcessorNumber(void) { return (DWORD)sys_proc_info(1); }
-static BOOL WINAPI SetThreadAffinityMask(HANDLE h, u64 mask) { (void)h; (void)mask; return 1; }
+static BOOL WINAPI SetThreadAffinityMask(HANDLE h, uptr mask) { (void)h; (void)mask; return 1; }
 
 /* ==== waiting and kernel objects ========================================== */
 static DWORD wait_objects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, BOOL alertable, HANDLE signal)
 {
     proc_flush_stdout();
     if (!n || n > 64) { set_err(ERROR_INVALID_PARAMETER); return WAIT_FAILED_; }
-    u64 r = kio_wait(n, (const u64 *)hs, all, ms, alertable, (u64)signal);
+    u64 wide[64];
+    for (DWORD i = 0; i < n; i++) wide[i] = KA(hs[i]);
+    u64 r = kio_wait(n, wide, all, ms, alertable, KA(signal));
     if (r == WAIT_FAILED_) set_err(ERROR_INVALID_HANDLE);
     return (DWORD)r;
 }
@@ -668,8 +697,13 @@ static DWORD WINAPI SleepEx(DWORD ms, BOOL alertable)
 /* Named events, mutexes and semaphores live in the kernel's name table (src/se.c) with a
  * security descriptor (lpSecurityAttributes, or creator + SYSTEM + administrators); opening an
  * existing one is an access check. Global\ and Local\ name the same table. */
-u64 se_named();                                            /* security.c: SE_SYS_NAMED */
+#ifdef __i386__
+USER_SYSCALL(se_named, 0x1B0B);
+USER_SYSCALL(se_open_process, 0x1B0A);
+#else
+u64 se_named();                                                 /* security.c: SE_SYS_NAMED */
 u64 se_open_process();
+#endif
 void *se_sa_block(const void *sa);
 #define SEN_EVENT_ 1
 #define SEN_MUTEX_ 2
@@ -678,7 +712,7 @@ static HANDLE named_create(int type, const wchar *name, u64 a, u64 b, void *sa)
 {
     u64 h = 0;
     void *blk = se_sa_block(sa);
-    u64 e = se_named((u64)(0 | type << 8), (u64)name, a, b, (u64)blk, (u64)&h);
+    u64 e = KCALL(se_named, KA((0 | type << 8)), KA(name), a, b, KA(blk), KA(&h));
     if (blk) proc_free(blk);
     if ((e == 0 || e == 183) && sa_inherits(sa)) kio_inherit(h);
     set_err((DWORD)e);                                     /* 0, or ERROR_ALREADY_EXISTS with a handle */
@@ -688,7 +722,7 @@ static HANDLE named_open(int type, DWORD access, const wchar *name)
 {
     u64 h = 0;
     if (!name) { set_err(ERROR_INVALID_PARAMETER); return NULL; }
-    u64 e = se_named((u64)(1 | type << 8), (u64)name, 0, 0, (u64)access, (u64)&h);
+    u64 e = KCALL(se_named, KA((1 | type << 8)), KA(name), 0, 0, KA(access), KA(&h));
     if (e) { set_err((DWORD)e); return NULL; }
     return (HANDLE)h;
 }
@@ -702,7 +736,7 @@ static wchar *name_w(const char *name, wchar *buf, int max)
 static HANDLE WINAPI CreateEventW(void *sa, BOOL manual, BOOL initial, const wchar *name)
 {
     if (name && *name) return named_create(SEN_EVENT_, name, (u64)manual, (u64)initial, sa);
-    u64 h = sys_create_event((u64)manual, (u64)initial);
+    u64 h = sys_create_event(KA(manual), KA(initial));
     if (h && sa_inherits(sa)) kio_inherit(h);
     set_err(h ? 0 : ERROR_NOT_ENOUGH_MEMORY);
     return (HANDLE)h;
@@ -727,7 +761,7 @@ static HANDLE WINAPI OpenProcess(DWORD access, BOOL inherit, DWORD pid)
 {
     u64 h = 0;
     (void)inherit;
-    u64 e = se_open_process((u64)pid, (u64)access, 0, (u64)&h);
+    u64 e = KCALL(se_open_process, KA(pid), KA(access), 0, KA(&h));
     if (e) { set_err((DWORD)e); return NULL; }
     return (HANDLE)h;
 }
@@ -735,11 +769,11 @@ static HANDLE WINAPI OpenThread(DWORD access, BOOL inherit, DWORD tid)
 {
     u64 h = 0;
     (void)inherit;
-    u64 e = se_open_process((u64)tid, (u64)access, 1, (u64)&h);
+    u64 e = KCALL(se_open_process, KA(tid), KA(access), 1, KA(&h));
     if (e) { set_err((DWORD)e); return NULL; }
     return (HANDLE)h;
 }
-static BOOL ev_op(HANDLE h, u64 op) { if (sys_event_op((u64)h, op) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
+static BOOL ev_op(HANDLE h, u64 op) { if (sys_event_op(KA(h), op) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
 static BOOL WINAPI SetEvent(HANDLE h) { return ev_op(h, 0); }
 static BOOL WINAPI ResetEvent(HANDLE h) { return ev_op(h, 1); }
 static BOOL WINAPI PulseEvent(HANDLE h) { return ev_op(h, 2); }
@@ -747,7 +781,7 @@ static BOOL WINAPI PulseEvent(HANDLE h) { return ev_op(h, 2); }
 static HANDLE WINAPI CreateMutexW(void *sa, BOOL owned, const wchar *name)
 {
     if (name && *name) return named_create(SEN_MUTEX_, name, (u64)owned, 0, sa);
-    u64 h = sys_create_mutex((u64)owned);
+    u64 h = sys_create_mutex(KA(owned));
     if (h && sa_inherits(sa)) kio_inherit(h);
     set_err(h ? 0 : ERROR_NOT_ENOUGH_MEMORY);
     return (HANDLE)h;
@@ -755,13 +789,13 @@ static HANDLE WINAPI CreateMutexW(void *sa, BOOL owned, const wchar *name)
 static HANDLE WINAPI CreateMutexA(void *sa, BOOL owned, const char *name) { wchar w[128]; return CreateMutexW(sa, owned, name_w(name, w, 128)); }
 static BOOL WINAPI ReleaseMutex(HANDLE h)
 {
-    if (sys_release_mutex((u64)h) == ~0ull) { set_err(ERROR_NOT_OWNER); return FALSE; }
+    if (sys_release_mutex(KA(h)) == ~0ull) { set_err(ERROR_NOT_OWNER); return FALSE; }
     return TRUE;
 }
 static HANDLE WINAPI CreateSemaphoreW(void *sa, long initial, long max, const wchar *name)
 {
     if (name && *name) return named_create(SEN_SEM_, name, (u64)initial, (u64)max, sa);
-    u64 h = sys_create_sem((u64)initial, (u64)max);
+    u64 h = sys_create_sem(KA(initial), KA(max));
     if (h && sa_inherits(sa)) kio_inherit(h);
     set_err(h ? 0 : ERROR_INVALID_PARAMETER);
     return (HANDLE)h;
@@ -770,7 +804,7 @@ static HANDLE WINAPI CreateSemaphoreA(void *sa, long initial, long max, const ch
 static BOOL WINAPI ReleaseSemaphore(HANDLE h, long n, long *prev)
 {
     s32 p = 0;
-    if (sys_release_sem((u64)h, (u64)n, &p) == ~0ull) { set_err(ERROR_TOO_MANY_POSTS); return FALSE; }
+    if (sys_release_sem(KA(h), KA(n), &p) == ~0ull) { set_err(ERROR_TOO_MANY_POSTS); return FALSE; }
     if (prev) *prev = p;
     return TRUE;
 }
@@ -784,7 +818,7 @@ static HANDLE WINAPI CreateSemaphoreExA(void *sa, long i, long m, const char *na
 static BOOL WINAPI GetExitCodeProcess(HANDLE h, DWORD *code)
 {
     if (h == (HANDLE)~0ull) { *code = 259; return TRUE; }
-    if (sys_exit_code((u64)h, code) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
+    if (sys_exit_code(KA(h), code) == ~0ull) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
 /* ==== text conversion ====================================================
@@ -800,8 +834,8 @@ static ulock_t env_lock;
 
 static void env_init(void)
 {
-    u8 *params = *(u8 **)(cur->peb + 0x20);
-    wchar *w = *(wchar **)(params + 0x80);
+    u8 *params = PEB_PARAMS(cur->peb);
+    wchar *w = PP_ENV(params);
     size_t n = 0;
     if (w) while (w[n] || w[n + 1]) n++;
     env_block = proc_alloc(n * 3 + 4);
@@ -935,14 +969,18 @@ void k32_init(void)
 #define E(f) { #f, (void *)f }
 void *WINAPI RtlLookupFunctionEntry(u64 pc, u64 *base, void *h);
 void *WINAPI RtlVirtualUnwind(u32, u64, u64, void *, void *, void **, u64 *, void *);
-void  WINAPI RtlUnwindEx(u64, u64, void *, u64, void *, void *);
-void  WINAPI RtlUnwind(u64, u64, void *, u64);
+void  WINAPI RtlUnwindEx(uptr, uptr, void *, uptr, void *, void *);
+#ifdef __i386__
+u32   WINAPI RtlUnwind(void *, void *, EXCEPTION_RECORD_ *, void *);
+#else
+void  WINAPI RtlUnwind(uptr, uptr, void *, uptr);
+#endif
 void *WINAPI AddVectoredExceptionHandler(u32 first, void *fn);
 void *WINAPI AddVectoredContinueHandler(u32 first, void *fn);
 u32   WINAPI RemoveVectoredContinueHandler(void *h);
 u32   WINAPI RemoveVectoredExceptionHandler(void *h);
-u8    WINAPI RtlAddFunctionTable(void *t, u32 count, u64 base);
-u8    WINAPI RtlInstallFunctionTableCallback(u64 id, u64 base, u32 len, void *cb, void *ctx, const wchar *dll);
+u8    WINAPI RtlAddFunctionTable(void *t, u32 count, uptr base);
+u8    WINAPI RtlInstallFunctionTableCallback(uptr id, uptr base, u32 len, void *cb, void *ctx, const wchar *dll);
 u8    WINAPI RtlDeleteFunctionTable(void *t);
 
 const export_t kernel32_exports[] = {
@@ -979,8 +1017,11 @@ const export_t kernel32_exports[] = {
     E(QueryPerformanceCounter), E(QueryPerformanceFrequency), E(RaiseException),
     E(ReleaseMutex), E(ReleaseSemaphore), E(ReleaseSRWLockExclusive),
     E(ReleaseSRWLockShared), E(RemoveVectoredExceptionHandler), E(ResetEvent),
-    E(ResumeThread), E(RtlAddFunctionTable), E(RtlInstallFunctionTableCallback), E(RtlCaptureContext), E(RtlDeleteFunctionTable), E(RtlLookupFunctionEntry),
-    E(RtlPcToFileHeader), E(RtlUnwind), E(RtlUnwindEx), E(RtlVirtualUnwind),
+    E(ResumeThread), E(RtlCaptureContext), E(RtlPcToFileHeader), E(RtlUnwind),
+#ifndef __i386__
+    E(RtlAddFunctionTable), E(RtlInstallFunctionTableCallback), E(RtlDeleteFunctionTable), E(RtlLookupFunctionEntry), E(RtlUnwindEx), E(RtlVirtualUnwind),
+#endif
+   
     E(SetConsoleCP), { "SetConsoleOutputCP", (void *)SetConsoleCP },
     E(SetConsoleTextAttribute), E(SetConsoleTitleA), E(SetEnvironmentVariableA), E(SetEnvironmentVariableW), E(SetEvent),
     E(SetLastError), E(SetStdHandle), E(SetThreadAffinityMask), E(SetThreadPriority),

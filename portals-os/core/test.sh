@@ -338,6 +338,7 @@ if [ "${SKIP_EXTRA:-0}" != 1 ]; then
     if [ "${GEN9_TESTS:-1}" = 1 ]; then tests/gpu/gen9/run.sh || fail=1; fi   # 3D on Intel Gen9: shader compiler, batches and kernel submission on an interpreter (host; no real GPU)
     if [ "${REALAPPS_TESTS:-1}" = 1 ]; then tests/realapps/run.sh || fail=1; fi   # programs we did not write (Rust, Go, Haskell, MSVC, mingw; Python, Node.js, Tk), downloaded on demand; SKIP when offline
     tests/msi/run.sh out || fail=1          # setup programs: Windows Installer packages, cabinets, NSIS, Settings > Apps
+    if [ "${WOW64_TESTS:-1}" = 1 ]; then tests/wow64/run.sh out || fail=1; fi   # 32-bit programs: the test programs, GUI tests and NSIS installers for i386, real ones (7-Zip, Inno Setup, Notepad++) on demand
     tests/nls/run.sh out || fail=1          # time zones, SNTP, regions, code pages, keyboard layouts
     if [ "${GL_TESTS:-1}" = 1 ]; then tests/opengl/run.sh || fail=1; fi   # OpenGL: GLSL compiler, JIT vs interpreter, conformance against Mesa (host), the demos in QEMU
     if [ "${D3D_TESTS:-1}" = 1 ]; then tests/d3d/run.sh || fail=1; fi     # Direct3D 9 / 11 + DXGI: shader translators, 13 scenes against OpenGL (host, our DLLs under Wine's loader), the demos in QEMU

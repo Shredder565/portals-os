@@ -23,7 +23,7 @@
 typedef u16 VARTYPE;
 typedef wchar *BSTR;
 typedef struct { VARTYPE vt; u16 r1, r2, r3; union { s8 c; u8 b; s16 i; u16 ui; int l; u32 ul; s64 ll; u64 ull; float f; double d;
-                 BSTR s; IUnknown *unk; void *p; s16 bl; int scode; } v; u64 extra; } VARIANT;
+                 BSTR s; IUnknown *unk; void *p; s16 bl; int scode; uptr two[2]; } v; PAD64(e1) PAD64(e2) } VARIANT;              /* two: a pointer (and what goes with it: the IRecordInfo) */
 enum { VT_EMPTY, VT_NULL, VT_I2, VT_I4, VT_R4, VT_R8, VT_CY, VT_DATE, VT_BSTR, VT_DISPATCH, VT_ERROR, VT_BOOL, VT_VARIANT,
        VT_UNKNOWN, VT_DECIMAL, VT_I1 = 16, VT_UI1, VT_UI2, VT_UI4, VT_I8, VT_UI8, VT_INT, VT_UINT, VT_VOID, VT_HRESULT,
        VT_LPSTR = 30, VT_LPWSTR, VT_RECORD = 36, VT_ARRAY = 0x2000, VT_BYREF = 0x4000 };
@@ -182,7 +182,7 @@ HRESULT WINAPI VariantClear(VARIANT *v)
         if (v->vt & VT_ARRAY) SafeArrayDestroy(v->v.p);
         else if (v->vt == VT_BSTR) SysFreeString(v->v.s);
         else if ((v->vt == VT_UNKNOWN || v->vt == VT_DISPATCH) && v->v.unk) v->v.unk->lpVtbl->Release(v->v.unk);
-        else if (v->vt == VT_RECORD) { IUnknown *ri = (IUnknown *)(ULONG_PTR)v->extra; if (ri) ri->lpVtbl->Release(ri); }
+        else if (v->vt == VT_RECORD) { IUnknown *ri = (IUnknown *)v->v.two[1]; if (ri) ri->lpVtbl->Release(ri); }
     }
     v->vt = VT_EMPTY;
     v->v.ull = 0;
@@ -412,8 +412,8 @@ static HRESULT WINAPI VarBstrCmp(BSTR a, BSTR b, u32 lcid, u32 flags)
     return c < 0 ? 0 : c > 0 ? 2 : 1;
 }
 static HRESULT var_to(VARIANT *src, VARTYPE vt, VARIANT *dst) { VariantInit(dst); return change_type(dst, src, 0, vt); }
-static HRESULT WINAPI VarI4FromStr(const wchar *s, u32 lcid, u32 f, int *out) { (void)lcid; (void)f; VARIANT v = { VT_BSTR, 0, 0, 0, { 0 }, 0 }, r; v.v.s = (BSTR)s; HRESULT h = var_to(&v, VT_I4, &r); if (SUCCEEDED(h)) *out = r.v.l; return h; }
-static HRESULT WINAPI VarR8FromStr(const wchar *s, u32 lcid, u32 f, double *out) { (void)lcid; (void)f; VARIANT v = { VT_BSTR, 0, 0, 0, { 0 }, 0 }, r; v.v.s = (BSTR)s; HRESULT h = var_to(&v, VT_R8, &r); if (SUCCEEDED(h)) *out = r.v.d; return h; }
+static HRESULT WINAPI VarI4FromStr(const wchar *s, u32 lcid, u32 f, int *out) { (void)lcid; (void)f; VARIANT v, r; memset(&v, 0, sizeof v); v.vt = VT_BSTR; v.v.s = (BSTR)s; HRESULT h = var_to(&v, VT_I4, &r); if (SUCCEEDED(h)) *out = r.v.l; return h; }
+static HRESULT WINAPI VarR8FromStr(const wchar *s, u32 lcid, u32 f, double *out) { (void)lcid; (void)f; VARIANT v, r; memset(&v, 0, sizeof v); v.vt = VT_BSTR; v.v.s = (BSTR)s; HRESULT h = var_to(&v, VT_R8, &r); if (SUCCEEDED(h)) *out = r.v.d; return h; }
 static HRESULT WINAPI VarBstrFromI4(int i, u32 lcid, u32 f, BSTR *out) { (void)lcid; (void)f; char a[16]; fmt_snprintf(a, sizeof a, "%d", i); *out = bstr_a(a); return *out ? S_OK : E_OUTOFMEMORY; }
 static HRESULT WINAPI VarBstrFromR8(double d, u32 lcid, u32 f, BSTR *out) { (void)lcid; (void)f; *out = bstr_from_double(d); return *out ? S_OK : E_OUTOFMEMORY; }
 static HRESULT WINAPI VarBstrFromCy(s64 c, u32 lcid, u32 f, BSTR *out)          /* 10000ths, without trailing zeros */
@@ -440,7 +440,7 @@ static HRESULT WINAPI VarCyFromR8(double d, s64 *out)
 static HRESULT WINAPI GetActiveObject(const void *clsid, void *res, IUnknown **out) { (void)clsid; (void)res; if (!out) return E_INVALIDARG; *out = NULL; return (HRESULT)0x800401E3; }      /* MK_E_UNAVAILABLE: the running object table has no classes */
 static HRESULT WINAPI VarBstrFromBool(s16 b, u32 lcid, u32 f, BSTR *out) { (void)lcid; (void)f; *out = SysAllocString(b ? (const wchar *)L"True" : (const wchar *)L"False"); return S_OK; }
 static HRESULT WINAPI VarBstrFromDate(double d, u32 lcid, u32 f, BSTR *out) { (void)lcid; (void)f; *out = bstr_from_date(d); return *out ? S_OK : DISP_E_OVERFLOW; }
-static HRESULT WINAPI VarDateFromStr(const wchar *s, u32 lcid, u32 f, double *out) { (void)lcid; (void)f; VARIANT v = { VT_BSTR, 0, 0, 0, { 0 }, 0 }, r; v.v.s = (BSTR)s; HRESULT h = var_to(&v, VT_DATE, &r); if (SUCCEEDED(h)) *out = r.v.d; return h; }
+static HRESULT WINAPI VarDateFromStr(const wchar *s, u32 lcid, u32 f, double *out) { (void)lcid; (void)f; VARIANT v, r; memset(&v, 0, sizeof v); v.vt = VT_BSTR; v.v.s = (BSTR)s; HRESULT h = var_to(&v, VT_DATE, &r); if (SUCCEEDED(h)) *out = r.v.d; return h; }
 static int WINAPI DosDateTimeToVariantTime(u16 date, u16 time, double *out)
 {
     SYSTEMTIME_ st = { (u16)((date >> 9) + 1980), (u16)((date >> 5) & 15), 0, (u16)(date & 31), (u16)(time >> 11), (u16)((time >> 5) & 63), (u16)((time & 31) * 2), 0 };
@@ -735,7 +735,7 @@ const char *absent_ordinal_name(const char *dll, u16 o) __attribute__((weak));  
 /* documented by number, or exported by both name and number */
 static const struct { u16 ord; const char *name; } cc_ordinals[] = {
     { 2, "MenuHelp" }, { 3, "ShowHideMenuCtl" }, { 4, "GetEffectiveClientRect" }, { 5, "DrawStatusTextA" }, { 6, "CreateStatusWindowA" }, { 7, "CreateToolbar" }, { 13, "MakeDragList" }, { 14, "LBItemFromPt" }, { 15, "DrawInsert" },
-    { 16, "CreateUpDownControl" }, { 17, "InitCommonControls" }, { 410, "SetWindowSubclass" }, { 411, "GetWindowSubclass" }, { 412, "RemoveWindowSubclass" }, { 413, "DefSubclassProc" },
+    { 16, "CreateUpDownControl" }, { 17, "InitCommonControls" }, { 380, "LoadIconMetric" }, { 381, "LoadIconWithScaleDown" }, { 410, "SetWindowSubclass" }, { 411, "GetWindowSubclass" }, { 412, "RemoveWindowSubclass" }, { 413, "DefSubclassProc" },
 }, sh_ordinals[] = {
     { 6, "ExtractIconExW" }, { 16, "ILFindLastID" }, { 17, "ILRemoveLastID" }, { 18, "ILClone" }, { 21, "ILIsEqual" }, { 25, "ILCombine" }, { 28, "SHILCreateFromPath" }, { 89, "SHCloneSpecialIDList" }, { 92, "SHGetRealIDL" }, { 102, "SHCoCreateInstance" }, { 147, "SHCLSIDFromString" }, { 152, "ILGetSize" }, { 155, "ILFree" }, { 157, "ILCreateFromPathW" }, { 162, "SHSimpleIDListFromPath" }, { 165, "SHCreateDirectory" }, { 175, "SHGetSpecialFolderPathW" }, { 195, "SHFree" }, { 196, "SHAlloc" },
     { 680, "IsUserAnAdmin" }, { 727, "SHGetImageList" },

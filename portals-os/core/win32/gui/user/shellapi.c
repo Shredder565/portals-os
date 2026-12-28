@@ -37,14 +37,14 @@ static BOOL WINAPI SetShellWindowEx(HWND h, HWND listview) { (void)listview; ret
 static HWND WINAPI GetShellWindow(void) { return (HWND)SYS(NtShell, SH_SHELLWND, 0, 0); }
 static BOOL WINAPI RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
 {
-    if (SYS(NtShell, SH_HOTKEY, h, (u64)(s64)id, (u64)(mods & 0xFFFF) | (u64)(vk & 0xFF) << 16, 1)) return TRUE;
+    if (SYS(NtShell, SH_HOTKEY, h, KA((s64)id), KA((mods & 0xFFFF)) | KA((vk & 0xFF)) << 16, 1)) return TRUE;
     TEB_LAST_ERROR(teb()) = 1409;                      /* ERROR_HOTKEY_ALREADY_REGISTERED */
     return FALSE;
 }
-static BOOL WINAPI UnregisterHotKey(HWND h, int id) { return (BOOL)SYS(NtShell, SH_HOTKEY, h, (u64)(s64)id, 0, 0); }
+static BOOL WINAPI UnregisterHotKey(HWND h, int id) { return (BOOL)SYS(NtShell, SH_HOTKEY, h, KA((s64)id), 0, 0); }
 static BOOL WINAPI SetLayeredWindowAttributes(HWND h, COLORREF key, BYTE alpha, DWORD flags)
 {
-    return (BOOL)SYS(NtShell, SH_LAYERED, h, 1, cref2px(key), (u64)alpha | (u64)(flags & 3) << 8);
+    return (BOOL)SYS(NtShell, SH_LAYERED, h, 1, cref2px(key), KA(alpha) | KA((flags & 3)) << 8);
 }
 static BOOL WINAPI GetLayeredWindowAttributes(HWND h, COLORREF *key, BYTE *alpha, DWORD *flags)
 {
@@ -63,20 +63,20 @@ static BOOL WINAPI ExitWindowsEx(UINT flags, DWORD reason)
 {
     (void)reason;
     if (!(flags & (1 | 2 | 8))) {                                                  /* EWX_LOGOFF: the session is signed out */
-        u64 e = se_session_op_(2);
+        u64 e = KCALL(se_session_op_, 2);
         if (e) { TEB_LAST_ERROR(teb()) = (u32)e; return FALSE; }
         return TRUE;
     }
     /* shut down / restart: the caller must have enabled SeShutdownPrivilege (src/se.c SE_SYS_PRIV: checked, logged,
      * and done by the kernel - with or without the desktop) */
-    u64 e = se_priv_op_(1 /* SEP_SHUTDOWN */, (flags & EWX_REBOOT) ? 1 : 0);
+    u64 e = KCALL(se_priv_op_, 1 /* SEP_SHUTDOWN */, (flags & EWX_REBOOT) ? 1 : 0);
     if (e) { TEB_LAST_ERROR(teb()) = (u32)e; return FALSE; }
     return TRUE;
 }
 typedef struct { UINT cbSize; DWORD dwTime; } LASTINPUTINFO_;
 static BOOL WINAPI GetLastInputInfo(LASTINPUTINFO_ *l) { if (!l) return FALSE; l->dwTime = (DWORD)SYS(NtShell, SH_INFO, SHI_LASTINPUT); return TRUE; }
 static BOOL WINAPI IsHungAppWindow(HWND h) { (void)h; return FALSE; }
-static BOOL WINAPI LockWorkStation(void) { u64 e = se_session_op_(1); if (e) { TEB_LAST_ERROR(teb()) = (u32)e; return FALSE; } return TRUE; }
+static BOOL WINAPI LockWorkStation(void) { u64 e = KCALL(se_session_op_, 1); if (e) { TEB_LAST_ERROR(teb()) = (u32)e; return FALSE; } return TRUE; }
 /* private (user32): leave the desktop for the text console (the built-in Start menu's "Console") */
 static BOOL WINAPI PortalsLeaveDesktop(void) { return (BOOL)SYS(NtShell, SH_POWER, 3); }
 static BOOL WINAPI PortalsBuiltinShell(void) { return (BOOL)SYS(NtShell, SH_INFO, SHI_BUILTIN); }
@@ -185,7 +185,7 @@ static HRESULT_ WINAPI DwmEnableBlurBehindWindow(HWND h, const void *bb)
     const DWORD *b = bb;                                    /* dwFlags, fEnable, hRgnBlur, fTransitionOnMaximized */
     if (!b) return (HRESULT_)0x80070057;
     if (!IsWindow(h)) return (HRESULT_)0x80070006;
-    if (b[0] & 1) SYS(NtShell, SH_DWM, (u64)h, 0xFFFF0001u, (u64)(b[1] != 0));
+    if (b[0] & 1) SYS(NtShell, SH_DWM, KA(h), 0xFFFF0001u, KA((b[1] != 0)));
     return 0;
 }
 static HRESULT_ WINAPI DwmGetColorizationColor(DWORD *c, BOOL *opaque) { if (!c || !opaque) return (HRESULT_)0x80070057; *c = 0xFF000000u | ((DWORD)SYS(NtShell, SH_THEME, 0, 0) & 0xFFFFFF); *opaque = TRUE; return 0; }
@@ -199,10 +199,10 @@ USER_DLL(dwmapi, "dwmapi.dll", dwmapi_exports);
 int spi_set_work_area(const void *rc) { return (int)SYS(NtShell, SH_WORKAREA, rc); }
 
 /* private (user32): what closing the lid does (0 nothing, 1 display off; -1 asks), for Settings > Power and the shell */
-static int WINAPI PortalsLidAction(int action) { return (int)SYS(NtShell, SH_LID, (u64)(s64)action); }
+static int WINAPI PortalsLidAction(int action) { return (int)SYS(NtShell, SH_LID, KA((s64)action)); }
 /* private (user32): the user's accent colour (0x00RRGGBB) and dark mode for what win32k and user32 draw themselves
  * (menu bars, popup menus, focus marks); the shell program sets it from HKCU\Software\Portals\Theme. */
-static DWORD WINAPI PortalsSetTheme(DWORD accent, int dark) { return (DWORD)SYS(NtShell, SH_THEME, 1, (u64)((accent & 0xFFFFFF) | (dark ? 1u << 24 : 0))); }
+static DWORD WINAPI PortalsSetTheme(DWORD accent, int dark) { return (DWORD)SYS(NtShell, SH_THEME, 1, KA(((accent & 0xFFFFFF) | (dark ? 1u << 24 : 0)))); }
 static DWORD WINAPI PortalsGetTheme(void) { return (DWORD)SYS(NtShell, SH_THEME, 0, 0); }
 static const export_t shellapi_user32b[] = { { "PortalsLidAction", (void *)PortalsLidAction }, { "PortalsSetTheme", (void *)PortalsSetTheme },
                                              { "PortalsGetTheme", (void *)PortalsGetTheme }, { NULL, NULL } };

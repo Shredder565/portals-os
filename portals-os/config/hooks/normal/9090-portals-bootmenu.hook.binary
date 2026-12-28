@@ -1,0 +1,52 @@
+#!/bin/sh
+# The start menu of the ISO looks like Portals: GRUB (UEFI) gets our theme (config/includes.binary/boot/grub/portals),
+# the entries plain names and icons; the menu for old BIOS PCs (syslinux) our picture, names and colours. The entries
+# themselves stay live-build's. Runs after 9080 (Portals Core). Run by live-build in binary/ (or in the build folder);
+# PORTALS_BINARY=dir overrides that (tests).
+set -e
+bin=${PORTALS_BINARY:-}
+if [ -z "$bin" ]; then if [ -d boot/grub ]; then bin=.; else bin=binary; fi; fi
+g=$bin/boot/grub
+
+if [ -f "$g/grub.cfg" ] && [ -f "$g/portals/theme.txt" ]; then
+	cat > "$g/theme.cfg" <<'CFG'
+set color_normal=light-gray/black
+set color_highlight=white/brown
+set theme=/boot/grub/portals/theme.txt
+CFG
+	# Ours instead of live-build's: that one does not find its font and then loads GRUB's own drivers for emulated
+	# cards, which change the screen mode behind the firmware's back. The firmware's display driver is enough.
+	cat > "$g/config.cfg" <<'CFG'
+set default=0
+loadfont /boot/grub/unicode.pf2
+loadfont /boot/grub/portals/portals-16.pf2
+loadfont /boot/grub/portals/portals-22.pf2
+set gfxmode=1280x720,1280x800,1366x768,1024x768,800x600,auto
+set gfxpayload=keep
+insmod efi_gop
+insmod gfxterm
+insmod gfxmenu
+insmod png
+source /boot/grub/theme.cfg
+terminal_output gfxterm
+CFG
+	sed -i -e 's/menuentry "Live system (portals)"/menuentry "Try or install Portals" --class portals/' \
+		-e 's/menuentry "Live system (portals fail-safe mode)"/menuentry "Portals in safe mode" --class safe/' \
+		-e 's/menuentry "Portals Core (preview, our own OS)"/& --class core/' \
+		-e "s/submenu 'Utilities...'/submenu 'Tools' --class tools/" \
+		-e 's/menuentry "UEFI Firmware Settings"/menuentry "Firmware settings (UEFI)" --class tools/' \
+		-e 's/menuentry "Verify integrity of the boot medium"/menuentry "Check this disc or stick for errors" --class safe/' "$g/grub.cfg"
+	grep -q '"Try or install Portals"' "$g/grub.cfg" || echo "portals-bootmenu hook: WARNING: the live entry was not found; live-build's names stay"
+	echo "portals-bootmenu hook: GRUB menu done"
+fi
+
+s=$bin/isolinux
+if [ -f "$s/stdmenu.cfg" ] && [ -f "$s/portals.png" ]; then
+	sed -i -e 's/^menu background .*/menu background portals.png/' -e 's/#76a1d0ff/#c0f07a20/g' \
+		-e 's/^menu tabmsg .*/menu tabmsg Up and Down: choose     Enter: start/' "$s/stdmenu.cfg"
+	sed -i -e 's/^menu title Boot menu/menu title /' "$s/menu.cfg"
+	[ ! -f "$s/live.cfg" ] || sed -i -e 's/menu label ^Live system (portals)/menu label ^Try or install Portals/' \
+		-e 's/menu label Live system (portals fail-safe mode)/menu label Portals in ^safe mode/' "$s/live.cfg"
+	sed -i -e 's/menu label ^Utilities/menu label T^ools/' -e 's/menu title Utilities/menu title Tools/' "$s/menu.cfg"
+	echo "portals-bootmenu hook: BIOS menu done"
+fi

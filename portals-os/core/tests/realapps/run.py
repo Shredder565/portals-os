@@ -41,7 +41,8 @@ def fetch(name):
     d = f'{W}/ex/{name}'
     if os.path.isdir(d): return d
     os.makedirs(d + '.part', exist_ok=True)
-    if f.endswith('.tgz') or f.endswith('.bz2'):
+    if f.endswith('.exe'): shutil.copy(f, d + '.part/' + url.split('/')[-1])                  # (a setup program as it is: tests/wow64/real.py)
+    elif f.endswith('.tgz') or f.endswith('.bz2'):
         with tarfile.open(f) as t: t.extractall(d + '.part', filter='data')
     else:
         with zipfile.ZipFile(f) as z:
@@ -276,8 +277,8 @@ class Live:
         w, o = int(h[1]), h.end()
         return lambda x, y: tuple(d[o + 3 * (y * w + x):o + 3 * (y * w + x) + 3])
 
-def boot(group, cases, mem, prep=None, pre=(), net=('-net', 'none'), room=24):
-    """prep(folder of the data disk), pre: first lines of the script, net: QEMU's network, room: free MB on D:  (net.py)"""
+def boot(group, cases, mem, prep=None, pre=(), net=('-net', 'none'), room=24, c_mb=96):
+    """prep(folder of the data disk), pre: first lines of the script, net: QEMU's network, room: free MB on D: (net.py), c_mb: size of C:"""
     out = f'{W}/{group}'
     shutil.rmtree(out, ignore_errors=True)
     disk = out + '/d'
@@ -304,16 +305,19 @@ def boot(group, cases, mem, prep=None, pre=(), net=('-net', 'none'), room=24):
         for cmd, _, _ in c['cmds']: script.append('echo @@CASE ' + c['name']); script.append(cmd.replace('%D', 'D:\\' + c['name']))
     script += ['echo @@CASE end', 'mem', 'shutdown']
     esp = out + '/esp.img'
-    sh('truncate', '-s', '96M', esp)
-    sh('mformat', '-i', esp, '-T', str(96 * 2048), '-h', '64', '-s', '32', '-v', 'PORTALS', '::')
+    sh('truncate', '-s', f'{c_mb}M', esp)
+    sh('mformat', '-i', esp, '-T', str(c_mb * 2048), '-h', '64', '-s', '32', '-v', 'PORTALS', '::')
     sh('mmd', '-i', esp, '::/EFI', '::/EFI/BOOT', '::/PORTALS', '::/PORTALS/APPS', '::/PORTALS/SYSTEM')
     sh('mcopy', '-i', esp, CORE + '/out/BOOTX64.EFI', '::/EFI/BOOT/BOOTX64.EFI')
-    sh('mcopy', '-i', esp, CORE + '/out/apps/cmd.exe', *([CORE + '/out/apps/certutil.exe'] if prep else []), '::/PORTALS/APPS/')
+    sh('mcopy', '-i', esp, CORE + '/out/apps/cmd.exe', *([CORE + '/out/apps/certutil.exe', CORE + '/out/apps/regsvr32.exe'] if prep else []), '::/PORTALS/APPS/')
     if prep and os.path.exists(CORE + '/out/system/certs.pem'): sh('mcopy', '-i', esp, CORE + '/out/system/certs.pem', '::/PORTALS/SYSTEM/')
-    if group in ('qt', 'wx', 'sdl', 'msi'):                          # the fonts and the DLLs beside the built-in ones, as on an installed system
+    if group in ('qt', 'wx', 'sdl', 'msi', 'wow64'):                          # the fonts and the DLLs beside the built-in ones, as on an installed system
         sh('mmd', '-i', esp, '::/PORTALS/FONTS')
         sh('mcopy', '-i', esp, *glob.glob(CORE + '/out/fonts/*'), '::/PORTALS/FONTS/')
         sh('mcopy', '-i', esp, *glob.glob(CORE + '/out/system/*.dll'), CORE + '/out/system/msiexec.exe', '::/PORTALS/SYSTEM/')
+    if group == 'wow64':                                                 # what 32-bit programs need
+        sh('mmd', '-i', esp, '::/PORTALS/SYSWOW64')
+        sh('mcopy', '-i', esp, *glob.glob(CORE + '/out/syswow64/*'), '::/PORTALS/SYSWOW64/')
     open(out + '/startup.txt', 'w').write('\n'.join(script) + '\n')
     sh('mcopy', '-i', esp, out + '/startup.txt', '::/PORTALS/STARTUP.TXT')
     sh('python3', CORE + '/tools/mkgpt.py', out + '/c.img', esp)
@@ -349,9 +353,9 @@ def boot(group, cases, mem, prep=None, pre=(), net=('-net', 'none'), room=24):
         for k, (cmd, code_, want) in enumerate(c['cmds']):
             t = strip(texts.get(c['name'], [])[k]) if k < len(texts.get(c['name'], [])) else ''
             t = t.replace('\nportals> echo', '\n')
-            exe = 'cmd.exe' if cmd.startswith('cmd ') else re.match(r'\S*\\([^\s\\]+)', cmd)[1]
+            exe = 'cmd.exe' if cmd.startswith('cmd ') else re.match(r'(?:run "[^"]*|\S*)\\([^\s\\"]+)', cmd)[1] if code_ is not None else ''
             ex = re.findall(r'\[portals\] ' + re.escape(exe) + r' exited with code (-?\d+)', t)
-            if not ex or int(ex[-1]) != code_: bad.append(f'{cmd}: exit code {ex[-1] if ex else "none"}, expected {code_}')
+            if code_ is not None and (not ex or int(ex[-1]) != code_): bad.append(f'{cmd}: exit code {ex[-1] if ex else "none"}, expected {code_}')
             for w in want:
                 if not (w.search(t) if hasattr(w, 'search') else w in t): bad.append(f'{cmd}: no {w.pattern if hasattr(w, "search") else w!r}')
         if bad and not texts.get(c['name']): bad = ['did not run']

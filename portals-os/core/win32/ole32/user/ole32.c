@@ -22,7 +22,7 @@
  */
 #include "com.h"
 
-typedef void *HKEY;
+typedef khandle HKEY;
 #define HKCR ((HKEY)(LONG_PTR)(int)0x80000000)
 #define COINIT_APARTMENTTHREADED 2
 #define COINIT_MULTITHREADED 0
@@ -573,7 +573,7 @@ static HRESULT WINAPI ms_copyto(memstream *s, IUnknown *dst, u64 n, u64 *rd, u64
 static HRESULT WINAPI ms_commit(memstream *s, u32 f) { (void)s; (void)f; return S_OK; }
 static HRESULT WINAPI ms_revert(memstream *s) { (void)s; return S_OK; }
 static HRESULT WINAPI ms_lock(memstream *s, u64 a, u64 b, u32 t) { (void)s; (void)a; (void)b; (void)t; return (HRESULT)0x80030001; }
-typedef struct { wchar *pwcsName; u32 type; u64 cbSize; u64 mtime, ctime, atime; u32 grfMode, grfLocksSupported; GUID clsid; u32 grfStateBits, reserved; } STATSTG_;
+typedef struct { wchar *pwcsName; u32 type; u64 cbSize; u32 mtime[2], ctime[2], atime[2]; u32 grfMode, grfLocksSupported; GUID clsid; u32 grfStateBits, reserved; } STATSTG_;
 static HRESULT WINAPI ms_stat(memstream *s, STATSTG_ *st, u32 flag)
 {
     (void)flag;
@@ -637,7 +637,7 @@ static HRESULT WINAPI CoMarshalInterface(void *stm, const IID *iid, IUnknown *u,
 static HRESULT WINAPI CoUnmarshalInterface(void *stm, const IID *iid, void **out) { return com_CoUnmarshalInterface(stm, iid, out); }
 
 /* ==== PROPVARIANT, error info, OLE stubs ======================================================== */
-typedef struct { u16 vt, r1, r2, r3; union { void *p; u64 u; wchar *s; IUnknown *unk; } v; u64 pad; } PROPVARIANT_;
+typedef struct { u16 vt, r1, r2, r3; union { void *p; u64 u; wchar *s; IUnknown *unk; } v; PAD64(e1) PAD64(e2) } PROPVARIANT_;
 typedef void (WINAPI *sysfree_fn)(wchar *);
 static HRESULT WINAPI PropVariantClear(PROPVARIANT_ *v)
 {

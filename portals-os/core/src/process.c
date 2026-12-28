@@ -28,13 +28,26 @@ void thread_discard(thread_t *t);
 int uvm_write(process_t *p, u64 va, const void *src, u64 n);
 
 #define ULIB_BASE 0x7FF000000000ull
+#define ULIB32 "C:\\PORTALS\\SYSWOW64\\portals32.dll"
+
+/* The PEB and the process parameters: offsets in the 64-bit and in the 32-bit layout. */
+typedef struct {
+    u16 image, params, ncpus, major, build, platform;                                      /* PEB */
+    u16 std, winflags, show, cwd, path, cmd, title, runtime, env, envsize;                 /* RTL_USER_PROCESS_PARAMETERS */
+    u8  ptr;                                                                               /* size of a pointer */
+} peb_layout;
+static const peb_layout peb64 = { 0x10, 0x20, 0xB8, 0x118, 0x120, 0x124, 0x20, 0xA4, 0xA8, 0x38, 0x60, 0x70, 0xB0, 0xE0, 0x80, 0x3F0, 8 };
+static const peb_layout peb32 = { 0x08, 0x10, 0x64, 0xA4, 0xAC, 0xB0, 0x18, 0x68, 0x6C, 0x24, 0x38, 0x40, 0x70, 0x88, 0x48, 0x290, 4 };
+static void put_ptr(const peb_layout *l, u8 *at, u64 v) { if (l->ptr == 8) *(u64 *)at = v; else *(u32 *)at = (u32)v; }     /* (a 32-bit address is the lower half of ours) */
 
 /* ---- handles ------------------------------------------------------------------
  * Values 0x400, 0x404, ... (0x100..0x108 are the console's pseudo handles).
  * The table grows in chunks that never move. */
 #define HANDLE_BASE 0x400
+static u64 hval(process_t *p, u64 h) { return p->wow ? (u64)(s64)(s32)h : h; }         /* handles of a 32-bit process have 32 bits; -1 is -1 */
 static hent *hent_of(process_t *p, u64 h)                       /* p->lock held, or the entry is ours */
 {
+    h = hval(p, h);
     u64 i = (h - HANDLE_BASE) / 4;
     if (h < HANDLE_BASE || (h & 3) || i >= HANDLES_PER_CHUNK * HANDLE_CHUNKS || !p->hchunk[i / HANDLES_PER_CHUNK]) return NULL;
     return &p->hchunk[i / HANDLES_PER_CHUNK][i % HANDLES_PER_CHUNK];
@@ -77,6 +90,7 @@ u64 handle_add(process_t *p, kobj *o) { return handle_add_access(p, o, 0x1FFFFFF
 
 int handle_dup_at(process_t *p, u64 h, kobj *o, u32 access, u32 flags)
 {
+    h = hval(p, h);
     if (h < HANDLE_BASE || (h & 3) || hchunk_make(p, (u32)((h - HANDLE_BASE) / 4 / HANDLES_PER_CHUNK))) return -1;
     u64 f = spin_lock_irqsave(&p->lock);
     hent *e = hent_of(p, h);
@@ -106,6 +120,7 @@ int handle_flags(process_t *p, u64 h, u32 mask, u32 set, u32 *old)
 kobj *handle_get(process_t *p, u64 h, int type)
 {
     kobj *o = NULL;
+    h = hval(p, h);
     if (h == ~0ull) o = &p->h;                                   /* GetCurrentProcess() */
     else if (h == ~1ull) o = &current_thread()->h;               /* GetCurrentThread() */
     else {
@@ -124,6 +139,7 @@ kobj *handle_get(process_t *p, u64 h, int type)
 
 int handle_close(process_t *p, u64 h)
 {
+    h = hval(p, h);
     u64 f = spin_lock_irqsave(&p->lock);
     hent *e = hent_of(p, h);
     kobj *o = e && !(e->flags & HF_PROTECT) ? e->o : NULL;
@@ -219,7 +235,7 @@ static int ram_image(const char *full, image_t **im)             /* "C:\PORTALS\
     return image_open(rf->name, rf->data, rf->size, im);
 }
 
-int process_map_image(process_t *p, const char *path, u64 *base, u64 *size)
+int process_map_image(process_t *p, const char *path, int any_kind, u64 *base, u64 *size)
 {
     char *full = kmalloc(1024);
     if (!full) return 8;
@@ -230,7 +246,7 @@ int process_map_image(process_t *p, const char *path, u64 *base, u64 *size)
     kfree(full);
     if (r) return r;
     image_info ii;
-    r = image_map(p, im, 0, &ii);
+    r = image_map(p, im, any_kind ? IMAGE_ANY_KIND : 0, &ii);
     image_close(im);                                             /* (the mapping keeps it) */
     if (r) return r;
     *base = ii.base;
@@ -241,6 +257,8 @@ int process_map_image(process_t *p, const char *path, u64 *base, u64 *size)
 /* ---- threads of a process ------------------------------------------------------ */
 #define TEB_SIZE 0x2000
 #define TEB_TLS_ARRAY 0x1A00          /* our ThreadLocalStoragePointer array (in the TEB) */
+#define TEB32_SIZE 0x2000             /* the page Windows has, and one of ours */
+#define TEB32_TLS_ARRAY 0x1100
 
 u32 process_parent_pid(process_t *p) { return p->parent_pid; }
 thread_t *thread_create_user(process_t *p, u64 rip, u64 rcx, u64 rdx, u64 stack_reserve, int suspended);
@@ -266,7 +284,8 @@ thread_t *thread_create_user(process_t *p, u64 rip, u64 rcx, u64 rdx, u64 stack_
     kobj_ref(&p->h);                                   /* the thread keeps its process alive */
     /* stack: [hard guard (reserved)][3 guard pages][stack ... top] */
     u64 sb = uvm_alloc(p, 0, stack_reserve, MEM_RESERVE, 0x04, MEM_PRIVATE);
-    u64 teb = uvm_alloc(p, 0, TEB_SIZE, MEM_RESERVE | MEM_COMMIT, 0x04, MEM_PRIVATE);
+    u64 teb_size = p->wow ? TEB32_OFF + TEB32_SIZE : TEB_SIZE;
+    u64 teb = uvm_alloc(p, 0, teb_size, MEM_RESERVE | MEM_COMMIT, 0x04, MEM_PRIVATE);
     if (!sb || !teb || !uvm_alloc(p, sb + 0x4000, stack_reserve - 0x4000, MEM_COMMIT, 0x04, MEM_STACK_) ||
         !uvm_alloc(p, sb + 0x1000, 0x3000, MEM_COMMIT, 0x104, MEM_STACK_)) {
         if (sb) uvm_free(p, sb, 0, MEM_RELEASE);
@@ -276,8 +295,22 @@ thread_t *thread_create_user(process_t *p, u64 rip, u64 rcx, u64 rdx, u64 stack_
         return NULL;
     }
     u64 top = sb + stack_reserve;
-    u8 *tb = kzalloc(TEB_SIZE);
-    if (tb) {
+    u8 *tb = kzalloc(teb_size);
+    if (tb && p->wow) {
+        *(u64 *)(tb + 0x30) = (u32)teb;                /* the 64-bit TEB (GS): only what tells who and where one is */
+        *(u64 *)(tb + 0x40) = p->pid;
+        *(u64 *)(tb + 0x48) = t->tid;
+        u8 *t3 = tb + TEB32_OFF;
+        *(u32 *)(t3 + 0x00) = 0xFFFFFFFF;              /* ExceptionList: the end of the chain */
+        *(u32 *)(t3 + 0x04) = (u32)top;                /* StackBase */
+        *(u32 *)(t3 + 0x08) = (u32)sb + 0x4000;        /* StackLimit */
+        *(u32 *)(t3 + 0x18) = (u32)teb + TEB32_OFF;    /* Self */
+        *(u32 *)(t3 + 0x20) = p->pid;
+        *(u32 *)(t3 + 0x24) = t->tid;
+        *(u32 *)(t3 + 0x2C) = (u32)teb + TEB32_OFF + TEB32_TLS_ARRAY;
+        *(u32 *)(t3 + 0x30) = (u32)p->peb;
+        *(u32 *)(t3 + 0xE0C) = (u32)sb;                /* DeallocationStack */
+    } else if (tb) {
         *(u64 *)(tb + 0x08) = top;                     /* StackBase */
         *(u64 *)(tb + 0x10) = sb + 0x4000;             /* StackLimit */
         *(u64 *)(tb + 0x30) = teb;                     /* Self */
@@ -286,9 +319,8 @@ thread_t *thread_create_user(process_t *p, u64 rip, u64 rcx, u64 rdx, u64 stack_
         *(u64 *)(tb + 0x58) = teb + TEB_TLS_ARRAY;     /* ThreadLocalStoragePointer */
         *(u64 *)(tb + 0x60) = p->peb;                  /* ProcessEnvironmentBlock */
         *(u64 *)(tb + 0x1478) = sb;                    /* DeallocationStack */
-        uvm_write(p, teb, tb, TEB_SIZE);
-        kfree(tb);
     }
+    if (tb) { uvm_write(p, teb, tb, teb_size); kfree(tb); }
     t->teb = teb;
     t->stack_base = sb;
     t->stack_size = stack_reserve;
@@ -301,6 +333,10 @@ thread_t *thread_create_user(process_t *p, u64 rip, u64 rcx, u64 rdx, u64 stack_
     memset(uf, 0, sizeof *uf);
     uf->rip = rip; uf->rsp = t->user_rsp; uf->rcx = rcx; uf->rdx = rdx;
     uf->cs = USER_CS; uf->ss = USER_SS; uf->rflags = 0x202;
+    if (p->wow) {
+        uf->rip = (u32)rip; uf->rsp = wow_stack_args(p, top, rcx, rdx); uf->cs = USER_CS32;     /* (no memory: it faults at once) */
+        uf->rcx = uf->rdx = 0;
+    }
     t->uframe = uf;
     t->start_ms = tick_ms();
     t->at_boundary = suspended;
@@ -335,6 +371,8 @@ static const char default_env[] =
     "COMPUTERNAME=PORTALS\0USERPROFILE=C:\\Users\\User\0HOMEDRIVE=C:\0HOMEPATH=\\Users\\User\0"
     "APPDATA=C:\\Users\\User\\AppData\\Roaming\0LOCALAPPDATA=C:\\Users\\User\\AppData\\Local\0"
     "ProgramFiles=C:\\Program Files\0CommonProgramFiles=C:\\Program Files\\Common Files\0"
+    "ProgramFiles(x86)=C:\\Program Files (x86)\0CommonProgramFiles(x86)=C:\\Program Files (x86)\\Common Files\0"
+    "ProgramW6432=C:\\Program Files\0CommonProgramW6432=C:\\Program Files\\Common Files\0"
     "ProgramData=C:\\ProgramData\0ALLUSERSPROFILE=C:\\ProgramData\0PUBLIC=C:\\Users\\Public\0";
 
 /* "set NAME=VALUE" in the kernel's shell: variables of the programs it starts. value "" removes one. */
@@ -358,7 +396,20 @@ const char *winfile_shell_cwd(void) __attribute__((weak));
 
 /* se.c: the token of a new process (tok or a copy of the creator's), its security descriptor,
  * and the manifest check; 0 or a Windows error. */
-u32 se_process_setup(process_t *p, struct token *tok, const u8 *manifest, u64 size) __attribute__((weak));
+u32 se_process_setup(process_t *p, struct token *tok, const u8 *manifest, u64 size, int old_setup) __attribute__((weak));
+
+/* Windows' installer detection: a 32-bit program called "...setup...", "...install..." or "...update..." is taken for a
+ * setup program from before UAC. se.c asks for an administrator if its manifest does not say which rights it wants. */
+static int setup_name(const char *n)
+{
+    static const char *const w[] = { "setup", "install", "update" };
+    for (; *n; n++) for (int i = 0; i < 3; i++) {
+        int k = 0;
+        while (w[i][k] && (n[k] | 0x20) == w[i][k]) k++;
+        if (!w[i][k]) return 1;
+    }
+    return 0;
+}
 void se_token_drop(struct token *t) __attribute__((weak));
 u32 se_user_env(struct token *tok, char *out, u32 max) __attribute__((weak));   /* "USERNAME=x\0USERPROFILE=...\0": bytes written */
 process_t *process_create(const char *cmdline, const wchar *env, int suspended, thread_t **main_thread, u32 *err)
@@ -429,6 +480,7 @@ process_t *process_create_full(const proc_args *a, thread_t **main_thread, u32 *
 
     /* The current directory: the parent's (a process, or the shell's). */
     process_t *parent = current_process();
+    if (has_dir) wow_redirect(prog, sizeof prog);
     const char *cwd = a->cwd ? a->cwd : parent && parent->cwd[0] ? parent->cwd : winfile_shell_cwd ? winfile_shell_cwd() : "C:\\";
     /* The program: through the file systems (current directory, then
      * C:\PORTALS\APPS, or the path given), else from the RAM disk boot.c filled. */
@@ -454,7 +506,7 @@ process_t *process_create_full(const proc_args *a, thread_t **main_thread, u32 *
     if (se_process_setup) {                            /* takes tok over */
         u32 ml, se;
         u8 *manifest = image_manifest(im, &ml);
-        se = se_process_setup(p, tok, manifest, ml);
+        se = se_process_setup(p, tok, manifest, ml, image_is32(im) && setup_name(name));
         kfree(manifest);
         if (se) { image_close(im); kfree(p); *err = se; return NULL; }
     }
@@ -463,13 +515,22 @@ process_t *process_create_full(const proc_args *a, thread_t **main_thread, u32 *
     strcpy(p->name, name);
     strcpy(p->path, path);
     strncpy(p->cwd, cwd, sizeof p->cwd - 1);
-    p->pml4 = as_create();
     image_info exe, ulib;
     image_t *ul = NULL;
-    e = p->pml4 ? image_map(p, im, 1, &exe) : 8;
+    p->wow = image_is32(im);
+    p->va_min = p->wow ? WOW_BASE + 0x10000 : user_min;
+    p->va_max = p->wow ? WOW_BASE + 0x7FFF0000ull : USER_TOP;
+    p->pml4 = as_create(p->wow, &p->pml4_user);
+    e = p->pml4 ? image_map(p, im, IMAGE_IS_EXE, &exe) : 8;
     image_close(im);
-    if (!e) e = image_open("portals.dll", ulib_image, (u64)(ulib_image_end - ulib_image), &ul);
-    if (!e) e = image_map(p, ul, 0, &ulib);
+    if (!e && p->wow) {                                /* our half of a 32-bit program is a file: only those who start one pay for it */
+        if (exe.large) p->va_max = WOW_BASE + 0xFFFF0000ull;       /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
+        e = image_open(ULIB32, NULL, 0, &ul);
+        if (e) kprintf("[portals] %s: a 32-bit program, and " ULIB32 " is missing or damaged (error %d)\n", p->name, e);
+        else if (!image_is32(ul)) e = 193;
+        if (!e && as_map_kuser(p)) e = 8;
+    } else if (!e) e = image_open("portals.dll", ulib_image, (u64)(ulib_image_end - ulib_image), &ul);
+    if (!e) e = image_map(p, ul, IMAGE_FIXED, &ulib);
     image_close(ul);
     if (!e && a->inherit && a->creator && handles_inherit(p, a->creator, a->hlist, a->n_hlist)) e = 8;
     *err = (u32)e;
@@ -505,49 +566,52 @@ process_t *process_create_full(const proc_args *a, thread_t **main_thread, u32 *
         kfree(uenv);
     }
     size_t clen = a->wcmd ? a->wcmd_len : strlen(cmdline);
-    u64 psize = 0x1000 + 0x400 + (clen + 1) * 2 + (strlen(p->cwd) + strlen(p->path) + a->title_len + 8) * 2 + a->crt_len + envlen * 2 + 128;
+    u64 psize = 0x1000 + 0x400 + (clen + 1) * 2 + (strlen(p->cwd) + strlen(p->path) + a->title_len + 8) * 2 + a->crt_len + (envlen + WOW_ENV_ROOM) * 2 + 128;
     psize = (psize + 4095) & ~4095ull;
     u64 peb = uvm_alloc(p, 0, psize, MEM_RESERVE | MEM_COMMIT, 0x04, MEM_PRIVATE);
     u8 *pb = peb ? kzalloc(psize) : NULL;
     if (!pb) { kfree(kenv); *err = 8; goto fail; }
     p->peb = peb;
-    *(u64 *)(pb + 0x10) = exe.base;                    /* ImageBaseAddress */
-    *(u64 *)(pb + 0x20) = peb + 0x1000;                /* ProcessParameters */
-    *(u32 *)(pb + 0xB8) = (u32)n_cpus;                 /* NumberOfProcessors */
-    *(u32 *)(pb + 0x118) = 10;                         /* OSMajorVersion */
-    *(u32 *)(pb + 0x11C) = 0;
-    *(u16 *)(pb + 0x120) = 22631;                      /* OSBuildNumber: Windows 11 23H2 */
-    *(u32 *)(pb + 0x124) = 2;                          /* OSPlatformId: VER_PLATFORM_WIN32_NT */
+    const peb_layout *lay = p->wow ? &peb32 : &peb64;
+    put_ptr(lay, pb + lay->image, exe.base);           /* ImageBaseAddress */
+    put_ptr(lay, pb + lay->params, peb + 0x1000);      /* ProcessParameters */
+    *(u32 *)(pb + lay->ncpus) = (u32)n_cpus;           /* NumberOfProcessors */
+    *(u32 *)(pb + lay->major) = 10;                    /* OSMajorVersion (OSMinorVersion 0 follows) */
+    *(u16 *)(pb + lay->build) = 22631;                 /* OSBuildNumber: Windows 11 23H2 */
+    *(u32 *)(pb + lay->platform) = 2;                  /* OSPlatformId: VER_PLATFORM_WIN32_NT */
     u8 *pp = pb + 0x1000;
     *(u32 *)(pp + 0x00) = 0x400;
     *(u32 *)(pp + 0x04) = 0x400;
     *(u32 *)(pp + 0x08) = 1;                           /* normalized */
-    std_handles(p, a, (u64 *)(pp + 0x20));
-    *(u32 *)(pp + 0xA4) = a->si_flags;                 /* WindowFlags = STARTUPINFO.dwFlags */
-    *(u32 *)(pp + 0xA8) = a->show;                     /* ShowWindowFlags */
+    u64 std[3];
+    std_handles(p, a, std);
+    for (int i = 0; i < 3; i++) put_ptr(lay, pp + lay->std + i * lay->ptr, std[i]);
+    *(u32 *)(pp + lay->winflags) = a->si_flags;        /* WindowFlags = STARTUPINFO.dwFlags */
+    *(u32 *)(pp + lay->show) = a->show;                /* ShowWindowFlags */
     wchar *w = (wchar *)(pp + 0x400);
     u64 wva = peb + 0x1400;
-#define USTR(off, len) do { size_t l_ = (len); *(u16 *)(pp + off) = (u16)(l_ * 2); \
-        *(u16 *)(pp + off + 2) = (u16)(l_ * 2 + 2); *(u64 *)(pp + off + 8) = wva; w += l_ + 1; wva += (l_ + 1) * 2; } while (0)
+#define USTR(off, len) do { size_t l_ = (len); *(u16 *)(pp + (off)) = (u16)(l_ * 2); \
+        *(u16 *)(pp + (off) + 2) = (u16)(l_ * 2 + 2); put_ptr(lay, pp + (off) + lay->ptr, wva); w += l_ + 1; wva += (l_ + 1) * 2; } while (0)
     size_t cl = put_w(w, 262, p->cwd);
     if (!cl || w[cl - 1] != '\\') { w[cl++] = '\\'; w[cl] = 0; }
-    USTR(0x38, cl);                                    /* CurrentDirectory (with the final \) */
-    USTR(0x60, put_w(w, 261, p->path));                /* ImagePathName */
+    USTR(lay->cwd, cl);                                   /* CurrentDirectory (with the final \) */
+    USTR(lay->path, put_w(w, 261, p->path));               /* ImagePathName */
     if (a->wcmd) { memcpy(w, a->wcmd, clen * 2); w[clen] = 0; } else clen = put_w(w, clen + 1, cmdline);
-    USTR(0x70, clen);                                  /* CommandLine */
-    if (a->title) { memcpy(w, a->title, a->title_len * 2); USTR(0xB0, a->title_len); }     /* WindowTitle */
+    USTR(lay->cmd, clen);                                 /* CommandLine */
+    if (a->title) { memcpy(w, a->title, a->title_len * 2); USTR(lay->title, a->title_len); }     /* WindowTitle */
     wva = (wva + 15) & ~15ull;
     if (a->crt_len) {                                  /* RuntimeData (GetStartupInfo: lpReserved2) */
         memcpy(pb + (wva - peb), a->crt, a->crt_len);
-        *(u16 *)(pp + 0xE0) = *(u16 *)(pp + 0xE2) = (u16)a->crt_len;
-        *(u64 *)(pp + 0xE8) = wva;
+        *(u16 *)(pp + lay->runtime) = *(u16 *)(pp + lay->runtime + 2) = (u16)a->crt_len;
+        put_ptr(lay, pp + lay->runtime + lay->ptr, wva);
         wva = (wva + a->crt_len + 15) & ~15ull;
     }
     w = (wchar *)(pb + (wva - peb));
-    *(u64 *)(pp + 0x80) = wva;                         /* Environment */
-    *(u64 *)(pp + 0x3F0) = envlen * 2;                 /* EnvironmentSize */
+    put_ptr(lay, pp + lay->env, wva);                  /* Environment */
     if (a->env) memcpy(w, a->env, envlen * 2);
     else for (size_t i = 0; i < envlen; i++) w[i] = (u8)(kenv ? kenv[i] : default_env[i]);
+    if (p->wow != (a->creator && a->creator->wow)) envlen = wow_env(w, envlen, p->wow);
+    put_ptr(lay, pp + lay->envsize, envlen * 2);       /* EnvironmentSize */
     kfree(kenv);
     e = uvm_write(p, peb, pb, psize);
     kfree(pb);
@@ -698,6 +762,7 @@ int process_snapshot(kproc_info *out, int max)
         o->cpu_ms = p->cpu_ms;
         for (thread_t *t = p->threads; t; t = t->next_in_proc) { o->cpu_ms += t->cpu_ms; if ((u32)t->prio > o->prio) o->prio = (u32)t->prio; }
         o->handles = p->n_handles;
+        o->wow = (u32)p->wow;
         strncpy(o->name, p->name, sizeof o->name - 1);
         strncpy(o->path, p->path, sizeof o->path - 1);
         uvm_usage(p, &o->ws_pages, &o->commit_pages);
@@ -714,8 +779,8 @@ void process_list(void)
     for (process_t *p = all_procs; p; p = p->next) {
         u64 cpu = 0;
         for (thread_t *t = p->threads; t; t = t->next_in_proc) cpu += t->cpu_ms;
-        kprintf("  %-4u %7d  %7llu  %9llu  %s%s\n", p->pid, p->n_threads, cpu, (tick_ms() - p->start_ms) / 1000,
-                p->name, p->exiting ? " (ending)" : "");
+        kprintf("  %-4u %7d  %7llu  %9llu  %s%s%s\n", p->pid, p->n_threads, cpu, (tick_ms() - p->start_ms) / 1000,
+                p->name, p->wow ? " (32 bit)" : "", p->exiting ? " (ending)" : "");
     }
     spin_unlock_irqrestore(&proc_lock, f);
 }

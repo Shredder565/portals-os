@@ -273,7 +273,7 @@ static u32 WINAPI GetSystemDefaultLCID(void) { return locales[0].lcid; }
 static u16 WINAPI GetUserDefaultLangID(void) { return locales[my_index()].lcid; }
 u16 nls_ui_lang(void) { return locales[my_index()].lcid; }           /* rsrc.c */
 static u16 WINAPI GetUserDefaultUILanguage(void) { return nls_ui_lang(); }
-#define TEB_LOCALE (*(volatile u32 *)(teb() + 0x108))
+#define TEB_LOCALE (*(volatile u32 *)(teb() + ON64(0x108, 0xC4)))
 static u32 WINAPI GetThreadLocale(void) { u32 v = TEB_LOCALE; return v ? v : GetUserDefaultLCID(); }
 static BOOL WINAPI SetThreadLocale(u32 id) { LOC_ID(id); TEB_LOCALE = lcid_of(&l); return 1; }
 static u16 WINAPI SetThreadUILanguage(u16 v) { nls_loc l; if (v && nls_lcid(v, &l)) return v; return nls_ui_lang(); }
@@ -290,7 +290,7 @@ static int WINAPI ResolveLocaleName(const wchar *in, wchar *o, int n)
     if (!nls_find(in, &l) || l.inv) return give(o, n, "");
     return give(o, n, locales[l.i].name);
 }
-static BOOL WINAPI EnumSystemLocalesEx(BOOL (WINAPI *cb)(wchar *, u32, s64), u32 flags, s64 lp, void *r)
+static BOOL WINAPI EnumSystemLocalesEx(BOOL (WINAPI *cb)(wchar *, u32, sptr), u32 flags, sptr lp, void *r)
 {
     if (!cb || r) return nls_fail(E_PARAM);
     wchar w[16];
@@ -308,8 +308,8 @@ static BOOL WINAPI EnumSystemLocalesEx(BOOL (WINAPI *cb)(wchar *, u32, s64), u32
 }
 static BOOL WINAPI EnumSystemLocalesW(BOOL (WINAPI *cb)(wchar *), u32 f) { (void)f; if (!cb) return nls_fail(E_PARAM); for (int i = 0; i < N(locales); i++) { char b[12]; wchar w[12]; fmt_snprintf(b, 12, "%08X", locales[i].lcid); widen(w, b); if (!cb(w)) break; } return 1; }
 static BOOL WINAPI EnumSystemLocalesA(BOOL (WINAPI *cb)(char *), u32 f) { (void)f; if (!cb) return nls_fail(E_PARAM); for (int i = 0; i < N(locales); i++) { char b[12]; fmt_snprintf(b, 12, "%08X", locales[i].lcid); if (!cb(b)) break; } return 1; }
-static BOOL WINAPI EnumUILanguagesW(BOOL (WINAPI *cb)(wchar *, s64), u32 f, s64 lp) { if (!cb) return nls_fail(E_PARAM); char b[12]; wchar w[12]; if (f & 8) widen(w, "en-US"); else { fmt_snprintf(b, 12, "%04X", 0x409); widen(w, b); } cb(w, lp); return 1; }
-static BOOL WINAPI EnumUILanguagesA(BOOL (WINAPI *cb)(char *, s64), u32 f, s64 lp) { if (!cb) return nls_fail(E_PARAM); char b[12]; strcpy(b, f & 8 ? "en-US" : "0409"); cb(b, lp); return 1; }
+static BOOL WINAPI EnumUILanguagesW(BOOL (WINAPI *cb)(wchar *, sptr), u32 f, sptr lp) { if (!cb) return nls_fail(E_PARAM); char b[12]; wchar w[12]; if (f & 8) widen(w, "en-US"); else { fmt_snprintf(b, 12, "%04X", 0x409); widen(w, b); } cb(w, lp); return 1; }
+static BOOL WINAPI EnumUILanguagesA(BOOL (WINAPI *cb)(char *, sptr), u32 f, sptr lp) { if (!cb) return nls_fail(E_PARAM); char b[12]; strcpy(b, f & 8 ? "en-US" : "0409"); cb(b, lp); return 1; }
 static u32 WINAPI VerLanguageNameW(u32 id, wchar *o, u32 n)
 {
     nls_loc l;
@@ -503,10 +503,10 @@ static BOOL pictures(const nls_loc *l, void *cb, const u32 *types, int nt, int k
 static int date_types(u32 f, u32 t[4]) { if (f & 2) { t[0] = 0x20; t[1] = 0x80000020u; } else if (f & 8) { t[0] = 0x1006; t[1] = 0x80001006u; } else if (f & 0x80) { t[0] = t[1] = 0x78; } else { t[0] = 0x1F; t[1] = 0x8000001Fu; } return 2; }
 static BOOL WINAPI EnumDateFormatsW(void *cb, u32 id, u32 f) { u32 t[4]; LOC_ID(id); return pictures(&l, cb, t, date_types(f, t), 0, 0); }
 static BOOL WINAPI EnumDateFormatsExW(void *cb, u32 id, u32 f) { u32 t[4]; LOC_ID(id); return pictures(&l, cb, t, date_types(f, t), 1, 0); }
-static BOOL WINAPI EnumDateFormatsExEx(void *cb, const wchar *nm, u32 f, s64 lp) { u32 t[4]; LOC_NAME(nm); return pictures(&l, cb, t, date_types(f, t), 2, lp); }
+static BOOL WINAPI EnumDateFormatsExEx(void *cb, const wchar *nm, u32 f, sptr lp) { u32 t[4]; LOC_NAME(nm); return pictures(&l, cb, t, date_types(f, t), 2, lp); }
 static int time_types(u32 f, u32 t[4]) { u32 v = (f & 2) ? 0x79 : 0x1003; t[0] = v; t[1] = 0x80000000u | v; return 2; }
 static BOOL WINAPI EnumTimeFormatsW(void *cb, u32 id, u32 f) { u32 t[4]; LOC_ID(id); return pictures(&l, cb, t, time_types(f, t), 0, 0); }
-static BOOL WINAPI EnumTimeFormatsEx(void *cb, const wchar *nm, u32 f, s64 lp) { u32 t[4]; LOC_NAME(nm); return pictures(&l, cb, t, time_types(f, t), 3, lp); }
+static BOOL WINAPI EnumTimeFormatsEx(void *cb, const wchar *nm, u32 f, sptr lp) { u32 t[4]; LOC_NAME(nm); return pictures(&l, cb, t, time_types(f, t), 3, lp); }
 
 static int cal_info(const nls_loc *l, u32 cal, u32 type, wchar *o, int n, u32 *v)
 {
@@ -548,7 +548,7 @@ static BOOL enum_cal(const nls_loc *l, void *cb, u32 cal, u32 type, int kind, s6
 }
 static BOOL WINAPI EnumCalendarInfoW(void *cb, u32 id, u32 cal, u32 t) { LOC_ID(id); return enum_cal(&l, cb, cal, t, 0, 0); }
 static BOOL WINAPI EnumCalendarInfoExW(void *cb, u32 id, u32 cal, u32 t) { LOC_ID(id); return enum_cal(&l, cb, cal, t, 1, 0); }
-static BOOL WINAPI EnumCalendarInfoExEx(void *cb, const wchar *nm, u32 cal, const wchar *r, u32 t, s64 lp) { (void)r; LOC_NAME(nm); return enum_cal(&l, cb, cal, t, 2, lp); }
+static BOOL WINAPI EnumCalendarInfoExEx(void *cb, const wchar *nm, u32 cal, const wchar *r, u32 t, sptr lp) { (void)r; LOC_NAME(nm); return enum_cal(&l, cb, cal, t, 2, lp); }
 
 /* ---- numbers and money ---- */
 typedef struct { u32 digits, lzero, group; const wchar *dec, *thou; u32 neg; } numfmt;
@@ -732,7 +732,7 @@ static int map(const nls_loc *l, u32 f, const wchar *s, int n, wchar *o, int max
     }
     return max && out.n > max ? nls_fail(E_SMALL) : out.n;
 }
-static int WINAPI LCMapStringEx(const wchar *nm, u32 f, const wchar *s, int n, wchar *o, int max, void *vi, void *r, u64 sh)
+static int WINAPI LCMapStringEx(const wchar *nm, u32 f, const wchar *s, int n, wchar *o, int max, void *vi, void *r, uptr sh)
 {
     (void)vi; (void)r;
     nls_loc l;
@@ -762,7 +762,7 @@ static int compare(const nls_loc *l, u32 f, const wchar *a, int na, const wchar 
     if (nb < 0) nb = (int)wcslen(b);
     return nls_compare(l, f, a, na, b, nb);
 }
-static int WINAPI CompareStringEx(const wchar *nm, u32 f, const wchar *a, int na, const wchar *b, int nb, void *vi, void *r, u64 lp) { (void)vi; (void)r; (void)lp; LOC_NAME(nm); return compare(&l, f, a, na, b, nb); }
+static int WINAPI CompareStringEx(const wchar *nm, u32 f, const wchar *a, int na, const wchar *b, int nb, void *vi, void *r, uptr lp) { (void)vi; (void)r; (void)lp; LOC_NAME(nm); return compare(&l, f, a, na, b, nb); }
 static int WINAPI CompareStringW(u32 id, u32 f, const wchar *a, int na, const wchar *b, int nb) { LOC_ID(id); return compare(&l, f, a, na, b, nb); }
 static int WINAPI CompareStringA(u32 id, u32 f, const char *a, int na, const char *b, int nb)
 {
@@ -804,7 +804,7 @@ static int find(const nls_loc *l, u32 f, const wchar *s, int n, const wchar *v, 
     }
     return -1;
 }
-static int WINAPI FindNLSStringEx(const wchar *nm, u32 f, const wchar *s, int n, const wchar *v, int nv, int *found, void *vi, void *r, u64 h) { (void)vi; (void)r; (void)h; nls_loc l; if (!nls_find(nm, &l)) { nls_fail(E_PARAM); return -1; } return find(&l, f, s, n, v, nv, found); }
+static int WINAPI FindNLSStringEx(const wchar *nm, u32 f, const wchar *s, int n, const wchar *v, int nv, int *found, void *vi, void *r, uptr h) { (void)vi; (void)r; (void)h; nls_loc l; if (!nls_find(nm, &l)) { nls_fail(E_PARAM); return -1; } return find(&l, f, s, n, v, nv, found); }
 static int WINAPI FindNLSString(u32 id, u32 f, const wchar *s, int n, const wchar *v, int nv, int *found) { nls_loc l; if (!nls_lcid(id, &l)) { nls_fail(E_PARAM); return -1; } return find(&l, f, s, n, v, nv, found); }
 static int WINAPI FoldStringW(u32 f, const wchar *s, int n, wchar *o, int max)
 {

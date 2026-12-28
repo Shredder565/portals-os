@@ -503,13 +503,13 @@ static void layout(fdlg *d)
 }
 static void SetWindowPos_(HWND h, int x, int y, int cx, int cy)
 {
-    SYS(NtSetWindowPos, h, 0, (u64)(u32)x | (u64)(u32)y << 32, (u64)(u32)cx | (u64)(u32)cy << 32, 4 | 0x10);
+    SYS(NtSetWindowPos, h, 0, KA((u32)x) | KA((u32)y) << 32, KA((u32)cx) | KA((u32)cy) << 32, 4 | 0x10);
     deliver_sent();
 }
 
 static LRESULT WINAPI FileDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    fdlg *d = (fdlg *)SYS(NtGetLong, h, (u64)(s64)-21, 8);
+    fdlg *d = (fdlg *)SYS(NtGetLong, h, KA((s64)-21), 8);
     switch (msg) {
     case WM_ERASEBKGND: {
         RECT r;
@@ -603,7 +603,7 @@ int portals_file_dialog(pfd_params *p)
                           wx, wy, ww, wh, ow, NULL, NULL, NULL);
     if (!d.h) return 0;
     d.cw = cw; d.ch = ch;
-    SYS(NtSetLong, d.h, (u64)(s64)-21, &d, 8, 1);
+    SYS(NtSetLong, d.h, KA((s64)-21), &d, 8, 1);
     HWND h = d.h;
     d.up = CreateWindowExW(0, (const wchar *)L"BUTTON", (const wchar *)L"Up", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10, h, (HMENU)ID_UP, NULL, NULL);
     d.addr = CreateWindowExW(WS_EX_CLIENTEDGE, (const wchar *)L"EDIT", NULL, WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x80, 0, 0, 10, 10, h, (HMENU)ID_ADDR, NULL, NULL);
@@ -745,9 +745,9 @@ int portals_file_dialog(pfd_params *p)
     }
     if (owner_enabled && IsWindow(ow)) EnableWindow(ow, TRUE);
     p->filter_index = (int)send_msg(d.filter, 0x147, 0, 0) + 1;
-    if (IsWindow(h)) { SYS(NtSetLong, h, (u64)(s64)-21, 0, 8, 1); DestroyWindow(h); }
+    if (IsWindow(h)) { SYS(NtSetLong, h, KA((s64)-21), 0, 8, 1); DestroyWindow(h); }
     if (ow && IsWindow(ow)) { SYS(NtFocus, FOC_SETACTIVE, ow); deliver_sent(); }
-    if (quit) SYS(NtPostMessage, 0, WM_QUIT, (u64)(s64)quit_code, 0, 2);
+    if (quit) SYS(NtPostMessage, 0, WM_QUIT, KA((s64)quit_code), 0, 2);
     proc_free(d.e);
     if (d.il) { typedef BOOL (WINAPI *ild_fn)(void *); DLLFN(ild, "comctl32.dll", "ImageList_Destroy", ild_fn); if (ild) ild(d.il); }
     char ra[300];

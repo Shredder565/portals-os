@@ -153,13 +153,17 @@ static void irp_free(kirp *q)
     kfree(q);
 }
 
+/* IO_STATUS_BLOCK (and the beginning of OVERLAPPED) is two pointer-sized words: 32 bits each in a 32-bit program. */
+u32 iosb_word(process_t *p) { return p->wow ? 4 : 8; }
+
 /* Tell the program: status block, event, completion routine or port. at_once: rw itself finished it. */
 static void irp_report(kirp *q, u32 status, u64 info, int at_once)
 {
     if (q->iosb) {                                            /* the count first: a program may poll the status */
         u64 st = status;
-        uvm_copy(q->p, q->iosb + 8, &info, 8, 1);
-        uvm_copy(q->p, q->iosb, &st, 8, 1);
+        u32 w = iosb_word(q->p);
+        uvm_copy(q->p, q->iosb + w, &info, w, 1);
+        uvm_copy(q->p, q->iosb, &st, w, 1);
     }
     file_signal(q->file, 1);
     if (q->event) kevent_set(q->event);
@@ -196,7 +200,7 @@ static u64 sys_io(u64 ureq, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
     kevent_init(&q->wait, 1, 0);
     if (r.apc) { q->apc_thread = current_thread(); kobj_ref(&q->apc_thread->h); }
     if (r.event && !(q->event = (kevent_t *)handle_get(P(), r.event, OBJ_EVENT))) st = ST_INVALID_HANDLE;
-    if (!st && r.iosb && !user_ok((void *)r.iosb, 16, 1)) st = ST_ACCESS_VIOLATION;
+    if (!st && r.iosb && !user_ok((void *)r.iosb, 2 * iosb_word(P()), 1)) st = ST_ACCESS_VIOLATION;
     if (!st && r.len && r.op < KIO_LISTEN && !user_ok((void *)r.buf, r.len < 4096 ? r.len : 1, r.op == KIO_READ)) st = ST_ACCESS_VIOLATION;   /* (all of it: when it is copied) */
     if (st) { irp_free(q); kobj_unref(&o->h); return st; }
     if (q->event) kevent_reset(q->event);
@@ -215,7 +219,7 @@ static u64 sys_io(u64 ureq, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
     }
     if (st != ST_PENDING) {
         if ((st >> 30) != 3) irp_report(q, st, q->info, 1);   /* an error is only returned */
-        else if (sync && q->iosb) { u64 v[2] = { st, q->info }; copy_to_user((void *)q->iosb, v, 16); }
+        else if (sync && q->iosb) { u32 w = iosb_word(q->p); u64 s = st; copy_to_user((void *)q->iosb, &s, w); copy_to_user((void *)(q->iosb + w), &q->info, w); }
         if (o->async) file_signal(o, 1);
         irp_free(q);
     }
@@ -404,13 +408,18 @@ static u64 sys_alert(u64 op, u64 a, u64 timeout, u64 a4, u64 a5, u64 a6)
 #define CTX_INTEGER 2
 #define CTX_SEGMENTS 4
 #define CTX_FLOAT   8
+void wow_context_get(thread_t *t, CONTEXT32 *c);          /* wow.c */
+void wow_context_set(thread_t *t, const CONTEXT32 *c);
 static u64 sys_context(u64 h, u64 set, u64 uctx, u64 a4, u64 a5, u64 a6)
 {
     (void)a4; (void)a5; (void)a6;
     thread_t *t = (thread_t *)handle_get(P(), h, OBJ_THREAD);
     if (!t) return ST_INVALID_HANDLE;
     CONTEXT_ *c = kmalloc(sizeof *c);
-    u32 r = !c ? ST_NO_MEMORY : copy_from_user(c, (void *)uctx, sizeof *c) ? ST_ACCESS_VIOLATION : !(handle_access(P(), h) & (set ? 0x10 : 0x8)) ? ST_ACCESS_DENIED : 0;
+    int w32 = (set & 2) != 0;
+    size_t csize = w32 ? sizeof(CONTEXT32) : sizeof *c;
+    set &= 1;
+    u32 r = !c ? ST_NO_MEMORY : copy_from_user(c, (void *)uctx, csize) ? ST_ACCESS_VIOLATION : !(handle_access(P(), h) & (set ? 0x10 : 0x8)) ? ST_ACCESS_DENIED : 0;
     u64 end = tick_ms() + 1000, fl = 0;
     int spins = 0;
     /* A suspended thread stops on its way back to user mode (sched.c user_return_work); one that waits
@@ -426,7 +435,10 @@ static u64 sys_context(u64 h, u64 set, u64 uctx, u64 a4, u64 a5, u64 a6)
         intr_frame *f = t->uframe;
         u8 *fx = t->ufx ? t->ufx : t->fpu;
         u32 fl2 = c->ContextFlags;
-        if (t->state == T_DEAD || !f || !t->proc) r = ST_INVALID_PARAM;
+        if (t->state == T_DEAD || !f || !t->proc || t->proc->wow != w32) r = ST_INVALID_PARAM;
+        else if (w32 && f->cs != USER_CS32) r = 0xC0000001u;  /* it is in 64-bit code of its own */
+        else if (w32 && set) wow_context_set(t, (const CONTEXT32 *)c);
+        else if (w32) wow_context_get(t, (CONTEXT32 *)c);
         else if (!set) {
             if (fl2 & CTX_CONTROL) { c->Rip = f->rip; c->Rsp = f->rsp; c->EFlags = (u32)f->rflags; c->SegCs = USER_CS; c->SegSs = USER_SS; }
             if (fl2 & CTX_INTEGER) {
@@ -451,7 +463,7 @@ static u64 sys_context(u64 h, u64 set, u64 uctx, u64 a4, u64 a5, u64 a6)
         spin_unlock_irqrestore(&sched_lock, fl);
     }
     kobj_unref(&t->h);
-    if (!r && !set && copy_to_user((void *)uctx, c, sizeof *c)) r = ST_ACCESS_VIOLATION;
+    if (!r && !set && copy_to_user((void *)uctx, c, csize)) r = ST_ACCESS_VIOLATION;
     kfree(c);
     return r;
 }
@@ -493,6 +505,7 @@ static u64 sys_object(u64 h, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6)
     if (!o) return 0;
     u64 r = (u64)o->type << 32 | 1;
     if (o->type == OBJ_EXT && ((kobj_ext *)o)->destroy == null_destroy) r |= 2;     /* the null device */
+    if (o->type == OBJ_PROCESS && ((process_t *)o)->wow) r |= 4;
     kobj_unref(o);
     return r;
 }
@@ -519,6 +532,13 @@ static u64 sys_times(u64 h, u64 uout, u64 a3, u64 a4, u64 a5, u64 a6)
 
 /* ---- memory of processes --------------------------------------------------------------------------- */
 int image_path_at(process_t *p, u64 addr, char *out, size_t n);
+/* An address the caller names in process p: the addresses of a 32-bit program are WOW_BASE + a for the kernel, and the
+ * two processes need not be of the same kind. */
+static u64 there(process_t *p, u64 a)
+{
+    if (p->wow && !(a >> 32)) return WOW_BASE + a;
+    return P()->wow && !p->wow && a >= WOW_BASE && a < WOW_END ? a - WOW_BASE : a;
+}
 static u64 sys_memory(u64 h, u64 op, u64 a, u64 b, u64 c, u64 d)
 {
     static const u32 need[] = { 0x10, 0x20, 0x8, 0x8, 0x8, 0x400, 0x400 };       /* PROCESS_VM_READ, VM_WRITE, VM_OPERATION, QUERY_INFORMATION */
@@ -528,7 +548,9 @@ static u64 sys_memory(u64 h, u64 op, u64 a, u64 b, u64 c, u64 d)
     u32 acc = handle_access(P(), h), r = 0;
     if (!(acc & need[op]) && !(op >= KM_QUERY && (acc & 0x1000))) r = ST_ACCESS_DENIED;
     else if (p->exiting && p != P()) r = 0xC000010Au;          /* STATUS_PROCESS_IS_TERMINATING */
-    else switch (op) {
+    else if (op != KM_ALLOC) a = there(p, a);
+    if (r) { kobj_unref(&p->h); return r; }
+    switch (op) {
     case KM_READ: case KM_WRITE: {
         u8 *k = kmalloc(16384);
         if (!k) { r = ST_NO_MEMORY; break; }
@@ -545,11 +567,12 @@ static u64 sys_memory(u64 h, u64 op, u64 a, u64 b, u64 c, u64 d)
     case KM_ALLOC: {
         u64 at;
         if (copy_from_user(&at, (void *)a, 8)) { r = ST_ACCESS_VIOLATION; break; }
+        if (at) at = there(p, at);
         u32 type = (u32)c;
         if (!at && (type & MEM_COMMIT)) type |= MEM_RESERVE;
         at = uvm_alloc(p, at, b, type, (u32)d, MEM_PRIVATE);
         if (!at) r = ST_NO_MEMORY;
-        else if (copy_to_user((void *)a, &at, 8)) r = ST_ACCESS_VIOLATION;
+        else { if (p->wow && !P()->wow) at -= WOW_BASE; if (copy_to_user((void *)a, &at, 8)) r = ST_ACCESS_VIOLATION; }
         break;
     }
     case KM_FREE: if (uvm_free(p, a, b, (u32)c) < 0) r = ST_INVALID_PARAM; break;
@@ -562,7 +585,9 @@ static u64 sys_memory(u64 h, u64 op, u64 a, u64 b, u64 c, u64 d)
     case KM_QUERY: {
         u8 m[48];
         if (uvm_query(p, a, m) < 0) r = ST_INVALID_PARAM;
-        else if (copy_to_user((void *)b, m, sizeof m)) r = ST_ACCESS_VIOLATION;
+        else if (p->wow && !P()->wow) { *(u64 *)m -= WOW_BASE; if (*(u64 *)(m + 8)) *(u64 *)(m + 8) -= WOW_BASE; }
+        if (r) break;
+        if (copy_to_user((void *)b, m, sizeof m)) r = ST_ACCESS_VIOLATION;
         break;
     }
     case KM_PATH: {

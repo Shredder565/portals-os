@@ -42,8 +42,12 @@ typedef long HRESULT_;
 typedef HRESULT_ (WINAPI *TDCALLBACK)(HWND, UINT, WPARAM, LPARAM, LONG_PTR);
 
 /* TASKDIALOGCONFIG and TASKDIALOG_BUTTON are packed (pshpack1) */
-static u32 rd32(const u8 *p, int o) { u32 v; memcpy(&v, p + o, 4); return v; }
-static u64 rd64(const u8 *p, int o) { u64 v; memcpy(&v, p + o, 8); return v; }
+typedef struct __attribute__((packed)) { int id; const void *text; } TDBUTTON;
+typedef struct __attribute__((packed)) {
+    UINT cb; HWND owner; HINSTANCE inst; DWORD flags, common; const void *title, *icon, *main, *content; UINT ncb; const TDBUTTON *cbtn; int defbtn;
+    UINT nrb; const TDBUTTON *rbtn; int defradio; const void *vtext, *expanded, *open_text, *closed_text, *footer_icon, *footer; TDCALLBACK cb_; LONG_PTR cbdata; UINT width;
+} TDCONFIG;
+_Static_assert(sizeof(TDCONFIG) == ON64(160, 96), "TASKDIALOGCONFIG");
 
 typedef struct {
     int result, radio, verify, done;
@@ -81,7 +85,7 @@ static void td_click(HWND h, td_t *t, int id)
 
 static LRESULT WINAPI TaskDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    td_t *t = (td_t *)SYS(NtGetLong, h, (u64)(s64)-21, 8);
+    td_t *t = (td_t *)SYS(NtGetLong, h, KA((s64)-21), 8);
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
@@ -138,30 +142,30 @@ static int text_height(HDC dc, const wchar *s, int w, RECT *out)
 
 int WINAPI TaskDialogIndirect(const void *cfg, int *button, int *radio_out, BOOL *verify_out)
 {
-    const u8 *c = cfg;
-    if (!c || rd32(c, 0) < 160) return (int)0x80070057;
+    const TDCONFIG *c = cfg;
+    if (!c || c->cb < sizeof *c) return (int)0x80070057;
     proc_flush_stdout();
     ctl_register_classes();
     static int reg;
     if (!reg) { reg = 1; cc_register((const wchar *)L"PortalsTaskDialog", TaskDlgProc, 0, 32512); }
-    HWND owner = (HWND)rd64(c, 4);
-    HINSTANCE inst = (HINSTANCE)rd64(c, 12);
-    DWORD flags = rd32(c, 20), common = rd32(c, 24);
+    HWND owner = (HWND)c->owner;
+    HINSTANCE inst = (HINSTANCE)c->inst;
+    DWORD flags = c->flags, common = c->common;
     td_t t;
     memset(&t, 0, sizeof t);
-    wchar *title = td_str(inst, (const void *)rd64(c, 28));
-    const void *icon = (const void *)rd64(c, 36);
-    t.main = td_str(inst, (const void *)rd64(c, 44));
-    t.content = td_str(inst, (const void *)rd64(c, 52));
-    UINT ncb = rd32(c, 60);
-    const u8 *cbtn = (const u8 *)rd64(c, 64);
-    int defbtn = (int)rd32(c, 72);
-    UINT nrb = rd32(c, 76);
-    const u8 *rbtn = (const u8 *)rd64(c, 80);
-    int defradio = (int)rd32(c, 88);
-    wchar *vtext = td_str(inst, (const void *)rd64(c, 92));
-    t.footer = td_str(inst, (const void *)rd64(c, 132));
-    t.cb = (TDCALLBACK)rd64(c, 140); t.cbdata = (LONG_PTR)rd64(c, 148);
+    wchar *title = td_str(inst, c->title);
+    const void *icon = c->icon;
+    t.main = td_str(inst, c->main);
+    t.content = td_str(inst, c->content);
+    UINT ncb = c->ncb;
+    const TDBUTTON *cbtn = c->cbtn;
+    int defbtn = (int)c->defbtn;
+    UINT nrb = c->nrb;
+    const TDBUTTON *rbtn = c->rbtn;
+    int defradio = (int)c->defradio;
+    wchar *vtext = td_str(inst, c->vtext);
+    t.footer = td_str(inst, c->footer);
+    t.cb = (TDCALLBACK)c->cb_; t.cbdata = (LONG_PTR)c->cbdata;
     t.allow_cancel = (flags & TDF_ALLOW_DIALOG_CANCELLATION) || (common & TDCBF_CANCEL);
     long ic = (long)(LONG_PTR)icon;
     t.icon = !icon ? -1 : ic == -1 ? ICON_WARN : ic == -2 ? ICON_ERROR : ic == -3 ? ICON_INFO : ic == -4 ? ICON_QUESTION :
@@ -171,7 +175,7 @@ int WINAPI TaskDialogIndirect(const void *cfg, int *button, int *radio_out, BOOL
     /* buttons: custom first, then the common ones (Windows' order) */
     wchar *labels[16];
     int nb = 0;
-    for (UINT i = 0; i < ncb && nb < 16 && cbtn; i++) { t.ids[nb] = (int)rd32(cbtn, (int)i * 12); labels[nb] = td_str(inst, (const void *)rd64(cbtn, (int)i * 12 + 4)); nb++; }
+    for (UINT i = 0; i < ncb && nb < 16 && cbtn; i++) { t.ids[nb] = cbtn[i].id; labels[nb] = td_str(inst, cbtn[i].text); nb++; }
     int ncustom = nb;
     static const struct { DWORD f; int id; const char *name; } cm[] = {
         { TDCBF_OK, 1, "OK" }, { TDCBF_YES, 6, "Yes" }, { TDCBF_NO, 7, "No" }, { TDCBF_RETRY, 4, "Retry" }, { TDCBF_CANCEL, 2, "Cancel" }, { TDCBF_CLOSE, 8, "Close" },
@@ -229,7 +233,7 @@ int WINAPI TaskDialogIndirect(const void *cfg, int *button, int *radio_out, BOOL
     HWND dlg = CreateWindowExW(0, (const wchar *)L"PortalsTaskDialog", title ? title : (const wchar *)L"", WS_POPUP | WS_CAPTION | WS_SYSMENU,
                                wx, wy, ww, wh, ow, NULL, inst, NULL);
     if (!dlg) return (int)0x80004005;
-    SYS(NtSetLong, dlg, (u64)(s64)-21, &t, 8, 1);
+    SYS(NtSetLong, dlg, KA((s64)-21), &t, 8, 1);
     HWND first = NULL;
     int bx = cw - 24 - row_buttons * 108 + 8, li = 0;
     for (int i = 0; i < nb; i++) {
@@ -246,8 +250,8 @@ int WINAPI TaskDialogIndirect(const void *cfg, int *button, int *radio_out, BOOL
         if (def) first = t.buttons[i];
     }
     for (UINT i = 0; i < nrb && i < 16 && rbtn; i++) {
-        wchar *lbl = td_str(inst, (const void *)rd64(rbtn, (int)i * 12 + 4));
-        t.rids[i] = (int)rd32(rbtn, (int)i * 12);
+        wchar *lbl = td_str(inst, rbtn[i].text);
+        t.rids[i] = rbtn[i].id;
         t.radios[i] = CreateWindowExW(0, (const wchar *)L"BUTTON", lbl, WS_CHILD | WS_VISIBLE | WS_TABSTOP | 9 /* BS_AUTORADIOBUTTON */,
                                       tx, radio_y + (int)i * 28, tw, 24, dlg, (HMENU)(ULONG_PTR)(ID_RADIO0 + i), NULL, NULL);
         proc_free(lbl);
@@ -304,9 +308,9 @@ int WINAPI TaskDialogIndirect(const void *cfg, int *button, int *radio_out, BOOL
     }
     td_notify(dlg, &t, TDN_DESTROYED, 0, 0);
     if (owner_was_enabled && IsWindow(ow)) EnableWindow(ow, TRUE);
-    if (IsWindow(dlg)) { SYS(NtSetLong, dlg, (u64)(s64)-21, 0, 8, 1); DestroyWindow(dlg); }
+    if (IsWindow(dlg)) { SYS(NtSetLong, dlg, KA((s64)-21), 0, 8, 1); DestroyWindow(dlg); }
     if (ow && IsWindow(ow)) { SYS(NtFocus, FOC_SETACTIVE, ow); deliver_sent(); }
-    if (quit) SYS(NtPostMessage, 0, WM_QUIT, (u64)(s64)quit_code, 0, 2);
+    if (quit) SYS(NtPostMessage, 0, WM_QUIT, KA((s64)quit_code), 0, 2);
     int res = t.done ? t.result : (t.allow_cancel ? 2 : t.ids[0]);
     gui_log("[gui] TaskDialog closed: button %d radio %d verification %d\n", res, t.radio, t.verify);
     if (button) *button = res;

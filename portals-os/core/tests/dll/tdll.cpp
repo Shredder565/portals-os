@@ -17,7 +17,12 @@ extern "C" unsigned int _tls_index;
 __attribute__((section(".tls$BBB"))) int tls_value = 100;
 static int *tls_ptr(void)
 {
-    char **arr = (char **)__readgsqword(0x58);
+    char **arr = 
+#ifdef _WIN64
+        (char **)__readgsqword(0x58);
+#else
+        (char **)__readfsdword(0x2C);
+#endif
     return (int *)(arr[_tls_index] + ((char *)&tls_value - &_tls_start));
 }
 

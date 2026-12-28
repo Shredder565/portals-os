@@ -340,13 +340,14 @@ static BOOL WINAPI CertGetEnhancedKeyUsage(const void *p, DWORD flags, void *out
             memcpy(t + tl, one, (size_t)k + 1); off[n++] = tl; tl += (DWORD)k + 1;
         }
     }
-    DWORD want = 16 + n * 8 + tl;
+    enum { P = sizeof(void *) };
+    DWORD want = 2 * P + n * P + tl;
     if (!out) { *len = want; w32_set_error(ns ? 0 : 0x80092004); return TRUE; }
     if (*len < want) { *len = want; w32_set_error(ERROR_MORE_DATA); return FALSE; }
     u8 *o = out;
-    *(DWORD *)o = n; *(char ***)(o + 8) = (char **)(o + 16);
-    for (DWORD i = 0; i < n; i++) ((char **)(o + 16))[i] = (char *)o + 16 + n * 8 + off[i];
-    memcpy(o + 16 + n * 8, t, tl);
+    *(DWORD *)o = n; ((char ***)o)[1] = (char **)(o + 2 * P);
+    for (DWORD i = 0; i < n; i++) ((char **)(o + 2 * P))[i] = (char *)o + 2 * P + n * P + off[i];
+    memcpy(o + 2 * P + n * P, t, tl);
     *len = want;
     w32_set_error(ns ? 0 : 0x80092004);          /* no usage at all: good for everything */
     return TRUE;
@@ -574,10 +575,10 @@ static void *open_system(const char *name, DWORD flags)
     return s;
 }
 
-static void *WINAPI CertOpenStore(const char *prov, DWORD enc, u64 hprov, DWORD flags, const void *para)
+static void *WINAPI CertOpenStore(const char *prov, DWORD enc, uptr hprov, DWORD flags, const void *para)
 {
     (void)enc; (void)hprov;
-    if ((u64)prov > 0xFFFF)                       /* the providers have names, too */
+    if ((uptr)prov > 0xFFFF)                       /* the providers have names, too */
         prov = !strcmp(prov, "Memory") ? CERT_STORE_PROV_MEMORY : !strcmp(prov, "Collection") ? CERT_STORE_PROV_COLLECTION :
                !strcmp(prov, "System") || !strcmp(prov, "SystemW") ? CERT_STORE_PROV_SYSTEM_W : !strcmp(prov, "SystemA") ? CERT_STORE_PROV_SYSTEM_A : (const char *)0;
     if (prov == CERT_STORE_PROV_MEMORY || prov == CERT_STORE_PROV_COLLECTION) {
@@ -605,7 +606,7 @@ static void *WINAPI CertOpenStore(const char *prov, DWORD enc, u64 hprov, DWORD 
     return open_system(name, flags);
 }
 
-static void *WINAPI CertOpenSystemStoreW(u64 prov, const wchar *name)
+static void *WINAPI CertOpenSystemStoreW(uptr prov, const wchar *name)
 {
     (void)prov;
     char n[64];
@@ -614,7 +615,7 @@ static void *WINAPI CertOpenSystemStoreW(u64 prov, const wchar *name)
     n[i] = 0;
     return open_system(n, CERT_SYSTEM_STORE_CURRENT_USER);
 }
-static void *WINAPI CertOpenSystemStoreA(u64 prov, const char *name) { (void)prov; return open_system(name ? name : "", CERT_SYSTEM_STORE_CURRENT_USER); }
+static void *WINAPI CertOpenSystemStoreA(uptr prov, const char *name) { (void)prov; return open_system(name ? name : "", CERT_SYSTEM_STORE_CURRENT_USER); }
 
 static BOOL WINAPI CertCloseStore(void *h, DWORD flags)
 {
@@ -1026,7 +1027,7 @@ static BOOL WINAPI CertCreateCertificateChainEngine(const u8 *cfg, void **out)
 }
 static void WINAPI CertFreeCertificateChainEngine(engine_t *e)
 {
-    if ((u64)e < 0x10000 || e->magic != ENGINE_MAGIC) return;
+    if ((uptr)e < 0x10000 || e->magic != ENGINE_MAGIC) return;
     e->magic = 0;
     x509_store_free(&e->roots);
     proc_free(e);
@@ -1036,11 +1037,11 @@ static BOOL WINAPI CertGetCertificateChain(void *engine, const void *pcert, cons
                                            const void *para, DWORD flags, void *reserved, const void **out)
 {
     (void)reserved;
-    engine_t *eng = (u64)engine >= 0x10000 && ((engine_t *)engine)->magic == ENGINE_MAGIC ? engine : NULL;
+    engine_t *eng = (uptr)engine >= 0x10000 && ((engine_t *)engine)->magic == ENGINE_MAGIC ? engine : NULL;
     int purpose = X509_PURPOSE_SERVER;            /* CERT_CHAIN_PARA.RequestedUsage: { type, count, OIDs } */
     if (para && *(const DWORD *)para >= 32 && *(const DWORD *)((const u8 *)para + 16)) {
         char *const *o = *(char *const *const *)((const u8 *)para + 24);
-        if (o && (u64)o[0] > 0xFFFF && !strcmp(o[0], "1.3.6.1.5.5.7.3.2")) purpose = X509_PURPOSE_CLIENT;
+        if (o && (uptr)o[0] > 0xFFFF && !strcmp(o[0], "1.3.6.1.5.5.7.3.2")) purpose = X509_PURPOSE_CLIENT;
     }
     cctx *c = as_ctx(pcert);
     if (out) *out = NULL;
@@ -1305,7 +1306,7 @@ static BOOL WINAPI PFXVerifyPassword(const BLOB *b, const wchar *pw, DWORD flags
 }
 
 /* an NCRYPT key handle (there are no CryptoAPI containers): CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG or stronger must be there */
-static BOOL WINAPI CryptAcquireCertificatePrivateKey(const void *p, DWORD flags, void *para, u64 *h, DWORD *spec, BOOL *mine)
+static BOOL WINAPI CryptAcquireCertificatePrivateKey(const void *p, DWORD flags, void *para, uptr *h, DWORD *spec, BOOL *mine)
 {
     (void)para;
     if (!as_ctx(p) || !h) { w32_set_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1467,7 +1468,24 @@ static BOOL WINAPI CryptBinaryToStringW(const u8 *b, DWORD n, DWORD f, wchar *ou
 
 /* ---- exports --------------------------------------------------------------------------------------- */
 #define E(n) { #n, (void *)n }
+/* Signed files and messages (PKCS #7 of Authenticode, S/MIME): not taken apart here; they answer as for a file without one. */
+static BOOL WINAPI CryptQueryObject(DWORD type, const void *obj, DWORD want, DWORD fmt, DWORD flags, DWORD *enc, DWORD *ct, DWORD *ft, void **store, void **msg, const void **ctx)
+{
+    (void)type; (void)obj; (void)want; (void)fmt; (void)flags;
+    if (enc) *enc = 0;
+    if (ct) *ct = 0;
+    if (ft) *ft = 0;
+    if (store) *store = NULL;
+    if (msg) *msg = NULL;
+    if (ctx) *ctx = NULL;
+    w32_set_error(0x80092009);                   /* CRYPT_E_NO_MATCH */
+    return FALSE;
+}
+static BOOL WINAPI CryptMsgGetParam(void *m, DWORD type, DWORD i, void *d, DWORD *n) { (void)m; (void)type; (void)i; (void)d; (void)n; w32_set_error(0x80091005); return FALSE; }     /* CRYPT_E_INVALID_MSG_TYPE */
+static BOOL WINAPI CryptMsgClose(void *m) { (void)m; return TRUE; }
+
 static const export_t crypt32_exports[] = {
+    E(CryptQueryObject), E(CryptMsgGetParam), E(CryptMsgClose),
     E(CertCreateCertificateContext), E(CertDuplicateCertificateContext), E(CertFreeCertificateContext),
     E(CertGetCertificateContextProperty), E(CertSetCertificateContextProperty), E(CertEnumCertificateContextProperties), E(CertGetEnhancedKeyUsage), E(CertVerifyTimeValidity), E(CertCompareCertificate), E(CertCompareCertificateName),
     E(CertOpenStore), E(CertOpenSystemStoreW), E(CertOpenSystemStoreA), E(CertCloseStore), E(CertDuplicateStore),

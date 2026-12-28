@@ -317,6 +317,16 @@ static void build_page_tables(void)
     kernel_pml4[(MMIO_BASE >> 39) & 511] = page_alloc(1) | PTE_P | PTE_W;
 }
 
+/* The entry code of arch.S once more, in the upper half (read and execute): 32-bit processes run without the lower one. */
+static void map_entry(void)
+{
+    for (u64 o = 0; o < (u64)(entry_text_end - entry_text_start); o += PAGE_SIZE) {
+        u64 *e = walk(kernel_pml4, KENTRY_BASE + o, 1, PTE_P | PTE_W);
+        if (!e) panic("out of memory for page tables");
+        *e = ((u64)entry_text_start + o) | PTE_P;
+    }
+}
+
 /* ---- KUSER_SHARED_DATA at 0x7FFE0000 (kuser.c fills it) -------------------------------
  * The address lies in the kernel's identity map (user space starts at
  * user_min >= 4 GB), so every process gets its own view of 1..2 GB: one
@@ -408,9 +418,11 @@ void mm_init(void)
     vm_protect(0, PAGE_SIZE, 0);                          /* NULL pointers fault */
     enable_write_combining();
     kuser_map_init();
+    map_entry();
     __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
     kprintf("[portals] memory: %llu MB usable, identity map %llu GB, direct map %llu MB%s\n",
             (u64)total_count * PAGE_SIZE >> 20, ident_top >> 30, ram_top >> 20, nx_bit ? " (no-execute on)" : "");
+    cpu_high();
 }
 
 void mm_release_boot_memory(void)
@@ -435,15 +447,49 @@ void kstack_free(void *base, size_t pages)
 }
 
 /* ---- user address spaces ------------------------------------------------- */
-u64 *as_create(void)
+/* 32-bit processes. Their code needs its memory below 4 GB, where the kernel has its identity map. So they have a second set
+ * of upper tables, which the CPU uses only while their code runs (arch.S changes CR3 on the way in and out):
+ *
+ *     the kernel's view (p->pml4)            the program's view (p->pml4_user)
+ *     0 .. ident_top    identity map         0 .. 4 GB     the program
+ *     WOW_BASE .. +4 GB the program          nothing else below the kernel's half
+ *     the upper half                         the upper half
+ *
+ * Both reach the program through the same table (the PDPT), so there is one set of entries to keep, and a user address is
+ * a user address above user_min for all of the kernel, checked as ever. The other view's translations are gone from a TLB as soon as
+ * its CPU enters the kernel (no page is global, there are no PCIDs), so a shootdown needs nothing more. */
+u64 *as_create(int wow, u64 **user_pml4)
 {
-    u64 *pml4 = (u64 *)page_alloc(1), *pdpt = (u64 *)page_alloc(1);
-    if (!pml4 || !pdpt) { if (pml4) page_free((u64)pml4, 1); if (pdpt) page_free((u64)pdpt, 1); return NULL; }
+    u64 *pml4 = (u64 *)page_alloc(1), *pdpt = (u64 *)page_alloc(1), *low = wow ? (u64 *)page_alloc(1) : NULL, *user = wow ? (u64 *)page_alloc(1) : NULL;
+    if (!pml4 || !pdpt || (wow && (!low || !user))) {
+        if (pml4) page_free((u64)pml4, 1);
+        if (pdpt) page_free((u64)pdpt, 1);
+        if (low) page_free((u64)low, 1);
+        if (user) page_free((u64)user, 1);
+        return NULL;
+    }
     for (int i = 256; i < 512; i++) pml4[i] = kernel_pml4[i];
     for (u64 g = 0; g < ident_top >> 30; g++) pdpt[g] = kpdpt[g];      /* the identity map, supervisor */
     if (user_pd1) pdpt[1] = (u64)user_pd1 | PTE_P | PTE_W | PTE_U;    /* KUSER_SHARED_DATA */
     pml4[0] = (u64)pdpt | PTE_P | PTE_W | PTE_U;
+    if (wow) {
+        for (int i = 256; i < 512; i++) user[i] = kernel_pml4[i];
+        user[0] = pml4[(WOW_BASE >> 39) & 511] = (u64)low | PTE_P | PTE_W | PTE_U;
+        *user_pml4 = user;
+    }
     return pml4;
+}
+
+/* A 32-bit process: KUSER_SHARED_DATA at its 0x7FFE0000, as a view page (its frame is nobody's to free, and it never
+ * becomes writable: there is no section behind it that would bring a writable page). */
+int as_map_kuser(process_t *p)
+{
+    u64 a = uvm_alloc(p, WOW_BASE + 0x7FFE0000ull, PAGE_SIZE, MEM_RESERVE | MEM_COMMIT, 0x02, MEM_MAPPED);
+    u64 f = spin_lock_irqsave(&p->lock);
+    u64 *e = a ? walk(p->pml4, a, 0, 0) : NULL;
+    if (e) *e |= virt_to_phys(kuser_page) | SW_FRAME | PTE_P;
+    spin_unlock_irqrestore(&p->lock, f);
+    return e ? 0 : -1;
 }
 
 void as_switch(u64 *pml4)
@@ -455,14 +501,14 @@ void as_switch(u64 *pml4)
 
 void as_destroy(process_t *p)
 {
-    u64 *pml4 = p->pml4;
+    u64 *pml4 = p->pml4, *user = p->pml4_user;
     if (!pml4) return;
     if (mmview_exit) mmview_exit(p);                   /* views write back and let go of their sections */
     image_exit(p);
     /* Another process may be looking at this one through a handle (under p->lock): from here on it finds nothing. */
     u64 pf = spin_lock_irqsave(&p->lock);
     vad_t *vads = p->vads;
-    p->pml4 = NULL;
+    p->pml4 = p->pml4_user = NULL;
     p->vads = NULL;
     spin_unlock_irqrestore(&p->lock, pf);
     for (int i = 0; i < 256; i++) {
@@ -488,6 +534,7 @@ void as_destroy(process_t *p)
         page_free((u64)pdpt, 1);
     }
     page_free((u64)pml4, 1);
+    if (user) page_free((u64)user, 1);                 /* (what it leads to went with the other) */
     while (vads) { vad_t *v = vads; vads = v->next; kfree(v); }
 }
 
@@ -575,9 +622,14 @@ static vad_t *vad_find(process_t *p, u64 a)
     return NULL;
 }
 
+/* 32-bit programs: nothing from the shared page of the kernel (0x7FFE0000) to 2 GB - Windows keeps that free, and user32's
+ * standard cursors are numbers in it - and nothing below 2 MB that did not ask to be there: small numbers are handles. */
+#define WOW_HOLE     (WOW_BASE + 0x7FFE0000ull)
+#define WOW_HOLE_END (WOW_BASE + 0x80000000ull)
 static int range_free(process_t *p, u64 base, u64 size)
 {
-    if (base < user_min || base + size > USER_TOP || base + size < base) return 0;
+    if (base < p->va_min || base + size > p->va_max || base + size < base) return 0;
+    if (p->wow && base < WOW_HOLE_END && base + size > WOW_HOLE && (base != WOW_HOLE || size != PAGE_SIZE)) return 0;      /* (as_map_kuser) */
     for (vad_t *v = p->vads; v; v = v->next)
         if (base < v->base + v->size && v->base < base + size) return 0;
     return 1;
@@ -593,12 +645,19 @@ static void vad_insert(process_t *p, vad_t *n)
 
 static u64 find_gap(process_t *p, u64 size)
 {
-    u64 a = user_min;
+    u64 a = p->wow ? WOW_BASE + 0x200000 : p->va_min;
     for (vad_t *v = p->vads; v; v = v->next) {
         if (v->base >= a + size) break;
         if (v->base + v->size > a) a = (v->base + v->size + 0xFFFF) & ~0xFFFFull;
     }
-    return a + size <= USER_TOP ? a : 0;
+    if (p->wow && a < WOW_HOLE_END && a + size > WOW_HOLE) {
+        a = WOW_HOLE_END;
+        for (vad_t *v = p->vads; v; v = v->next) {
+            if (v->base >= a + size) break;
+            if (v->base + v->size > a) a = (v->base + v->size + 0xFFFF) & ~0xFFFFull;
+        }
+    }
+    return a + size <= p->va_max ? a : 0;
 }
 
 /* Commit [a, end) with these rights (or change them); pages keep their contents. The pages must
@@ -639,6 +698,7 @@ static int decommit(process_t *p, u64 a, u64 end, frame_list *fl);
 
 u64 uvm_alloc(process_t *p, u64 addr, u64 size, u32 type, u32 prot, u32 memtype)
 {
+    addr = uaddr(p, addr);
     u64 bits;
     if (!size || size > USER_TOP || addr > USER_TOP || prot_bits(prot, &bits) < 0) return 0;
     int lazy = memtype == MEM_STACK_, view = memtype == MEM_MAPPED || memtype == MEM_IMAGE;
@@ -712,6 +772,7 @@ static int decommit(process_t *p, u64 a, u64 end, frame_list *fl)
 
 int uvm_free(process_t *p, u64 addr, u64 size, u32 type)
 {
+    addr = uaddr(p, addr);
     frame_list fl = { 0 };
     struct image_view *iv = NULL;
     u64 f = spin_lock_irqsave(&p->lock);
@@ -749,6 +810,7 @@ int uvm_free(process_t *p, u64 addr, u64 size, u32 type)
 
 int uvm_protect(process_t *p, u64 addr, u64 size, u32 prot, u32 *old)
 {
+    addr = uaddr(p, addr);
     u64 bits;
     if (prot_bits(prot, &bits) < 0) return -1;
     u64 f = spin_lock_irqsave(&p->lock);
@@ -776,15 +838,16 @@ typedef struct {
 
 int uvm_query(process_t *p, u64 addr, void *out)
 {
+    addr = uaddr(p, addr);
     MBI *m = out;
     memset(m, 0, sizeof *m);
     u64 a = addr & ~4095ull;
-    if (addr >= USER_TOP) return -1;
+    if (addr >= p->va_max) return -1;
     u64 f = spin_lock_irqsave(&p->lock);
     vad_t *v = vad_find(p, a);
     m->BaseAddress = a;
     if (!v) {
-        u64 next = USER_TOP;
+        u64 next = p->va_max;
         for (vad_t *w = p->vads; w; w = w->next) if (w->base > a) { next = w->base; break; }
         m->RegionSize = next - a;
         m->State = 0x10000;                                /* MEM_FREE */
@@ -950,11 +1013,21 @@ int uvm_fault(process_t *p, u64 addr, u64 err, int *why)
     }
 }
 
+/* The address a 32-bit program means by the number a: its 4 GB are at WOW_BASE for the kernel (its low 4 GB of the
+ * kernel's own view are something else). Its user32, kernel32 ... pass full addresses, this is for the others. The result
+ * is checked like any address. */
+u64 uaddr(process_t *p, u64 a)
+{
+    const u32 hi = (u32)(a >> 32);
+    return p && p->wow && (u32)a >= 0x10000 && (hi == 0 || hi == 0xFFFFFFFFu) ? WOW_BASE + (u32)a : a;
+}
+
 /* Write into another (or this) process's memory through the direct map,
  * allocating pages as needed. src NULL writes zeros. Ignores page rights
  * (but never changes a frame that is shared with others read-only). */
 int uvm_write(process_t *p, u64 va, const void *src, u64 n)
 {
+    va = uaddr(p, va);
     u64 f = spin_lock_irqsave(&p->lock);
     int r = 0;
     while (n) {
@@ -978,6 +1051,7 @@ int uvm_write(process_t *p, u64 va, const void *src, u64 n)
  * buffer, here) and p's at va, page rights as the hardware would see them. 0 or -1. */
 int uvm_copy(process_t *p, u64 va, void *buf, u64 n, int write)
 {
+    va = uaddr(p, va);
     if (va < user_min || va + n > USER_TOP || va + n < va) return -1;
     while (n) {
         u64 off = va & 4095, chunk = 4096 - off < n ? 4096 - off : n;
@@ -1039,6 +1113,7 @@ int user_ok(const void *uaddr, size_t len, int write)
 
 int copy_from_user(void *dst, const void *usrc, size_t n)
 {
+    usrc = (const void *)uaddr(current_process(), (u64)usrc);
     if (!user_ok(usrc, n, 0)) return -1;
     memcpy(dst, usrc, n);
     return 0;
@@ -1046,6 +1121,7 @@ int copy_from_user(void *dst, const void *usrc, size_t n)
 
 int copy_to_user(void *udst, const void *src, size_t n)
 {
+    udst = (void *)uaddr(current_process(), (u64)udst);
     if (!user_ok(udst, n, 1)) return -1;
     memcpy(udst, src, n);
     return 0;
@@ -1055,6 +1131,7 @@ int copy_to_user(void *udst, const void *src, size_t n)
 int strncpy_from_user(char *dst, const char *usrc, size_t max)
 {
     size_t i = 0;
+    usrc = (const char *)uaddr(current_process(), (u64)usrc);
     for (; i + 1 < max; i++) {
         if (((u64)(usrc + i) & 4095) == 0 || i == 0)
             if (!user_ok(usrc + i, 1, 0)) return -1;

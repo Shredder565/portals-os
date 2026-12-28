@@ -1,0 +1,6 @@
+# name  sha256  url: 32-bit programs that tests/wow64/real.py downloads on demand (never part of the repository or an image we ship).
+7zip-x86       e35e4374100b52e697e002859aefdd5533bcbf4118e5d2210fae6de318947c41 https://github.com/ip7z/7zip/releases/download/24.09/7z2409.exe
+innosetup      0bcb2a409dea17e305a27a6b09555cabe600e984f88570ab72575cd7e93c95e6 https://github.com/jrsoftware/issrc/releases/download/is-6_3_3/innosetup-6.3.3.exe
+jq-i386        e4efdd6a2c463ae714ed98fd5e874fe834a3a2380e17885bd4cda1c49e5166df https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-windows-i386.exe
+npp-x86        17964529838f304d71015d133e47531f3cf1ec5171d7222023e190c7025c1553 https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.1/npp.8.7.1.Installer.exe
+ripgrep-i686   1e5c99e4851c964152db07c79151982c7fa7a549b645b6b47daae07a9c185f8e https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-i686-pc-windows-msvc.zip

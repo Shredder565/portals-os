@@ -71,13 +71,13 @@ typedef struct { u32 dwSize; GUID g; u32 ofs, type, flags; wchar name[260]; u32 
 typedef struct { u32 dwSize; GUID g; u32 ofs, type, flags; char name[260]; u32 ffmax, ffres; u16 coll, des, page, usage; u32 dim; u16 exp, id; } OBJA;
 typedef struct { const GUID *g; u32 ofs, type, flags; } ODF;
 typedef struct { u32 dwSize, objsize, flags, data, n; const ODF *o; } DF;
-typedef struct { u32 ofs, data, time, seq; u64 app; } DOD;
+typedef struct { u32 ofs, data, time, seq; uptr app; } DOD;
 typedef struct { u32 size, hsize, obj, how; } PH;
-_Static_assert(sizeof(INSTW) == 1100 && sizeof(INSTA) == 580 && sizeof(OBJW) == 576 && sizeof(OBJA) == 316 && sizeof(DF) == 32 && sizeof(DOD) == 24, "DirectInput structures");
+_Static_assert(sizeof(INSTW) == 1100 && sizeof(INSTA) == 580 && sizeof(OBJW) == 576 && sizeof(OBJA) == 316 && sizeof(DF) == ON64(32, 24) && sizeof(DOD) == ON64(24, 20), "DirectInput structures");
 
 enum { K_KBD, K_MOUSE, K_PAD };
 #define MAXOBJ 160
-typedef struct { u32 type; int val; GUID g; u16 page, usage; s32 lo, hi, dead, sat; int ofs; u64 app; } obj;    /* val: which raw value; ofs: in the program's format, -1 none */
+typedef struct { u32 type; int val; GUID g; u16 page, usage; s32 lo, hi, dead, sat; int ofs; uptr app; } obj;    /* val: which raw value; ofs: in the program's format, -1 none */
 
 typedef struct dev {
     const void *vtbl;
@@ -219,13 +219,13 @@ static void feed(dev *d, const raw_rec *r)
 static void drain(void)                                       /* lk held */
 {
     raw_rec r;
-    for (int n = 0; n < 512 && DiGamepad((u64)PADOP_RAW, &cursor, &r, 0ull) == 1; n++)
+    for (int n = 0; n < 512 && KCALL(DiGamepad, KA(PADOP_RAW), &cursor, &r, 0ull) == 1; n++)
         for (dev *d = devs; d; d = d->next) if (d->kind != K_PAD && usable(d)) feed(d, &r);
 }
 static int pad_read(dev *d)                                   /* lk held; 0 = unplugged */
 {
     pad_state s;
-    if (DiGamepad((u64)PADOP_STATE, (u64)d->pad.id, &s, 0ull)) return 0;
+    if (KCALL(DiGamepad, KA(PADOP_STATE), KA(d->pad.id), &s, 0ull)) return 0;
     if (s.packet != d->ps.packet) { d->ps = s; changed(d); }
     return 1;
 }
@@ -245,7 +245,7 @@ static u32 WINAPI pump(void *arg)
         uunlock(&lk);
         raw_rec r;
         if (!any) { m_sleep(50); if (!devs) break; continue; }
-        if (DiGamepad((u64)PADOP_RAW, &c, &r, pads ? 4ull : 200ull) == 1) { ulock(&lk); drain(); uunlock(&lk); }
+        if (KCALL(DiGamepad, KA(PADOP_RAW), &c, &r, pads ? 4ull : 200ull) == 1) { ulock(&lk); drain(); uunlock(&lk); }
     }
     thread_on = 0;
     return 0;
@@ -385,7 +385,7 @@ static HRESULT WINAPI d_info(dev *d, void *out)
     return DI_OK;
 }
 
-#define PROP(p) ((u64)(p))                                    /* DIPROP_*: small numbers in place of a GUID pointer */
+#define PROP(p) ((uptr)(p))                                    /* DIPROP_*: small numbers in place of a GUID pointer */
 static HRESULT prop_objs(dev *d, const PH *h, int *first, int *last)
 {
     *first = 0; *last = d->no - 1;
@@ -433,7 +433,7 @@ static HRESULT WINAPI d_getprop(dev *d, const GUID *p, PH *h)
         if (d->kind != K_PAD) return DIERR_UNSUPPORTED;
         pad_info i;
         v[0] = 0;
-        for (u64 k = 0; DiGamepad((u64)PADOP_ENUM, k, &i, 0ull) == 0; k++) if (i.id == d->pad.id) v[0] = (u32)k;
+        for (u64 k = 0; KCALL(DiGamepad, KA(PADOP_ENUM), k, &i, 0ull) == 0; k++) if (i.id == d->pad.id) v[0] = (u32)k;
         return DI_OK;
     }
     case 24: if (d->kind != K_PAD) return DIERR_UNSUPPORTED; v[0] = (u32)d->pad.vid | (u32)d->pad.pid << 16; return DI_OK;
@@ -521,11 +521,11 @@ static HRESULT WINAPI d_acquire(dev *d)
         memset(d->keys, 0, sizeof d->keys);
         d->mx = d->my = d->mz = d->gx = d->gy = d->gz = 0; d->mbtn = 0; d->have_abs = 0;
         d->lost = 0; d->cnt = 0; d->over = 0;
-        if (d->kind == K_PAD) { d->ps.packet = ~0u; if (DiGamepad((u64)PADOP_STATE, (u64)d->pad.id, &d->ps, 0ull)) r = DIERR_UNPLUGGED; }
+        if (d->kind == K_PAD) { d->ps.packet = ~0u; if (KCALL(DiGamepad, KA(PADOP_STATE), KA(d->pad.id), &d->ps, 0ull)) r = DIERR_UNPLUGGED; }
         else {
             int others = 0;
             for (dev *x = devs; x; x = x->next) if (x->acquired && x->kind != K_PAD) others = 1;
-            if (others) drain(); else { raw_rec q; cursor = ~0ull; DiGamepad((u64)PADOP_RAW, &cursor, &q, 0ull); }     /* from now on */
+            if (others) drain(); else { raw_rec q; cursor = ~0ull; KCALL(DiGamepad, KA(PADOP_RAW), &cursor, &q, 0ull); }     /* from now on */
         }
         for (int i = 0; i < d->no; i++) d->last[i] = value(d, &d->o[i]);
         if (r == DI_OK) d->acquired = 1;
@@ -603,13 +603,13 @@ static HRESULT WINAPI d_coop(dev *d, HANDLE w, u32 f)
     return DI_OK;
 }
 static HRESULT WINAPI d_poll(dev *d) { if (!d->acquired) { ulock(&lk); HRESULT r = not_ours(d); uunlock(&lk); return r; } return d->kind == K_PAD ? DI_OK : DI_NOEFFECT; }
-static HRESULT WINAPI d_ok2(void) { return DI_OK; }
-static HRESULT WINAPI d_unsup(void) { return DIERR_UNSUPPORTED; }
-static HRESULT WINAPI d_noeff(dev *d, const GUID *g, void *e, void **out) { (void)d; (void)g; (void)e; if (out) *out = NULL; return DIERR_UNSUPPORTED; }
+COM_STUBS(d_ok2, DI_OK)
+COM_STUBS(d_unsup, DIERR_UNSUPPORTED)
+static HRESULT WINAPI d_noeff(dev *d, const GUID *g, void *e, void **out, void *outer) { (void)d; (void)g; (void)e; (void)outer; if (out) *out = NULL; return DIERR_UNSUPPORTED; }
 static const void *const d_vtbl[] = {
     d_qi, d_addref, d_release, d_caps, d_enumobj, d_getprop, d_setprop, d_acquire, d_unacquire, d_state, d_data, d_setformat, d_setevent,
-    d_coop, d_objinfo, d_info, d_ok2, d_ok2, d_noeff, d_ok2 /* EnumEffects: none */, d_unsup, d_unsup, d_unsup, d_ok2, d_unsup, d_poll, d_unsup,
-    d_unsup, d_unsup, d_unsup, d_unsup, d_unsup,
+    d_coop, d_objinfo, d_info, d_ok2_3, d_ok2_4, d_noeff, d_ok2_4 /* EnumEffects: none */, d_unsup_3, d_unsup_2, d_unsup_2, d_ok2_4, d_unsup_2, d_poll, d_unsup_5,
+    d_unsup_5, d_unsup_5, d_unsup_4, d_unsup_4, d_unsup_2,
 };
 
 /* ---- IDirectInput8 ------------------------------------------------------------------------------------ */
@@ -635,7 +635,7 @@ static int same_inst(const GUID *g, const pad_info *i)
 }
 static int find_pad(const GUID *g, pad_info *i)
 {
-    for (u64 k = 0; DiGamepad((u64)PADOP_ENUM, k, i, 0ull) == 0; k++) if (same_inst(g, i)) return 1;
+    for (u64 k = 0; KCALL(DiGamepad, KA(PADOP_ENUM), k, i, 0ull) == 0; k++) if (same_inst(g, i)) return 1;
     return 0;
 }
 static HRESULT WINAPI i_create(di8 *o, const GUID *g, void **out, IUnknown *outer)
@@ -668,7 +668,7 @@ static HRESULT WINAPI i_enum(di8 *o, u32 cls, enum_cb cb, void *ctx, u32 flags)
     int more = 1;
     for (int k = 0; more; k++) {
         t->kind = k == 0 ? K_MOUSE : k == 1 ? K_KBD : K_PAD;
-        if (k >= 2 && DiGamepad((u64)PADOP_ENUM, (u64)(k - 2), &t->pad, 0ull)) break;
+        if (k >= 2 && KCALL(DiGamepad, KA(PADOP_ENUM), KA((k - 2)), &t->pad, 0ull)) break;
         u32 ty = dev_type(t) & 0xFF;
         if (!(cls <= 1 || (cls == 2 && k == 0) || (cls == 3 && k == 1) || (cls == 4 && k >= 2) || cls == ty)) continue;
         INSTW w; INSTA a;
@@ -687,7 +687,7 @@ static HRESULT WINAPI i_status(di8 *o, const GUID *g)
     return guid_eq(g, &GUID_SysKeyboard_) || guid_eq(g, &GUID_SysMouse_) || find_pad(g, &i) ? DI_OK : 1 /* DI_NOTATTACHED */;
 }
 static HRESULT WINAPI i_find(di8 *o, const GUID *cls, const void *name, GUID *out) { (void)o; (void)cls; (void)name; if (out) memset(out, 0, sizeof *out); return DIERR_DEVICENOTREG; }
-static const void *const i_vtbl[] = { i_qi, i_addref, i_release, i_create, i_enum, i_status, d_ok2, d_ok2, i_find, d_unsup, d_unsup };
+static const void *const i_vtbl[] = { i_qi, i_addref, i_release, i_create, i_enum, i_status, d_ok2_3, d_ok2_3, i_find, d_unsup_6, d_unsup_5 };
 
 static HRESULT make(int wide, void **out)
 {

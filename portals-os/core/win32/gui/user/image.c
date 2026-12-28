@@ -7,7 +7,7 @@
  *
  * An icon or cursor read from a resource is an object of this process: its
  * pixels as straight (not premultiplied) ARGB, plus its hot spot. HICON is
- * a pointer to it (process heap, far above the small CURSOR_TAG / ICON_TAG
+ * a pointer to it (process heap; never like CURSOR_TAG / ICON_TAG
  * values of the built-in shapes, which the kernel still draws itself).
  * DrawIconEx scales it to the wanted size and draws it with GdiAlphaBlend.
  * Formats: 1/4/8/24/32-bit DIBs with AND masks, 32-bit with alpha, PNG
@@ -46,7 +46,7 @@ static ulock_t icon_lock;
 
 int uicon_is(HICON h)
 {
-    if ((ULONG_PTR)h < 0x10000000ull) return 0;
+    if ((ULONG_PTR)h < 0x10000 || ((ULONG_PTR)h & ~(ULONG_PTR)0xFFFF) == CURSOR_TAG || ((ULONG_PTR)h & ~(ULONG_PTR)0xFFFF) == ICON_TAG) return 0;
     ulock(&icon_lock);
     uicon *i = icons;
     while (i && i != (uicon *)h) i = i->next;
@@ -222,7 +222,7 @@ static HICON WINAPI CreateIconFromResource(const u8 *bits, DWORD size, BOOL icon
 }
 
 /* best entry of an icon/cursor group: the size closest to cx (bigger preferred), most colours */
-static int LookupIconIdFromDirectoryEx(const u8 *dir, BOOL icon, int cx, int cy, UINT flags)
+static int WINAPI LookupIconIdFromDirectoryEx(const u8 *dir, BOOL icon, int cx, int cy, UINT flags)
 {
     (void)flags;
     if (!dir) return 0;
@@ -614,7 +614,7 @@ void wnd_icon_changed(HWND h)
     typedef HANDLE (WINAPI *gp_fn)(HWND, const wchar *); static gp_fn gp;
     static const wchar big[] = { 'P', 'o', 'r', 't', 'a', 'l', 's', 'B', 'i', 'g', 'I', 'c', 'o', 'n', 0 };
     if (!gp) gp = (gp_fn)find_export(find_dll("user32.dll"), "GetPropW");
-    const HICON k[4] = { gp ? (HICON)gp(h, big) : NULL, (HICON)SYS(NtGetLong, h, (u64)(s64)GWLP_PORTALS_ICON, 8), (HICON)SYS(NtClassLong, h, -14, 0, 0), (HICON)SYS(NtClassLong, h, -34, 0, 0) };
+    const HICON k[4] = { gp ? (HICON)gp(h, big) : NULL, (HICON)SYS(NtGetLong, h, KA((s64)GWLP_PORTALS_ICON), 8), (HICON)SYS(NtClassLong, h, -14, 0, 0), (HICON)SYS(NtClassLong, h, -34, 0, 0) };
     static u8 had[64];                                       /* whether a window of this slot ever had one: most never do */
     const uicon *c = NULL;
     for (int i = 0; i < 4 && !c; i++) if (uicon_is(k[i]) && ((uicon *)k[i])->px && ((uicon *)k[i])->w > 0) c = (uicon *)k[i];

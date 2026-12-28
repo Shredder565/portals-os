@@ -255,7 +255,7 @@ static void *dobj_load(dobj *d, int k)
         if ((s64)n >= 0) {
             void *h = clip_galloc(n);
             void *p = clip_glock(h);
-            if (p && NtDragDrop(DD_GETDATA, cf, (u64)p, n, 0, 0) == n) { clip_gunlock(h); d->e[k].h = h; }
+            if (p && NtDragDrop(DD_GETDATA, cf, KA(p), n, 0, 0) == n) { clip_gunlock(h); d->e[k].h = h; }
             else { if (p) clip_gunlock(h); clip_gfree(h); }
         }
         d->e[k].loaded = 1;
@@ -417,7 +417,7 @@ static HRESULT WINAPI RegisterDragDrop(HWND h, IDropTarget *t)
     if (!IsWindow(h)) return DRAGDROP_E_INVALIDHWND;
     if (getprop(h, PROP_TARGET)) return DRAGDROP_E_ALREADYREGISTERED;
     t->lpVtbl->AddRef(t);
-    setprop(h, PROP_TARGET, t);
+    setprop(h, PROP_TARGET, (void *)t);
     extern LRESULT portals_dd_target_hook(HWND, WPARAM, LPARAM);
     user_dd_hook = portals_dd_target_hook;
     return S_OK;
@@ -426,7 +426,7 @@ static HRESULT WINAPI RevokeDragDrop(HWND h)
 {
     UFN(removeprop, "RemovePropW", removeprop_fn);
     if (!IsWindow(h)) return DRAGDROP_E_INVALIDHWND;
-    IDropTarget *t = removeprop(h, PROP_TARGET);
+    IDropTarget *t = (void *)removeprop(h, PROP_TARGET);
     if (!t) return DRAGDROP_E_NOTREGISTERED;
     t->lpVtbl->Release(t);
     return S_OK;
@@ -456,7 +456,7 @@ LRESULT portals_dd_target_hook(HWND h, WPARAM wp, LPARAM lp)
     int op = (int)(wp & 0xFF);
     DWORD keys = (DWORD)((wp >> 8) & 0xFF), eff = (DWORD)((wp >> 16) & 0xFFFF);
     POINTL pt = { (short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF) };
-    IDropTarget *t = getprop ? getprop(h, PROP_TARGET) : NULL;
+    IDropTarget *t = getprop ? (void *)getprop(h, PROP_TARGET) : NULL;
     if (!t) { NtDragDrop(DD_REPLY, 0, 0, 0, 0, 0); return 0; }
     HRESULT hr = S_OK;
     switch (op) {
@@ -500,7 +500,7 @@ static void find_target(POINT p, int has_hdrop, target_t *out)
     UFN(getprop, "GetPropW", getprop_fn);
     memset(out, 0, sizeof *out);
     for (HWND h = wfp(p); h && IsWindow(h); h = GetParent(h)) {
-        IDropTarget *t = getprop(h, PROP_TARGET);
+        IDropTarget *t = (void *)getprop(h, PROP_TARGET);
         if (t) {
             out->hwnd = h;
             if (same_process(h)) out->t = t; else out->remote = 1;
@@ -525,7 +525,7 @@ static DWORD tgt_call(target_t *tg, int op, IDataObject *data, DWORD keys, POINT
         return FAILED(hr) ? 0 : eff & allowed;
     }
     if (tg->remote)
-        return (DWORD)NtDragDrop(DD_SEND, (u64)tg->hwnd, (u64)op, (u64)keys | (u64)allowed << 32, (u64)(u32)p.x | (u64)(u32)p.y << 32, 0) & allowed;
+        return (DWORD)NtDragDrop(DD_SEND, KA(tg->hwnd), (u64)op, (u64)keys | (u64)allowed << 32, (u64)(u32)p.x | (u64)(u32)p.y << 32, 0) & allowed;
     if (tg->files) return op == DDO_LEAVE ? 0 : (allowed & 1 ? 1 : allowed & (DWORD)-(int)allowed);    /* DROPEFFECT_COPY */
     return 0;
 }
@@ -584,7 +584,7 @@ static HRESULT WINAPI DoDragDrop(IDataObject *data, IDropSource *src, DWORD ok, 
     /* the dragged data for targets in other processes (HGLOBAL formats only) */
     wchar label[64];
     drag_label(data, label, 64);
-    NtDragDrop(DD_BEGIN, (u64)label, 0, 0, 0, 0);
+    NtDragDrop(DD_BEGIN, KA(label), 0, 0, 0, 0);
     int has_hdrop = 0, nfmt = 0;
     IEnumFORMATETC *en = NULL;
     if (SUCCEEDED(data->lpVtbl->EnumFormatEtc(data, DATADIR_GET, &en)) && en) {
@@ -597,7 +597,7 @@ static HRESULT WINAPI DoDragDrop(IDataObject *data, IDropSource *src, DWORD ok, 
             f.tymed = TYMED_HGLOBAL;
             if (SUCCEEDED(data->lpVtbl->GetData(data, &f, &m)) && m.tymed == TYMED_HGLOBAL) {
                 void *p = clip_glock(m.hGlobal);
-                if (p) { NtDragDrop(DD_SETDATA, f.cfFormat, (u64)p, clip_gsize(m.hGlobal), 0, 0); clip_gunlock(m.hGlobal); nfmt++; }
+                if (p) { NtDragDrop(DD_SETDATA, f.cfFormat, KA(p), clip_gsize(m.hGlobal), 0, 0); clip_gunlock(m.hGlobal); nfmt++; }
                 if (f.cfFormat == CF_HDROP) has_hdrop = 1;
             }
             ReleaseStgMedium(&m);
@@ -640,7 +640,7 @@ static HRESULT WINAPI DoDragDrop(IDataObject *data, IDropSource *src, DWORD ok, 
         if (q == DRAGDROP_S_DROP || q == DRAGDROP_S_CANCEL) {
             if (q == DRAGDROP_S_DROP && cur.hwnd && eff) {
                 if (cur.files) {
-                    NtDragDrop(DD_DROPFILES, (u64)cur.hwnd, (u64)(u32)p.x | (u64)(u32)p.y << 32, 0, 0, 0);
+                    NtDragDrop(DD_DROPFILES, KA(cur.hwnd), (u64)(u32)p.x | (u64)(u32)p.y << 32, 0, 0, 0);
                     *effect = 1;
                 } else *effect = tgt_call(&cur, DDO_DROP, data, k, p, ok);
                 result = DRAGDROP_S_DROP;
@@ -659,7 +659,7 @@ static HRESULT WINAPI DoDragDrop(IDataObject *data, IDropSource *src, DWORD ok, 
         } else if (cur.hwnd) eff = tgt_call(&cur, DDO_OVER, data, k, p, ok);
         if (src->lpVtbl->GiveFeedback(src, eff) == DRAGDROP_S_USEDEFAULTCURSORS && setcur && loadcur)
             setcur(loadcur(NULL, (const wchar *)(ULONG_PTR)(eff ? 32512 : 32648)));      /* IDC_ARROW / IDC_NO */
-        NtDragDrop(DD_IMAGE, 1, eff != 0, (u64)label, 0, 0);
+        NtDragDrop(DD_IMAGE, 1, eff != 0, KA(label), 0, 0);
         /* wait for the pointer, a button or a key */
         MSG m;
         int moved = 0;

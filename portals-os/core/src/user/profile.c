@@ -7,7 +7,7 @@
  */
 #include "user.h"
 typedef int BOOL;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define E(n) { #n, (void *)n }
 #define K(name) find_export(find_dll("kernel32.dll"), name)
 static void err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
@@ -16,7 +16,7 @@ static ulock_t lock;                                         /* one change at a 
 typedef struct { wchar *s; u32 n, cap; int utf16; } text;     /* s[n] is 0 */
 static int grow(text *t, u32 n) { if (n + 1 <= t->cap) return 1; const u32 c = n + n / 2 + 256; wchar *p = proc_realloc(t->s, (size_t)c * 2); if (!p) { err(8); return 0; } t->s = p; t->cap = c; return 1; }
 static u32 len(const wchar *s) { u32 n = 0; while (s[n]) n++; return n; }
-static wchar low(wchar c) { if (c < 128) return c >= 'A' && c <= 'Z' ? (wchar)(c + 32) : c; static wchar *(WINAPI *cl)(wchar *); if (!cl) cl = find_export(find_dll("user32.dll"), "CharLowerW"); return cl ? (wchar)(u64)cl((wchar *)(u64)c) : c; }
+static wchar low(wchar c) { if (c < 128) return c >= 'A' && c <= 'Z' ? (wchar)(c + 32) : c; static wchar *(WINAPI *cl)(wchar *); if (!cl) cl = find_export(find_dll("user32.dll"), "CharLowerW"); return cl ? (wchar)(uptr)cl((wchar *)(u64)c) : c; }
 static int blank(wchar c) { return c == ' ' || c == '\t'; }
 static wchar *widen(const char *a) { static int (WINAPI *mb)(u32, u32, const char *, int, wchar *, int); if (!a) return NULL; if (!mb) mb = K("MultiByteToWideChar"); const int n = mb(0, 0, a, -1, NULL, 0); wchar *w = proc_alloc((size_t)(n + 1) * 2); if (w) { mb(0, 0, a, -1, w, n); w[n] = 0; } return w; }
 

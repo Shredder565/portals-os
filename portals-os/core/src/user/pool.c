@@ -17,10 +17,9 @@
 
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define TRUE 1
 #define FALSE 0
-#define U(x) ((u64)(x))
 static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
 
 /* ==== the pool ==================================================================== */
@@ -403,7 +402,7 @@ static BOOL WINAPI RegisterWaitForSingleObject(HANDLE *out, HANDLE h, void *fn, 
     int ok = watch_add(o);
     uunlock(&watch_lock);
     if (!ok) { proc_free(o); set_err(8); return FALSE; }
-    *out = o;
+    *out = (void *)o;
     return TRUE;
 }
 static BOOL unregister(tpo *o, HANDLE ev)                      /* ev: 0 do not wait, -1 wait, or an event to set */
@@ -419,20 +418,20 @@ static BOOL unregister(tpo *o, HANDLE ev)                      /* ev: 0 do not w
     if (busy && !ev) { set_err(997); return FALSE; }           /* ERROR_IO_PENDING: a callback still runs */
     return TRUE;
 }
-static BOOL WINAPI UnregisterWaitEx(HANDLE w, HANDLE ev) { return unregister(w, ev); }
-static BOOL WINAPI UnregisterWait(HANDLE w) { return unregister(w, NULL); }
-static HANDLE WINAPI CreateTimerQueue(void) { cgroup *g = CreateThreadpoolCleanupGroup(); return g; }
+static BOOL WINAPI UnregisterWaitEx(HANDLE w, HANDLE ev) { return unregister((void *)w, ev); }
+static BOOL WINAPI UnregisterWait(HANDLE w) { return unregister((void *)w, NULL); }
+static HANDLE WINAPI CreateTimerQueue(void) { cgroup *g = CreateThreadpoolCleanupGroup(); return (void *)g; }
 static BOOL WINAPI CreateTimerQueueTimer(HANDLE *out, HANDLE queue, void *fn, void *ctx, DWORD due, DWORD period, u32 flags)
 {
     (void)flags;
     env e;
     memset(&e, 0, sizeof e);
-    e.CleanupGroup = queue;
+    e.CleanupGroup = (void *)queue;
     tpo *o = obj_new(K_TQTIMER, fn, ctx, &e);
     if (!o) return FALSE;
     o->due = tick_ms() + due; o->period = period;
     ulock(&watch_lock);
-    *out = o;
+    *out = (void *)o;
     int ok = watch_add(o);
     uunlock(&watch_lock);
     if (!ok) { *out = NULL; obj_close(o); set_err(8); }
@@ -457,21 +456,24 @@ static BOOL WINAPI DeleteTimerQueueEx(cgroup *g, HANDLE ev)
     proc_free(g);
     return TRUE;
 }
-static BOOL WINAPI DeleteTimerQueue(HANDLE g) { return DeleteTimerQueueEx(g, NULL); }
+static BOOL WINAPI DeleteTimerQueue(HANDLE g) { return DeleteTimerQueueEx((void *)g, NULL); }
 
 /* ==== fibers ================================================================================== */
 typedef struct fiber {
     void *param;                          /* first: GetFiberData reads it through the TEB */
-    u64 rsp;
-    u64 base, limit, dealloc;             /* TEB: StackBase, StackLimit, DeallocationStack */
+    uptr rsp;
+    uptr base, limit, dealloc;            /* TEB: StackBase, StackLimit, DeallocationStack */
     void *fls;
     void *fn;
     int is_thread;
 } fiber;
-#define TEB_FIBER(t) (*(fiber **)((t) + 0x20))                  /* NT_TIB.FiberData */
-#define TEB_FLSDATA(t) (*(void **)((t) + 0x17C8))
-void fiber_switch(u64 *save, u64 to);
+#define TEB_FIBER(t) (*(fiber **)((t) + ON64(0x20, 0x10)))                  /* NT_TIB.FiberData */
+#define TEB_FLSDATA(t) (*(void **)((t) + ON64(0x17C8, 0xFB4)))
+void fiber_switch(uptr *save, uptr to);
 void fiber_main(void);
+#ifdef __i386__
+__asm__(".text\n.globl _fiber_entry\n_fiber_entry:\n call _fiber_main\n int3\n");                                /* fiber_switch: sys32.S */
+#else
 __asm__(".text\n.globl fiber_switch\n.def fiber_switch; .scl 2; .type 32; .endef\nfiber_switch:\n"
         " push %rbx\n push %rbp\n push %rdi\n push %rsi\n push %r12\n push %r13\n push %r14\n push %r15\n"
         " sub $184, %rsp\n"
@@ -485,6 +487,7 @@ __asm__(".text\n.globl fiber_switch\n.def fiber_switch; .scl 2; .type 32; .endef
         " add $184, %rsp\n"
         " pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rsi\n pop %rdi\n pop %rbp\n pop %rbx\n ret\n"
         ".globl fiber_entry\n.def fiber_entry; .scl 2; .type 32; .endef\nfiber_entry:\n sub $32, %rsp\n call fiber_main\n int3\n");
+#endif
 void fiber_entry(void);
 
 void WINAPI thread_exit_current(u32 code);
@@ -530,6 +533,13 @@ static fiber *WINAPI CreateFiberEx(size_t commit, size_t reserve, DWORD flags, v
     memset(f, 0, sizeof *f);
     f->param = param; f->fn = fn;
     f->base = s + size; f->limit = s + 0x1000; f->dealloc = s;
+#ifdef __i386__
+    u32 *sp = (u32 *)(f->base - 64 + 4);                       /* (a call leaves it like this) */
+    *--sp = (u32)fiber_entry;                                  /* ebp ebx esi edi, fs:[0], fcw, mxcsr */
+    sp -= 7;
+    memset(sp, 0, 28);
+    sp[0] = 0x1F80; sp[1] = 0x37F; sp[2] = 0xFFFFFFFF;
+#else
     u64 *sp = (u64 *)(f->base - 64);                           /* 16-aligned */
     *--sp = U(fiber_entry);                                    /* fiber_switch returns here */
     sp -= 8;
@@ -537,7 +547,8 @@ static fiber *WINAPI CreateFiberEx(size_t commit, size_t reserve, DWORD flags, v
     sp = (u64 *)((u8 *)sp - 184);
     memset(sp, 0, 184);
     *(u32 *)((u8 *)sp + 160) = 0x1F80; *(u16 *)((u8 *)sp + 164) = 0x37F;
-    f->rsp = U(sp);
+#endif
+    f->rsp = (uptr)sp;
     return f;
 }
 static fiber *WINAPI CreateFiber(size_t stack, void *fn, void *param) { return CreateFiberEx(0, stack, 0, fn, param); }
@@ -546,8 +557,8 @@ static void WINAPI SwitchToFiber(fiber *to)
     u8 *t = teb();
     fiber *me = TEB_FIBER(t);
     if (!me || me == to) return;
-    me->base = *(u64 *)(t + 0x08); me->limit = *(u64 *)(t + 0x10); me->dealloc = *(u64 *)(t + 0x1478); me->fls = TEB_FLSDATA(t);
-    *(u64 *)(t + 0x08) = to->base; *(u64 *)(t + 0x10) = to->limit; *(u64 *)(t + 0x1478) = to->dealloc; TEB_FLSDATA(t) = to->fls;
+    me->base = TEB_STACK_BASE(t); me->limit = TEB_STACK_LIMIT(t); me->dealloc = TEB_DEALLOC(t); me->fls = TEB_FLSDATA(t);
+    TEB_STACK_BASE(t) = to->base; TEB_STACK_LIMIT(t) = to->limit; TEB_DEALLOC(t) = to->dealloc; TEB_FLSDATA(t) = to->fls;
     TEB_FIBER(t) = to;
     fiber_switch(&me->rsp, to->rsp);
 }

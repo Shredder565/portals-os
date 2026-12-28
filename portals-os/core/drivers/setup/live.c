@@ -91,8 +91,8 @@ void live_init(void)
     fs_automount();
     volume_t *c = fs_volume('C');
     if (!c || !live_is_disk(c->bd)) { kprintf("[live] C: could not be mounted\n"); return; }
-    static const char *const dirs[] = { "C:\\PORTALS", "C:\\PORTALS\\APPS", "C:\\PORTALS\\SYSTEM", "C:\\PORTALS\\FONTS" };
-    for (int i = 0; i < 4; i++) { int e = vfs_mkdir(dirs[i]); if (e) kprintf("[live] %s: error %d\n", dirs[i], e); }
+    static const char *const dirs[] = { "C:\\PORTALS", "C:\\PORTALS\\APPS", "C:\\PORTALS\\SYSTEM", "C:\\PORTALS\\FONTS", "C:\\PORTALS\\SYSWOW64" };
+    for (int i = 0; i < 5; i++) { int e = vfs_mkdir(dirs[i]); if (e) kprintf("[live] %s: error %d\n", dirs[i], e); }
     int n = 0, bad = 0;
     const rd_file *f;
     for (size_t i = 0; (f = ramdisk_get(i)); i++) if (f->data) { if (put(f)) bad++; else n++; }

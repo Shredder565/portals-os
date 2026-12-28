@@ -31,7 +31,7 @@ static HKEY hive(int machine) { return machine ? HKEY_LOCAL_MACHINE : HKEY_CURRE
 int product_key(const WCHAR *code, int machine, WCHAR *o, int n) { WCHAR q[40]; squash(code, q); return _snwprintf(o, (size_t)n, L"%ls\\Products\\%ls\\InstallProperties", base(machine), q); }
 void comp_key(const WCHAR *g, int machine, WCHAR *o, int n) { WCHAR q[40]; squash(g, q); _snwprintf(o, (size_t)n, L"%ls\\Components\\%ls", base(machine), q); }
 static WCHAR *up_key(const WCHAR *g, int machine) { WCHAR q[40]; squash(g, q); return wfmt(L"%s\\UpgradeCodes\\%s", base(machine), q); }
-static WCHAR *arp_key(const WCHAR *code) { return wfmt(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%s", code); }
+static WCHAR *arp_key(const session *s) { return key32(hive(s->machine), wfmt(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%s", s->code), s->x64); }
 void cache_dir(int machine, WCHAR *o)
 {
     if (machine) { if (!GetWindowsDirectoryW(o, MAX_PATH - 20)) wcscpy(o, L"C:\\Windows"); wcscat(o, L"\\Installer\\"); }
@@ -101,7 +101,7 @@ UINT a_regproduct(session *s)                                  /* RegisterProduc
     WCHAR k[400], dir[MAX_PATH], t[600], q[40]; UINT e = 0; const HKEY root = hive(s->machine);
     if (s->uninstalling) return 0;
     product_key(s->code, s->machine, k, 400); squash(s->code, q); cache_dir(s->machine, dir);
-    WCHAR *kept = wfmt(L"%s%s.msi", dir, q), *arp = arp_key(s->code);
+    WCHAR *kept = wfmt(L"%s%s.msi", dir, q), *arp = arp_key(s);
     if (s->machine) { WCHAR *d = wd(dir); d[wcslen(d) - 1] = 0; lock_dir(d, 1); free(d); }       /* a removal runs what lies there, elevated */
     if (_wcsicmp(kept, s->db->path)) e = q_copy(s, s->db->path, kept);
     SYSTEMTIME st; GetLocalTime(&st); WCHAR date[16]; swprintf(date, 16, L"%04d%02d%02d", st.wYear, st.wMonth, st.wDay);
@@ -128,7 +128,7 @@ UINT unpublish(session *s)                                     /* the last step 
     /* components of the package that never were a feature's, or that stay (permanent): the product no longer has them */
     for (int i = 0; i < s->ncomp && !e; i++) if (s->comp[i].guid[0] && s->comp[i].inst == ST_LOCAL) { comp_key(s->comp[i].guid, s->machine, k, 400); e = q_regdel(s, root, k, q); }
     if (up[0] && !e) { WCHAR *u = up_key(up, s->machine); e = q_regdel(s, root, u, q); free(u); }
-    WCHAR *arp = arp_key(s->code), *pk = wfmt(L"%s\\Products\\%s", base(s->machine), q), *kept = wfmt(L"%s%s.msi", dir, q);
+    WCHAR *arp = arp_key(s), *pk = wfmt(L"%s\\Products\\%s", base(s->machine), q), *kept = wfmt(L"%s%s.msi", dir, q);
     if (!e) e = q_regtree(s, root, arp);
     if (!e) e = q_regtree(s, root, pk);
     if (!e) e = q_del(s, kept);

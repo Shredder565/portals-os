@@ -69,6 +69,9 @@ typedef struct {                             /* what arch.S saves on an interrup
 #define VEC_SYSCALL_CTX 0x101                /* ... whose registers were all set (SetThreadContext) */
 #define USER_CS 0x2B
 #define USER_SS 0x23
+#define USER_CS32 0x1B                       /* 32-bit programs */
+#define USER_FS32 0x43
+#define VEC_WOW 0x2E                         /* INT 0x2E: a system call of 32-bit code (wow.c) */
 
 struct thread;
 typedef struct percpu {                      /* GS base in kernel mode */
@@ -77,6 +80,9 @@ typedef struct percpu {                      /* GS base in kernel mode */
     u64 kstack_top;                          /* 0x10 current thread's kernel stack top */
     struct thread *current;                  /* 0x18 */
     u32 id, apic_id;                         /* 0x20 */
+    u64 kernel_cr3;                          /* 0x28 the page tables of the running process, the kernel's view */
+    u64 user_cr3;                            /* 0x30 those its 32-bit code runs in; 0 = the same (arch.S) */
+    int fs32;                                /* FS is a 32-bit thread's TEB */
     struct thread *idle;
     volatile u64 tlb_done;                   /* the newest TLB request it answered (smp.c) */
     struct thread *prev_dead;                /* a thread that exited; freed after the switch */
@@ -92,6 +98,11 @@ static inline percpu_t *this_cpu(void) { percpu_t *p; __asm__ volatile("mov %%gs
 
 void cpu_init(void);
 void cpu_init_ap(int id);
+void cpu_high(void);
+void cpu_user32(u32 teb32);
+extern u64 entry_delta, entry_cr3;           /* arch.S .entry: how far KENTRY_BASE is from where it was loaded */
+extern char entry_text_start[], entry_text_end[], frame_iretq[];
+#define KENTRY_BASE 0xFFFFD00000000000ull
 void cpu_set_rsp0(u64 top);
 const char *cpu_exception_name(int v);
 static inline u64 rdmsr(u32 msr) { u32 lo, hi; __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr)); return ((u64)hi << 32) | lo; }
@@ -124,6 +135,10 @@ size_t mm_total_pages(void);
 extern u64 *kernel_pml4;
 extern u64 user_min;                         /* lowest user address (above the identity map) */
 #define USER_TOP 0x00007FFFFFFF0000ull
+/* 32-bit processes (mm.c): their address a is the kernel's WOW_BASE + a. Every user address in the kernel, also of such a
+ * process, is of the second kind, so nothing but the entry code and wow.c needs to know. */
+#define WOW_BASE 0x0000100000000000ull
+#define WOW_END  (WOW_BASE + (4ull << 30))
 void *kstack_alloc(size_t pages, u64 *top); /* kernel stack with a guard page below */
 void  kstack_free(void *base, size_t pages);
 
@@ -136,10 +151,12 @@ typedef struct vad {                         /* one VirtualAlloc / image / stack
     u32 alloc_prot;
     int closing;                             /* being released: gone for everyone, but its addresses are not free yet */
 } vad_t;
-u64 *as_create(void);                        /* new PML4 sharing the kernel half */
+u64 *as_create(int wow, u64 **user_pml4);    /* new PML4 sharing the kernel half; wow: and the view 32-bit code runs in */
+int   as_map_kuser(struct process *p);       /* KUSER_SHARED_DATA in a 32-bit process */
 void  as_destroy(struct process *p);
 void  as_switch(u64 *pml4);
 u64   uvm_alloc(struct process *p, u64 addr, u64 size, u32 type, u32 prot, u32 memtype);  /* returns base or 0 */
+u64   uaddr(struct process *p, u64 a);           /* of a 32-bit process: what a means for the kernel */
 int   uvm_free(struct process *p, u64 addr, u64 size, u32 type);
 int   uvm_protect(struct process *p, u64 addr, u64 size, u32 prot, u32 *old);
 int   uvm_query(struct process *p, u64 addr, void *mbi);
@@ -258,6 +275,7 @@ void WINAPI gdt_load(void *gdtr, u64 code_sel, u64 data_sel);
 void WINAPI switch_context(u64 *save_rsp, u64 new_rsp, u8 *save_fpu, u8 *load_fpu);
 void thread_entry_stub(void);                /* first "return" of a new thread */
 void syscall_entry(void);
+void syscall32_entry(void);
 extern char isr_stub_table[];                /* 256 interrupt entry stubs, 16 bytes apart */
 extern char ap_trampoline_start[], ap_trampoline_end[];
 
@@ -315,6 +333,7 @@ typedef struct thread {
     kobj   h;                                /* waitable: signalled when it ends */
     u32    tid;
     char   name[24];
+    u8     wow_raw;                          /* Wow64DisableWow64FsRedirection (wow.c) */
     struct process *proc;                    /* NULL for kernel threads */
     int    state;
     int    prio;                             /* 0..31, normal 8 */
@@ -365,6 +384,7 @@ void   sched_tick(intr_frame *f);
 void   sched_exit_current(void) __attribute__((noreturn));
 thread_t *thread_alloc(const char *name, struct process *p);
 void   thread_start_user(thread_t *t, u64 rip, u64 rsp, u64 rcx, u64 rdx);
+void   thread_load_user(thread_t *t);
 void   thread_free(thread_t *t);
 void   thread_terminate(thread_t *t, u32 code);
 void   user_return_work(intr_frame *f);      /* before returning to ring 3 */
@@ -387,6 +407,10 @@ void kobj_signal(kobj *o);                   /* wake waiters after a state chang
 void kobj_ref(kobj *o);
 void kobj_unref(kobj *o);
 void obj_init(kobj *o, int type);
+/* wow.c: what is different for 32-bit programs besides the registers */
+void   wow_redirect(char *path, size_t max);           /* C:\PORTALS\SYSTEM -> SYSWOW64, if a 32-bit program asks */
+#define WOW_ENV_ROOM 512                               /* wchars wow_env() may add */
+size_t wow_env(wchar *env, size_t len, int to32);      /* the environment of a program of the other kind than its creator: new length */
 void futex_wait(u64 addr, u64 timeout_ms, int *result);
 int  futex_wake(struct process *p, u64 addr, int all);
 int  kmutex_release(kmutex *m);
@@ -405,6 +429,9 @@ typedef struct process {
     char   name[64];
     char   path[260];                        /* full path of the .exe, e.g. C:\PORTALS\APPS\hello.exe */
     u64   *pml4;
+    int    wow;                              /* a 32-bit program (wow.c) */
+    u64   *pml4_user;                        /* ... the page tables its code runs in */
+    u64    va_min, va_max;                   /* where its memory may be */
     vad_t *vads;
     struct image_view *images;               /* mapped programs and DLLs (image.c) */
     u64    image_base, image_size, entry;
@@ -483,7 +510,15 @@ void uvm_usage(struct process *p, u64 *ws_pages, u64 *commit_pages);   /* mm.c (
 /* called after a process was created: (creator's pid or 0 for the kernel, new pid); one hook (the console host) */
 extern void (*process_created_hook)(u32 creator_pid, u32 pid);
 
+/* ---- wow.c: 32-bit programs ---- */
+#define TEB32_OFF 0x2000                     /* a 32-bit thread has both TEBs: thread_t.teb is the 64-bit one, this far behind it the other */
+struct EXCEPTION_RECORD_;
+void wow_syscall(intr_frame *f);
+void wow_exception(intr_frame *f, struct EXCEPTION_RECORD_ *rec, u8 *fx) ;
+u64  wow_stack_args(process_t *p, u64 sp, u64 a, u64 b);
+
 /* ---- syscall.c ---- */
+u64  syscall_call(u32 nr, const u64 a[6]);
 void syscall_init(void);
 void exception_from_user(intr_frame *f, u64 cr2, u8 *fx);
 extern const u8 ulib_image[];

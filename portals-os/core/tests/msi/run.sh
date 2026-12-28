@@ -6,7 +6,7 @@
 #      features added and removed, upgraded, rolled back, refused, removed (msitest.c), as an administrator and as a user;
 #   3. the same through their windows on the desktop, the consent prompt and Settings > Apps (gui-test.py).
 # Nothing of it runs on the host but our own readers. MSI_REAL=FILE.msi also installs a real package in step 3
-# (per-user, x64). MSI_ONLY=host|silent|gui runs one part (MSI_GUI=msi|nsis: half of the last). Work files: $W (default /tmp/msi-test).
+# (per-user, x64). MSI_NSIS=FILE.exe takes that installer made from setup.nsi for the windows (a 32-bit one: tests/wow64). MSI_ONLY=host|silent|gui runs one part (MSI_GUI=msi|nsis: half of the last). Work files: $W (default /tmp/msi-test).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd); core=$(cd "$here/../.." && pwd); O=$(cd "${1:-$core/out}" && pwd); W=${W:-/tmp/msi-test}; only=${MSI_ONLY:-}
 CC=${CC:-x86_64-w64-mingw32-gcc}; CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}; VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}; rc=0
@@ -22,6 +22,7 @@ image() {   # image NAME STARTUP FILES...
     mformat -i "$img" -T $((mb * 2048)) -h 64 -s 32 -v PORTALS ::; mmd -i "$img" ::/EFI ::/EFI/BOOT ::/PORTALS ::/PORTALS/APPS ::/PORTALS/SYSTEM ::/T
     mcopy -i "$img" "$O/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI; mcopy -i "$img" "$O"/apps/{settings,run,cmd,notepad,terminal}.exe ::/PORTALS/APPS/; mcopy -i "$img" "$O"/system/*.dll "$O"/system/*.exe ::/PORTALS/SYSTEM/
     if ls "$O"/fonts/*.ttf >/dev/null 2>&1; then mmd -i "$img" ::/PORTALS/FONTS; mcopy -i "$img" "$O"/fonts/* ::/PORTALS/FONTS/; fi
+    if ls "$O"/syswow64/* >/dev/null 2>&1; then mmd -i "$img" ::/PORTALS/SYSWOW64; mcopy -i "$img" "$O"/syswow64/* ::/PORTALS/SYSWOW64/; fi
     mcopy -i "$img" "$@" ::/T/; printf "$s" > "$W/startup.txt"; mcopy -i "$img" "$W/startup.txt" ::/PORTALS/STARTUP.TXT
     python3 "$core/tools/mkgpt.py" "$W/$n.img" "$img" >/dev/null; rm -f "$img"; cp "$VARS" "$W/vars.fd"
 }
@@ -37,6 +38,7 @@ if [ -z "$only" ] || [ "$only" = silent ]; then
 fi
 if [ -z "$only" ] || [ "$only" = gui ]; then
     echo "== setup programs with their windows (QEMU)"
+    [ -n "${MSI_NSIS:-}" ] && cp "$MSI_NSIS" "$W/p/nsis-lzma.exe"
     n=0; f=("$W/p/v1.msi"); [ -f "$W/p/nsis-lzma.exe" ] && { n=1; f+=("$W/p/nsis-lzma.exe"); }; [ -n "${MSI_REAL:-}" ] && { cp "$MSI_REAL" "$W/real.msi"; f+=("$W/real.msi"); }
     image gui 'desktop\r\n' "${f[@]}"
     timeout --kill-after=10 1500 python3 "$here/gui-test.py" --img "$W/gui.img" --code "$CODE" --vars "$W/vars.fd" --work "$W" --core "$core" --nsis $n --real "${MSI_REAL:-}" --only "${MSI_GUI:-}" || rc=1

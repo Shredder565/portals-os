@@ -396,7 +396,13 @@ static u32 so_rw(kobj_ext *x, kirp *q)
     if (q->op == KIO_SOCK) {
         if (q->len < sizeof r || copy_from_user(&r, (void *)q->buf, sizeof r)) return ST_ACCESS_VIOLATION;
         if (r.op > SQ_POLL || r.nbufs > MAXBUF || (o->afd != (r.op == SQ_POLL))) return ST_INVALID_PARAM;
-        if (r.op != SQ_ACCEPT && r.op != SQ_POLL && r.nbufs && copy_from_user(b, (void *)r.bufs, r.nbufs * sizeof b[0])) return ST_ACCESS_VIOLATION;
+        if (r.op != SQ_ACCEPT && r.op != SQ_POLL && r.nbufs) {
+            if (current_process()->wow) {                         /* a 32-bit program's WSABUF: { len, buf } */
+                u32 (*b32)[2] = (u32 (*)[2])b;
+                if (copy_from_user(b32, (void *)r.bufs, r.nbufs * 8ull)) return ST_ACCESS_VIOLATION;
+                for (u32 i = r.nbufs; i--; ) { u32 len = b32[i][0], at = b32[i][1]; b[i].len = len; b[i].pad = 0; b[i].p = WOW_BASE + at; }
+            } else if (copy_from_user(b, (void *)r.bufs, r.nbufs * sizeof b[0])) return ST_ACCESS_VIOLATION;
+        }
         if (r.op == SQ_ACCEPT || r.op == SQ_POLL) r.nbufs = 0;
     } else if (q->op <= KIO_WRITE && !o->afd) { r.op = q->op == KIO_WRITE ? SQ_SEND : SQ_RECV; r.nbufs = 1; b[0].len = q->len; b[0].p = q->buf; }
     else return ST_ILLEGAL_FUNCTION;

@@ -51,40 +51,44 @@ static u8 *nt_of(u8 *b) { return b + *(u32 *)(b + 0x3C); }
 static ddir *dir_of(u8 *b, int i)
 {
     u8 *nt = nt_of(b);
-    if (*(u32 *)(nt + 0x84) <= (u32)i) return NULL;       /* NumberOfRvaAndSizes */
-    ddir *d = (ddir *)(nt + 0x88 + 8 * i);
+    int pe32 = *(u16 *)(nt + 24) == 0x10B;                /* the directories of a 32-bit file begin 16 bytes earlier */
+    if (*(u32 *)(nt + (pe32 ? 0x74 : 0x84)) <= (u32)i) return NULL;       /* NumberOfRvaAndSizes */
+    ddir *d = (ddir *)(nt + (pe32 ? 0x78 : 0x88) + 8 * i);
     return d->size && d->va ? d : NULL;
 }
+static uptr base_field(u8 *b) { u8 *nt = nt_of(b); return *(u16 *)(nt + 24) == 0x10B ? *(u32 *)(nt + 24 + 28) : (uptr)*(u64 *)(nt + 24 + 24); }      /* ImageBase */
 extern u8 __ImageBase[];                                   /* portals.dll */
+#define SYSTEM_DIR ON64("C:\\PORTALS\\SYSTEM", "C:\\PORTALS\\SYSWOW64")
+#define ORDINAL_FLAG ((uptr)1 << (8 * sizeof(uptr) - 1))   /* in import tables: by number */
 
 /* ---- the PEB loader data and LDR_DATA_TABLE_ENTRY ---------------------------- */
 typedef struct LE { struct LE *Flink, *Blink; } LE;
-typedef struct { u16 Length, MaximumLength; u32 pad; wchar *Buffer; } USTR;
-typedef struct { u16 Length, MaximumLength; u32 pad; char *Buffer; } ASTR;
+typedef struct { u16 Length, MaximumLength; PAD64(pad) wchar *Buffer; } USTR;
+typedef struct { u16 Length, MaximumLength; PAD64(pad) char *Buffer; } ASTR;
 
 typedef struct {
     u32 Length; u8 Initialized, pad[3]; void *SsHandle;
     LE load, mem, init;                                    /* 0x10, 0x20, 0x30 */
     void *EntryInProgress; u8 ShutdownInProgress, pad2[7]; void *ShutdownThreadId;
-} PEB_LDR;                                                 /* 0x58 bytes */
+} PEB_LDR;                                                 /* 0x58 bytes (0x30) */
 
 enum { ST_MAPPED, ST_SNAPPED, ST_INITIALIZING, ST_READY };
 
 typedef struct ldr_mod {
-    /* LDR_DATA_TABLE_ENTRY, Windows 10/11 x64 layout */
+    /* LDR_DATA_TABLE_ENTRY, Windows 10/11 layouts (offsets: x64) */
     LE   load_links, mem_links, init_links;                /* 0x00 0x10 0x20 */
     u8  *base;                                             /* 0x30 DllBase */
     void *entry;                                           /* 0x38 EntryPoint */
-    u32  size_of_image, pad0;                              /* 0x40 */
+    u32  size_of_image; PAD64(pad0)                        /* 0x40 */
     USTR full_name, base_name;                             /* 0x48 0x58 */
     u32  flags;                                            /* 0x68 */
     u16  load_count, tls_index16;                          /* 0x6C 0x6E */
     LE   hash_links;                                       /* 0x70 */
-    u32  timestamp, pad1;                                  /* 0x80 */
-    u8   r0[0xB8 - 0x88];
+    u32  timestamp; PAD64(pad1)                            /* 0x80 */
+    u8   r0[ON64(0xB8 - 0x88, 0x60 - 0x48)];
     void *parent_base;                                     /* 0xB8 */
-    u8   r1[0xF8 - 0xC0];
-    u64  original_base, load_time;                         /* 0xF8 0x100 */
+    u8   r1[ON64(0xF8 - 0xC0, 0x80 - 0x64)];
+    uptr original_base; u64 load_time;                     /* 0xF8 0x100 */
     u32  base_hash, load_reason, implicit_path, ref_count; /* 0x108 .. 0x114 */
     u32  dep_load_flags, signing;                          /* 0x118 */
     /* 0x120: Portals' own */
@@ -97,8 +101,8 @@ typedef struct ldr_mod {
     char path_a[264];                                      /* full path */
     wchar full_w[264], base_w[64];
 } ldr_mod;
-_Static_assert(__builtin_offsetof(ldr_mod, refs) == 0x120, "LDR_DATA_TABLE_ENTRY size");
-#define FROM_INIT(e) ((ldr_mod *)((u8 *)(e) - 0x20))
+_Static_assert(__builtin_offsetof(ldr_mod, refs) == ON64(0x120, 0xA8) && __builtin_offsetof(ldr_mod, load_time) == ON64(0x100, 0x88), "LDR_DATA_TABLE_ENTRY size");
+#define FROM_INIT(e) ((ldr_mod *)((u8 *)(e) - __builtin_offsetof(ldr_mod, init_links)))
 #define LDRP_IMAGE_DLL           0x00000004
 #define LDRP_ENTRY_PROCESSED     0x00004000
 #define LDRP_DONT_CALL_FOR_THREADS 0x00040000
@@ -106,6 +110,8 @@ _Static_assert(__builtin_offsetof(ldr_mod, refs) == 0x120, "LDR_DATA_TABLE_ENTRY
 
 static PEB_LDR *ldr;
 static ldr_mod *exe_mod;
+int ldr_large_address(void);
+int ldr_large_address(void) { const u8 *b = exe_mod ? exe_mod->base : NULL; return b && (*(const u16 *)(b + *(const u32 *)(b + 0x3C) + 22) & 0x20) != 0; }
 static int process_ready;                                  /* initial DLLs are initialised */
 
 static void list_init(LE *h) { h->Flink = h->Blink = h; }
@@ -145,8 +151,8 @@ static void range_del(u64 b) { for (int i = 0; i < n_ranges; i++) if (ranges[i].
 /* Which image holds pc? (RtlLookupFunctionEntry, RtlPcToFileHeader) */
 u64 ldr_image_of(u64 pc)
 {
-    if (cur->image && pc >= (u64)cur->image && pc < (u64)cur->image + cur->image_size) return (u64)cur->image;
-    u64 pb = (u64)__ImageBase;
+    if (cur->image && pc >= (uptr)cur->image && pc < (uptr)cur->image + cur->image_size) return (uptr)cur->image;
+    u64 pb = (uptr)__ImageBase;
     if (pc >= pb && pc < pb + *(u32 *)(nt_of(__ImageBase) + 0x50)) return pb;
     for (int i = 0; i < n_ranges; i++) {
         u64 b = ranges[i].base, e = ranges[i].end;
@@ -239,17 +245,30 @@ static ldr_mod *mod_by_base(const void *h)
 {
     ldr_mod *m;
     if (!ldr) return NULL;
-    u64 b = (u64)h & ~3ull;                                /* LoadLibraryEx data-file handles have low bits set */
-    FOR_MODS(m) if ((u64)m->base == b) return m;
+    u64 b = (uptr)h & ~3ull;                                /* LoadLibraryEx data-file handles have low bits set */
+    FOR_MODS(m) if ((uptr)m->base == b) return m;
     return NULL;
 }
 
 static ldr_mod *mod_by_addr(u64 a)
 {
     ldr_mod *m;
-    FOR_MODS(m) if (a >= (u64)m->base && a < (u64)m->base + m->size_of_image) return m;
+    FOR_MODS(m) if (a >= (uptr)m->base && a < (uptr)m->base + m->size_of_image) return m;
     return NULL;
 }
+#ifndef _WIN64
+/* PORTALS_TRACE: where a 32-bit program faulted, and what on its stack looks like return addresses (i386.c) */
+void ldr_trace_fault(EXCEPTION_RECORD_ *r, CONTEXT_ *c)
+{
+    ldr_mod *m = mod_by_addr(c->Eip);
+    kprintf("[trace] exception %x at %s+%x (%x %x): eax %x ebx %x ecx %x edx %x esi %x edi %x\n", (u32)r->ExceptionCode, m ? m->name_a : "?", c->Eip - (m ? (u32)m->base : 0),
+        (u32)r->ExceptionInformation[0], (u32)r->ExceptionInformation[1], c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi);
+    const u32 top = *(u32 __seg_fs *)4;            /* the TEB: the top of the stack */
+    int n = 0;
+    for (u32 a = c->Esp & ~3u; a < top && n < 24; a += 4) if ((m = mod_by_addr(*(u32 *)a)) != NULL) { kprintf(" %s+%x", m->name_a, *(u32 *)a - (u32)m->base); n++; }
+    kprintf("\n");
+}
+#endif
 
 /* ---- built-in DLLs: a PE image with an export directory -------------------------- */
 const export_t *const *dll_tables(const dll_t *d);         /* msvcrt.c */
@@ -259,8 +278,8 @@ static int xcmp(const xent *a, const xent *b)
     int c = strcmp(a->name, b->name);
     return c ? c : a->prio - b->prio;
 }
-#define FAKE_AREA 0x7FEF80000000ull                        /* 2 GB below portals.dll */
-#define FAKE_SLOT 0x100000ull
+#define FAKE_AREA ON64(0x7FEF80000000ull, 0x70000000u)     /* below portals.dll, and not more than 2 GB */
+#define FAKE_SLOT ON64(0x100000ull, 0x40000u)
 static int fake_slot;
 
 static const char *shown_name(const char *n)
@@ -283,7 +302,7 @@ static ldr_mod *builtin_module(const dll_t *d)
     xent *x = proc_alloc((n + 1) * sizeof *x);
     if (!x) return NULL;
     size_t k = 0;
-    for (int t = 0; tabs[t]; t++) for (const export_t *e = tabs[t]; e->name; e++) { x[k].name = e->name; x[k].addr = e->addr; x[k].prio = (int)k; k++; }
+    for (int t = 0; tabs[t]; t++) for (const export_t *e = tabs[t]; e->name; e++) { x[k].name = e->name; x[k].addr = export_addr(e); x[k].prio = (int)k; k++; }
     for (size_t gap = n / 2; gap > 0; gap /= 2)            /* shell sort by name, then table priority */
         for (size_t i = gap; i < n; i++)
             for (size_t j = i; j >= gap && xcmp(&x[j - gap], &x[j]) > 0; j -= gap) { xent t = x[j]; x[j] = x[j - gap]; x[j - gap] = t; }
@@ -308,13 +327,19 @@ static ldr_mod *builtin_module(const dll_t *d)
     *(u16 *)(nt + 4) = 0x8664; *(u16 *)(nt + 6) = 0; *(u32 *)(nt + 8) = 0x65A0B4C0;   /* timestamp */
     *(u16 *)(nt + 20) = 0xF0; *(u16 *)(nt + 22) = 0x2022;  /* DLL | EXECUTABLE | LARGE_ADDRESS_AWARE */
     u8 *oh = nt + 24;
+#ifdef __i386__
+    *(u16 *)(nt + 4) = 0x14C; *(u16 *)(nt + 20) = 0xE0; *(u16 *)(nt + 22) = 0x2102;
+    *(u16 *)oh = 0x10B; oh[2] = 14;
+    *(u32 *)(oh + 28) = (u32)img;                          /* ImageBase */
+#else
     *(u16 *)oh = 0x20B; oh[2] = 14;
     *(u64 *)(oh + 24) = (u64)img;                          /* ImageBase */
+#endif
     *(u32 *)(oh + 32) = 0x1000; *(u32 *)(oh + 36) = 0x200;
     *(u16 *)(oh + 40) = 10; *(u16 *)(oh + 48) = 10;        /* OS / subsystem version 10.0 */
     *(u32 *)(oh + 56) = (u32)total; *(u32 *)(oh + 60) = 0x200;
     *(u16 *)(oh + 68) = 3; *(u16 *)(oh + 70) = 0x160;      /* console; dynamic base, NX, high entropy */
-    *(u32 *)(oh + 108) = 16;
+    *(u32 *)(oh + ON64(108, 92)) = 16;
     u32 str_rva = (u32)strs;
     /* export directory */
     u32 *ed = (u32 *)(img + edir);
@@ -324,18 +349,18 @@ static ldr_mod *builtin_module(const dll_t *d)
     strcpy((char *)img + str_rva, nm);
     str_rva += (u32)strlen(nm) + 1;
     for (size_t i = 0; i < n; i++) {
-        u64 a = (u64)x[i].addr;
-        ((u32 *)(img + funcs))[i] = (a > (u64)img && a - (u64)img < 0xFFFFFFFFull) ? (u32)(a - (u64)img) : 0;
+        u64 a = (uptr)x[i].addr;
+        ((u32 *)(img + funcs))[i] = (a > (uptr)img && a - (uptr)img < 0xFFFFFFFFull) ? (u32)(a - (uptr)img) : 0;
         ((u32 *)(img + names))[i] = str_rva;
         ((u16 *)(img + ords))[i] = (u16)i;
         strcpy((char *)img + str_rva, x[i].name);
         str_rva += (u32)strlen(x[i].name) + 1;
     }
-    *(u32 *)(oh + 112) = (u32)edir;                        /* DataDirectory[EXPORT] */
-    *(u32 *)(oh + 116) = (u32)(str_rva - edir);
+    *(u32 *)(oh + ON64(112, 96)) = (u32)edir;              /* DataDirectory[EXPORT] */
+    *(u32 *)(oh + ON64(116, 100)) = (u32)(str_rva - edir);
     proc_free(x);
     u32 old;
-    sys_vm_protect((u64)img, total, 0x02, &old);
+    sys_vm_protect(KA(img), total, 0x02, &old);
     m = mod_new();
     if (!m) return NULL;
     m->builtin = d;
@@ -346,7 +371,7 @@ static ldr_mod *builtin_module(const dll_t *d)
     m->static_load = 1;
     m->flags = LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED;
     m->load_count = 0xFFFF;
-    m->original_base = (u64)img;
+    m->original_base = (uptr)img;
     char full[160];
     fmt_snprintf(full, sizeof full, "C:\\PORTALS\\SYSTEM\\%s", nm);
     set_names(m, full, nm);
@@ -380,17 +405,25 @@ static void *make_stub(const char *dll, const char *name)
         if (!stub_page) return NULL;
     }
     u8 *c = stub_page + stub_used++ * 32;
-    sys_vm_protect((u64)stub_page, STUB_PAGE_BYTES, 0x04, &o);
+    sys_vm_protect(KA(stub_page), STUB_PAGE_BYTES, 0x04, &o);
+#ifdef __i386__
+    c[0] = 0x68; *(u32 *)(c + 1) = (u32)name;              /* push name; push dll; push 0; mov eax, ...; jmp eax */
+    c[5] = 0x68; *(u32 *)(c + 6) = (u32)dll;
+    c[10] = 0x6A; c[11] = 0;
+    c[12] = 0xB8; *(u32 *)(c + 13) = (u32)missing_api_called;
+    c[17] = 0xFF; c[18] = 0xE0;
+#else
     c[0] = 0x48; c[1] = 0xB9; *(u64 *)(c + 2) = (u64)dll;
     c[10] = 0x48; c[11] = 0xBA; *(u64 *)(c + 12) = (u64)name;
     c[20] = 0x48; c[21] = 0xB8; *(u64 *)(c + 22) = (u64)missing_api_called;
     c[30] = 0xFF; c[31] = 0xE0;
-    sys_vm_protect((u64)stub_page, STUB_PAGE_BYTES, 0x20, &o);
+#endif
+    sys_vm_protect(KA(stub_page), STUB_PAGE_BYTES, 0x20, &o);
     return c;
 }
 
 /* ---- TLS ------------------------------------------------------------------------------ */
-typedef struct { u64 StartData, EndData, AddressOfIndex, AddressOfCallBacks; u32 SizeOfZeroFill, Characteristics; } tls_dir;
+typedef struct { uptr StartData, EndData, AddressOfIndex, AddressOfCallBacks; u32 SizeOfZeroFill, Characteristics; } tls_dir;
 #define MAX_TLS_INDEX 64
 static u64 tls_index_used;
 #define MAX_THREADS 512
@@ -421,21 +454,21 @@ static void tls_block_alloc(u8 *t, ldr_mod *m)
     if (!blk) return;
     if (dsize) memcpy(blk, (void *)td->StartData, dsize);
     memset(blk + dsize, 0, td->SizeOfZeroFill + 16);
-    ((u64 *)(t + TEB_TLS_ARRAY))[m->tls_index] = (u64)blk;
+    ((uptr *)(t + TEB_TLS_ARRAY))[m->tls_index] = (uptr)blk;
 }
 
 static void tls_block_free(u8 *t, ldr_mod *m)
 {
     if (m->tls_index < 0) return;
-    u64 *slot = &((u64 *)(t + TEB_TLS_ARRAY))[m->tls_index];
+    uptr *slot = &((uptr *)(t + TEB_TLS_ARRAY))[m->tls_index];
     if (*slot) { proc_free((void *)*slot); *slot = 0; }
 }
 
 static int teb_alive(u8 *t)
 {
     u8 mbi[48];
-    if (sys_vm_query((u64)t, mbi) == ~0ull || *(u32 *)(mbi + 32) != 0x1000) return 0;   /* MEM_COMMIT */
-    return *(u8 **)(t + 0x30) == t;
+    if (sys_vm_query(KA(t), mbi) == ~0ull || *(u32 *)(mbi + 32) != 0x1000) return 0;   /* MEM_COMMIT */
+    return TEB_SELF(t) == t;
 }
 
 /* Give a module a TLS index; if threads already run, a block for each of them. */
@@ -472,7 +505,7 @@ static void call_tls_callbacks(ldr_mod *m, u32 reason, void *reserved)
 {
     tls_dir *td = tls_of(m);
     if (!td || !td->AddressOfCallBacks) return;
-    for (u64 *cb = (u64 *)td->AddressOfCallBacks; *cb; cb++) ((tls_cb)*cb)(m->base, reason, reserved);
+    for (uptr *cb = (uptr *)td->AddressOfCallBacks; *cb; cb++) ((tls_cb)*cb)(m->base, reason, reserved);
 }
 
 typedef int (WINAPI *dllmain_fn)(void *, u32, void *);
@@ -500,6 +533,7 @@ static char dll_dir[264];                                  /* SetDllDirectory */
 static char user_dirs[8][264];                             /* AddDllDirectory */
 static u32 default_search;                                 /* SetDefaultDllDirectories */
 
+static int strnicmp_(const char *a, const char *b, size_t n) { for (; n; n--, a++, b++) { const int d = tolower_((u8)*a) - tolower_((u8)*b); if (d || !*a) return d; } return 0; }
 static ldr_mod *load_dll(const char *name, int static_load, u32 flags, const char *dll_dir_hint, u32 *err);
 /* ---- a trace of the calls to the built-in DLLs, for finding out why a program does not work ------
  * With PORTALS_TRACE=1 in its environment ("set PORTALS_TRACE=1" in the kernel's shell), every
@@ -509,13 +543,15 @@ static ldr_mod *load_dll(const char *name, int static_load, u32 flags, const cha
 int ldr_tracing;                                           /* 0, 1 or 2 */
 #define tracing ldr_tracing
 typedef struct { void *real; const char *name; } trace_ent;
-void trace_common(void);
+void trace_common(void);                                   /* (32-bit programs: sys32.S) */
+#ifndef __i386__
 __asm__(".text\n.globl trace_common\ntrace_common:\n"
         " push %rcx\n push %rdx\n push %r8\n push %r9\n push %r10\n sub $0x80, %rsp\n"
         " movdqu %xmm0, 0x20(%rsp)\n movdqu %xmm1, 0x30(%rsp)\n movdqu %xmm2, 0x40(%rsp)\n movdqu %xmm3, 0x50(%rsp)\n movq %rax, 0x60(%rsp)\n"
         " mov %r10, %rcx\n lea 0x80(%rsp), %rdx\n call trace_log\n"
         " movdqu 0x20(%rsp), %xmm0\n movdqu 0x30(%rsp), %xmm1\n movdqu 0x40(%rsp), %xmm2\n movdqu 0x50(%rsp), %xmm3\n movq 0x60(%rsp), %rax\n"
         " add $0x80, %rsp\n pop %r10\n pop %r9\n pop %r8\n pop %rdx\n pop %rcx\n jmp *(%r10)\n");
+#endif
 static int trace_text(u64 a, char *o, size_t n, int wide)
 {
     u8 mbi[48];
@@ -532,19 +568,19 @@ static int trace_text(u64 a, char *o, size_t n, int wide)
     o[k] = 0;
     return k >= 2;
 }
-__attribute__((used)) void trace_log(const trace_ent *e, const u64 *saved)
+__attribute__((used)) void trace_log(const trace_ent *e, const uptr *saved)
 {
     u32 err = TEB_LAST_ERROR(teb());
     char t[4][64];
-    u64 a[4] = { saved[4], saved[3], saved[2], saved[1] };
+    u64 a[4] = { ON64(saved[4], saved[1]), ON64(saved[3], saved[2]), ON64(saved[2], saved[3]), ON64(saved[1], saved[4]) }, from = ON64(saved[5], saved[0]);
     char line[420];
-    size_t o = (size_t)fmt_snprintf(line, sizeof line, "[trace %x] %s(", (u32)*(u64 *)(teb() + 0x48), e->name);
+    size_t o = (size_t)fmt_snprintf(line, sizeof line, "[trace %x] %s(", (u32)TEB_TID(teb()), e->name);
     for (int i = 0; i < 4 && o < 380; i++) {
         const char *q = trace_text(a[i], t[i], sizeof t[i], 0) ? "" : trace_text(a[i], t[i], sizeof t[i], 1) ? "L" : NULL;
         o += (size_t)(q ? fmt_snprintf(line + o, sizeof line - o, "%s%s\"%s\"", i ? ", " : "", q, t[i]) : fmt_snprintf(line + o, sizeof line - o, "%s%llx", i ? ", " : "", a[i]));
     }
     if (o > sizeof line - 40) o = sizeof line - 40;
-    o += (size_t)fmt_snprintf(line + o, sizeof line - o, ") from %llx err=%u\n", saved[5], err);
+    o += (size_t)fmt_snprintf(line + o, sizeof line - o, ") from %llx err=%u\n", from, err);
     con_write(line, o < sizeof line ? o : sizeof line - 1);
     TEB_LAST_ERROR(teb()) = err;
 }
@@ -554,7 +590,7 @@ static void *trace_thunk(ldr_mod *dep, const char *name, void *addr)
     static u32 used;
     const char *d = dep->builtin->name;
     if (tracing < 2 && (!strncmp(d, "ucrt", 4) || !strncmp(d, "msvc", 4) || !strncmp(d, "vcrun", 5) || !strncmp(d, "api-ms-win-crt", 14))) return addr;
-    if (!strncmp(d, "ucrt", 4) || !strncmp(d, "msvc", 4)) { u8 mbi[48]; sys_vm_query((u64)addr, mbi); if (!(*(u32 *)(mbi + 36) & 0xF0)) return addr; }     /* a variable */
+    if (!strncmp(d, "ucrt", 4) || !strncmp(d, "msvc", 4)) { u8 mbi[48]; sys_vm_query(KA(addr), mbi); if (!(*(u32 *)(mbi + 36) & 0xF0)) return addr; }     /* a variable */
     /* what would drown the rest (all of it with 3) */
     static const char *const noisy[] = { "CriticalSection", "Heap", "Fls", "Tls", "LastError", "SRWLock", "MultiByte", "WideChar", "QueryPerf", "SystemTime", "ConditionVar", "GetTickCount", "SwitchToThread", "GetCurrent", NULL };
     for (int i = 0; tracing < 3 && noisy[i]; i++) if (strstr(name, noisy[i])) return addr;
@@ -565,10 +601,15 @@ static void *trace_thunk(ldr_mod *dep, const char *name, void *addr)
     if (!page || used + 32 > 65536) { page = (u8 *)sys_vm_alloc(0, 65536, 0x3000, 0x40); used = 0; if (!page) return addr; }
     u8 *c = page + used, *r = c;
     used += 32;
+#ifdef __i386__
+    *c++ = 0xB8; memcpy(c, &e, 4); c += 4;                  /* mov eax, e */
+    *c++ = 0xE9; *(u32 *)c = (u32)trace_common - (u32)(c + 4);     /* jmp trace_common */
+#else
     *c++ = 0x49; *c++ = 0xBA; memcpy(c, &e, 8); c += 8;     /* mov r10, e */
     void *tc = (void *)trace_common;
     *c++ = 0x49; *c++ = 0xBB; memcpy(c, &tc, 8); c += 8;    /* mov r11, trace_common */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                  /* jmp r11 */
+#endif
     return r;
 }
 
@@ -585,8 +626,8 @@ static void current_dir(char *out, size_t n)
     if (!gcd) gcd = (gcd_fn)find_export(find_dll("kernel32.dll"), "GetCurrentDirectoryA");
     u32 k = gcd ? gcd((u32)n, out) : 0;
     if (k && k < n) return;
-    u8 *pp = *(u8 **)(cur->peb + 0x20);
-    USTR *cd = (USTR *)(pp + 0x38);
+    u8 *pp = PEB_PARAMS(cur->peb);
+    USTR *cd = (USTR *)(pp + PP_CWD);
     k = cd->Buffer ? (u32)utf16_to_utf8(cd->Buffer, cd->Length / 2, out, n - 1) : 0;
     out[k] = 0;
     if (!k) strcpy(out, "C:\\PORTALS\\APPS\\");
@@ -629,10 +670,10 @@ static void absolute(const char *in, char *out, size_t n)
 }
 
 /* Map a DLL file and build its module (imports not resolved yet). */
-static ldr_mod *map_file(const char *path, int static_load, u32 *err)
+static ldr_mod *map_file(const char *path, int static_load, u32 flags, u32 *err)
 {
     u64 out[2] = { 0, 0 };
-    u64 r = sys_map_image(path, out);
+    u64 r = sys_map_image(path, out, (flags & (LF_AS_DATAFILE | LF_AS_DATAFILE_EXCL | LF_AS_IMAGE_RES)) != 0);      /* resources: from files of the other kind too */
     if (r) { *err = (u32)r; return NULL; }
     ldr_mod *m = mod_new();
     if (!m) { sys_vm_free(out[0], 0, 0x8000); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
@@ -643,14 +684,14 @@ static ldr_mod *map_file(const char *path, int static_load, u32 *err)
     int is_dll = (*(u16 *)(nt + 22) & 0x2000) != 0;
     m->entry = (ep && is_dll) ? m->base + ep : NULL;
     m->timestamp = *(u32 *)(nt + 8);
-    m->original_base = *(u64 *)(nt + 24 + 24);
+    m->original_base = base_field(m->base);
     m->static_load = static_load;
     m->flags = is_dll ? LDRP_IMAGE_DLL : 0;
     m->load_count = 1;
     m->ref_count = 1;
     m->load_reason = static_load ? 0 : 4;                  /* LoadReasonStaticDependency / DynamicLoad */
     set_names(m, path, NULL);
-    range_add((u64)m->base, m->size_of_image);
+    range_add((uptr)m->base, m->size_of_image);
     return m;
 }
 
@@ -683,40 +724,41 @@ static int snap_imports(ldr_mod *m, int lenient, u32 flags, const char *hint)
             return -1;
         }
         if (dep) add_dep(m, dep);
-        u64 *lookup = (u64 *)(m->base + (d[0] ? d[0] : d[4]));
-        u64 *iat = (u64 *)(m->base + d[4]);
+        uptr *lookup = (uptr *)(m->base + (d[0] ? d[0] : d[4]));
+        uptr *iat = (uptr *)(m->base + d[4]);
         size_t n = 0;
         while (lookup[n]) n++;
         u32 old, o2;
-        sys_vm_protect((u64)iat, (n + 1) * 8, 0x04, &old);
+        sys_vm_protect(KA(iat), (n + 1) * sizeof *iat, 0x04, &old);
         for (size_t i = 0; i < n; i++) {
             const char *fname;
             void *addr = NULL;
             u32 e2 = 0;
-            if (lookup[i] >> 63) {
+            if (lookup[i] & ORDINAL_FLAG) {
                 fname = (const char *)(uintptr_t)(lookup[i] & 0xFFFF);
                 if (dep) addr = get_export(dep, NULL, (u32)(lookup[i] & 0xFFFF), 0, &e2);
             } else {
                 fname = (const char *)(m->base + (u32)lookup[i] + 2);
                 if (dep) addr = get_export(dep, fname, *(u16 *)(m->base + (u32)lookup[i]) | 0x80000000u, 0, &e2);
             }
-            if (addr && tracing && dep->builtin && !(lookup[i] >> 63)) addr = trace_thunk(dep, fname, addr);
+            if (addr && tracing && dep->builtin && !(lookup[i] & ORDINAL_FLAG)) addr = trace_thunk(dep, fname, addr);
             if (!addr) {
                 if (dep && !dep->builtin && !lenient) {
                     if ((uintptr_t)fname < 0x10000) kprintf("[portals] %s: %s has no ordinal %u\n", m->name_a, dllname, (unsigned)(uintptr_t)fname);
                     else kprintf("[portals] %s: %s has no function %s\n", m->name_a, dllname, fname);
-                    if (old && old != 0x04) sys_vm_protect((u64)iat, (n + 1) * 8, old, &o2);
+                    if (old && old != 0x04) sys_vm_protect(KA(iat), (n + 1) * sizeof *iat, old, &o2);
                     set_err(ERROR_PROC_NOT_FOUND);
                     return -1;
                 }
                 if (!missing) { first_dll = dllname; first = fname; }
                 missing++;
+                if (ldr_tracing) { if ((uptr)fname < 0x10000) kprintf("[trace] missing: %s ordinal %u\n", dllname, (unsigned)(uptr)fname); else kprintf("[trace] missing: %s!%s\n", dllname, fname); }
                 addr = make_stub(dllname, fname);
                 if (!addr) { kprintf("[portals] %s: too many missing imports\n", m->name_a); return -1; }
             }
-            iat[i] = (u64)addr;
+            iat[i] = (uptr)addr;
         }
-        if (old && old != 0x04) sys_vm_protect((u64)iat, (n + 1) * 8, old, &o2);
+        if (old && old != 0x04) sys_vm_protect(KA(iat), (n + 1) * sizeof *iat, old, &o2);
     }
     if (missing) {
         if ((uintptr_t)first < 0x10000)
@@ -759,13 +801,13 @@ static ldr_mod *search_dirs(const char *file, int static_load, u32 flags, const 
         if ((sf & LF_SEARCH_DLL_DIR) && hint && *hint) dirs[nd++] = hint;
         if (sf & LF_SEARCH_APP_DIR) dirs[nd++] = appdir;
         if (sf & LF_SEARCH_USER_DIRS) { for (int i = 0; i < 8; i++) if (user_dirs[i][0]) dirs[nd++] = user_dirs[i]; if (dll_dir[0]) dirs[nd++] = dll_dir; }
-        if (sf & LF_SEARCH_SYSTEM32) dirs[nd++] = "C:\\PORTALS\\SYSTEM";
+        if (sf & LF_SEARCH_SYSTEM32) dirs[nd++] = SYSTEM_DIR;
     } else {
         if ((flags & LF_ALTERED_SEARCH) && hint && *hint) dirs[nd++] = hint;
         dirs[nd++] = appdir;
         if (dll_dir[0]) dirs[nd++] = dll_dir;
         dirs[nd++] = cwd;
-        dirs[nd++] = "C:\\PORTALS\\SYSTEM";
+        dirs[nd++] = SYSTEM_DIR;
         if (path_env) {
             char *s = path_env;
             while (*s && nd < MAX_DIRS) {
@@ -792,7 +834,7 @@ static ldr_mod *search_dirs(const char *file, int static_load, u32 flags, const 
         ldr_mod *m = find_loaded_path(full);
         if (m) { m->refs++; return m; }
         u32 e = 0;
-        m = map_file(full, static_load, &e);
+        m = map_file(full, static_load, flags, &e);
         if (m) return m;
         if (e != ERROR_FILE_NOT_FOUND && e != 3) { *err = e == 193 ? ERROR_BAD_EXE_FORMAT : e; return NULL; }
     }
@@ -847,14 +889,23 @@ static ldr_mod *load_dll(const char *name, int static_load, u32 flags, const cha
         m = find_loaded_path(full);
         if (m) { m->refs++; return m; }
         u32 e = 0;
-        m = map_file(full, static_load, &e);
-        if (!m) *err = (e == ERROR_FILE_NOT_FOUND || e == 3) ? ERROR_MOD_NOT_FOUND : e;
+        m = map_file(full, static_load, flags, &e);
+        if (!m && (e == ERROR_FILE_NOT_FOUND || e == 3)) {
+            /* a DLL of ours by its place in the system folder: there is no file, but it is there (setup programs do that) */
+            char *fb = (char *)base_of(full);
+            const size_t dl = (size_t)(fb - full);
+            const dll_t *d = NULL;
+            if ((dl == 18 && !strnicmp_(full, "C:\\PORTALS\\SYSTEM\\", 18)) || (dl == 20 && !strnicmp_(full, "C:\\PORTALS\\SYSWOW64\\", 20))) d = find_dll(fb);
+            if (d) m = builtin_module(d);
+            e = ERROR_MOD_NOT_FOUND;
+        }
+        if (!m) *err = e;
     }
     if (!m) return NULL;
     if (m->state != ST_MAPPED || m->is_data) return m;     /* already loaded (as a module of its own) */
     if (flags & (LF_AS_DATAFILE | LF_AS_DATAFILE_EXCL | LF_AS_IMAGE_RES)) {   /* resources only */
         m->is_data = 1; m->state = ST_READY;
-        range_del((u64)m->base);
+        range_del((uptr)m->base);
         return m;
     }
     if (flags & LF_DONT_RESOLVE) { m->state = ST_READY; return m; }
@@ -969,10 +1020,10 @@ static void unload(ldr_mod *m)
     }
     list_del(&m->load_links);
     list_del(&m->mem_links);
-    range_del((u64)m->base);
+    range_del((uptr)m->base);
     tls_release(m);
     for (int i = m->ndeps - 1; i >= 0; i--) release(m->deps[i]);
-    sys_vm_free((u64)m->base, 0, 0x8000);
+    sys_vm_free(KA(m->base), 0, 0x8000);
     proc_free(m->deps);
     proc_free(m);
 }
@@ -981,6 +1032,7 @@ static void release(ldr_mod *m)
 {
     if (!m || m->builtin || m->is_exe) return;
     if (m->load_count == 0xFFFF) return;                   /* pinned */
+    if (m->refs <= 0) return;                              /* it is being unloaded: its DllMain lets go of a DLL that uses it in turn */
     if (--m->refs > 0) { m->load_count = (u16)m->refs; m->ref_count = (u32)m->refs; return; }
     unload(m);
 }
@@ -1005,7 +1057,7 @@ u32 ldr_process_init(u8 *image, u8 *peb)
     ldr->Length = sizeof *ldr;
     ldr->Initialized = 1;
     list_init(&ldr->load); list_init(&ldr->mem); list_init(&ldr->init);
-    *(PEB_LDR **)(peb + 0x18) = ldr;
+    *(PEB_LDR **)(peb + PEB_LDR_AT) = ldr;
     ldr_lock();
     exe_mod = mod_new();
     exe_mod->base = image;
@@ -1017,7 +1069,7 @@ u32 ldr_process_init(u8 *image, u8 *peb)
     exe_mod->state = ST_SNAPPED;
     exe_mod->flags = LDRP_ENTRY_PROCESSED;
     exe_mod->load_count = 0xFFFF;
-    exe_mod->original_base = *(u64 *)(nt_of(image) + 24 + 24);
+    exe_mod->original_base = base_field(image);
     set_names(exe_mod, cur->path, cur->name);
     /* like Windows: ntdll and kernel32 come right after the program */
     builtin_module(find_dll("ntdll.dll"));
@@ -1133,7 +1185,8 @@ BOOL WINAPI FreeLibrary(void *h)
     ldr_lock();
     ldr_mod *m = mod_by_base(h);
     BOOL r = m != NULL;
-    if (m) release(m);
+    if (m && ldr->ShutdownInProgress) { }                  /* the process ends: nothing is unmapped any more, as in Windows (DllMain may still be about to use it) */
+    else if (m) release(m);
     else set_err(ERROR_INVALID_HANDLE);
     ldr_unlock();
     return r;
@@ -1174,11 +1227,11 @@ static ldr_mod *module_of_address(u64 a)
 {
     ldr_mod *m = mod_by_addr(a);
     if (m) return m;
-    u64 pb = (u64)__ImageBase;
+    u64 pb = (uptr)__ImageBase;
     if (a >= pb && a < pb + *(u32 *)(nt_of(__ImageBase) + 0x50)) {
         FOR_MODS(m) if (m->builtin) {
             for (const export_t *const *t = dll_tables(m->builtin); *t; t++)
-                for (const export_t *e = *t; e->name; e++) if ((u64)e->addr == a) return m;
+                for (const export_t *e = *t; e->name; e++) if ((uptr)e->addr == a || (uptr)export_addr(e) == a) return m;
         }
         return builtin_module(find_dll("kernel32.dll"));
     }
@@ -1236,7 +1289,7 @@ static BOOL gmh_ex(u32 flags, const char *name, const void *addr, void **out)
     if (!out) { set_err(ERROR_INVALID_PARAMETER); return 0; }
     *out = NULL;
     ldr_lock();
-    ldr_mod *m = (flags & GMH_FROM_ADDRESS) ? module_of_address((u64)addr) : name ? module_by_name(name) : exe_mod;
+    ldr_mod *m = (flags & GMH_FROM_ADDRESS) ? module_of_address((uptr)addr) : name ? module_by_name(name) : exe_mod;
     if (m && !m->builtin && !m->is_exe) {
         if (flags & GMH_PIN) m->load_count = 0xFFFF;
         else if (!(flags & GMH_UNCHANGED)) { m->refs++; m->load_count = (u16)m->refs; }
@@ -1325,7 +1378,7 @@ static void *WINAPI AddDllDirectory(const wchar *d)
 }
 static BOOL WINAPI RemoveDllDirectory(void *cookie)
 {
-    u64 i = (u64)cookie;
+    u64 i = (uptr)cookie;
     if (i < 1 || i > 8 || !user_dirs[i - 1][0]) { set_err(ERROR_INVALID_PARAMETER); return 0; }
     user_dirs[i - 1][0] = 0;
     return 1;
@@ -1338,36 +1391,37 @@ typedef struct { u32 Attributes, DllNameRVA, ModuleHandleRVA, ImportAddressTable
 
 static void *delay_resolve(u8 *base, const DELAY_DESC *d, void **slot)
 {
-    const char *dll = (const char *)(base + d->DllNameRVA);
-    void **hmod = (void **)(base + d->ModuleHandleRVA);
+    u8 *at = d->Attributes & 1 ? base : NULL;             /* (the descriptors of old 32-bit compilers have addresses, not RVAs) */
+    const char *dll = (const char *)(at + d->DllNameRVA);
+    void **hmod = (void **)(at + d->ModuleHandleRVA);
     if (!*hmod) {
         void *h = LoadLibraryA(dll);
         if (!h) {
-            u64 args[1] = { (u64)dll };
+            uptr args[1] = { (uptr)dll };
             RaiseException(0xC06D007E, 0, 1, args);      /* VcppException(ERROR_SEVERITY_ERROR, ERROR_MOD_NOT_FOUND) */
             return NULL;
         }
         if (__atomic_exchange_n(hmod, h, __ATOMIC_SEQ_CST)) FreeLibrary(h);
     }
-    size_t idx = (size_t)((u64 *)slot - (u64 *)(base + d->ImportAddressTableRVA));
-    u64 e = ((u64 *)(base + d->ImportNameTableRVA))[idx];
-    const char *name = (e >> 63) ? (const char *)(uintptr_t)(e & 0xFFFF) : (const char *)(base + (u32)e + 2);
+    size_t idx = (size_t)((uptr *)slot - (uptr *)(at + d->ImportAddressTableRVA));
+    uptr e = ((uptr *)(at + d->ImportNameTableRVA))[idx];
+    const char *name = (e & ORDINAL_FLAG) ? (const char *)(uintptr_t)(e & 0xFFFF) : (const char *)(at + (u32)e + 2);
     void *p = GetProcAddress(*hmod, name);
     if (!p) {
-        u64 args[1] = { (u64)name };
+        uptr args[1] = { (uptr)name };
         RaiseException(0xC06D007F, 0, 1, args);          /* ERROR_PROC_NOT_FOUND */
         return NULL;
     }
     u32 old, o2;
-    sys_vm_protect((u64)slot, 8, 0x04, &old);
+    sys_vm_protect(KA((void *)slot), sizeof *slot, 0x04, &old);
     *slot = p;
-    if (old && old != 0x04) sys_vm_protect((u64)slot, 8, old, &o2);
+    if (old && old != 0x04) sys_vm_protect(KA((void *)slot), sizeof *slot, old, &o2);
     return p;
 }
 
 void *WINAPI __delayLoadHelper2(const DELAY_DESC *d, void **slot)
 {
-    u64 b = ldr_image_of((u64)d);
+    u64 b = ldr_image_of((uptr)d);
     if (!b) return NULL;
     return delay_resolve((u8 *)b, d, slot);
 }
@@ -1437,13 +1491,13 @@ static u32 WINAPI LdrAddRefDll(u32 flags, void *h)
 static u32 WINAPI LdrFindEntryForAddress(void *a, void **entry)
 {
     ldr_lock();
-    ldr_mod *m = module_of_address((u64)a);
+    ldr_mod *m = module_of_address((uptr)a);
     ldr_unlock();
     if (entry) *entry = m;
     return m ? 0 : 0xC0000135u;
 }
 static u32 WINAPI LdrDisableThreadCalloutsForDll(void *h) { return DisableThreadLibraryCalls(h) ? 0 : STATUS_DLL_NOT_FOUND; }
-static u32 WINAPI LdrLockLoaderLock(u32 flags, u32 *state, u64 *cookie)
+static u32 WINAPI LdrLockLoaderLock(u32 flags, u32 *state, uptr *cookie)
 {
     (void)flags;
     ldr_lock();
@@ -1451,7 +1505,7 @@ static u32 WINAPI LdrLockLoaderLock(u32 flags, u32 *state, u64 *cookie)
     if (cookie) *cookie = 1;
     return 0;
 }
-static u32 WINAPI LdrUnlockLoaderLock(u32 flags, u64 cookie) { (void)flags; (void)cookie; ldr_unlock(); return 0; }
+static u32 WINAPI LdrUnlockLoaderLock(u32 flags, uptr cookie) { (void)flags; (void)cookie; ldr_unlock(); return 0; }
 
 void *WINAPI RtlImageNtHeader(void *base)
 {
@@ -1463,7 +1517,7 @@ void *WINAPI RtlImageNtHeader(void *base)
 void *WINAPI RtlImageDirectoryEntryToData(void *base, u8 mapped, u16 dir, u32 *size)
 {
     (void)mapped;
-    u8 *b = (u8 *)((u64)base & ~3ull);
+    u8 *b = (u8 *)((uptr)base & ~3ull);
     if (!RtlImageNtHeader(b)) return NULL;
     ddir *d = dir_of(b, dir);
     if (!d) return NULL;
@@ -1472,8 +1526,8 @@ void *WINAPI RtlImageDirectoryEntryToData(void *base, u8 mapped, u16 dir, u32 *s
 }
 void *WINAPI RtlPcToFileHeader(void *pc, void **base)
 {
-    u64 b = ldr_image_of((u64)pc);
-    if (!b && ldr) { ldr_mod *m = mod_by_addr((u64)pc); if (m) b = (u64)m->base; }
+    u64 b = ldr_image_of((uptr)pc);
+    if (!b && ldr) { ldr_mod *m = mod_by_addr((uptr)pc); if (m) b = (uptr)m->base; }
     *base = (void *)b;
     return *base;
 }

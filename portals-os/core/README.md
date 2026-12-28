@@ -348,6 +348,53 @@ code. The kernel keeps running.
   (`gmtime`/`localtime`/`mktime`/`strftime`, UTC), a libm on the x87 unit, `setjmp`/
   `longjmp`, introsort `qsort`.
 
+### 32-bit programs (`src/wow.c`, `src/user/i386.c`, `win32/gui/user/wow.c`, `tools/wow64.sh`)
+
+Most setup programs on the internet are 32-bit (i386), also those that install 64-bit programs: NSIS with its usual
+stubs, everything made with Inno Setup. They run as on 64-bit Windows ("WoW64"): a process of its own kind beside the
+64-bit ones.
+
+**The user-mode half is the same source compiled a second time**, not a layer of stubs. `tools/wow64.sh` compiles
+`src/user` and `win32/*/user` with `i686-w64-mingw32-gcc` into one file, `C:\PORTALS\SYSWOW64\portals32.dll` (3 MB), which
+contains the 32-bit form of every built-in DLL. The alternative, 32-bit DLLs that translate each call and hand it to the
+64-bit ones, was rejected: there are 6000 exports, hundreds of structures with pointers in them, COM objects whose
+tables the program calls directly, window procedures, hooks and other callbacks in both directions; each would need a
+translation written by hand and kept in step. Compiled twice, a function added to `kernel32.c` is there for both kinds
+of programs, and pointers, structures, vtables and callbacks are right by themselves. The price is a file of 3 MB, read
+only when a 32-bit program starts, and some care in the sources: the rules are at the top of `src/user/user.h`
+(`uptr`, `KA()`/`U()` around what goes to the kernel, `STDCALL`, `ON64(a, b)`, `PAD64`).
+`tests/wow64/abi.py` compares the result with mingw-w64's import libraries and headers: the number of argument bytes
+each function removes from the stack, and the layout of the structures.
+
+**The kernel has one interface.** The 32-bit library makes the same system calls with the same numbers, 64-bit
+arguments and structures as the 64-bit one; it widens them itself. Only the window messages and drawing calls get
+their structures converted, by a table in `win32/gui/user/wow.c`.
+
+| Part | How |
+| --- | --- |
+| Addresses | The kernel works at its physical addresses, below 4 GB, where a 32-bit program's memory must be. So such a process has two page tables: in the program's view the low 4 GB are its own, in the kernel's view the same pages are at `WOW_BASE` (0x100000000000) + address. To the kernel they are ordinary user addresses, above `user_min`; every check of a pointer is the one for 64-bit programs |
+| Entry | CR3 changes on the way in and out. The code for that (`.entry` in `arch.S`), GDT, IDT, TSS and the kernel stacks are reached through the upper half, which both views have (for ring 0 only). NMI and machine check look at CR3 and GS themselves, because they can arrive in between |
+| System calls | `INT 0x2E`: `eax` = number, `edx` = address of six 64-bit arguments, result in `edx:eax`; back with `IRETQ`. SYSENTER and SYSCALL are not used from 32-bit code (they differ between Intel and AMD, and SYSRET has a history); both end as "invalid instruction" or "general protection". `SYSRETQ` is never used for a 32-bit process |
+| Segments | 0x1B 32-bit code, 0x23 data, 0x43 `fs` = the TEB. Thread contexts from programs never set segments, IOPL, NT, VM or reserved MXCSR bits. 64-bit code in a 32-bit process (a far jump to 0x2B) may run, as in Windows, and has the same rights; if it faults, the process ends |
+| Exceptions | the i386 `CONTEXT`, the chain at `fs:[0]` (`_except_handler3`/`4`, `RtlUnwind`, nested exceptions), vectored handlers, C++ of Microsoft (`__CxxFrameHandler3` with the i386 tables) and GCC |
+| Memory | 2 GB (0x10000 .. 0x7FFF0000), also for programs that say they can use 4 GB; ASLR for images that allow it |
+| Files | `C:\Windows\System32` is `SYSWOW64` for a 32-bit program, `C:\Windows\Sysnative` the real one; `Wow64DisableWow64FsRedirection` switches it off per thread. In the kernel (`wow_redirect`), before the access check |
+| Registry | `HKLM\Software` and the COM classes in `HKLM\Software\Classes` are under `WOW6432Node`, except the shared keys Microsoft lists; `KEY_WOW64_32KEY` and `KEY_WOW64_64KEY` choose (`src/cm.c`) |
+| Environment | `ProgramFiles` = `C:\Program Files (x86)`, `ProgramW6432`, `PROCESSOR_ARCHITECTURE=x86`, `PROCESSOR_ARCHITEW6432=AMD64`, translated when one kind of program starts the other |
+| Elevation | as for 64-bit programs by the manifest; and Windows' installer detection: a 32-bit program without a requested level whose name has "setup", "install" or "update" in it asks for an administrator |
+| Also | Task Manager says "(32 bit)", Settings > Apps lists the entries under `WOW6432Node`, `.msi` packages install 32-bit components into the 32-bit places, `regsvr32` passes a DLL of the other kind on to the other `regsvr32` |
+
+In 32-bit form there are all built-in DLLs (`portals32.dll`), `dwrite.dll`, `d2d1.dll`, `windowscodecs.dll`, `msi.dll`,
+`msiexec.exe` and `regsvr32.exe`. **Not there**: `opengl32`, `glu32`, `d3d9`, `d3d11`, `dxgi`; 16-bit programs; 32-bit
+drivers. A 32-bit program cannot load a 64-bit DLL or the other way round (error 193), also not as an in-process COM object;
+`DebugActiveProcess` and reading another process of the other kind with `NtWow64*` do not exist. Without the
+i386 compilers `build.sh` leaves all this out, and 32-bit programs are "not a valid application" (error 193).
+
+`tests/wow64/run.sh` (also in `test.sh`; `WOW64_TESTS=0` leaves it out): the ABI comparison, the test programs and GUI
+tests of 64-bit Windows built for i386, `wowtest` (redirection, registry, environment, processes of both kinds),
+`evil` (32 ways to misuse segments, flags, stacks and entries), NSIS installers in three kinds, one of them through its
+windows and Settings, and on demand 7-Zip, Inno Setup, Notepad++, ripgrep and jq in 32-bit builds.
+
 ### Direct2D, DirectWrite and WIC (`win32/d2d1`, `win32/dwrite`, `win32/wincodec`)
 
 Three DLLs of our own in `C:\PORTALS\SYSTEM`, drawn by the CPU onto 32-bit pictures; no graphics card is needed
@@ -799,6 +846,8 @@ starting it: every call to one of our DLLs is written to the console with its ar
 | `src/kio.c`, `src/pipe.c`, `src/job.c`, `src/kio_abi.h` | Asynchronous I/O, completion ports, timers, APCs, pipes, jobs, thread contexts, CreateProcess |
 | `drivers/net/sockobj.c`, `net/sockobj.h` | Sockets as handles: overlapped operations, WSAEventSelect, AFD polling |
 | `src/syscall.c` | System call table, user-mode CPU exceptions |
+| `src/wow.c`, `src/user/i386.c`, `src/user/sys32.S`, `win32/gui/user/wow.c`, `tools/wow64.sh` | 32-bit programs: system calls, exceptions and contexts, file redirection; the i386 parts of the user library; its build |
+| `src/user/stubs32.inc` | made by `tests/wow64/abi.py DIR --stubs`: how many bytes the functions that ignore their arguments take from the stack |
 | `src/kuser.c` | KUSER_SHARED_DATA (0x7FFE0000): versions, CPUs, clocks updated by the timer |
 | `src/cm.c`, `src/cm_abi.h` | The registry: keys, values, hive files in `C:\PORTALS\CONFIG`, notifications, `reg` shell command; its system calls |
 | `src/se.c`, `src/se_abi.h` | Security: tokens, accounts (the SAM hive), UAC, access checks for processes, named objects and files, the event log; shell `whoami`, `runas`, `users`, `eventlog` |
@@ -856,7 +905,7 @@ starting it: every call to one of our DLLs is written to the console with its ar
 On Ubuntu 24.04:
 
 ```sh
-sudo apt-get install -y mingw-w64 g++-mingw-w64-x86-64 mtools qemu-system-x86 ovmf xorriso python3
+sudo apt-get install -y mingw-w64 g++-mingw-w64-x86-64 gcc-mingw-w64-i686 g++-mingw-w64-i686 mtools qemu-system-x86 ovmf xorriso python3
 ./build.sh     # out/portals.dll, out/BOOTX64.EFI, out/apps/*.exe, out/portals-core.img/.iso
 ./test.sh      # boots out/portals-core-test.img in QEMU and prints PASS/FAIL per check
 ```

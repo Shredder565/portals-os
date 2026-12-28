@@ -570,7 +570,7 @@ static struct { HWND h; umenu *m; } sysm[MAXSYS];
 static HMENU WINAPI GetSystemMenu(HWND h, BOOL revert)
 {
     int slot = -1;
-    if (!IsWindow(h) || !(SYS(NtGetLong, h, (u64)(s64)-16, 4) & WS_SYSMENU)) return NULL;
+    if (!IsWindow(h) || !(SYS(NtGetLong, h, KA((s64)-16), 4) & WS_SYSMENU)) return NULL;
     for (int i = 0; i < MAXSYS; i++) {
         if (sysm[i].h && sysm[i].h != h && !IsWindow(sysm[i].h)) { DestroyMenu((HMENU)sysm[i].m); sysm[i].h = NULL; }
         if (sysm[i].h == h) { if (!revert) return (HMENU)sysm[i].m; DestroyMenu((HMENU)sysm[i].m); sysm[i].h = NULL; return NULL; }
@@ -706,7 +706,7 @@ static LRESULT WINAPI PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         for (int i = 0; i < L->m->n; i++) {
             mitem *it = &L->m->it[i];
             int y = L->tops[i], ih = item_h(it);
-            if (it->type & MF_OWNERDRAW) { const RECT q = { 1, y, L->cw - 1, y + ih }; const int sv = (int)SYS(NtSaveRestoreDC, dc, 0); draw_item(T.owner, dc, L->m, it, i == L->hot, q); SYS(NtSaveRestoreDC, dc, 1, (u64)(s64)sv); continue; }
+            if (it->type & MF_OWNERDRAW) { const RECT q = { 1, y, L->cw - 1, y + ih }; const int sv = (int)SYS(NtSaveRestoreDC, dc, 0); draw_item(T.owner, dc, L->m, it, i == L->hot, q); SYS(NtSaveRestoreDC, dc, 1, KA((s64)sv)); continue; }
             if (it->type & MF_SEPARATOR) { pd_fill(dc, 12, y + 4, L->cw - 12, y + 5, dark ? 0x4A382B : 0xE2D8CE); continue; }
             int grayed = (it->state & (MF_GRAYED | MF_DISABLED)) != 0;
             if (i == L->hot && !grayed) pd_round(dc, PD_FILL_ROUND, 4, y + 2, L->cw - 4, y + ih - 2, 4, dark ? 0x45322A : 0xEDE2D7);
@@ -844,7 +844,7 @@ static void set_hot(int level, int idx)
     L->hot = idx;
     InvalidateRect(L->w, NULL, FALSE);
     if (!(T.flags & TPM_NONOTIFY) && idx >= 0)
-        send_msg(T.owner, WM_MENUSELECT, ((WPARAM)(L->m->it[idx].sub ? 0x10 : 0) << 16) | (u16)(L->m->it[idx].sub ? idx : L->m->it[idx].id), (LPARAM)L->m);
+        send_msg(T.owner, WM_MENUSELECT, ((WPARAM)(L->m->it[idx].sub ? 0x10 : 0) << 16) | (u16)(L->m->it[idx].sub ? (UINT_PTR)idx : L->m->it[idx].id), (LPARAM)L->m);
 }
 static void open_sub(int level)
 {
@@ -871,14 +871,14 @@ static void bar_open(int idx)
     if (!T.bar || idx < 0 || idx >= T.bar->n) return;
     close_from(0);
     T.bar_index = idx;
-    SYS(NtMenuBar, T.owner, MB_HILITE, (u64)(s64)idx);
+    SYS(NtMenuBar, T.owner, MB_HILITE, KA((s64)idx));
     mitem *it = &T.bar->it[idx];
     if (!it->sub) return;
     RECT r;
     if (!SYS(NtMenuBar, T.owner, MB_ITEMRECT, idx, 0, &r)) return;
     open_level(0, it->sub, r.left, r.bottom, &r, idx);
 }
-static int bar_hit(int sx, int sy) { return T.bar ? (int)SYS(NtMenuBar, T.owner, MB_HIT, (u64)(s64)sx, (u64)(s64)sy) - 1 : -1; }
+static int bar_hit(int sx, int sy) { return T.bar ? (int)SYS(NtMenuBar, T.owner, MB_HIT, KA((s64)sx), KA((s64)sy)) - 1 : -1; }
 /* the bar index of item i of the menu (separators are not on the bar) */
 static int bar_item(int pos)
 {
@@ -1005,7 +1005,7 @@ static UINT_PTR track(HWND owner, umenu *bar, int bar_index, umenu *popup, int x
     close_from(0);
     ReleaseCapture();
     if (caret && IsWindow(caret)) SYS(NtCaret, 2, caret);
-    if (bar) SYS(NtMenuBar, owner, MB_HILITE, (u64)(s64)-1);
+    if (bar) SYS(NtMenuBar, owner, MB_HILITE, KA((s64)-1));
     if (!(flags & TPM_NONOTIFY)) send_msg(owner, WM_EXITMENULOOP, bar ? 0 : 1, 0);
     UINT_PTR r = T.done ? T.result : 0;
     T.active = 0;
@@ -1016,7 +1016,7 @@ static UINT_PTR track(HWND owner, umenu *bar, int bar_index, umenu *popup, int x
 static void command(HWND h, umenu *top, UINT_PTR id)            /* MNS_NOTIFYBYPOS: WM_MENUCOMMAND with the place instead */
 {
     umenu *o; int pos;
-    if (top->style & 0x08000000 && find(top, (UINT)id, 0, &o, &pos)) SYS(NtPostMessage, h, 0x126, (u64)pos, o, 0); else SYS(NtPostMessage, h, WM_COMMAND, (u64)(u16)id, 0, 0);
+    if (top->style & 0x08000000 && find(top, (UINT)id, 0, &o, &pos)) SYS(NtPostMessage, h, 0x126, KA(pos), o, 0); else SYS(NtPostMessage, h, WM_COMMAND, KA((u16)id), 0, 0);
 }
 static void bar_run(HWND h, umenu *m, int idx);
 /* DefWindowProc: a click on the menu bar */
@@ -1025,7 +1025,7 @@ void menu_nc_click(HWND h, LPARAM lp)
     umenu *m = bar_of(h);
     if (!m) return;
     int sx = (short)(lp & 0xFFFF), sy = (short)(lp >> 16);
-    int vis = (int)SYS(NtMenuBar, h, MB_HIT, (u64)(s64)sx, (u64)(s64)sy) - 1;
+    int vis = (int)SYS(NtMenuBar, h, MB_HIT, KA((s64)sx), KA((s64)sy)) - 1;
     if (vis < 0) return;
     int k = 0, idx = -1;
     for (int i = 0; i < m->n; i++) { if (m->it[i].type & MF_SEPARATOR) continue; if (k++ == vis) { idx = i; break; } }
@@ -1048,7 +1048,7 @@ static void bar_run(HWND h, umenu *m, int idx)
     if (it->state & (MF_GRAYED | MF_DISABLED)) return;
     if (!it->sub) {                                               /* a command right on the bar */
         send_msg(h, WM_INITMENU, (WPARAM)m, 0);
-        SYS(NtPostMessage, h, WM_COMMAND, (u64)(u16)it->id, 0, 0);
+        SYS(NtPostMessage, h, WM_COMMAND, KA((u16)it->id), 0, 0);
         return;
     }
     UINT_PTR id = track(h, m, idx, NULL, 0, 0, 0);
@@ -1110,7 +1110,7 @@ static HANDLE WINAPI LoadAcceleratorsW(HINSTANCE inst, const wchar *name)
     const u16 *r = rsrc_find(inst, (const wchar *)9, name, 0, &size);   /* RT_ACCELERATOR: 8-byte entries */
     if (!r) { set_err(1814); return NULL; }
     int n = (int)(size / 8);
-    accel_tab *t = make_accel(n);
+    accel_tab *t = (void *)make_accel(n);
     if (!t) return NULL;
     for (int i = 0; i < n; i++) { t->e[i].flags = r[i * 4]; t->e[i].key = r[i * 4 + 1]; t->e[i].cmd = r[i * 4 + 2]; }
     return (HANDLE)t;
@@ -1125,14 +1125,14 @@ static HANDLE WINAPI LoadAcceleratorsA(HINSTANCE inst, const char *name)
 }
 static HANDLE WINAPI CreateAcceleratorTableW(const u8 *a, int n)
 {
-    accel_tab *t = make_accel(n);
-    if (!t || !a) return t;
+    accel_tab *t = (void *)make_accel(n);
+    if (!t || !a) return (void *)t;
     for (int i = 0; i < n; i++) { const u8 *p = a + 6 * i; t->e[i].flags = p[0]; t->e[i].key = *(const u16 *)(p + 2); t->e[i].cmd = *(const u16 *)(p + 4); }
     return (HANDLE)t;
 }
 static BOOL WINAPI DestroyAcceleratorTable(HANDLE h)
 {
-    accel_tab *t = h;
+    accel_tab *t = (void *)h;
     if (!t || t->magic != ACCEL_MAGIC) return FALSE;
     t->magic = 0;
     proc_free(t);
@@ -1140,7 +1140,7 @@ static BOOL WINAPI DestroyAcceleratorTable(HANDLE h)
 }
 static int WINAPI CopyAcceleratorTableW(HANDLE h, u8 *out, int n)
 {
-    accel_tab *t = h;
+    accel_tab *t = (void *)h;
     if (!t || t->magic != ACCEL_MAGIC) return 0;
     if (!out) return t->n;
     int k = n < t->n ? n : t->n;
@@ -1149,7 +1149,7 @@ static int WINAPI CopyAcceleratorTableW(HANDLE h, u8 *out, int n)
 }
 static int WINAPI TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
 {
-    accel_tab *t = ha;
+    accel_tab *t = (void *)ha;
     if (!t || t->magic != ACCEL_MAGIC || !m || !h) return 0;
     int down = m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN, chr = m->message == WM_CHAR || m->message == WM_SYSCHAR;
     if (!down && !chr) return 0;

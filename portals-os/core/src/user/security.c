@@ -26,7 +26,7 @@
 typedef int BOOL;
 typedef int LONG;
 typedef u32 DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define TRUE 1
 #define FALSE 0
 #define ERROR_INVALID_HANDLE 6
@@ -55,7 +55,6 @@ USER_SYSCALL(se_eventlog, 0x1B10);
 USER_SYSCALL(se_info, 0x1B11);
 USER_SYSCALL(se_cm_info, 0x1A0A);
 USER_SYSCALL(se_wf_get_path, 0x1917);
-#define U(x) ((u64)(x))
 long adv_real_key(void *h, void **out);                    /* advapi32.c */
 
 static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
@@ -88,7 +87,7 @@ static wchar *u2w_local(const char *s)
 static BOOL WINAPI GetUserNameW(wchar *buf, DWORD *n)
 {
     wchar name[64];
-    u32 len = (u32)se_cm_info(U(CMI_USER_NAME), U(name), U(64));
+    u32 len = (u32)KCALL(se_cm_info, U(CMI_USER_NAME), U(name), U(64));
     if (len >= 64 || !n) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!buf || *n < len + 1) { *n = len + 1; set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(buf, name, 2ull * len + 2);
@@ -209,7 +208,7 @@ static int sid_to_name(const SID_ *s, char *name, char *dom, u32 *use)
     for (unsigned i = 0; i < sizeof known / sizeof known[0]; i++)
         if (!strcmp(b, known[i].sid)) { strcpy(name, known[i].name); strcpy(dom, known[i].domain); *use = known[i].use; return 1; }
     se_user_info ui;
-    if (se_user(U(SEU_BYSID), U(s), U(&ui)) == 0) { strcpy(name, ui.name); strcpy(dom, "PORTALS"); *use = 1; return 1; }
+    if (KCALL(se_user, U(SEU_BYSID), U(s), U(&ui)) == 0) { strcpy(name, ui.name); strcpy(dom, "PORTALS"); *use = 1; return 1; }
     return 0;
 }
 static int name_to_sid(const char *n, SID_ *s, char *dom, u32 *use)
@@ -220,7 +219,7 @@ static int name_to_sid(const char *n, SID_ *s, char *dom, u32 *use)
         if (!stricmp_(n, known[i].name)) { se_sid_parse(known[i].sid, s, NULL, 0); strcpy(dom, known[i].domain); *use = known[i].use; return 1; }
     if (!stricmp_(n, "LocalSystem")) { se_sid_parse("S-1-5-18", s, NULL, 0); strcpy(dom, "NT AUTHORITY"); *use = 5; return 1; }
     se_user_info ui;
-    if (se_user(U(SEU_BYNAME), U(n), U(&ui)) == 0) { memcpy(s, ui.sid, se_sid_len(ui.sid)); strcpy(dom, "PORTALS"); *use = 1; return 1; }
+    if (KCALL(se_user, U(SEU_BYNAME), U(n), U(&ui)) == 0) { memcpy(s, ui.sid, se_sid_len(ui.sid)); strcpy(dom, "PORTALS"); *use = 1; return 1; }
     return 0;
 }
 static BOOL put_w(const char *s, wchar *out, DWORD *cch)
@@ -316,19 +315,19 @@ static BOOL WINAPI OpenProcessToken(HANDLE proc, DWORD access, HANDLE *out)
 {
     if (!out) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = NULL;
-    return ok(se_open_token(U(proc), U(0), U(access), U(out)));
+    return ok(OUT_HANDLE(out, KCALL(se_open_token, U(proc), U(0), U(access), U(&wide_))));
 }
 static BOOL WINAPI OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *out)
 {
     (void)self;
     if (!out) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = NULL;
-    return ok(se_open_token(U(th), U(1), U(access), U(out)));
+    return ok(OUT_HANDLE(out, KCALL(se_open_token, U(th), U(1), U(access), U(&wide_))));
 }
 static BOOL WINAPI GetTokenInformation(HANDLE tok, u32 cls, void *buf, DWORD len, DWORD *ret)
 {
     u32 need = 0;
-    u64 e = se_token_query(U(tok), U(cls), U(buf), U(buf ? len : 0), U(&need));
+    u64 e = KCALL(se_token_query, U(tok), U(cls), U(buf), U(buf ? len : 0), U(&need));
     if (ret) *ret = need;
     return ok(e);
 }
@@ -337,12 +336,12 @@ static BOOL WINAPI DuplicateTokenEx(HANDLE t, DWORD a, void *sa, int lvl, int ty
 {
     (void)a; (void)sa;
     if (!out) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    return ok(se_token_dup(U(t), U(type), U(lvl), U(out)));
+    return ok(OUT_HANDLE(out, KCALL(se_token_dup, U(t), U(type), U(lvl), U(&wide_))));
 }
 static BOOL WINAPI DuplicateToken(HANDLE t, int lvl, HANDLE *out) { return DuplicateTokenEx(t, 0, NULL, lvl, 2, out); }
-static BOOL WINAPI SetThreadToken(HANDLE *th, HANDLE tok) { return ok(se_thread_token(U(th ? *th : NULL), U(tok))); }
-static BOOL WINAPI ImpersonateLoggedOnUser(HANDLE tok) { return ok(se_thread_token(U(0), U(tok))); }
-static BOOL WINAPI RevertToSelf(void) { return ok(se_thread_token(U(0), U(0))); }
+static BOOL WINAPI SetThreadToken(HANDLE *th, HANDLE tok) { return ok(KCALL(se_thread_token, U(th ? *th : NULL), U(tok))); }
+static BOOL WINAPI ImpersonateLoggedOnUser(HANDLE tok) { return ok(KCALL(se_thread_token, U(0), U(tok))); }
+static BOOL WINAPI RevertToSelf(void) { return ok(KCALL(se_thread_token, U(0), U(0))); }
 static BOOL WINAPI ImpersonateSelf(int lvl)
 {
     HANDLE t, d;
@@ -350,7 +349,7 @@ static BOOL WINAPI ImpersonateSelf(int lvl)
     BOOL r = DuplicateTokenEx(t, 0, NULL, lvl, 2, &d);
     sys_close(U(t));
     if (!r) return FALSE;
-    r = ok(se_thread_token(U(0), U(d)));
+    r = ok(KCALL(se_thread_token, U(0), U(d)));
     sys_close(U(d));
     return r;
 }
@@ -358,8 +357,8 @@ static BOOL WINAPI ImpersonateSelf(int lvl)
 static HANDLE effective_token(void)
 {
     HANDLE t = NULL;
-    if (se_open_token(U(~1ull), U(1), U(8), U(&t)) == 0) return t;
-    if (se_open_token(U(~0ull), U(0), U(8), U(&t)) == 0) return t;
+    if (OUT_HANDLE(&t, KCALL(se_open_token, U(~1ull), U(1), U(8), U(&wide_))) == 0) return t;
+    if (OUT_HANDLE(&t, KCALL(se_open_token, U(~0ull), U(0), U(8), U(&wide_))) == 0) return t;
     return NULL;
 }
 
@@ -406,7 +405,7 @@ static BOOL WINAPI LookupPrivilegeNameA(const char *sys, const u32 *luid, char *
 static BOOL WINAPI AdjustTokenPrivileges(HANDLE t, BOOL all, const void *np, DWORD len, void *prev, DWORD *ret)
 {
     u32 r = 0;
-    u64 e = se_token_adjust(U(t), U(all), U(np), U(prev), U(prev ? len : 0), U(&r));
+    u64 e = KCALL(se_token_adjust, U(t), U(all), U(np), U(prev), U(prev ? len : 0), U(&r));
     if (ret) *ret = r;
     set_err((u32)e);
     return e == 0 || e == 1300;
@@ -433,6 +432,7 @@ static BOOL WINAPI PrivilegeCheck(HANDLE t, void *set, BOOL *res)
 }
 
 /* user + groups of a token for the access check */
+#define PW sizeof(void *)                                      /* SID_AND_ATTRIBUTES: an address, 32 bits, as wide as two addresses */
 typedef struct { se_token_view v; se_group g[20]; u8 user[80]; u8 groups[2048]; } tokview;
 static int token_view(HANDLE tok, tokview *tv)
 {
@@ -443,8 +443,8 @@ static int token_view(HANDLE tok, tokview *tv)
     tv->v.user = *(void **)tv->user;
     tv->v.integrity = SE_IL_MEDIUM;
     for (u32 i = 0; i < cnt && k < 20; i++) {
-        void *sid = *(void **)(tv->groups + 8 + 16 * i);
-        u32 attr = *(u32 *)(tv->groups + 16 + 16 * i);
+        void *sid = *(void **)(tv->groups + PW + 2 * PW * i);
+        u32 attr = *(u32 *)(tv->groups + 2 * PW + 2 * PW * i);
         if (attr & SE_GROUP_INTEGRITY) { tv->v.integrity = ((SID_ *)sid)->sub[0]; continue; }
         tv->g[k].sid = sid; tv->g[k++].attr = attr;
     }
@@ -463,14 +463,14 @@ static BOOL WINAPI CheckTokenMembership(HANDLE tok, const SID_ *s, BOOL *is)
     if (tv) proc_free(tv);
     return r;
 }
-static BOOL WINAPI IsUserAnAdmin(void) { return se_info(U(2)) == 1; }
+static BOOL WINAPI IsUserAnAdmin(void) { return KCALL(se_info, U(2)) == 1; }
 
 static BOOL WINAPI LogonUserA(const char *user, const char *dom, const char *pw, DWORD type, DWORD prov, HANDLE *out)
 {
     (void)dom; (void)prov;
     if (!user || !out) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = NULL;
-    return ok(se_logon(U(user), U(pw ? pw : ""), U(type), U(out)));
+    return ok(OUT_HANDLE(out, KCALL(se_logon, U(user), U(pw ? pw : ""), U(type), U(&wide_))));
 }
 static BOOL WINAPI LogonUserW(const wchar *user, const wchar *dom, const wchar *pw, DWORD type, DWORD prov, HANDLE *out)
 {
@@ -502,7 +502,7 @@ static BOOL WINAPI CreateProcessAsUserA(HANDLE tok, const char *app, char *cmd, 
     char line[1024];
     u64 out[4];
     cmdline_of(app, cmd, line, sizeof line);
-    return finish_create(se_create_as(U(tok), U(line), U((flags & 0x400) ? env : NULL), U(flags), U(out)), out, pi);
+    return finish_create(KCALL(se_create_as, U(tok), U(line), U((flags & 0x400) ? env : NULL), U(flags), U(out)), out, pi);
 }
 static BOOL WINAPI CreateProcessAsUserW(HANDLE tok, const wchar *app, wchar *cmd, void *psa, void *tsa, BOOL inherit, DWORD flags,
                                         void *env, const wchar *dir, void *si, PROCINFO *pi)
@@ -531,11 +531,11 @@ static BOOL WINAPI PortalsCreateProcessElevated(const wchar *cmd, PROCINFO *pi)
     char c[1024];
     u64 out[4];
     w2u(cmd, c, sizeof c);
-    return finish_create(se_elevate(U(c), U(0), U(0), U(out)), out, pi);
+    return finish_create(KCALL(se_elevate, U(c), U(0), U(0), U(out)), out, pi);
 }
 
 /* ==== ACLs and security descriptors ======================================================= */
-typedef struct { u8 rev, sbz; u16 control; u32 pad; void *owner, *group, *sacl, *dacl; } SD_ABS;
+typedef struct { u8 rev, sbz; u16 control; PAD64(pad) void *owner, *group, *sacl, *dacl; } SD_ABS;
 static int is_rel(const void *sd) { return (((const u16 *)sd)[1] & SE_SELF_RELATIVE) != 0; }
 /* any descriptor -> self-relative in buf; returns the length (0 = bad, or > max = too small) */
 u32 se_sd_to_rel(const void *sd, u8 *buf, u32 max)
@@ -571,11 +571,11 @@ int se_sa_push(const void *sa)
 {
     u8 *blk = se_sa_block(sa);
     if (!blk) return 0;
-    u64 e = se_create_sd((u64)(blk + 4), (u64)*(u32 *)blk);
+    u64 e = KCALL(se_create_sd, KA((blk + 4)), KA(*(u32 *)blk));
     proc_free(blk);
     return e == 0;
 }
-void se_sa_pop(void) { se_create_sd(0, 0); }
+void se_sa_pop(void) { KCALL(se_create_sd, 0, 0); }
 static BOOL WINAPI InitializeSecurityDescriptor(void *sd, DWORD rev)
 {
     if (!sd) return FALSE;
@@ -711,7 +711,7 @@ static BOOL WINAPI GetAclInformation(const void *acl, void *out, DWORD len, int 
     return TRUE;
 }
 /* SetEntriesInAclW: EXPLICIT_ACCESS entries with SID trustees merged into a copy of old (LocalAlloc) */
-typedef struct { DWORD perms, mode, inherit, pad; struct { void *mult; int op, form, type; void *name; } t; } EXPLICIT_ACCESS_;
+typedef struct { DWORD perms, mode, inherit; PAD64(pad) struct { void *mult; int op, form, type; void *name; } t; } EXPLICIT_ACCESS_;
 static DWORD set_entries(u32 n, const EXPLICIT_ACCESS_ *ea, const void *old, void **out, int ansi);
 static DWORD WINAPI SetEntriesInAclW(u32 n, const EXPLICIT_ACCESS_ *ea, const void *old, void **out) { return set_entries(n, ea, old, out, 0); }
 static DWORD WINAPI SetEntriesInAclA(u32 n, const EXPLICIT_ACCESS_ *ea, const void *old, void **out) { return set_entries(n, ea, old, out, 1); }
@@ -816,11 +816,11 @@ static DWORD get_sd(u64 kind, u64 target, DWORD info, void **out)
 {
     u32 need = 0;
     u8 probe[20];
-    u64 e = se_get_security(kind, target, U(info), U(probe), U(0), U(&need));
+    u64 e = KCALL(se_get_security, kind, target, U(info), U(probe), U(0), U(&need));
     if (e != ERROR_INSUFFICIENT_BUFFER && e) return (DWORD)e;
     u8 *sd = local_alloc(need + 16);
     if (!sd) return ERROR_NOT_ENOUGH_MEMORY;
-    e = se_get_security(kind, target, U(info), U(sd), U(need + 16), U(&need));
+    e = KCALL(se_get_security, kind, target, U(info), U(sd), U(need + 16), U(&need));
     if (e) { local_free(sd); return (DWORD)e; }
     *out = sd;
     return 0;
@@ -831,14 +831,14 @@ static BOOL WINAPI GetFileSecurityW(const wchar *path, DWORD info, void *sd, DWO
     u32 n = 0;
     if (!path) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
     w2u(path, a, sizeof a);
-    u64 e = se_get_security(U(SEK_FILE), U(a), U(info), U(sd), U(sd ? len : 0), U(&n));
+    u64 e = KCALL(se_get_security, U(SEK_FILE), U(a), U(info), U(sd), U(sd ? len : 0), U(&n));
     if (need) *need = n;
     return ok(e);
 }
 static BOOL WINAPI GetFileSecurityA(const char *path, DWORD info, void *sd, DWORD len, DWORD *need)
 {
     u32 n = 0;
-    u64 e = se_get_security(U(SEK_FILE), U(path), U(info), U(sd), U(sd ? len : 0), U(&n));
+    u64 e = KCALL(se_get_security, U(SEK_FILE), U(path), U(info), U(sd), U(sd ? len : 0), U(&n));
     if (need) *need = n;
     return ok(e);
 }
@@ -847,7 +847,7 @@ static BOOL set_file_sd(const char *path, DWORD info, const void *sd)
     u8 rel[4096];
     u32 n = se_sd_to_rel(sd, rel, sizeof rel);
     if (!n || n > sizeof rel) { set_err(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
-    return ok(se_set_security(U(SEK_FILE), U(path), U(info), U(rel), U(n)));
+    return ok(KCALL(se_set_security, U(SEK_FILE), U(path), U(info), U(rel), U(n)));
 }
 static BOOL WINAPI SetFileSecurityA(const char *path, DWORD info, const void *sd) { return set_file_sd(path, info, sd); }
 static BOOL WINAPI SetFileSecurityW(const wchar *path, DWORD info, const void *sd)
@@ -860,7 +860,7 @@ static BOOL WINAPI SetFileSecurityW(const wchar *path, DWORD info, const void *s
 static BOOL WINAPI GetKernelObjectSecurity(HANDLE h, DWORD info, void *sd, DWORD len, DWORD *need)
 {
     u32 n = 0;
-    u64 e = se_get_security(U(SEK_HANDLE), U(h), U(info), U(sd), U(sd ? len : 0), U(&n));
+    u64 e = KCALL(se_get_security, U(SEK_HANDLE), U(h), U(info), U(sd), U(sd ? len : 0), U(&n));
     if (need) *need = n;
     return ok(e);
 }
@@ -869,7 +869,7 @@ static BOOL WINAPI SetKernelObjectSecurity(HANDLE h, DWORD info, const void *sd)
     u8 rel[4096];
     u32 n = se_sd_to_rel(sd, rel, sizeof rel);
     if (!n || n > sizeof rel) { set_err(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
-    return ok(se_set_security(U(SEK_HANDLE), U(h), U(info), U(rel), U(n)));
+    return ok(KCALL(se_set_security, U(SEK_HANDLE), U(h), U(info), U(rel), U(n)));
 }
 static LONG WINAPI RegGetKeySecurity(void *h, DWORD info, void *sd, DWORD *cb)
 {
@@ -878,7 +878,7 @@ static LONG WINAPI RegGetKeySecurity(void *h, DWORD info, void *sd, DWORD *cb)
     if (e) return e;
     if (!cb) return ERROR_INVALID_PARAMETER;
     u32 n = 0;
-    e = (LONG)se_get_security(U(SEK_HANDLE), U(k), U(info), U(sd), U(sd ? *cb : 0), U(&n));
+    e = (LONG)KCALL(se_get_security, U(SEK_HANDLE), U(k), U(info), U(sd), U(sd ? *cb : 0), U(&n));
     *cb = n;
     return e;
 }
@@ -890,13 +890,13 @@ static LONG WINAPI RegSetKeySecurity(void *h, DWORD info, const void *sd)
     if (e) return e;
     u32 n = se_sd_to_rel(sd, rel, sizeof rel);
     if (!n || n > sizeof rel) return ERROR_INVALID_SECURITY_DESCR;
-    return (LONG)se_set_security(U(SEK_HANDLE), U(k), U(info), U(rel), U(n));
+    return (LONG)KCALL(se_set_security, U(SEK_HANDLE), U(k), U(info), U(rel), U(n));
 }
 /* an object handle of SE_OBJECT_TYPE type -> what the kernel wants */
 static DWORD target_of(HANDLE h, int type, u64 *kind, u64 *target, char *path)
 {
     if (type == 1) {                                           /* SE_FILE_OBJECT: by the handle's path */
-        if (se_wf_get_path(U(h), U(path))) return ERROR_INVALID_HANDLE;
+        if (KCALL(se_wf_get_path, U(h), U(path))) return ERROR_INVALID_HANDLE;
         *kind = SEK_FILE; *target = U(path);
         return 0;
     }
@@ -931,7 +931,7 @@ static DWORD set_parts(u64 kind, u64 target, DWORD info, void *owner, void *grou
     u32 n = se_sd_build(rel, sizeof rel, control, info & 1 ? owner : NULL, info & 2 ? group : NULL, info & 0x18 ? sacl : NULL, info & 4 ? dacl : NULL);
     if (n > sizeof rel) return ERROR_INVALID_SECURITY_DESCR;
     if ((info & 4) && !dacl) rel[2] |= SE_DACL_PRESENT;
-    return (DWORD)se_set_security(kind, target, U(info & 0x1F), U(rel), U(n));
+    return (DWORD)KCALL(se_set_security, kind, target, U(info & 0x1F), U(rel), U(n));
 }
 static DWORD WINAPI SetSecurityInfo(HANDLE h, int type, DWORD info, void *owner, void *group, void *dacl, void *sacl)
 {
@@ -1016,7 +1016,7 @@ static HANDLE WINAPI RegisterEventSourceA(const char *srv, const char *src)
     if (!e) return NULL;
     e->magic = 0xE7E0;
     strncpy(e->source, src ? src : "Application", sizeof e->source - 1); e->source[sizeof e->source - 1] = 0;
-    return e;
+    return (void *)e;
 }
 static HANDLE WINAPI RegisterEventSourceW(const wchar *srv, const wchar *src)
 {
@@ -1025,11 +1025,11 @@ static HANDLE WINAPI RegisterEventSourceW(const wchar *srv, const wchar *src)
     w2u(src, a, sizeof a);
     return RegisterEventSourceA(NULL, src ? a : NULL);
 }
-static BOOL WINAPI DeregisterEventSource(HANDLE h) { evsrc *e = h; if (e && e->magic == 0xE7E0) { e->magic = 0; proc_free(e); } return TRUE; }
+static BOOL WINAPI DeregisterEventSource(HANDLE h) { evsrc *e = (void *)h; if (e && e->magic == 0xE7E0) { e->magic = 0; proc_free(e); } return TRUE; }
 static BOOL WINAPI ReportEventW(HANDLE h, u16 type, u16 cat, DWORD id, void *sid, u16 n, DWORD datalen, const wchar **strs, void *data)
 {
     (void)cat; (void)sid; (void)datalen; (void)data;
-    evsrc *e = h;
+    evsrc *e = (void *)h;
     char line[1000];
     int k = 0;
     if (!e || e->magic != 0xE7E0) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1038,18 +1038,18 @@ static BOOL WINAPI ReportEventW(HANDLE h, u16 type, u16 cat, DWORD id, void *sid
         k += (int)utf16_to_utf8(strs[i], wcslen(strs[i]), line + k, (size_t)(990 - k));
     }
     line[k] = 0;
-    return ok(se_eventlog(U(e->source), U(type), U(id), U(line)));
+    return ok(KCALL(se_eventlog, U(e->source), U(type), U(id), U(line)));
 }
 static BOOL WINAPI ReportEventA(HANDLE h, u16 type, u16 cat, DWORD id, void *sid, u16 n, DWORD datalen, const char **strs, void *data)
 {
     (void)cat; (void)sid; (void)datalen; (void)data;
-    evsrc *e = h;
+    evsrc *e = (void *)h;
     char line[1000];
     int k = 0;
     if (!e || e->magic != 0xE7E0) { set_err(ERROR_INVALID_HANDLE); return FALSE; }
     for (u16 i = 0; strs && i < n && k < 900; i++) k += fmt_snprintf(line + k, (size_t)(990 - k), "%s%s", i ? " " : "", strs[i]);
     line[k < 999 ? k : 999] = 0;
-    return ok(se_eventlog(U(e->source), U(type), U(id), U(line)));
+    return ok(KCALL(se_eventlog, U(e->source), U(type), U(id), U(line)));
 }
 static HANDLE WINAPI OpenEventLogW(const wchar *s, const wchar *n) { (void)s; (void)n; return (HANDLE)0xE7E1; }
 static HANDLE WINAPI OpenEventLogA(const char *s, const char *n) { (void)s; (void)n; return (HANDLE)0xE7E1; }
@@ -1082,14 +1082,14 @@ static DWORD WINAPI NetUserEnum(const wchar *srv, DWORD level, DWORD filter, u8 
     if (!buf || (level != 0 && level != 1)) return 124;        /* ERROR_INVALID_LEVEL */
     se_user_info ui;
     u32 n = 0;
-    while (se_user(U(SEU_ENUM), U(n), U(&ui)) == 0) n++;
+    while (KCALL(se_user, U(SEU_ENUM), U(n), U(&ui)) == 0) n++;
     u8 *b = proc_alloc(n * (sizeof(USER_INFO_1) + 180) + 16);
     if (!b) return ERROR_NOT_ENOUGH_MEMORY;
     u8 *str = b + n * sizeof(USER_INFO_1);
     u32 esz = level ? sizeof(USER_INFO_1) : sizeof(wchar *);
     memset(b, 0, n * sizeof(USER_INFO_1));
     for (u32 i = 0; i < n; i++) {
-        if (se_user(U(SEU_ENUM), U(i), U(&ui))) { n = i; break; }
+        if (KCALL(se_user, U(SEU_ENUM), U(i), U(&ui))) { n = i; break; }
         USER_INFO_1 *u = (USER_INFO_1 *)(b + i * esz);
         wchar *nm = wdup_into(&str, ui.name);
         if (!level) { *(wchar **)u = nm; continue; }
@@ -1112,7 +1112,7 @@ static DWORD WINAPI NetUserAdd(const wchar *srv, DWORD level, const u8 *buf, DWO
     char name[64], pw[128];
     w2u(u->name, name, sizeof name); w2u(u->password, pw, sizeof pw);
     if (parm_err) *parm_err = 0;
-    DWORD e = net_err(se_user(U(SEU_ADD), U(name), U(pw), U((u->priv == 2 ? SEUF_ADMIN : 0) | (u->flags & 2 ? SEUF_DISABLED : 0))));
+    DWORD e = net_err(KCALL(se_user, U(SEU_ADD), U(name), U(pw), U((u->priv == 2 ? SEUF_ADMIN : 0) | (u->flags & 2 ? SEUF_DISABLED : 0))));
     memset(pw, 0, sizeof pw);
     return e;
 }
@@ -1121,7 +1121,7 @@ static DWORD WINAPI NetUserDel(const wchar *srv, const wchar *name)
     (void)srv;
     char a[64];
     w2u(name, a, sizeof a);
-    return net_err(se_user(U(SEU_DEL), U(a)));
+    return net_err(KCALL(se_user, U(SEU_DEL), U(a)));
 }
 static DWORD WINAPI NetUserSetInfo(const wchar *srv, const wchar *name, DWORD level, const u8 *buf, DWORD *parm_err)
 {
@@ -1131,7 +1131,7 @@ static DWORD WINAPI NetUserSetInfo(const wchar *srv, const wchar *name, DWORD le
     if (level != 1003 && level != 1) return 124;               /* USER_INFO_1003: the password */
     const wchar *p = level == 1003 ? *(wchar *const *)buf : ((const USER_INFO_1 *)buf)->password;
     w2u(name, a, sizeof a); w2u(p, pw, sizeof pw);
-    DWORD e = net_err(se_user(U(SEU_SETPW), U(a), U(pw)));
+    DWORD e = net_err(KCALL(se_user, U(SEU_SETPW), U(a), U(pw)));
     memset(pw, 0, sizeof pw);
     return e;
 }
@@ -1142,7 +1142,7 @@ static DWORD WINAPI NetUserGetInfo(const wchar *srv, const wchar *name, DWORD le
     se_user_info ui;
     if (level > 1 || !buf) return 124;
     w2u(name, a, sizeof a);
-    if (se_user(U(SEU_BYNAME), U(a), U(&ui))) return 2221;
+    if (KCALL(se_user, U(SEU_BYNAME), U(a), U(&ui))) return 2221;
     u8 *b = proc_alloc(sizeof(USER_INFO_1) + 180);
     if (!b) return ERROR_NOT_ENOUGH_MEMORY;
     memset(b, 0, sizeof(USER_INFO_1));

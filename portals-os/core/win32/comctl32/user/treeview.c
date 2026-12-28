@@ -104,7 +104,7 @@ typedef struct {
     COLORREF bk, text;
 } tv_t;
 
-static int ti_ok(ti *t) { return t && (ULONG_PTR)t > 0x10000 && (ULONG_PTR)t < 0xFFFFFFFFFFFF0000ull && t->magic == TI_MAGIC; }
+static int ti_ok(ti *t) { return t && (ULONG_PTR)t > 0x10000 && (ULONG_PTR)t < (ULONG_PTR)-0x10000 && t->magic == TI_MAGIC; }
 static int tv_has_children(ti *t) { return t->child || t->children > 0 || t->children == -2; }
 static int tv_expanded(ti *t) { return (t->state & TVIS_EXPANDED) && t->child; }
 /* the next item in display order (expanded parents show their children) */

@@ -1,5 +1,11 @@
 /* engine.h - between engine.c, actions.c and ui.c */
 #pragma once
+#ifndef _WIN64                                                /* the 32-bit msi.dll keeps the same books as the 64-bit one */
+#define RegOpenKeyExW(r, k, o, s, h) RegOpenKeyExW(r, k, o, (s) | KEY_WOW64_64KEY, h)
+#define RegCreateKeyExW(r, k, x, c, o, s, a, h, d) RegCreateKeyExW(r, k, x, c, o, (s) | KEY_WOW64_64KEY, a, h, d)
+#define RegDeleteKeyW(r, k) RegDeleteKeyExW(r, k, KEY_WOW64_64KEY, 0)
+#endif
+WCHAR *key32(HKEY root, WCHAR *k, int is64);                  /* a key as a 32-bit component means it (HKLM\SOFTWARE\WOW6432Node): k, or a new one for it */
 file_t *s_file(session *s, const WCHAR *k);
 comp_t *s_comp(session *s, const WCHAR *k);
 feat_t *s_feat(session *s, const WCHAR *k);

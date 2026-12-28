@@ -19,7 +19,7 @@
 
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define TRUE 1
 #define FALSE 0
 
@@ -31,28 +31,27 @@ USER_SYSCALL(lpc_result, 0x1B44);
 USER_SYSCALL(lpc_receive, 0x1B45);
 USER_SYSCALL(lpc_reply, 0x1B46);
 USER_SYSCALL(lpc_impersonate, 0x1B47);
-#define U(x) ((u64)(x))
 
 static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
 static void *k32(const char *n) { return find_export(find_dll("kernel32.dll"), n); }
 
 /* ---- the ports, for programs ---------------------------------------------------------------- */
 USER_SYSCALL(lpc_peer_sys, 0x1B48);
-static DWORD WINAPI PortalsLpcCreate(const char *name, HANDLE *port) { return (DWORD)lpc_create(U(name), U(port), U(0)); }
-static DWORD WINAPI PortalsLpcConnect(const char *name, HANDLE *conn) { return (DWORD)lpc_connect(U(name), U(conn), U(0)); }
+static DWORD WINAPI PortalsLpcCreate(const char *name, HANDLE *port) { return (DWORD)OUT_HANDLE(port, KCALL(lpc_create, U(name), U(&wide_), U(0))); }
+static DWORD WINAPI PortalsLpcConnect(const char *name, HANDLE *conn) { return (DWORD)OUT_HANDLE(conn, KCALL(lpc_connect, U(name), U(&wide_), U(0))); }
 /* sddl: who may connect ("D:(A;;GA;;;WD)": everyone; NULL: the owner, SYSTEM, administrators). 5 for a
  * well-known name (\PORTALS\..., \RPC Control\...) when the caller is not SYSTEM or an elevated administrator. */
-static DWORD WINAPI PortalsLpcCreateEx(const char *name, const char *sddl, HANDLE *port) { return (DWORD)lpc_create(U(name), U(port), U(sddl)); }
+static DWORD WINAPI PortalsLpcCreateEx(const char *name, const char *sddl, HANDLE *port) { return (DWORD)OUT_HANDLE(port, KCALL(lpc_create, U(name), U(&wide_), U(sddl))); }
 /* server_sid: the account the server must run as (a SID), or NULL */
-static DWORD WINAPI PortalsLpcConnectEx(const char *name, const void *server_sid, HANDLE *conn) { return (DWORD)lpc_connect(U(name), U(conn), U(server_sid)); }
+static DWORD WINAPI PortalsLpcConnectEx(const char *name, const void *server_sid, HANDLE *conn) { return (DWORD)OUT_HANDLE(conn, KCALL(lpc_connect, U(name), U(&wide_), U(server_sid))); }
 /* who is on the other side: (connection, 0, out) the server; (port, connection id from lpc_msg.conn, out) that client */
-static DWORD WINAPI PortalsLpcPeer(HANDLE h, u64 conn, lpc_peer *out) { return (DWORD)lpc_peer_sys(U(h), U(conn), U(out)); }
-static DWORD WINAPI PortalsLpcCall(HANDLE c, const void *req, DWORD len, void *reply, DWORD max, DWORD *rlen) { return (DWORD)lpc_call(U(c), U(req), U(len), U(reply), U(max), U(rlen)); }
-static DWORD WINAPI PortalsLpcSend(HANDLE c, const void *req, DWORD len, HANDLE ev, u64 *id) { return (DWORD)lpc_send(U(c), U(req), U(len), U(ev), U(id)); }
-static DWORD WINAPI PortalsLpcResult(HANDLE c, u64 id, void *reply, DWORD max, DWORD *rlen) { return (DWORD)lpc_result(U(c), U(id), U(reply), U(max), U(rlen)); }
-static DWORD WINAPI PortalsLpcReceive(HANDLE p, lpc_msg *hdr, void *buf, DWORD max, DWORD timeout) { return (DWORD)lpc_receive(U(p), U(hdr), U(buf), U(max), U(timeout)); }
-static DWORD WINAPI PortalsLpcReply(HANDLE p, u64 id, const void *data, DWORD len) { return (DWORD)lpc_reply(U(p), U(id), U(data), U(len)); }
-static DWORD WINAPI PortalsLpcImpersonate(HANDLE p, u64 conn) { return (DWORD)lpc_impersonate(U(p), U(conn)); }
+static DWORD WINAPI PortalsLpcPeer(HANDLE h, u64 conn, lpc_peer *out) { return (DWORD)KCALL(lpc_peer_sys, U(h), U(conn), U(out)); }
+static DWORD WINAPI PortalsLpcCall(HANDLE c, const void *req, DWORD len, void *reply, DWORD max, DWORD *rlen) { return (DWORD)KCALL(lpc_call, U(c), U(req), U(len), U(reply), U(max), U(rlen)); }
+static DWORD WINAPI PortalsLpcSend(HANDLE c, const void *req, DWORD len, HANDLE ev, u64 *id) { return (DWORD)KCALL(lpc_send, U(c), U(req), U(len), U(ev), U(id)); }
+static DWORD WINAPI PortalsLpcResult(HANDLE c, u64 id, void *reply, DWORD max, DWORD *rlen) { return (DWORD)KCALL(lpc_result, U(c), U(id), U(reply), U(max), U(rlen)); }
+static DWORD WINAPI PortalsLpcReceive(HANDLE p, lpc_msg *hdr, void *buf, DWORD max, DWORD timeout) { return (DWORD)KCALL(lpc_receive, U(p), U(hdr), U(buf), U(max), U(timeout)); }
+static DWORD WINAPI PortalsLpcReply(HANDLE p, u64 id, const void *data, DWORD len) { return (DWORD)KCALL(lpc_reply, U(p), U(id), U(data), U(len)); }
+static DWORD WINAPI PortalsLpcImpersonate(HANDLE p, u64 conn) { return (DWORD)KCALL(lpc_impersonate, U(p), U(conn)); }
 
 /* ---- messages --------------------------------------------------------------------------------- */
 #define MSG_MAX 16384
@@ -99,12 +98,12 @@ static u32 m_call(mbuf *m, u32 *rlen)
     u64 e = 0;
     ulock(&conn_lock);
     static const u8 system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };           /* the service control manager runs as LocalSystem: nobody else answers */
-    if (!scm_conn) e = lpc_connect(U(SCM_PORT), U(&scm_conn), U(system_sid));
+    if (!scm_conn) e = OUT_HANDLE(&scm_conn, KCALL(lpc_connect, U(SCM_PORT), U(&wide_), U(system_sid)));
     uunlock(&conn_lock);
     if (e) { proc_free(m->b); m->b = NULL; return 1722; }    /* RPC_S_SERVER_UNAVAILABLE: no services.exe */
     u8 *reply = proc_alloc(MSG_MAX);
     if (!reply) { proc_free(m->b); m->b = NULL; return 8; }
-    e = lpc_call(U(scm_conn), U(m->b), U(m->n), U(reply), U(MSG_MAX), U(&rl));
+    e = KCALL(lpc_call, U(scm_conn), U(m->b), U(m->n), U(reply), U(MSG_MAX), U(&rl));
     proc_free(m->b);
     m->b = reply; m->n = rl;
     if (e || rl < sizeof(scm_rep)) { proc_free(reply); m->b = NULL; return e ? 1722 : 1726; }
@@ -116,11 +115,11 @@ static void m_end(mbuf *m) { if (m->b) proc_free(m->b); m->b = NULL; }
 /* ---- handles ---------------------------------------------------------------------------------- */
 typedef struct { u32 magic, h; } sch;
 #define SCH_MAGIC 0x5C4D
-static HANDLE sch_new(u32 h) { sch *s = proc_alloc(sizeof *s); if (s) { s->magic = SCH_MAGIC; s->h = h; } return s; }
+static HANDLE sch_new(u32 h) { sch *s = proc_alloc(sizeof *s); if (s) { s->magic = SCH_MAGIC; s->h = h; } return (void *)s; }
 static int sch_get(HANDLE x, u32 *h)
 {
-    sch *s = x;
-    if (!s || ((u64)s & 7) || (u64)s < 0x10000 || s->magic != SCH_MAGIC) { set_err(6); return 0; }
+    sch *s = (void *)x;
+    if (!s || ((uptr)s & 7) || (uptr)s < 0x10000 || s->magic != SCH_MAGIC) { set_err(6); return 0; }
     *h = s->h;
     return 1;
 }
@@ -363,7 +362,7 @@ static const wchar *next_str(const u8 **p, const u8 *end)
     *p = q + 2 <= end ? q + 2 : end;
     return s;
 }
-typedef struct { DWORD type, start, errctl, pad; wchar *path, *group; DWORD tag, pad2; wchar *deps, *account, *display; } QSC;
+typedef struct { DWORD type, start, errctl; PAD64(pad) wchar *path, *group; DWORD tag; PAD64(pad2) wchar *deps, *account, *display; } QSC;
 static BOOL WINAPI QueryServiceConfigW(HANDLE x, QSC *cfg, DWORD len, DWORD *need)
 {
     u32 h, rl = 0;
@@ -396,7 +395,7 @@ static BOOL WINAPI QueryServiceConfigW(HANDLE x, QSC *cfg, DWORD len, DWORD *nee
     set_err(e);
     return e == 0;
 }
-typedef struct { wchar *name, *display; u8 status[36]; u32 pad; } ESSP;
+typedef struct { wchar *name, *display; u8 status[36]; PAD64(pad) } ESSP;
 static BOOL WINAPI EnumServicesStatusExW(HANDLE x, int level, DWORD type, DWORD state, u8 *buf, DWORD len, DWORD *need, DWORD *count,
                                          DWORD *resume, const wchar *group)
 {
@@ -443,7 +442,8 @@ static BOOL WINAPI EnumServicesStatusW(HANDLE x, DWORD type, DWORD state, u8 *bu
     BOOL r = EnumServicesStatusExW(x, 0, type, state, tmp, n2, &n2, &c, resume, NULL);
     u32 e = TEB_LAST_ERROR(teb());
     if (r) {
-        u32 hdr_new = c * 48, hdr_old = c * sizeof(ESSP);
+        enum { ESS = 2 * sizeof(void *) + ON64(32, 28) };     /* ENUM_SERVICE_STATUS: name, display name, 28 bytes */
+        u32 hdr_new = c * ESS, hdr_old = c * sizeof(ESSP);
         u32 size = n2 ? n2 : 0;
         (void)size;
         ESSP *in = (ESSP *)tmp;
@@ -454,10 +454,10 @@ static BOOL WINAPI EnumServicesStatusW(HANDLE x, DWORD type, DWORD state, u8 *bu
         else {
             wchar *w = (wchar *)(buf + hdr_new);
             for (u32 i = 0; i < c; i++) {
-                u8 *o = buf + 48 * i;
+                u8 *o = buf + ESS * i;
                 *(wchar **)o = w; memcpy(w, in[i].name, (wcslen(in[i].name) + 1) * 2); w += wcslen(in[i].name) + 1;
-                *(wchar **)(o + 8) = w; memcpy(w, in[i].display, (wcslen(in[i].display) + 1) * 2); w += wcslen(in[i].display) + 1;
-                memcpy(o + 16, in[i].status, 28);
+                ((wchar **)o)[1] = w; memcpy(w, in[i].display, (wcslen(in[i].display) + 1) * 2); w += wcslen(in[i].display) + 1;
+                memcpy(o + 2 * sizeof(void *), in[i].status, 28);
             }
             if (count) *count = c;
             (void)hdr_old;
@@ -543,21 +543,21 @@ static HANDLE WINAPI RegisterServiceCtrlHandlerExW(const wchar *name, handler_ex
     (void)name;
     if (the_svc.magic != SVC_MAGIC || !fn) { set_err(1083); return NULL; }   /* ERROR_SERVICE_NOT_IN_EXE */
     the_svc.hex = fn; the_svc.ctx = ctx;
-    return &the_svc;
+    return (void *)&the_svc;
 }
 static HANDLE WINAPI RegisterServiceCtrlHandlerW(const wchar *name, handler_fn fn)
 {
     (void)name;
     if (the_svc.magic != SVC_MAGIC || !fn) { set_err(1083); return NULL; }
     the_svc.h = fn;
-    return &the_svc;
+    return (void *)&the_svc;
 }
 static HANDLE WINAPI RegisterServiceCtrlHandlerExA(const char *name, handler_ex_fn fn, void *ctx) { (void)name; return RegisterServiceCtrlHandlerExW(NULL, fn, ctx); }
 static HANDLE WINAPI RegisterServiceCtrlHandlerA(const char *name, handler_fn fn) { (void)name; return RegisterServiceCtrlHandlerW(NULL, fn); }
 static BOOL WINAPI SetServiceStatus(HANDLE h, const void *status)
 {
     mbuf m;
-    if (h != &the_svc || the_svc.magic != SVC_MAGIC || !status) { set_err(6); return FALSE; }
+    if (h != (void *)&the_svc || the_svc.magic != SVC_MAGIC || !status) { set_err(6); return FALSE; }
     if (!m_begin(&m, SVC_SET_STATUS, 0, 0, 0, 0, 0)) { set_err(8); return FALSE; }
     m_str(&m, the_svc.name);
     m_raw(&m, status, 28);

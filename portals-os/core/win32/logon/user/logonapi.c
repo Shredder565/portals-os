@@ -56,15 +56,19 @@ static BOOL WINAPI ChangeWindowMessageFilterEx(HWND h, UINT msg, DWORD action, C
 }
 static UINT WINAPI SendInput(UINT n, void *inputs, int cb)
 {
-    if (!n || !inputs || cb != 40) { set_err(87); return 0; }
+    if (!n || !inputs || cb != ON64(40, 28)) { set_err(87); return 0; }
+#ifdef __i386__
+    UINT r = gui_send_input(inputs, n);
+#else
     UINT r = (UINT)SYS(NtUipi, UI_SENDINPUT, inputs, n, cb);
+#endif
     if (!r) set_err(5);                                            /* the foreground window is of a higher integrity level */
     return r;
 }
 static void WINAPI keybd_event(BYTE vk, BYTE scan, DWORD flags, ULONG_PTR extra)
 {
-    struct { u32 type, pad; u16 vk, scan; u32 flags, time; u64 extra; u64 pad2; } in = { 1, 0, vk, scan, flags, 0, extra, 0 };
-    SendInput(1, &in, 40);
+    struct { u32 type; PAD64(pad) u16 vk, scan; u32 flags, time; uptr extra; u64 pad2; } in = { .type = 1, .vk = vk, .scan = scan, .flags = flags, .extra = extra };
+    SendInput(1, &in, sizeof in);
 }
 void *hook_install(int type, void *fn, u32 tid);
 BOOL hook_remove(void *id);
@@ -92,7 +96,7 @@ static BOOL WINAPI InitiateSystemShutdownExW(const wchar *machine, const wchar *
 {
     (void)msg; (void)timeout; (void)force; (void)reason;
     if (machine && machine[0]) { set_err(53); return FALSE; }      /* ERROR_BAD_NETPATH: this machine only */
-    return done(lg_priv(SEP_SHUTDOWN, reboot ? 1 : 0));
+    return done(KCALL(lg_priv, SEP_SHUTDOWN, reboot ? 1 : 0));
 }
 static BOOL WINAPI InitiateSystemShutdownW(const wchar *machine, const wchar *msg, DWORD timeout, BOOL force, BOOL reboot)
 {
@@ -111,7 +115,7 @@ static BOOL WINAPI InitiateSystemShutdownA(const char *machine, const char *msg,
 static BOOL WINAPI AbortSystemShutdownW(const wchar *machine)
 {
     (void)machine;
-    if (lg_priv(SEP_CHECK, 19)) { set_err(1314); return FALSE; }
+    if (KCALL(lg_priv, SEP_CHECK, 19)) { set_err(1314); return FALSE; }
     set_err(1116);                                                 /* ERROR_NO_SHUTDOWN_IN_PROGRESS */
     return FALSE;
 }
@@ -126,8 +130,8 @@ USER_DLL(advapi32_logon, "advapi32.dll", advapi32x_exports);
 static BOOL WINAPI CreateSymbolicLinkW(const wchar *link, const wchar *target, DWORD flags)
 {
     (void)link; (void)target;
-    if (!(flags & 2) && lg_priv(SEP_CHECK, 35)) { set_err(1314); return FALSE; }   /* SeCreateSymbolicLinkPrivilege (2 = ALLOW_UNPRIVILEGED_CREATE is not honoured) */
-    if ((flags & 2) && lg_priv(SEP_CHECK, 35)) { set_err(1314); return FALSE; }
+    if (!(flags & 2) && KCALL(lg_priv, SEP_CHECK, 35)) { set_err(1314); return FALSE; }   /* SeCreateSymbolicLinkPrivilege (2 = ALLOW_UNPRIVILEGED_CREATE is not honoured) */
+    if ((flags & 2) && KCALL(lg_priv, SEP_CHECK, 35)) { set_err(1314); return FALSE; }
     set_err(50);                                                   /* no symbolic links in our file systems yet */
     return FALSE;
 }
@@ -136,10 +140,10 @@ static const export_t kernel32x_exports[] = { E(CreateSymbolicLinkW), E(CreateSy
 USER_DLL(kernel32_logon, "kernel32.dll", kernel32x_exports);
 
 static u32 nt_of(u64 e) { return e == 0 ? 0 : e == 1314 ? 0xC0000061u : e == 120 ? 0xC0000002u : e == 87 ? 0xC000000Du : 0xC0000022u; }
-static u32 WINAPI NtLoadDriver(const void *service) { (void)service; return nt_of(lg_priv(SEP_LOAD_DRIVER)); }
-static u32 WINAPI NtUnloadDriver(const void *service) { (void)service; return nt_of(lg_priv(SEP_LOAD_DRIVER)); }
-static u32 WINAPI NtShutdownSystem(int action) { return nt_of(lg_priv(SEP_SHUTDOWN, action == 1 ? 1 : 0)); }   /* ShutdownReboot = 1 */
-static u32 WINAPI NtSetSystemTime(const s64 *t, s64 *prev) { (void)prev; if (!t) return 0xC000000Du; return nt_of(lg_priv(SEP_SET_TIME, (u64)*t)); }
+static u32 WINAPI NtLoadDriver(const void *service) { (void)service; return nt_of(KCALL(lg_priv, SEP_LOAD_DRIVER)); }
+static u32 WINAPI NtUnloadDriver(const void *service) { (void)service; return nt_of(KCALL(lg_priv, SEP_LOAD_DRIVER)); }
+static u32 WINAPI NtShutdownSystem(int action) { return nt_of(KCALL(lg_priv, SEP_SHUTDOWN, action == 1 ? 1 : 0)); }   /* ShutdownReboot = 1 */
+static u32 WINAPI NtSetSystemTime(const s64 *t, s64 *prev) { (void)prev; if (!t) return 0xC000000Du; return nt_of(KCALL(lg_priv, SEP_SET_TIME, KA(*t))); }
 static const export_t ntdllx_exports[] = {
     E(NtLoadDriver), E(NtUnloadDriver), E(NtShutdownSystem), E(NtSetSystemTime),
     { "ZwLoadDriver", (void *)NtLoadDriver }, { "ZwUnloadDriver", (void *)NtUnloadDriver }, { "ZwShutdownSystem", (void *)NtShutdownSystem },
@@ -159,14 +163,18 @@ static int wput(wchar *out, DWORD *size, const char *s)                /* a path
     *size = n;
     return 1;
 }
+#ifdef __i386__
+USER_SYSCALL(se_user, 0x1B0C);
+#else
+u64 se_user();                                                  /* security.c: SE_SYS_USER */
+#endif
 static int token_name(HANDLE tok, char *name, int max)                 /* the account name of a token (through its SID) */
 {
     u8 buf[128];
     u32 need = 0;
     se_user_info ui;
-    extern u64 se_user();                                              /* security.c: SE_SYS_USER */
-    if (lg_token_query((u64)tok, 1, (u64)buf, sizeof buf, (u64)&need)) return 0;
-    if (se_user(SEU_BYSID, *(u64 *)buf, (u64)&ui, 0)) return 0;
+    if (KCALL(lg_token_query, KA(tok), 1, KA(buf), sizeof buf, KA(&need))) return 0;
+    if (KCALL(se_user, SEU_BYSID, *(void **)buf, KA(&ui), 0)) return 0;
     strncpy(name, ui.name, (size_t)max - 1); name[max - 1] = 0;
     return 1;
 }
@@ -184,7 +192,7 @@ static BOOL WINAPI LoadUserProfileW(HANDLE tok, PROFILEINFOW_ *pi)
 {
     char dir[260];
     if (!pi || pi->dwSize < sizeof *pi) { set_err(87); return FALSE; }
-    u64 e = lg_session(SES_LOAD_PROFILE, (u64)tok, (u64)dir);
+    u64 e = KCALL(lg_session, SES_LOAD_PROFILE, KA(tok), KA(dir));
     if (e) { set_err((u32)e); return FALSE; }
     pi->hProfile = (HANDLE)(ULONG_PTR)1;                               /* the hive stays mounted as HKEY_USERS\<SID> */
     return TRUE;
@@ -249,7 +257,7 @@ static BOOL WINAPI WTSQuerySessionInformationW(HANDLE server, DWORD session, int
 {
     (void)server; (void)session;
     se_session_info si;
-    u64 e = lg_session(SES_INFO, (u64)&si);
+    u64 e = KCALL(lg_session, SES_INFO, KA(&si));
     if (!buf || !bytes) { set_err(87); return FALSE; }
     const char *s = NULL;
     if (cls == 5) s = e ? "" : si.name;                                /* WTSUserName */
@@ -275,8 +283,8 @@ static BOOL WINAPI WTSQuerySessionInformationW(HANDLE server, DWORD session, int
     return FALSE;
 }
 static void WINAPI WTSFreeMemory(void *p) { if (p) proc_free(p); }
-static BOOL WINAPI WTSDisconnectSession(HANDLE server, DWORD session, BOOL wait) { (void)server; (void)session; (void)wait; return done(lg_session(SES_LOCK)); }
-static BOOL WINAPI WTSLogoffSession(HANDLE server, DWORD session, BOOL wait) { (void)server; (void)session; (void)wait; return done(lg_session(SES_LOGOFF)); }
+static BOOL WINAPI WTSDisconnectSession(HANDLE server, DWORD session, BOOL wait) { (void)server; (void)session; (void)wait; return done(KCALL(lg_session, SES_LOCK)); }
+static BOOL WINAPI WTSLogoffSession(HANDLE server, DWORD session, BOOL wait) { (void)server; (void)session; (void)wait; return done(KCALL(lg_session, SES_LOGOFF)); }
 static BOOL WINAPI WTSRegisterSessionNotification(HWND h, DWORD flags) { (void)h; (void)flags; return TRUE; }
 static BOOL WINAPI WTSUnRegisterSessionNotification(HWND h) { (void)h; return TRUE; }
 static const export_t wtsapi32_exports[] = {

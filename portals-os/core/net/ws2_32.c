@@ -31,13 +31,17 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef long long s64;
 typedef struct { const char *name; void *addr; } export_t;
+typedef unsigned long long uptr;
+#define PAD64(n) u32 n;
+#define KA(x) ((u64)(x))
+#define WSAAPI __attribute__((ms_abi))
 #else
 #define WS2_ORDINALS_IMPL
 #include "../src/user/user.h"                             /* export_t, USER_DLL, teb() */
+#define WSAAPI WINAPI
 #endif
-typedef u64 SOCKET;
+typedef uptr SOCKET;
 typedef unsigned short wchar;
-#define WSAAPI __attribute__((ms_abi))
 #define NULL_ ((void *)0)
 
 #define INVALID_SOCKET (~(SOCKET)0)
@@ -95,17 +99,24 @@ typedef unsigned short wchar;
 
 typedef struct { u16 family; u16 port; u32 addr; u8 zero[8]; } sockaddr_in;                    /* network byte order */
 typedef struct { u16 family; u16 port; u32 flowinfo; u8 addr[16]; u32 scope_id; } sockaddr_in6; /* 28 bytes */
-typedef struct { u32 fd_count; u32 pad; SOCKET fd_array[64]; } fd_set;        /* Win64 layout */
+typedef struct { u32 fd_count; PAD64(pad) SOCKET fd_array[64]; } fd_set;
 typedef struct { int tv_sec, tv_usec; } timeval;                               /* long = 32 bits on Windows */
 typedef struct {
+#ifdef __i386__
+    u16 wVersion, wHighVersion;
+    char szDescription[257], szSystemStatus[129];
+    u16 iMaxSockets, iMaxUdpDg;
+    char *lpVendorInfo;
+#else
     u16 wVersion, wHighVersion, iMaxSockets, iMaxUdpDg;                       /* Win64 order */
     char *lpVendorInfo;
     char szDescription[257], szSystemStatus[129];
+#endif
 } WSADATA;
 typedef struct { char *h_name; char **h_aliases; short h_addrtype, h_length; char **h_addr_list; } hostent;
 typedef struct addrinfo {
     int ai_flags, ai_family, ai_socktype, ai_protocol;
-    u64 ai_addrlen;
+    size_t ai_addrlen;
     char *ai_canonname;                                   /* Windows order: canonname before addr */
     void *ai_addr;
     struct addrinfo *ai_next;
@@ -120,6 +131,10 @@ static s64 sys(u32 nr, u64 a, u64 b, u64 c, u64 d) { return (s64)net_syscall(nr,
 #else
 static void set_err(int e) { TEB_LAST_ERROR(teb()) = (u32)e; }
 static int get_err(void) { return (int)TEB_LAST_ERROR(teb()); }
+#ifdef __i386__
+/* (addresses come as 32-bit numbers here: the kernel's copies take them as they are) */
+static s64 sys(u32 nr, u64 a, u64 b, u64 c, u64 d) { return (s64)kcall(NET_SYS_BASE + nr, (const u64[6]){ a, b, c, d, 0, 0 }); }
+#else
 static s64 sys(u32 nr, u64 a, u64 b, u64 c, u64 d)
 {
     register u64 r10 __asm__("r10") = a, rdx __asm__("rdx") = b, r8 __asm__("r8") = c, r9 __asm__("r9") = d;
@@ -128,6 +143,7 @@ static s64 sys(u32 nr, u64 a, u64 b, u64 c, u64 d)
                      : "a"((u64)(NET_SYS_BASE + nr)) : "rcx", "r11", "memory");
     return (s64)ret;
 }
+#endif
 #endif
 
 static int wsa_error(s64 err)                            /* negative errno -> WSAE* */
@@ -160,7 +176,7 @@ static s64 sd(SOCKET s) { return (s >= SOCK_BASE && s < SOCK_BASE + SOCK_COUNT) 
 /* a SOCKET is a handle (sockobj.h); the kernel's calls take it as it is */
 #include "sockobj.h"
 USER_SYSCALL(ws2_sockobj, 0x1840);
-static s64 sd(SOCKET s) { return s >= SOCK_COUNT && s < 0x80000000u && ws2_sockobj((u64)SO_IS, s) == 1 ? (s64)s : -1; }
+static s64 sd(SOCKET s) { return s >= SOCK_COUNT && s < 0x80000000u && KCALL(ws2_sockobj, KA(SO_IS), s) == 1 ? (s64)s : -1; }
 #endif
 #define GET_SD(s) s64 k_ = sd(s); if (k_ < 0) { set_err(WSAENOTSOCK); return SOCKET_ERROR; }
 static void bcopy_(void *d, const void *s, int n) { u8 *a = d; const u8 *b = s; while (n-- > 0) *a++ = *b++; }
@@ -365,7 +381,7 @@ static SOCKET WSAAPI ws_socket(int af, int type, int proto)
     if (r < 0) { fail(r); return INVALID_SOCKET; }
     return (SOCKET)r + SOCK_BASE;
 #else
-    s64 r = (s64)ws2_sockobj((u64)SO_OPEN, (u64)type, (u64)af);
+    s64 r = (s64)KCALL(ws2_sockobj, KA(SO_OPEN), KA(type), KA(af));
     if (r < 0) { fail(r); return INVALID_SOCKET; }
     return (SOCKET)r;
 #endif
@@ -387,7 +403,7 @@ static int WSAAPI ws_bind(SOCKET s, const void *name, int len)
     FW_ENSURE();
     net_sysaddr a;
     if (read_addr(name, len, &a)) return SOCKET_ERROR;
-    s64 r = sys(NET_SYS_BIND_SA, (u64)k_, (u64)&a, 0, 0);
+    s64 r = sys(NET_SYS_BIND_SA, (u64)k_, KA(&a), 0, 0);
     return r < 0 ? fail(r) : 0;
 }
 
@@ -398,7 +414,7 @@ static SOCKET WSAAPI ws_accept(SOCKET s, void *addr, int *len)
     s64 k = sd(s);
     if (k < 0) { set_err(WSAENOTSOCK); return INVALID_SOCKET; }
     net_sysaddr a;
-    s64 r = sys(NET_SYS_ACCEPT_SA, (u64)k, (u64)&a, 0, 0);
+    s64 r = sys(NET_SYS_ACCEPT_SA, (u64)k, KA(&a), 0, 0);
     if (r < 0) { fail(r); return INVALID_SOCKET; }
     write_addr(addr, len, &a);
 #ifdef WS2_HOST
@@ -413,7 +429,7 @@ static int WSAAPI ws_connect(SOCKET s, const void *name, int len)
     GET_SD(s);
     net_sysaddr a;
     if (read_addr(name, len, &a)) return SOCKET_ERROR;
-    s64 r = sys(NET_SYS_CONNECT_SA, (u64)k_, (u64)&a, 0, 0);
+    s64 r = sys(NET_SYS_CONNECT_SA, (u64)k_, KA(&a), 0, 0);
     return r < 0 ? fail(r) : 0;
 }
 
@@ -421,7 +437,7 @@ static int WSAAPI ws_send(SOCKET s, const char *buf, int len, int flags)
 {
     (void)flags;
     GET_SD(s);
-    s64 r = sys(NET_SYS_SENDTO, (u64)k_, (u64)buf, (u64)(len < 0 ? 0 : len), 0);
+    s64 r = sys(NET_SYS_SENDTO, (u64)k_, KA(buf), (u64)(len < 0 ? 0 : len), 0);
     return r < 0 ? fail(r) : (int)r;
 }
 
@@ -430,12 +446,12 @@ static int WSAAPI ws_recv(SOCKET s, char *buf, int len, int flags)
     GET_SD(s);
     if (len < 0) len = 0;
     if (flags & 2) {                                      /* MSG_PEEK */
-        s64 r = sys(NET_SYS_RECVFROM, (u64)k_, (u64)buf, (u64)len | 1ull << 62, 0);
+        s64 r = sys(NET_SYS_RECVFROM, (u64)k_, KA(buf), (u64)len | 1ull << 62, 0);
         return r < 0 ? fail(r) : (int)r;
     }
     int done = 0;
     for (;;) {
-        s64 r = sys(NET_SYS_RECVFROM, (u64)k_, (u64)buf + (u64)done, (u64)(len - done), 0);
+        s64 r = sys(NET_SYS_RECVFROM, (u64)k_, KA(buf) + (u64)done, (u64)(len - done), 0);
         if (r < 0) return done ? done : fail(r);
         done += (int)r;
         if (!(flags & 8) || !r || done >= len) return done;   /* MSG_WAITALL: until the buffer is full */
@@ -448,7 +464,7 @@ static int WSAAPI ws_sendto(SOCKET s, const char *buf, int len, int flags, const
     GET_SD(s);
     net_sysaddr a;
     if (to && read_addr(to, tolen, &a)) return SOCKET_ERROR;
-    s64 r = sys(NET_SYS_SENDTO_SA, (u64)k_, (u64)buf, (u64)(len < 0 ? 0 : len), to ? (u64)&a : 0);
+    s64 r = sys(NET_SYS_SENDTO_SA, (u64)k_, KA(buf), (u64)(len < 0 ? 0 : len), to ? KA(&a) : 0);
     return r < 0 ? fail(r) : (int)r;
 }
 
@@ -457,7 +473,7 @@ static int WSAAPI ws_recvfrom(SOCKET s, char *buf, int len, int flags, void *fro
     GET_SD(s);
     net_sysaddr a;
     bzero_(&a, sizeof a);
-    s64 r = sys(NET_SYS_RECVFROM_SA, (u64)k_, (u64)buf, (u64)(len < 0 ? 0 : len) | (u64)(flags >> 1 & 1) << 62, (u64)&a);
+    s64 r = sys(NET_SYS_RECVFROM_SA, (u64)k_, KA(buf), (u64)(len < 0 ? 0 : len) | (u64)(flags >> 1 & 1) << 62, KA(&a));
     if (r < 0) return fail(r);
     if (a.family) write_addr(from, fromlen, &a);
     return (int)r;
@@ -509,7 +525,7 @@ static int getname(SOCKET s, int peer, void *name, int *len)
 {
     GET_SD(s);
     net_sysaddr a;
-    s64 r = sys(NET_SYS_GETNAME_SA, (u64)k_, (u64)peer, (u64)&a, 0);
+    s64 r = sys(NET_SYS_GETNAME_SA, (u64)k_, (u64)peer, KA(&a), 0);
     if (r < 0) return fail(r);
     if (!name || !len || *len < addr_size(&a)) { set_err(WSAEFAULT); return SOCKET_ERROR; }
     write_addr(name, len, &a);
@@ -537,7 +553,7 @@ static int WSAAPI ws_select(int nfds, fd_set *rd, fd_set *wr, fd_set *ex, const 
         }
     }
     s64 timeout = tv ? (s64)tv->tv_sec * 1000 + tv->tv_usec / 1000 : -1;
-    s64 r = sys(NET_SYS_POLL, (u64)arr, (u64)n, (u64)timeout, 0);
+    s64 r = sys(NET_SYS_POLL, KA(arr), (u64)n, (u64)timeout, 0);
     if (r < 0) return fail(r);
     int total = 0;
     for (int k = 0; k < 3; k++) {
@@ -581,7 +597,7 @@ static int WSAAPI ws_inet_pton(int af, const char *s, void *dst)
     return -1;
 }
 
-static const char *WSAAPI ws_inet_ntop(int af, const void *src, char *dst, u64 size)
+static const char *WSAAPI ws_inet_ntop(int af, const void *src, char *dst, uptr size)
 {
     char b[64];
     if (!src || !dst) { set_err(WSAEFAULT); return NULL_; }
@@ -604,7 +620,7 @@ static int WSAAPI ws_InetPtonW(int af, const wchar *s, void *dst)
     return ws_inet_pton(af, b, dst);
 }
 
-static const wchar *WSAAPI ws_InetNtopW(int af, const void *src, wchar *dst, u64 size)
+static const wchar *WSAAPI ws_InetNtopW(int af, const void *src, wchar *dst, uptr size)
 {
     char b[64];
     if (!dst) { set_err(WSAEFAULT); return NULL_; }
@@ -734,7 +750,7 @@ static int WSAAPI ws_gethostname(char *name, int len)
 static int lookup(const char *name, u32 *ip)
 {
     if (parse_ip(name, ip)) return 0;
-    s64 r = sys(NET_SYS_RESOLVE, (u64)name, (u64)ip, 0, 0);
+    s64 r = sys(NET_SYS_RESOLVE, KA(name), KA(ip), 0, 0);
     if (r == 0) return 0;
     int e = r == -110 ? WSATRY_AGAIN : WSAHOST_NOT_FOUND;
     set_err(e);
@@ -809,7 +825,7 @@ static int WSAAPI ws_getaddrinfo(const char *node, const char *service, const ad
             return WSAHOST_NOT_FOUND;
         } else {
             int fam = family == AF_INET ? 4 : family == AF_INET6 && !(flags & AI_V4MAPPED) ? 6 : 0;
-            s64 r = sys(NET_SYS_LOOKUP, (u64)node, (u64)addrs, 16, (u64)fam);
+            s64 r = sys(NET_SYS_LOOKUP, KA(node), KA(addrs), 16, (u64)fam);
             if (r < 0) {
                 int e = r == -110 ? WSATRY_AGAIN : r == -101 ? WSATRY_AGAIN : WSAHOST_NOT_FOUND;
                 set_err(e);

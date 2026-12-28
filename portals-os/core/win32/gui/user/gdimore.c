@@ -204,7 +204,7 @@ static BOOL WINAPI TranslateCharsetInfo(DWORD *src, DWORD *ci, DWORD fl)        
 {
     static const struct { u8 cs; u16 cp; u8 bit; } t[] = { { 0, 1252, 0 }, { 238, 1250, 1 }, { 204, 1251, 2 }, { 161, 1253, 3 }, { 162, 1254, 4 }, { 177, 1255, 5 }, { 178, 1256, 6 }, { 186, 1257, 7 }, { 128, 932, 17 }, { 134, 936, 18 }, { 129, 949, 19 }, { 136, 950, 20 } };
     if (!ci) return FALSE;
-    DWORD v = (DWORD)(u64)src;
+    DWORD v = (DWORD)(uptr)src;
     if (fl == 2 && v == 65001) v = 1252;
     for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) if (fl == 1 ? t[i].cs == v : fl == 2 ? t[i].cp == v : fl == 3 ? (src[0] >> t[i].bit) & 1 : 0) { memset(ci, 0, 32); ci[0] = t[i].cs; ci[1] = t[i].cp; ci[6] = 1u << t[i].bit; return TRUE; }
     set_err(87);
@@ -224,7 +224,7 @@ static HBITMAP WINAPI CreateDIBitmap(HDC dc, const BITMAPINFOHEADER *bh, DWORD i
 /* ==== user32 ========================================================================== */
 static HWND WINAPI SetParent(HWND h, HWND p)
 {
-    HWND r = (HWND)SYS(NtSetLong, h, (u64)(s64)GWLP_PORTALS_PARENT, p, 8, 1);
+    HWND r = (HWND)SYS(NtSetLong, h, KA((s64)GWLP_PORTALS_PARENT), p, 8, 1);
     if (!r) set_err(1400);
     return r;
 }
@@ -368,7 +368,7 @@ static const export_t imm[] = {
     S("ImmGetCandidateListW", zero), S("ImmGetCandidateListA", zero), S("ImmGetIMEFileNameA", zero), S("ImmGetIMEFileNameW", zero), S("ImmSetCompositionStringW", zero), S("ImmSetCompositionStringA", zero),
     S("ImmGetContext", zero), S("ImmReleaseContext", yes), S("ImmCreateContext", zero), S("ImmDestroyContext", yes), S("ImmAssociateContext", zero), S("ImmAssociateContextEx", yes),
     S("ImmGetCompositionStringW", zero), S("ImmGetCompositionStringA", zero), S("ImmSetCompositionWindow", yes), S("ImmSetCandidateWindow", yes), S("ImmSetCompositionFontW", yes),
-    S("ImmNotifyIME", zero), S("ImmGetOpenStatus", zero), S("ImmSetOpenStatus", yes), S("ImmIsIME", zero), S("ImmGetVirtualKey", zero), S("ImmGetDefaultIMEWnd", zero), S("ImmDisableIME", yes), { NULL, NULL }
+    S("ImmNotifyIME", zero), S("ImmGetOpenStatus", zero), S("ImmSetOpenStatus", yes), S("ImmIsIME", zero), S("ImmGetVirtualKey", zero), S("ImmGetDefaultIMEWnd", zero), S("ImmDisableIME", yes), S("ImmEscapeW", zero), S("ImmEscapeA", zero), { NULL, NULL }
 };
 USER_DLL(imm32, "imm32.dll", imm);
 static BOOL WINAPI OpenPrinterW(void *n, HANDLE *h, void *d) { (void)n; (void)d; if (h) *h = NULL; set_err(1801); return FALSE; }        /* ERROR_INVALID_PRINTER_NAME */

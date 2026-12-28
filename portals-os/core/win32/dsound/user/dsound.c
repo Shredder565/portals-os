@@ -98,7 +98,7 @@ static int card_present(void)
 {
     snd_info i;
     memset(&i, 0, sizeof i);
-    DsSndInfo((u64)&i, 0, 0, 0, 0, 0);
+    KCALL(DsSndInfo, KA(&i), 0, 0, 0, 0, 0);
     return i.present != 0;
 }
 
@@ -161,14 +161,14 @@ static void buf_apply_volume(dsbuf *b)
     u32 vl = (u32)(l * 65535.0 + 0.5), vr = (u32)(r * 65535.0 + 0.5);
     if (vl > 0xFFFF) vl = 0xFFFF;
     if (vr > 0xFFFF) vr = 0xFFFF;
-    DsSndCtl(b->h, SNDCTL_SETVOL, vl | vr << 16, 0, 0, 0);
+    KCALL(DsSndCtl, b->h, SNDCTL_SETVOL, vl | vr << 16, 0, 0, 0);
 }
 
 static u64 stream_consumed(dsbuf *b)
 {
     snd_pos p;
     memset(&p, 0, sizeof p);
-    DsSndPos(b->h, (u64)&p, 0, 0, 0, 0);
+    KCALL(DsSndPos, b->h, KA(&p), 0, 0, 0, 0);
     return p.consumed;
 }
 
@@ -201,7 +201,7 @@ static void buf_cursors(dsbuf *b, u32 *play, u32 *write, u64 *consumed_out)
 static void buf_close_stream(dsbuf *b)
 {
     if (!b->h) return;
-    DsSndCtl(b->h, SNDCTL_SETEVENT, 0, 0, 0, 0);
+    KCALL(DsSndCtl, b->h, SNDCTL_SETEVENT, 0, 0, 0, 0);
     m_close((HANDLE)b->h);
     b->h = 0;
 }
@@ -249,7 +249,7 @@ static void buf_feed(dsbuf *b)
         u32 off = (u32)((b->start_off + b->fed) % size);
         u64 n = target - b->fed;
         if (n > size - off) n = size - off;
-        u64 w = DsSndWrite(b->h, (u64)(b->data->p + off), n, 0, 0, 0);
+        u64 w = KCALL(DsSndWrite, b->h, KA((b->data->p + off)), n, 0, 0, 0);
         if (w == (u64)-1 || w == 0) break;
         b->fed += w;
         if (w < n) break;
@@ -279,9 +279,9 @@ static HRESULT buf_start(dsbuf *b)
     snd_fmt sf = { b->f.rate, b->f.channels, b->f.bits, b->f.is_float, b->f.block };
     if (b->freq && b->freq != b->f.rate) sf.rate = b->freq;
     u64 h = 0;
-    if (DsSndOpen(0, (u64)&sf, LEAD_MS * 3, (u64)&h, 0, 0) || !h) return DSERR_ALLOCATED;
+    if (KCALL(DsSndOpen, 0, KA(&sf), LEAD_MS * 3, KA(&h), 0, 0) || !h) return DSERR_ALLOCATED;
     b->h = h;
-    DsSndCtl(h, SNDCTL_SETEVENT, (u64)d->event, 0, 0, 0);
+    KCALL(DsSndCtl, h, SNDCTL_SETEVENT, KA(d->event), 0, 0, 0);
     buf_apply_volume(b);
     b->start_off = b->pos;
     b->last_play = b->pos;
@@ -477,7 +477,7 @@ static HRESULT WINAPI buf_setfreq(dsbuf *b, u32 f)
     if (f > 192000) f = 192000;
     ulock(&b->ds->lk);
     b->freq = f;
-    if (b->h) DsSndCtl(b->h, SNDCTL_SETRATE, f ? f : b->f.rate, 0, 0, 0);
+    if (b->h) KCALL(DsSndCtl, b->h, SNDCTL_SETRATE, f ? f : b->f.rate, 0, 0, 0);
     uunlock(&b->ds->lk);
     return DS_OK;
 }
@@ -769,7 +769,7 @@ static void device_name(char *b, int n)
 {
     snd_info i;
     memset(&i, 0, sizeof i);
-    DsSndInfo((u64)&i, 0, 0, 0, 0, 0);
+    KCALL(DsSndInfo, KA(&i), 0, 0, 0, 0, 0);
     fmt_snprintf(b, (size_t)n, "Speakers (%s)", i.desc[0] ? i.desc : "High Definition Audio");
 }
 static HRESULT WINAPI DirectSoundEnumerateW(ds_enum_w cb, void *ctx)

@@ -335,7 +335,8 @@ def check_core_disk(disk, tmp, parts=2):
     os.makedirs(m, exist_ok=True)
     if subprocess.run([*ROOT, "ntfs-3g", "-o", "ro," + OWN, n, m], capture_output=True).returncode == 0:
         try:
-            miss = [f for f in ("PORTALS/STARTUP.TXT", "PORTALS/SYSTEM/core.efi", "PORTALS/SYSTEM/portalsboot.efi", "PORTALS/APPS/services.exe", "PORTALS/SETUP/old-partition-table.bak")
+            miss = [f for f in ("PORTALS/STARTUP.TXT", "PORTALS/SYSTEM/core.efi", "PORTALS/SYSTEM/portalsboot.efi", "PORTALS/APPS/services.exe", "PORTALS/SETUP/old-partition-table.bak",
+                                *(("PORTALS/SYSWOW64/portals32.dll",) if os.path.exists(os.path.join(CORE, "out", "syswow64", "portals32.dll")) else ()))
                     if not os.path.exists(os.path.join(m, f))]
             ck(not miss, "ntfs-3g mounts it and finds the files", str(miss) if miss else "")
             w = [open(os.path.join(m, "Users/anna", f)).read().strip() if os.path.exists(os.path.join(m, "Users/anna", f)) else None for f in ("mine.txt", "again.txt")]

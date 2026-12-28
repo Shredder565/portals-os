@@ -207,7 +207,7 @@ session *s_new(wdb *db, const WCHAR *cl, UINT *err)            /* takes over db 
     session *s = calloc(1, sizeof *s);
     if (!s) abort();
     s->o.kind = K_SESSION; s->o.refs = 1; s->o.kill = s_kill; s->db = db; s->ui = g_ui & 7; *err = 0;
-    WCHAR *tpl = sum_str(db, 7), t[600]; const int x64 = tpl && (istr(tpl, L"x64", 1) || istr(tpl, L"Intel64", 1)), arm = tpl && istr(tpl, L"Arm", 1) != NULL;
+    WCHAR *tpl = sum_str(db, 7), t[600]; const int x64 = s->x64 = tpl && (istr(tpl, L"x64", 1) || istr(tpl, L"Intel64", 1)), arm = tpl && istr(tpl, L"Arm", 1) != NULL;
     if (arm && !x64) { mlog(L"The package is for %s: not this processor", tpl); *err = ERROR_INSTALL_PLATFORM_UNSUPPORTED; }          /* 1633 */
     if (sum_int(db, 14, 200) > 500) *err = ERROR_INSTALL_PACKAGE_VERSION;
     free(tpl);
@@ -233,8 +233,8 @@ session *s_new(wdb *db, const WCHAR *cl, UINT *err)            /* takes over db 
     p_set(s, L"DATABASE", db->path); p_set(s, L"OriginalDatabase", db->path);
     { WCHAR *d = wd(db->path), *e = wcsrchr(d, '\\'); if (e) e[1] = 0; else d[0] = 0; if (!p_get(s, L"SourceDir")[0]) p_set(s, L"SourceDir", d); p_set(s, L"SOURCEDIR", p_get(s, L"SourceDir")); free(d); }
     swprintf(t, 300, L"%d", s->ui); p_set(s, L"UILevel", t);
-    folder(s, L"ProgramFiles64Folder", 0x26, L"C:\\Program Files"); folder(s, L"ProgramFilesFolder", -1, L"C:\\Program Files (x86)"); folder(s, L"CommonFiles64Folder", 0x2B, L"C:\\Program Files\\Common Files"); folder(s, L"CommonFilesFolder", -1, L"C:\\Program Files (x86)\\Common Files");
-    folder(s, L"System64Folder", 0x25, L"C:\\Windows\\System32"); folder(s, L"SystemFolder", 0x25, L"C:\\Windows\\System32"); folder(s, L"System16Folder", -1, L"C:\\Windows\\System"); folder(s, L"WindowsFolder", 0x24, L"C:\\Windows"); p_set(s, L"WindowsVolume", L"C:\\");
+    folder(s, L"ProgramFiles64Folder", sizeof(void *) == 8 ? 0x26 : -1, L"C:\\Program Files"); folder(s, L"ProgramFilesFolder", -1, L"C:\\Program Files (x86)"); folder(s, L"CommonFiles64Folder", sizeof(void *) == 8 ? 0x2B : -1, L"C:\\Program Files\\Common Files"); folder(s, L"CommonFilesFolder", -1, L"C:\\Program Files (x86)\\Common Files");
+    folder(s, L"System64Folder", 0x25, L"C:\\Windows\\System32"); folder(s, L"SystemFolder", 0x29, L"C:\\Windows\\System32"); folder(s, L"System16Folder", -1, L"C:\\Windows\\System"); folder(s, L"WindowsFolder", 0x24, L"C:\\Windows"); p_set(s, L"WindowsVolume", L"C:\\");
     folder(s, L"AppDataFolder", 0x1A, L"C:\\Users\\Default\\AppData\\Roaming"); folder(s, L"LocalAppDataFolder", 0x1C, L"C:\\Users\\Default\\AppData\\Local"); folder(s, L"CommonAppDataFolder", 0x23, L"C:\\ProgramData"); folder(s, L"FontsFolder", 0x14, L"C:\\Windows\\Fonts");
     folder(s, L"PersonalFolder", 5, L"C:\\Users\\Default\\Documents"); folder(s, L"FavoritesFolder", 6, L"C:\\Users\\Default\\Favorites"); folder(s, L"SendToFolder", 9, L"C:\\Users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\SendTo"); folder(s, L"MyPicturesFolder", 0x27, L"C:\\Users\\Default\\Pictures");
     if (GetTempPathW(300, t)) p_set(s, L"TempFolder", t);

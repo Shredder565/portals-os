@@ -8,25 +8,25 @@
 #define PORTALS_USER_FILES_H
 #include "user.h"
 
-typedef void *HANDLE_;
+typedef khandle HANDLE_;
 #define F_INVALID_HANDLE ((HANDLE_)~0ull)
 
 /* the ones the C runtime uses */
-HANDLE_ WINAPI k32f_CreateFileA(const char *name, u32 access, u32 share, void *sa, u32 disp, u32 flags, HANDLE_ tmpl);
-int  WINAPI k32f_ReadFile(HANDLE_ h, void *buf, u32 n, u32 *got, void *ovl);
-int  WINAPI k32f_WriteFile(HANDLE_ h, const void *buf, u32 n, u32 *done, void *ovl);
-int  WINAPI k32f_SetFilePointerEx(HANDLE_ h, s64 dist, s64 *newpos, u32 method);
-int  WINAPI k32f_SetEndOfFile(HANDLE_ h);
-int  WINAPI k32f_FlushFileBuffers(HANDLE_ h);
-u32  WINAPI k32f_GetFileType(HANDLE_ h);
-int  WINAPI k32f_GetFileSizeEx(HANDLE_ h, s64 *size);
-int  WINAPI k32f_DeleteFileA(const char *name);
-int  WINAPI k32f_MoveFileExA(const char *from, const char *to, u32 flags);
-int  WINAPI k32f_CreateDirectoryA(const char *name, void *sa);
-int  WINAPI k32f_RemoveDirectoryA(const char *name);
-int  WINAPI k32f_SetCurrentDirectoryA(const char *name);
-u32  WINAPI k32f_GetCurrentDirectoryA(u32 size, char *buf);
-u32  WINAPI k32f_GetFullPathNameA(const char *name, u32 size, char *buf, char **filepart);
+HANDLE_ STDCALL k32f_CreateFileA(const char *name, u32 access, u32 share, void *sa, u32 disp, u32 flags, HANDLE_ tmpl);
+int  STDCALL k32f_ReadFile(HANDLE_ h, void *buf, u32 n, u32 *got, void *ovl);
+int  STDCALL k32f_WriteFile(HANDLE_ h, const void *buf, u32 n, u32 *done, void *ovl);
+int  STDCALL k32f_SetFilePointerEx(HANDLE_ h, s64 dist, s64 *newpos, u32 method);
+int  STDCALL k32f_SetEndOfFile(HANDLE_ h);
+int  STDCALL k32f_FlushFileBuffers(HANDLE_ h);
+u32  STDCALL k32f_GetFileType(HANDLE_ h);
+int  STDCALL k32f_GetFileSizeEx(HANDLE_ h, s64 *size);
+int  STDCALL k32f_DeleteFileA(const char *name);
+int  STDCALL k32f_MoveFileExA(const char *from, const char *to, u32 flags);
+int  STDCALL k32f_CreateDirectoryA(const char *name, void *sa);
+int  STDCALL k32f_RemoveDirectoryA(const char *name);
+int  STDCALL k32f_SetCurrentDirectoryA(const char *name);
+u32  STDCALL k32f_GetCurrentDirectoryA(u32 size, char *buf);
+u32  STDCALL k32f_GetFullPathNameA(const char *name, u32 size, char *buf, char **filepart);
 
 /* Kernel-level helpers (no SetLastError): 0 or a Win32 error. */
 typedef struct {
@@ -78,7 +78,7 @@ void f_set_err(u32 e);
     { "UnlockFileEx", (void *)k32f_UnlockFileEx }, { "WriteFile", (void *)k32f_WriteFile },
 
 /* declarations of everything in the table */
-#define F(ret, name, ...) ret WINAPI k32f_##name(__VA_ARGS__);
+#define F(ret, name, ...) ret STDCALL k32f_##name(__VA_ARGS__);
 F(int, AreFileApisANSI, void)
 F(void, SetFileApisToANSI, void)
 F(int, CopyFileA, const char *, const char *, int)

@@ -18,7 +18,7 @@ GUI_SYSCALL(NtFont, 0x10D2);
 enum { FONT_ADD, FONT_REMOVE, FONT_ENUM, FONT_SUBST_STATE, FONT_SUBST_DEFAULT, FONT_SUBST_SET, FONT_KERN, FONT_WAIT, FONT_ADDMEM, FONT_REMOVEMEM, FONT_DATA, FONT_ABC, FONT_GLYPH };
 typedef struct { wchar family[32], style[32], full[64], file[64]; int weight, italic, fixed, kind, upem, asc, desc, avg, maxw, glyphs; } font_desc;
 
-typedef void *HKEY;
+typedef khandle HKEY;
 typedef long (WINAPI *regcreate_fn)(HKEY, const wchar *, DWORD, wchar *, DWORD, DWORD, void *, HKEY *, DWORD *);
 typedef long (WINAPI *regenum_fn)(HKEY, DWORD, wchar *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef long (WINAPI *regset_fn)(HKEY, const wchar *, DWORD, DWORD, const BYTE *, DWORD);
@@ -270,7 +270,7 @@ static HANDLE WINAPI AddFontMemResourceEx(const void *data, DWORD size, void *re
     return (HANDLE)r;
 }
 static BOOL WINAPI RemoveFontMemResourceEx(HANDLE h) { return SYS(NtFont, FONT_REMOVEMEM, h) != 0; }
-static DWORD WINAPI GetFontData(HDC dc, DWORD tab, DWORD off, void *b, DWORD n) { return (DWORD)SYS(NtFont, FONT_DATA, dc, tab, (u64)off | (u64)(b ? n : 0) << 32, n ? b : NULL); }
+static DWORD WINAPI GetFontData(HDC dc, DWORD tab, DWORD off, void *b, DWORD n) { return (DWORD)SYS(NtFont, FONT_DATA, dc, tab, KA(off) | KA((b ? n : 0)) << 32, n ? b : NULL); }
 static BOOL abc(HDC dc, const u16 *g, int n, int glyphs, int *o) { for (int i = 0; i < n; i += 4096) { const int k = n - i < 4096 ? n - i : 4096; if (!SYS(NtFont, FONT_ABC, dc, g + i, (u32)k | (glyphs ? 1u << 31 : 0), o + 3 * i)) return FALSE; } return TRUE; }
 static BOOL abc_range(HDC dc, UINT a, UINT b, const u16 *g, int glyphs, int *o)
 {

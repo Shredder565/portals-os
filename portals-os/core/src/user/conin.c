@@ -15,7 +15,7 @@
 
 typedef int BOOL;
 typedef u32 DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 #define H_STDIN  ((HANDLE)0x100)
 #define H_STDOUT ((HANDLE)0x104)
 #define H_STDERR ((HANDLE)0x108)
@@ -59,7 +59,7 @@ static BOOL WINAPI SetConsoleMode(HANDLE h, DWORD m)
 /* ---- characters ---- */
 static char inbuf[1024];                       /* typed and not read yet (UTF-8) */
 static int in_len, in_pos;
-static int read_raw(char *b, int max, int peek) { return max > 0 ? (int)sys_console(4, (u64)(u32)max | (u64)peek << 32, b) : 0; }
+static int read_raw(char *b, int max, int peek) { return max > 0 ? (int)sys_console(4, KA((u32)max) | KA(peek) << 32, b) : 0; }
 static void compact(void) { if (in_pos) { memmove(inbuf, inbuf + in_pos, (size_t)(in_len - in_pos)); in_len -= in_pos; in_pos = 0; } }
 static void take_raw(void)                     /* what was typed so far, without waiting */
 {
@@ -335,7 +335,7 @@ static int n_handlers, ignore_c;
 static ulock_t h_lock;
 static u32 WINAPI ctrl_thread(void *arg)
 {
-    DWORD ev = (DWORD)(u64)arg;
+    DWORD ev = (DWORD)(uptr)arg;
     if (ev == 0 && ignore_c) return 0;
     ctrl_fn fns[32];
     ulock(&h_lock);
@@ -345,7 +345,7 @@ static u32 WINAPI ctrl_thread(void *arg)
     while (n--) if (fns[n](ev)) return 0;      /* the last one added is asked first */
     sys_exit_process(0xC000013A);              /* STATUS_CONTROL_C_EXIT, like the default handler */
 }
-static void ctrl_tell(void) { sys_console(6, n_handlers || ignore_c ? (u64)ctrl_thread : 0, NULL); }
+static void ctrl_tell(void) { sys_console(6, n_handlers || ignore_c ? KA(ctrl_thread) : 0, NULL); }
 static BOOL WINAPI SetConsoleCtrlHandler(ctrl_fn fn, BOOL add)
 {
     BOOL r = 1;

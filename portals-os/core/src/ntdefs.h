@@ -8,7 +8,11 @@
 
 /* ---- system calls: mov r10, rcx; mov eax, NR; syscall ----------------------
  * Arguments 1-4 in r10 (rcx), rdx, r8, r9; 5 and 6 on the user stack at
- * [rsp+0x28] and [rsp+0x30] like a normal Windows x64 call. */
+ * [rsp+0x28] and [rsp+0x30] like a normal Windows x64 call.
+ * 32-bit programs: eax = NR, edx = the address of six 64-bit arguments, int 0x2E; the result in edx:eax.
+ * An address a of theirs is passed as WOW_HIGH << 32 | a (wow.c); what the kernel returns or writes into its
+ * structures (all of them have fixed-size fields) is of that kind too, so its lower half is the program's address. */
+#define WOW_HIGH 0x1000
 #define SYS_EXIT_THREAD     0   /* (code) */
 #define SYS_EXIT_PROCESS    1   /* (code) */
 #define SYS_WRITE           2   /* (fd 1/2, buf, len) */
@@ -42,11 +46,11 @@
 #define SYS_SUSPEND        30   /* (h, resume) -> previous suspend count */
 #define SYS_PRIORITY       31   /* (h, set, prio) -> priority */
 #define SYS_PROC_INFO      32   /* (op) 0 number of CPUs, 1 current CPU, 2 RAM pages, 3 free pages, 4 idle ms (all CPUs), 5 (out, max) process snapshot */
-#define SYS_MAP_IMAGE      33   /* (path utf-8, u64 out[2] = base, size) -> 0 or Win32 error: map a DLL/EXE file */
+#define SYS_MAP_IMAGE      33   /* (path utf-8, u64 out[2] = base, size, 1 = for its resources: 32 and 64 bit alike) -> 0 or Win32 error: map a DLL/EXE file */
 /* SYS_PROC_INFO 5: one process of the snapshot (sizes in 4 KB pages, times in ms since boot) */
 #ifndef __ASSEMBLER__
 typedef struct kproc_info { unsigned int pid, parent_pid, threads, prio; unsigned long long cpu_ms, start_ms, ws_pages, commit_pages, handles;
-                 char name[64]; char path[260]; } kproc_info;
+                 char name[64]; char path[260]; unsigned int wow; } kproc_info;     /* wow: a 32-bit program */
 #endif
 #define SYS_COUNT          34
 
@@ -83,6 +87,35 @@ typedef struct kproc_info { unsigned int pid, parent_pid, threads, prio; unsigne
 #define STATUS_UNWIND                 0xC0000027u
 #define STATUS_INVALID_UNWIND_TARGET  0xC0000029u
 
+/* The structures of 32-bit programs, which the kernel writes and reads for them (wow.c). */
+typedef struct {
+    u32 ExceptionCode, ExceptionFlags, ExceptionRecord, ExceptionAddress, NumberParameters, ExceptionInformation[15];
+} EXCEPTION_RECORD32;                      /* 80 bytes */
+typedef struct {
+    u32 ContextFlags, Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    struct { u32 ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector; u8 RegisterArea[80]; u32 Spare0; } FloatSave;    /* FSAVE */
+    u32 SegGs, SegFs, SegEs, SegDs, Edi, Esi, Ebx, Edx, Ecx, Eax, Ebp, Eip, SegCs, EFlags, Esp, SegSs;
+    u8  ExtendedRegisters[512];            /* FXSAVE */
+} CONTEXT32;                               /* 716 bytes */
+#define CONTEXT_I386_FULL 0x10007
+#define CONTEXT_I386_ALL  0x1003F
+/* What KiUserExceptionDispatcher of a 32-bit program finds at ESP. */
+typedef struct { u32 rec_at, ctx_at; EXCEPTION_RECORD32 rec; CONTEXT32 ctx; } EXC_STACK_LAYOUT32;
+_Static_assert(sizeof(EXCEPTION_RECORD32) == 80 && sizeof(CONTEXT32) == 716, "32-bit exception structures");
+
+#ifdef __i386__
+/* portals.dll for 32-bit programs: the same names, their layouts */
+typedef struct EXCEPTION_RECORD_ {
+    u32 ExceptionCode;
+    u32 ExceptionFlags;
+    struct EXCEPTION_RECORD_ *ExceptionRecord;
+    u32 ExceptionAddress;
+    u32 NumberParameters;
+    u32 ExceptionInformation[15];
+} EXCEPTION_RECORD_;
+typedef CONTEXT32 CONTEXT_;
+_Static_assert(sizeof(EXCEPTION_RECORD_) == 80, "EXCEPTION_RECORD size");
+#else
 typedef struct EXCEPTION_RECORD_ {
     u32 ExceptionCode;
     u32 ExceptionFlags;
@@ -131,6 +164,8 @@ _Static_assert(__builtin_offsetof(CONTEXT_, FltSave) == 0x100, "CONTEXT.FltSave"
 _Static_assert(sizeof(EXC_STACK_LAYOUT_) == EXC_STACK_SIZE, "exception stack layout");
 _Static_assert(__builtin_offsetof(EXC_STACK_LAYOUT_, rec) == 0x4F0, "layout.rec");
 _Static_assert(__builtin_offsetof(EXC_STACK_LAYOUT_, mf_rip) == 0x590, "layout.machine frame");
+
+#endif /* __i386__ */
 
 #endif /* __ASSEMBLER__ */
 #endif

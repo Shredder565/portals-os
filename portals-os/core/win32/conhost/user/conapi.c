@@ -23,13 +23,13 @@
 
 typedef int BOOL;
 typedef unsigned int DWORD;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 USER_SYSCALL(NtConhost, 0x1E00);
 _Static_assert(CONHOST_SYS == 0x1E00, "conhost system call number");
 
 static void set_err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
-static u64 WINAPI PortalsConhost(u64 op, u64 a, u64 b, u64 c, u64 d) { return NtConhost(op, a, b, c, d); }
-static int in_session(void) { return NtConhost((u64)CH_MINE, 0, 0, 0, 0) != 0; }
+static u64 WINAPI PortalsConhost(u64 op, u64 a, u64 b, u64 c, u64 d) { return KCALL(NtConhost, op, a, b, c, d); }
+static int in_session(void) { return KCALL(NtConhost, KA(CH_MINE), 0, 0, 0, 0) != 0; }
 static void vt(const char *s) { proc_flush_stdout(); sys_write(1, s, strlen(s)); }
 
 typedef BOOL (WINAPI *cp_fn)(const wchar *, wchar *, void *, void *, BOOL, DWORD, void *, const wchar *, void *, void *);
@@ -40,37 +40,38 @@ static BOOL WINAPI AllocConsole(void)
     if (!cp) return 0;
     wchar cmd[64];
     char a[64];
-    fmt_snprintf(a, sizeof a, "terminal.exe /attach %u", (u32)*(u64 *)(teb() + 0x40));
+    fmt_snprintf(a, sizeof a, "terminal.exe /attach %u", (u32)TEB_PID(teb()));
     cmd[utf8_to_utf16(a, strlen(a), cmd, 63)] = 0;
-    u8 si[104], pi[24];
+    u8 si[ON64(104, 68)];
+    HANDLE pi[4];
     memset(si, 0, sizeof si); memset(pi, 0, sizeof pi);
-    *(u32 *)si = 104;
+    *(u32 *)si = sizeof si;
     if (!cp(NULL, cmd, NULL, NULL, 0, 0, NULL, NULL, si, pi)) return 0;
-    sys_close(*(u64 *)pi); sys_close(*(u64 *)(pi + 8));
+    sys_close(KA(pi[0])); sys_close(KA(pi[1]));
     for (int i = 0; i < 100; i++) { if (in_session()) return 1; sys_sleep(50); }
     set_err(1460);
     return 0;
 }
-static BOOL WINAPI FreeConsole(void) { proc_flush_stdout(); NtConhost((u64)CH_DETACH, 0, 0, 0, 0); return 1; }
+static BOOL WINAPI FreeConsole(void) { proc_flush_stdout(); KCALL(NtConhost, KA(CH_DETACH), 0, 0, 0, 0); return 1; }
 static BOOL WINAPI AttachConsole(DWORD pid)
 {
     if (in_session()) { set_err(5); return 0; }
     if (pid == 0xFFFFFFFF) { set_err(6); return 0; }       /* ATTACH_PARENT_PROCESS: a child of a session is in it from the start */
-    if (NtConhost((u64)CH_ATTACH, 0, (u64)pid, 0, 0)) return 1;
+    if (KCALL(NtConhost, KA(CH_ATTACH), 0, KA(pid), 0, 0)) return 1;
     set_err(6);
     return 0;
 }
-static void *WINAPI GetConsoleWindow(void) { return (void *)NtConhost((u64)CH_WINDOW, 0, 0, 0, 0); }
+static void *WINAPI GetConsoleWindow(void) { return (void *)KCALL(NtConhost, KA(CH_WINDOW), 0, 0, 0, 0); }
 static BOOL WINAPI SetConsoleTitleW(const wchar *t)
 {
     if (!t) return 0;
-    return NtConhost((u64)CH_TITLE, 1, (u64)t, (u64)wcslen(t), 0) != 0;
+    return KCALL(NtConhost, KA(CH_TITLE), 1, KA(t), KA(wcslen(t)), 0) != 0;
 }
 static DWORD WINAPI GetConsoleTitleW(wchar *buf, DWORD n)
 {
     if (!buf || !n) return 0;
     buf[0] = 0;
-    if (!NtConhost((u64)CH_TITLE, 0, (u64)buf, (u64)n, 0)) return 0;
+    if (!KCALL(NtConhost, KA(CH_TITLE), 0, KA(buf), KA(n), 0)) return 0;
     return (DWORD)wcslen(buf);
 }
 typedef struct { short X, Y; } COORD_;
@@ -99,7 +100,7 @@ static BOOL fill(wchar ch, DWORD n, COORD_ at, DWORD *done)
     vt(s);
     int ul = (int)utf16_to_utf8(&ch, 1, u, 7);
     if (ch == ' ' && n >= 80 * 20) vt("\x1b[J");           /* "cls": erase to the end of the screen */
-    else for (DWORD i = 0; i < n; i++) sys_write(1, u, (u64)ul);
+    else for (DWORD i = 0; i < n; i++) sys_write(1, u, KA(ul));
     vt("\x1b" "8");
     if (done) *done = n;
     return 1;
@@ -110,11 +111,11 @@ static BOOL WINAPI FillConsoleOutputAttribute(HANDLE h, u16 attr, DWORD n, COORD
 static BOOL WINAPI GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
 {
     if (ev > 1) { set_err(87); return 0; }
-    if (NtConhost((u64)CH_EVENT, (u64)ev, (u64)group, 0, 0)) return 1;
+    if (KCALL(NtConhost, KA(CH_EVENT), KA(ev), KA(group), 0, 0)) return 1;
     set_err(87);
     return 0;
 }
-static DWORD WINAPI GetConsoleProcessList(DWORD *list, DWORD n) { if (list && n) list[0] = (DWORD)*(u64 *)(teb() + 0x40); return 1; }
+static DWORD WINAPI GetConsoleProcessList(DWORD *list, DWORD n) { if (list && n) list[0] = (DWORD)TEB_PID(teb()); return 1; }
 
 /* CHAR_INFO rectangles (no attributes yet): the text of each line, the cursor stays where it was */
 typedef struct { u16 ch, attr; } CHARINFO;
@@ -133,7 +134,7 @@ static BOOL put_rect(const CHARINFO *ci, COORD_ size, COORD_ from, SRECT *at, in
             if (!wide) line[n++] = (char)w;
             else n += (int)utf16_to_utf8(&w, 1, line + n, 4);
         }
-        sys_write(1, line, (u64)n);
+        sys_write(1, line, KA(n));
     }
     vt("\x1b" "8");
     return 1;

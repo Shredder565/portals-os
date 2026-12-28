@@ -210,6 +210,13 @@ static int reg_format(const wchar *name)
     regnames[free_slot] = wdup(name);
     return regnames[free_slot] ? 0xC100 + free_slot : 0;
 }
+/* the name an atom was registered with (window properties: win32k.c), 0 if there is none; under the lock */
+int clip_name(u32 id, wchar *out, int n)
+{
+    if (id < 0xC100 || id >= 0xC100 + MAXREG || !regnames[id - 0xC100]) return 0;
+    wstrcpyn(out, regnames[id - 0xC100], n);
+    return 1;
+}
 
 static u64 k_Clipboard(int op, u64 a, u64 b, u64 c, u64 d)
 {

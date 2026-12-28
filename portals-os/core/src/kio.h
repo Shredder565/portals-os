@@ -50,6 +50,7 @@ typedef struct io_ops {
 void kio_finish(kirp *q, u32 status, u64 info);      /* thread context, may block; frees q (or wakes who waits for it) */
 int  uvm_copy(process_t *p, u64 va, void *buf, u64 n, int write);
 u32  kio_from_win32(u32 err);                        /* Win32 error -> NTSTATUS */
+u32  iosb_word(process_t *p);                  /* the size of one word of an IO_STATUS_BLOCK of p */
 void kport_post(struct kport *pt, u64 key, u64 ctx, u32 status, u64 info);
 struct kport *kport_get(u64 h);                      /* a reference */
 u32  pipe_syscall(u64 op, u64 a, u64 b, u64 c, u64 d, u64 e);

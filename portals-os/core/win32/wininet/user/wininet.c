@@ -166,11 +166,11 @@ static void *connect_(void *hs, char *server, u16 port, char *user, char *pass, 
     c->host = server; c->port = port; c->flags = flags; c->context = ctx;
     return c;
 }
-static void *WINAPI InternetConnectW(void *hs, const wchar *server, u16 port, const wchar *user, const wchar *pass, u32 service, u32 flags, u64 ctx)
+static void *WINAPI InternetConnectW(void *hs, const wchar *server, u16 port, const wchar *user, const wchar *pass, u32 service, u32 flags, uptr ctx)
 {
     return connect_(hs, server ? w_to_utf8(server, (size_t)-1) : NULL, port, user ? w_to_utf8(user, (size_t)-1) : NULL, pass ? w_to_utf8(pass, (size_t)-1) : NULL, service, flags, ctx);
 }
-static void *WINAPI InternetConnectA(void *hs, const char *server, u16 port, const char *user, const char *pass, u32 service, u32 flags, u64 ctx)
+static void *WINAPI InternetConnectA(void *hs, const char *server, u16 port, const char *user, const char *pass, u32 service, u32 flags, uptr ctx)
 {
     return connect_(hs, server ? str_dup(server) : NULL, port, user ? str_dup(user) : NULL, pass ? str_dup(pass) : NULL, service, flags, ctx);
 }
@@ -203,12 +203,12 @@ static void *open_request(void *hc, char *verb, char *obj, u32 flags, u64 ctx)
     if (flags & INTERNET_FLAG_IGNORE_CERT_DATE_INVALID) r->sec_flags |= HTTP_IGNORE_DATE_INVALID;
     return r;
 }
-static void *WINAPI HttpOpenRequestW(void *hc, const wchar *verb, const wchar *obj, const wchar *ver, const wchar *ref, const wchar **acc, u32 flags, u64 ctx)
+static void *WINAPI HttpOpenRequestW(void *hc, const wchar *verb, const wchar *obj, const wchar *ver, const wchar *ref, const wchar **acc, u32 flags, uptr ctx)
 {
     (void)ver; (void)ref; (void)acc;
     return open_request(hc, verb ? w_to_utf8(verb, (size_t)-1) : NULL, obj ? w_to_utf8(obj, (size_t)-1) : NULL, flags, ctx);
 }
-static void *WINAPI HttpOpenRequestA(void *hc, const char *verb, const char *obj, const char *ver, const char *ref, const char **acc, u32 flags, u64 ctx)
+static void *WINAPI HttpOpenRequestA(void *hc, const char *verb, const char *obj, const char *ver, const char *ref, const char **acc, u32 flags, uptr ctx)
 {
     (void)ver; (void)ref; (void)acc;
     return open_request(hc, verb ? str_dup(verb) : NULL, obj ? str_dup(obj) : NULL, flags, ctx);
@@ -309,7 +309,7 @@ static BOOL WINAPI InternetReadFile(void *h, void *buf, u32 len, u32 *got)
     return TRUE;
 }
 
-static BOOL WINAPI InternetQueryDataAvailable(void *h, u32 *avail, u32 flags, u64 ctx)
+static BOOL WINAPI InternetQueryDataAvailable(void *h, u32 *avail, u32 flags, uptr ctx)
 {
     (void)flags; (void)ctx;
     ihandle *r = get(h, I_REQUEST);
@@ -347,11 +347,11 @@ static void *open_url(void *hs, char *url, char *hdrs, u32 flags, u64 ctx)
     if (!send_request(r, NULL, 0)) { u32 e = w32_get_error(); release(r); w32_set_error(e); return NULL; }
     return r;
 }
-static void *WINAPI InternetOpenUrlW(void *hs, const wchar *url, const wchar *hd, u32 hlen, u32 flags, u64 ctx)
+static void *WINAPI InternetOpenUrlW(void *hs, const wchar *url, const wchar *hd, u32 hlen, u32 flags, uptr ctx)
 {
     return open_url(hs, url ? w_to_utf8(url, (size_t)-1) : NULL, hd ? w_to_utf8(hd, hlen == 0xFFFFFFFF || !hlen ? (size_t)-1 : hlen) : NULL, flags, ctx);
 }
-static void *WINAPI InternetOpenUrlA(void *hs, const char *url, const char *hd, u32 hlen, u32 flags, u64 ctx)
+static void *WINAPI InternetOpenUrlA(void *hs, const char *url, const char *hd, u32 hlen, u32 flags, uptr ctx)
 {
     char *h = NULL;
     if (hd) { size_t n = hlen == 0xFFFFFFFF || !hlen ? strlen(hd) : hlen; h = proc_alloc(n + 1); memcpy(h, hd, n); h[n] = 0; }

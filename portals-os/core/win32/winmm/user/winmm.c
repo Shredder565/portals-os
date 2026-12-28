@@ -40,9 +40,9 @@
 typedef u32 DWORD, UINT, MMRESULT;
 typedef u16 WORD;
 typedef int BOOL;
-typedef void *HANDLE;
-typedef u64 DWORD_PTR;
-typedef u64 UINT_PTR_;
+typedef khandle HANDLE;
+typedef uptr DWORD_PTR;
+typedef uptr UINT_PTR_;
 #define TRUE 1
 #define FALSE 0
 
@@ -176,7 +176,7 @@ static UINT wave_dev(int in, UINT nth, snd_dev *out)
     snd_dev d;
     UINT n = 0;
     for (int pass = 0; pass < 2; pass++)
-        for (u64 i = 0; NtSndDevs(i, &d) == 0; i++) {
+        for (u64 i = 0; KCALL(NtSndDevs, i, &d) == 0; i++) {
             if (!((d.dirs >> in) & 1) || (int)((d.deflt >> in) & 1) == pass) continue;
             if (out && n == nth) { *out = d; return 1; }
             n++;
@@ -186,7 +186,7 @@ static UINT wave_dev(int in, UINT nth, snd_dev *out)
 static int have_device(int capture)
 {
     snd_info i;
-    if (NtSndInfo(&i) != 0) return 0;                      /* no kernel half */
+    if (KCALL(NtSndInfo, &i) != 0) return 0;                      /* no kernel half */
     return capture ? (int)i.capture : (int)i.present;
 }
 
@@ -269,7 +269,7 @@ static void flush_all(wdev *w)
     w->head = w->tail = NULL;
     w->sub = NULL; w->sub_off = 0; w->loop_start = NULL; w->loops_left = 0;
     uunlock(&w->lk);
-    NtSndCtl(w->kh, SNDCTL_RESET, 0, 0);
+    KCALL(NtSndCtl, w->kh, SNDCTL_RESET, 0, 0);
     ulock(&w->lk);
     w->total = 0;
     uunlock(&w->lk);
@@ -285,7 +285,7 @@ static void flush_all(wdev *w)
 static void complete_played(wdev *w)
 {
     snd_pos p;
-    if (NtSndPos(w->kh, &p) != 0) return;
+    if (KCALL(NtSndPos, w->kh, &p) != 0) return;
     for (;;) {
         ulock(&w->lk);
         WAVEHDR *h = w->head;
@@ -325,7 +325,7 @@ static DWORD WINAPI out_thread(void *arg)
         }
         uunlock(&w->lk);
         if (s) {
-            u64 r = NtSndWrite(w->kh, ptr, (u64)left, 20);
+            u64 r = KCALL(NtSndWrite, w->kh, ptr, KA(left), 20);
             if (r == ~0ull) r = 0;
             ulock(&w->lk);
             if (w->sub == s && !w->reset_req) {
@@ -341,7 +341,7 @@ static DWORD WINAPI out_thread(void *arg)
             WAVEHDR *h = w->head;
             u64 target = h ? h->reserved : 0;
             uunlock(&w->lk);
-            if (h) NtSndWait(w->kh, target, 50);
+            if (h) KCALL(NtSndWait, w->kh, target, 50);
             else K.WaitForSingleObject(w->wake, 200);
         }
     }
@@ -373,7 +373,7 @@ static DWORD WINAPI in_thread(void *arg)
         uunlock(&w->lk);
         if (!h) { K.WaitForSingleObject(w->wake, 200); continue; }
         u32 room = h->dwBufferLength - h->dwBytesRecorded;
-        u64 r = room >= w->f.block ? NtSndRead(w->kh, h->lpData + h->dwBytesRecorded, (u64)room, 50) : 0;
+        u64 r = room >= w->f.block ? KCALL(NtSndRead, w->kh, h->lpData + h->dwBytesRecorded, KA(room), 50) : 0;
         if (r == ~0ull) r = 0;
         ulock(&w->lk);
         int full = 0;
@@ -414,7 +414,7 @@ static MMRESULT wave_open(HANDLE *ph, UINT dev, const WAVEFORMATEX *wf, DWORD_PT
     w->f = f;
     w->avg = f.rate * f.block;
     w->cbtype = ct; w->cb = cb; w->inst = inst;
-    u64 r = NtSndOpenOn((u64)in, &f, (u64)(in ? 500 : 250), &w->kh, (u64)(dev == WAVE_MAPPER || dev == 0 ? 0 : sd.id));     /* number 0 follows the default device */
+    u64 r = KCALL(NtSndOpenOn, KA(in), &f, KA((in ? 500 : 250)), &w->kh, KA((dev == WAVE_MAPPER || dev == 0 ? 0 : sd.id)));     /* number 0 follows the default device */
     w->id = dev == WAVE_MAPPER ? 0 : dev;
     if (r) { proc_free(w); return r == ~0ull ? MMSYSERR_NODRIVER : (MMRESULT)r; }
     int slot = -1;
@@ -451,7 +451,7 @@ static MMRESULT wave_close(HANDLE h, int in)
     for (int i = 0; i < MAX_WAVE; i++) if (wave_tab[i] == w) wave_tab[i] = NULL;
     uunlock(&tab_lk);
     w->quit = 1;
-    NtSndCtl(w->kh, SNDCTL_KICK, 0, 0);
+    KCALL(NtSndCtl, w->kh, SNDCTL_KICK, 0, 0);
     K.SetEvent(w->wake);
     K.WaitForSingleObject(w->thread, 5000);
     K.CloseHandle(w->thread);
@@ -468,12 +468,12 @@ static MMRESULT wave_reset(HANDLE h, int in)
 {
     wdev *w = wget(h, in);
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (in) { NtSndCtl(w->kh, SNDCTL_STOP, 0, 0); w->started = 0; }
+    if (in) { KCALL(NtSndCtl, w->kh, SNDCTL_STOP, 0, 0); w->started = 0; }
     if (current_tid_u() == w->feeder_tid) { flush_all(w); return MMSYSERR_NOERROR; }
     ulock(&w->lk);
     w->reset_req = 1;
     uunlock(&w->lk);
-    NtSndCtl(w->kh, SNDCTL_KICK, 0, 0);
+    KCALL(NtSndCtl, w->kh, SNDCTL_KICK, 0, 0);
     K.SetEvent(w->wake);
     K.WaitForSingleObject(w->ack, 5000);
     return MMSYSERR_NOERROR;
@@ -515,7 +515,7 @@ static MMRESULT wave_pos(HANDLE h, MMTIME *t, UINT cb, int in)
     if (!w) return MMSYSERR_INVALHANDLE;
     if (!t || cb < 8) return MMSYSERR_INVALPARAM;
     snd_pos p;
-    if (NtSndPos(w->kh, &p)) return MMSYSERR_ERROR;
+    if (KCALL(NtSndPos, w->kh, &p)) return MMSYSERR_ERROR;
     u64 b = p.played;
     if (in) b = w->total;
     switch (t->wType) {
@@ -539,9 +539,9 @@ static MMRESULT WINAPI waveOutWrite(HANDLE h, WAVEHDR *p, UINT cb) { return wave
 static MMRESULT WINAPI waveOutReset(HANDLE h) { return wave_reset(h, 0); }
 static MMRESULT WINAPI waveOutGetPosition(HANDLE h, MMTIME *t, UINT cb) { return wave_pos(h, t, cb, 0); }
 static MMRESULT WINAPI waveOutPause(HANDLE h)
-{ wdev *w = wget(h, 0); if (!w) return MMSYSERR_INVALHANDLE; NtSndCtl(w->kh, SNDCTL_PAUSE, 0, 0); return 0; }
+{ wdev *w = wget(h, 0); if (!w) return MMSYSERR_INVALHANDLE; KCALL(NtSndCtl, w->kh, SNDCTL_PAUSE, 0, 0); return 0; }
 static MMRESULT WINAPI waveOutRestart(HANDLE h)
-{ wdev *w = wget(h, 0); if (!w) return MMSYSERR_INVALHANDLE; NtSndCtl(w->kh, SNDCTL_RESUME, 0, 0); return 0; }
+{ wdev *w = wget(h, 0); if (!w) return MMSYSERR_INVALHANDLE; KCALL(NtSndCtl, w->kh, SNDCTL_RESUME, 0, 0); return 0; }
 static MMRESULT WINAPI waveOutBreakLoop(HANDLE h)
 {
     wdev *w = wget(h, 0);
@@ -558,13 +558,13 @@ static MMRESULT WINAPI waveOutBreakLoop(HANDLE h)
 static void apply_vol(wdev *w)
 {
     u32 l = (w->vol & 0xFFFF) * (session_vol & 0xFFFF) / 0xFFFF, r = (w->vol >> 16) * (session_vol >> 16) / 0xFFFF;
-    NtSndCtl(w->kh, SNDCTL_SETVOL, (u64)(l | r << 16), 0);
+    KCALL(NtSndCtl, w->kh, SNDCTL_SETVOL, KA((l | r << 16)), 0);
 }
 static MMRESULT WINAPI waveOutSetVolume(HANDLE h, DWORD vol)
 {
     wdev *w = wget(h, 0);
     if (w) { w->vol = vol; apply_vol(w); return 0; }
-    if ((u64)h > 15 && (u64)h != WAVE_MAPPER) return MMSYSERR_INVALHANDLE;
+    if ((uptr)h > 15 && (uptr)h != WAVE_MAPPER) return MMSYSERR_INVALHANDLE;
     session_vol = vol;
     ulock(&tab_lk);
     for (int i = 0; i < MAX_WAVE; i++) if (wave_tab[i] && !wave_tab[i]->in) apply_vol(wave_tab[i]);
@@ -576,7 +576,7 @@ static MMRESULT WINAPI waveOutGetVolume(HANDLE h, DWORD *vol)
     if (!vol) return MMSYSERR_INVALPARAM;
     wdev *w = wget(h, 0);
     if (w) { *vol = w->vol; return 0; }
-    if ((u64)h > 15 && (u64)h != WAVE_MAPPER) return MMSYSERR_INVALHANDLE;
+    if ((uptr)h > 15 && (uptr)h != WAVE_MAPPER) return MMSYSERR_INVALHANDLE;
     *vol = session_vol;
     return 0;
 }
@@ -600,7 +600,7 @@ static MMRESULT WINAPI waveInStart(HANDLE h)
 {
     wdev *w = wget(h, 1);
     if (!w) return MMSYSERR_INVALHANDLE;
-    NtSndCtl(w->kh, SNDCTL_START, 0, 0);
+    KCALL(NtSndCtl, w->kh, SNDCTL_START, 0, 0);
     w->started = 1;
     K.SetEvent(w->wake);
     return 0;
@@ -609,13 +609,13 @@ static MMRESULT WINAPI waveInStop(HANDLE h)
 {
     wdev *w = wget(h, 1);
     if (!w) return MMSYSERR_INVALHANDLE;
-    NtSndCtl(w->kh, SNDCTL_STOP, 0, 0);
+    KCALL(NtSndCtl, w->kh, SNDCTL_STOP, 0, 0);
     w->started = 0;
     if (current_tid_u() == w->feeder_tid) return 0;
     ulock(&w->lk);
     w->stop_req = 1;
     uunlock(&w->lk);
-    NtSndCtl(w->kh, SNDCTL_KICK, 0, 0);
+    KCALL(NtSndCtl, w->kh, SNDCTL_KICK, 0, 0);
     K.SetEvent(w->wake);
     K.WaitForSingleObject(w->ack, 5000);
     return 0;
@@ -745,7 +745,7 @@ static int parse_wav(const u8 *p, u64 n, snd_fmt *f, const u8 **data, u32 *len)
 static void ps_play(void)
 {
     u64 kh = 0;
-    if (NtSndOpen(0, &ps.f, 250, &kh)) return;
+    if (KCALL(NtSndOpen, 0, &ps.f, 250, &kh)) return;
     ulock(&ps.lk);
     ps.kh = kh;
     int stop = ps.stop;
@@ -754,7 +754,7 @@ static void ps_play(void)
     while (!stop) {
         u32 off = 0;
         while (off < ps.len && !ps.stop) {
-            u64 r = NtSndWrite(kh, ps.data + off, (u64)(ps.len - off), 100);
+            u64 r = KCALL(NtSndWrite, kh, ps.data + off, KA((ps.len - off)), 100);
             if (r == ~0ull) { ps.stop = 1; break; }
             off += (u32)r;
             total += r;
@@ -762,7 +762,7 @@ static void ps_play(void)
         if (!ps.loop || ps.stop) break;
     }
     while (!ps.stop) {
-        u64 r = NtSndWait(kh, total, 100);
+        u64 r = KCALL(NtSndWait, kh, total, 100);
         if (r == 0) break;
     }
     ulock(&ps.lk);
@@ -783,7 +783,7 @@ static void ps_stop(void)
 {
     ulock(&ps.lk);
     ps.stop = 1;
-    if (ps.kh) NtSndCtl(ps.kh, SNDCTL_KICK, 0, 0);
+    if (ps.kh) KCALL(NtSndCtl, ps.kh, SNDCTL_KICK, 0, 0);
     HANDLE t = ps.thread;
     ps.thread = NULL;
     uunlock(&ps.lk);
@@ -834,9 +834,9 @@ static BOOL WINAPI PlaySoundW(const wchar *name, HANDLE mod, DWORD flags)
     if (!name || (flags & SND_PURGE)) return TRUE;
     if (!have_device(0)) return FALSE;
     if ((flags & SND_ALIAS_ID) == SND_ALIAS_ID) {             /* SND_ALIAS_SYSTEM* ids: 'S' | 'x' << 8 */
-        u32 id = (u32)(u64)name, t = (id >> 8) & 0xFF;
+        u32 id = (u32)(uptr)name, t = (id >> 8) & 0xFF;
         int ty = t == '*' ? 0x40 : t == '!' ? 0x30 : t == 'H' ? 0x10 : t == '?' ? 0x20 : 0;
-        NtSndBeep((u64)ty, 0, (u64)(SNDBEEP_MSGBEEP | ((flags & SND_ASYNC) ? SNDBEEP_ASYNC : 0)));
+        KCALL(NtSndBeep, KA(ty), 0, KA((SNDBEEP_MSGBEEP | ((flags & SND_ASYNC) ? SNDBEEP_ASYNC : 0))));
         return TRUE;
     }
     if ((flags & SND_RESOURCE) == SND_RESOURCE) { set_last_error(50); return FALSE; }   /* not yet */
@@ -849,7 +849,7 @@ static BOOL WINAPI PlaySoundW(const wchar *name, HANDLE mod, DWORD flags)
     } else {
         int ty = (flags & SND_FILENAME) ? -1 : alias_type(name);
         if (ty >= 0) {
-            NtSndBeep((u64)ty, 0, (u64)(SNDBEEP_MSGBEEP | ((flags & SND_ASYNC) ? SNDBEEP_ASYNC : 0)));
+            KCALL(NtSndBeep, KA(ty), 0, KA((SNDBEEP_MSGBEEP | ((flags & SND_ASYNC) ? SNDBEEP_ASYNC : 0))));
             return TRUE;
         }
         if (!(flags & SND_ALIAS)) file = read_file(name, &n);
@@ -861,7 +861,7 @@ static BOOL WINAPI PlaySoundW(const wchar *name, HANDLE mod, DWORD flags)
     if (!p || parse_wav(p, n, &f, &data, &len)) {
         if (file) proc_free(file);
         if (!(flags & SND_NODEFAULT))
-            NtSndBeep(0, 0, (u64)(SNDBEEP_MSGBEEP | ((flags & SND_ASYNC) ? SNDBEEP_ASYNC : 0)));
+            KCALL(NtSndBeep, 0, 0, KA((SNDBEEP_MSGBEEP | ((flags & SND_ASYNC) ? SNDBEEP_ASYNC : 0))));
         set_last_error(2);
         return FALSE;
     }
@@ -972,13 +972,13 @@ static MMRESULT WINAPI timeKillEvent(UINT id)
 
 /* ---- devices Portals does not have yet: MIDI, mixer, aux, joystick, MCI ---------------------------- */
 static UINT WINAPI zero_devs(void) { return 0; }
-static MMRESULT WINAPI bad_device4(u64 a, u64 b, u64 c, u64 d) { (void)a; (void)b; (void)c; (void)d; return MMSYSERR_BADDEVICEID; }
+static MMRESULT WINAPI bad_device4(uptr a, uptr b, uptr c, uptr d) { (void)a; (void)b; (void)c; (void)d; return MMSYSERR_BADDEVICEID; }
 /* ---- joysticks: the kernel's list of game controllers (drivers/input/gamepad_sys.c) ---- */
 USER_SYSCALL(MmGamepad, 0x1E60);
 #define JOYERR_PARMS 165
 #define JOYERR_UNPLUGGED 167
 typedef struct { DWORD dwSize, dwFlags, dwXpos, dwYpos, dwZpos, dwRpos, dwUpos, dwVpos, dwButtons, dwButtonNumber, dwPOV, r1, r2; } JOYINFOEX_;
-static int joy_info(u64 id, pad_info *i) { return id < 16 && MmGamepad((u64)PADOP_ENUM, id, i, 0ull) == 0; }
+static int joy_info(u64 id, pad_info *i) { return id < 16 && KCALL(MmGamepad, KA(PADOP_ENUM), id, i, 0ull) == 0; }
 static UINT WINAPI joyGetNumDevs(void) { return 16; }            /* how many there could be, as on Windows */
 /* winmm's six axes: X Y Z R U V. R is Rz; a pad without Rz (Xbox) has its right stick on U and R. */
 static void joy_axes(const pad_info *i, const pad_state *s, DWORD *a)
@@ -993,7 +993,7 @@ static MMRESULT WINAPI joyGetPosEx(UINT id, JOYINFOEX_ *j)
     pad_info i; pad_state s;
     if (!j || j->dwSize < sizeof *j) return JOYERR_PARMS;
     if (id >= 16) return JOYERR_PARMS;
-    if (!joy_info(id, &i) || MmGamepad((u64)PADOP_STATE, (u64)i.id, &s, 0ull)) return JOYERR_UNPLUGGED;
+    if (!joy_info(id, &i) || KCALL(MmGamepad, KA(PADOP_STATE), KA(i.id), &s, 0ull)) return JOYERR_UNPLUGGED;
     DWORD a[6];
     joy_axes(&i, &s, a);
     j->dwXpos = a[0]; j->dwYpos = a[1]; j->dwZpos = a[2]; j->dwRpos = a[3]; j->dwUpos = a[4]; j->dwVpos = a[5];
@@ -1039,14 +1039,14 @@ static MMRESULT joy_caps(u64 id, u8 *c, UINT cb, int wide)
     memcpy(c, b, cb);
     return 0;
 }
-static MMRESULT WINAPI joyGetDevCapsA(u64 id, u8 *c, UINT cb) { return joy_caps(id, c, cb, 0); }
-static MMRESULT WINAPI joyGetDevCapsW(u64 id, u8 *c, UINT cb) { return joy_caps(id, c, cb, 1); }
+static MMRESULT WINAPI joyGetDevCapsA(uptr id, u8 *c, UINT cb) { return joy_caps((u64)(sptr)id, c, cb, 0); }
+static MMRESULT WINAPI joyGetDevCapsW(uptr id, u8 *c, UINT cb) { return joy_caps((u64)(sptr)id, c, cb, 1); }
 static MMRESULT WINAPI joyGetThreshold(UINT id, UINT *t) { pad_info i; if (!t) return JOYERR_PARMS; *t = 0; return joy_info(id, &i) ? 0 : JOYERR_PARMS; }
 static MMRESULT WINAPI joySetThreshold(UINT id, UINT t) { pad_info i; (void)t; return joy_info(id, &i) ? 0 : JOYERR_PARMS; }
 static MMRESULT WINAPI joySetCapture(void *w, UINT id, UINT p, BOOL c) { (void)w; (void)id; (void)p; (void)c; return JOYERR_UNPLUGGED; }
 static MMRESULT WINAPI joyReleaseCapture(UINT id) { (void)id; return 0; }
 static void WINAPI joyConfigChanged_(void) { }
-static MMRESULT WINAPI mci_unsupported(u64 a, u64 b, u64 c, u64 d) { (void)a; (void)b; (void)c; (void)d; return 261; }   /* MCIERR_UNRECOGNIZED_COMMAND */
+static MMRESULT WINAPI mci_unsupported(uptr a, uptr b, uptr c, uptr d) { (void)a; (void)b; (void)c; (void)d; return 261; }   /* MCIERR_UNRECOGNIZED_COMMAND */
 static BOOL WINAPI mciGetErrorStringA(DWORD e, char *s, UINT n)
 {
     (void)e;

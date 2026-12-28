@@ -1,6 +1,13 @@
-; An installer of the kind most free programs use (NSIS, Modern UI 2), 64-bit: tests/msi/run.sh builds and runs it.
+; An installer of the kind most free programs use (NSIS, Modern UI 2): tests/msi/run.sh builds and runs it, 64-bit, and
+; tests/wow64/run.sh the usual 32-bit one (X86 = x86-unicode or x86-ansi).
+!ifdef X86
+Target ${X86}
+!define PF "$PROGRAMFILES"
+!else
 Target amd64-unicode
 Unicode true
+!define PF "$PROGRAMFILES64"
+!endif
 !include MUI2.nsh
 !include LogicLib.nsh
 !include Sections.nsh
@@ -13,7 +20,7 @@ InstallDir "$LOCALAPPDATA\NsisUser"
 !define KEY "NsisUser"
 !else
 RequestExecutionLevel admin
-InstallDir "$PROGRAMFILES64\NsisTest"
+InstallDir "${PF}\NsisTest"
 !define ROOT HKLM
 !define KEY "NsisTest"
 !endif
@@ -57,6 +64,11 @@ Section "Program files" S1
   ${EndIf}
   System::Call 'kernel32::MulDiv(i 6, i 7, i 2) i .r3'
   FileWrite $0 "muldiv=$3$\r$\n"
+!ifdef X86
+  System::Call 'kernel32::GetCurrentProcess() p .r6'
+  System::Call 'kernel32::IsWow64Process(p r6, *i .r7)'
+  FileWrite $0 "wow=$7$\r$\n"
+!endif
   UserInfo::GetAccountType
   Pop $4
   FileWrite $0 "account=$4$\r$\n"

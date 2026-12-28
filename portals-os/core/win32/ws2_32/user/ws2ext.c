@@ -11,15 +11,15 @@
 
 typedef int BOOL;
 typedef u32 DWORD;
-typedef u64 SOCKET;
-#define BAD (~0ull)
+typedef uptr SOCKET;
+#define BAD (~(SOCKET)0)
 USER_SYSCALL(ws_obj, 0x1840);
 USER_SYSCALL(ws_cancel, 0x1F01);
 static int err(int e) { TEB_LAST_ERROR(teb()) = (u32)e; return e ? -1 : 0; }
 static void *base(const char *n) { return find_export(find_dll("ws2_32.dll"), n); }
 #define WS(name, type) ((type)base(name))
 typedef struct { u32 len; char *buf; } WSABUF;
-typedef struct { u64 Internal, InternalHigh; u32 Offset, OffsetHigh; u64 hEvent; } OVL;
+typedef struct { uptr Internal, InternalHigh; u32 Offset, OffsetHigh; uptr hEvent; } OVL;
 
 static int status_err(u32 st)
 {
@@ -43,7 +43,7 @@ static int status_err(u32 st)
     return 10022;
 }
 /* a completion routine: (error, bytes, overlapped, flags) */
-static void WINAPI done_apc(u64 fn, u64 iosb, u64 z)
+static void WINAPI done_apc(uptr fn, uptr iosb, uptr z)
 {
     (void)z;
     OVL *o = (OVL *)iosb;
@@ -51,8 +51,8 @@ static void WINAPI done_apc(u64 fn, u64 iosb, u64 z)
 }
 static int issue(SOCKET s, sock_req *q, OVL *o, void *fn, u32 *n)
 {
-    kio_req r = { .h = s, .iosb = (u64)o, .ctx = (u64)o, .off = ~0ull, .buf = (u64)q, .len = sizeof *q, .op = KIO_SOCK };
-    if (fn) { r.apc = (u64)done_apc; r.ctx = (u64)fn; }
+    kio_req r = { .h = s, .iosb = U(o), .ctx = U(o), .off = ~0ull, .buf = U(q), .len = sizeof *q, .op = KIO_SOCK };
+    if (fn) { r.apc = U(done_apc); r.ctx = U(fn); }
     else { r.event = o->hEvent & ~1ull; if (o->hEvent & 1) r.ctx = 0; }
     o->Internal = 0x103; o->InternalHigh = 0;
     u32 st = (u32)sys_io(&r);
@@ -65,7 +65,7 @@ static int issue(SOCKET s, sock_req *q, OVL *o, void *fn, u32 *n)
 static int WINAPI WSASendTo(SOCKET s, WSABUF *b, DWORD nb, DWORD *sent, DWORD fl, const void *to, int tolen, OVL *o, void *fn)
 {
     if (sent) *sent = 0;
-    if (o) { sock_req q = { .op = SQ_SEND, .nbufs = nb, .bufs = (u64)b, .name = (u64)to, .namelen = (u64)(to ? tolen : 0) }; return issue(s, &q, o, fn, sent); }
+    if (o) { sock_req q = { .op = SQ_SEND, .nbufs = nb, .bufs = U(b), .name = U(to), .namelen = (u64)(u32)(to ? tolen : 0) }; return issue(s, &q, o, fn, sent); }
     typedef int (WINAPI *st_fn)(SOCKET, const char *, int, int, const void *, int);
     static st_fn f;
     if (!f) f = WS("sendto", st_fn);
@@ -84,7 +84,7 @@ static int WINAPI WSASend(SOCKET s, WSABUF *b, DWORD nb, DWORD *sent, DWORD fl, 
 static int WINAPI WSARecvFrom(SOCKET s, WSABUF *b, DWORD nb, DWORD *got, DWORD *fl, void *from, int *fromlen, OVL *o, void *fn)
 {
     if (got) *got = 0;
-    if (o) { sock_req q = { .op = SQ_RECV, .nbufs = nb, .bufs = (u64)b, .name = (u64)from, .namelen = (u64)fromlen, .flags = (u64)fl }; return issue(s, &q, o, fn, got); }
+    if (o) { sock_req q = { .op = SQ_RECV, .nbufs = nb, .bufs = U(b), .name = U(from), .namelen = U(fromlen), .flags = U(fl) }; return issue(s, &q, o, fn, got); }
     typedef int (WINAPI *rf_fn)(SOCKET, char *, int, int, void *, int *);
     static rf_fn f;
     if (!f) f = WS("recvfrom", rf_fn);
@@ -101,12 +101,12 @@ static int WINAPI WSARecvFrom(SOCKET s, WSABUF *b, DWORD nb, DWORD *got, DWORD *
     return 0;
 }
 static int WINAPI WSARecv(SOCKET s, WSABUF *b, DWORD nb, DWORD *got, DWORD *fl, OVL *o, void *fn) { return WSARecvFrom(s, b, nb, got, fl, NULL, NULL, o, fn); }
-typedef struct { void *name; int namelen; u32 p; WSABUF *bufs; DWORD n; WSABUF ctl; DWORD flags; } WSAMSG;
+typedef struct { void *name; int namelen; PAD64(p) WSABUF *bufs; DWORD n; WSABUF ctl; DWORD flags; } WSAMSG;
 static int WINAPI WSASendMsg(SOCKET s, WSAMSG *m, DWORD fl, DWORD *sent, OVL *o, void *fn) { return WSASendTo(s, m->bufs, m->n, sent, fl, m->name, m->namelen, o, fn); }
 static int WINAPI WSARecvMsg(SOCKET s, WSAMSG *m, DWORD *got, OVL *o, void *fn) { m->ctl.len = 0; return WSARecvFrom(s, m->bufs, m->n, got, &m->flags, m->name, &m->namelen, o, fn); }
 static BOOL WINAPI WSAGetOverlappedResult(SOCKET s, OVL *o, DWORD *n, BOOL wait, DWORD *fl)
 {
-    volatile u64 *st = &o->Internal;
+    volatile uptr *st = &o->Internal;
     u64 h = o->hEvent & ~1ull ? o->hEvent & ~1ull : s;
     while ((u32)*st == 0x103) { if (!wait) { err(996); return 0; } if (kio_wait(1, &h, 0, 50, 0, 0) == 0xFFFFFFFF) sys_sleep(1); }
     if (n) *n = (DWORD)o->InternalHigh;
@@ -120,7 +120,7 @@ static BOOL WINAPI WSAGetOverlappedResult(SOCKET s, OVL *o, DWORD *n, BOOL wait,
 static BOOL WINAPI AcceptEx(SOCKET l, SOCKET a, void *out, DWORD rlen, DWORD llen, DWORD alen, DWORD *got, OVL *o)
 {
     if (!o) { err(10022); return 0; }
-    sock_req q = { .op = SQ_ACCEPT, .bufs = (u64)out, .accept = a, .rlen = rlen, .llen = llen, .alen = alen };
+    sock_req q = { .op = SQ_ACCEPT, .bufs = U(out), .accept = a, .rlen = rlen, .llen = llen, .alen = alen };
     return issue(l, &q, o, NULL, got) == 0;
 }
 static void WINAPI GetAcceptExSockaddrs(void *out, DWORD rlen, DWORD llen, DWORD alen, void **la, int *lal, void **ra, int *ral)
@@ -135,7 +135,7 @@ static BOOL WINAPI ConnectEx(SOCKET s, const void *name, int len, void *buf, DWO
 {
     if (!o) { err(10022); return 0; }
     WSABUF b = { n, buf };
-    sock_req q = { .op = SQ_CONNECT, .nbufs = buf && n, .bufs = (u64)&b, .name = (u64)name, .namelen = (u64)len };
+    sock_req q = { .op = SQ_CONNECT, .nbufs = buf && n, .bufs = U(&b), .name = U(name), .namelen = (u64)len };
     return issue(s, &q, o, NULL, sent) == 0;
 }
 static BOOL WINAPI DisconnectEx(SOCKET s, OVL *o, DWORD fl, DWORD z)
@@ -167,13 +167,13 @@ static int WINAPI WSAIoctl(SOCKET s, DWORD code, void *in, DWORD nin, void *out,
         { 0x7FDA2E11, (void *)DisconnectEx }, { 0xB5367DF0, (void *)TransmitFile }, { 0xA441E712, (void *)WSASendMsg }, { 0xF689D7C8, (void *)WSARecvMsg } };
     if (got) *got = 0;
     DWORD n = 0;
-    if (ws_obj((u64)SO_IS, s) != 1) return err(10038);
+    if (KCALL(ws_obj, KA(SO_IS), s) != 1) return err(10038);
     if (code == SIO_EXT) {
-        if (!in || nin < 16 || !out || nout < 8) return err(10014);
-        for (unsigned i = 0; i < sizeof ext / sizeof ext[0]; i++) if (*(u32 *)in == ext[i].a) { *(void **)out = ext[i].f; n = 8; }
+        if (!in || nin < 16 || !out || nout < sizeof(void *)) return err(10014);
+        for (unsigned i = 0; i < sizeof ext / sizeof ext[0]; i++) if (*(u32 *)in == ext[i].a) { *(void **)out = ext[i].f; n = sizeof(void *); }
         if (!n) return err(10022);
     }
-    else if (code == 0x48000022u || code == 0x4800001Du || code == 0x4800001Fu) { if (!out || nout < 8) return err(10014); *(u64 *)out = s; n = 8; }     /* SIO_BASE_HANDLE and the like: there is no layer above */
+    else if (code == 0x48000022u || code == 0x4800001Du || code == 0x4800001Fu) { if (!out || nout < sizeof s) return err(10014); *(SOCKET *)out = s; n = sizeof s; }     /* SIO_BASE_HANDLE and the like: there is no layer above */
     else if (code == 0x8004667Eu || code == 0x4004667Fu) { if (WS("ioctlsocket", int (WINAPI *)(SOCKET, int, void *))(s, (int)code, code >> 31 ? in : out)) return -1; n = code >> 31 ? 0 : 4; }
     else if (code == 0x98000004u || code == 0x9800000Cu || code == 0x98000001u) n = 0;             /* SIO_KEEPALIVE_VALS, SIO_UDP_CONNRESET...: accepted */
     else return err(10045);
@@ -233,14 +233,14 @@ static SOCKET WINAPI WSASocketW(int af, int type, int proto, const PINFO *info, 
 static int WINAPI WSADuplicateSocketW(SOCKET s, DWORD pid, PINFO *info)
 {
     typedef void *(WINAPI *op_fn)(DWORD, BOOL, DWORD);
-    typedef BOOL (WINAPI *dh_fn)(void *, u64, void *, u64 *, DWORD, BOOL, DWORD);
+    typedef BOOL (WINAPI *dh_fn)(void *, SOCKET, void *, uptr *, DWORD, BOOL, DWORD);
     int len = 4, type = 1, sa = 0;
     u8 name[28];
-    u64 h = 0;
-    if (ws_obj((u64)SO_IS, s) != 1) return err(10038);
+    uptr h = 0;
+    if (KCALL(ws_obj, KA(SO_IS), s) != 1) return err(10038);
     void *p = ((op_fn)find_export(find_dll("kernel32.dll"), "OpenProcess"))(0x40, 0, pid);
-    if (!p || !((dh_fn)find_export(find_dll("kernel32.dll"), "DuplicateHandle"))((void *)~0ull, s, p, &h, 0, 0, 2)) return err(10022);
-    sys_close((u64)p);
+    if (!p || !((dh_fn)find_export(find_dll("kernel32.dll"), "DuplicateHandle"))((void *)~(uptr)0, s, p, &h, 0, 0, 2)) return err(10022);
+    sys_close(KA(p));
     WS("getsockopt", int (WINAPI *)(SOCKET, int, int, char *, int *))(s, 0xFFFF, 0x1008, (char *)&type, &len);
     sa = sizeof name;
     memset(name, 0, sizeof name);
@@ -251,21 +251,21 @@ static int WINAPI WSADuplicateSocketW(SOCKET s, DWORD pid, PINFO *info)
     return 0;
 }
 static int WINAPI WSADuplicateSocketA(SOCKET s, DWORD pid, PINFO *info) { u8 b[sizeof(PINFO) + 512]; int r = WSADuplicateSocketW(s, pid, (PINFO *)b); if (!r) { *info = *(PINFO *)b; memset(info + 1, 0, 256); } return r; }
-static SOCKET WINAPI WSAAccept(SOCKET s, void *a, int *l, void *cond, u64 d) { (void)cond; (void)d; return WS("accept", SOCKET (WINAPI *)(SOCKET, void *, int *))(s, a, l); }
+static SOCKET WINAPI WSAAccept(SOCKET s, void *a, int *l, void *cond, uptr d) { (void)cond; (void)d; return WS("accept", SOCKET (WINAPI *)(SOCKET, void *, int *))(s, a, l); }
 static int WINAPI WSAConnect(SOCKET s, const void *a, int l, void *x, void *y, void *z, void *w) { (void)x; (void)y; (void)z; (void)w; return WS("connect", int (WINAPI *)(SOCKET, const void *, int))(s, a, l); }
 static int WINAPI WSASendDisconnect(SOCKET s, void *b) { (void)b; return WS("shutdown", int (WINAPI *)(SOCKET, int))(s, 1); }
 static int WINAPI WSARecvDisconnect(SOCKET s, void *b) { (void)b; return WS("shutdown", int (WINAPI *)(SOCKET, int))(s, 0); }
 
 /* ---- events ---- */
-static u64 WINAPI WSACreateEvent(void) { return sys_create_event(1, 0); }
-static BOOL WINAPI WSACloseEvent(u64 h) { return sys_close(h) != ~0ull; }
-static BOOL WINAPI WSASetEvent(u64 h) { return sys_event_op(h, 0) != ~0ull; }
-static BOOL WINAPI WSAResetEvent(u64 h) { return sys_event_op(h, 1) != ~0ull; }
-static DWORD WINAPI WSAWaitForMultipleEvents(DWORD n, const u64 *h, BOOL all, DWORD ms, BOOL al) { return ((DWORD (WINAPI *)(DWORD, const u64 *, BOOL, DWORD, BOOL))find_export(find_dll("kernel32.dll"), "WaitForMultipleObjectsEx"))(n, h, all, ms, al); }
-static int WINAPI WSAEventSelect(SOCKET s, u64 ev, int mask) { s64 r = (s64)ws_obj((u64)SO_EVENT, s, mask ? ev : 0ull, (u64)(u32)mask); return r ? err(r == -88 ? 10038 : 10022) : 0; }
-static int WINAPI WSAEnumNetworkEvents(SOCKET s, u64 ev, int *out)
+static uptr WINAPI WSACreateEvent(void) { return sys_create_event(1, 0); }
+static BOOL WINAPI WSACloseEvent(uptr h) { return sys_close(h) != ~0ull; }
+static BOOL WINAPI WSASetEvent(uptr h) { return sys_event_op(h, 0) != ~0ull; }
+static BOOL WINAPI WSAResetEvent(uptr h) { return sys_event_op(h, 1) != ~0ull; }
+static DWORD WINAPI WSAWaitForMultipleEvents(DWORD n, const uptr *h, BOOL all, DWORD ms, BOOL al) { return ((DWORD (WINAPI *)(DWORD, const uptr *, BOOL, DWORD, BOOL))find_export(find_dll("kernel32.dll"), "WaitForMultipleObjectsEx"))(n, h, all, ms, al); }
+static int WINAPI WSAEventSelect(SOCKET s, uptr ev, int mask) { s64 r = (s64)KCALL(ws_obj, KA(SO_EVENT), s, mask ? ev : 0ull, KA((u32)mask)); return r ? err(r == -88 ? 10038 : 10022) : 0; }
+static int WINAPI WSAEnumNetworkEvents(SOCKET s, uptr ev, int *out)
 {
-    s64 r = (s64)ws_obj((u64)SO_EVENTS, s, ev, (u64)out);
+    s64 r = (s64)KCALL(ws_obj, KA(SO_EVENTS), s, ev, U(out));
     if (r) return err(r == -88 ? 10038 : 10022);
     for (int i = 1; i < 11; i++) if (out[i]) out[i] = out[i] == 111 ? 10061 : out[i] == 104 ? 10054 : out[i] == 110 ? 10060 : out[i] == 113 ? 10065 : 10022;
     return 0;
@@ -278,7 +278,7 @@ static int WINAPI WSAPoll(POLLFD_ *p, u32 n, int ms)
     static ulock_t l;
     static u64 afd;
     if (!n) return err(10022);
-    if (!afd) { ulock(&l); if (!afd) { u64 h = ws_obj((u64)SO_AFD); if ((s64)h > 0) afd = h; } uunlock(&l); }
+    if (!afd) { ulock(&l); if (!afd) { u64 h = KCALL(ws_obj, KA(SO_AFD)); if ((s64)h > 0) afd = h; } uunlock(&l); }
     for (;;) {
         int hit = 0;
         for (u32 at = 0; at < n; at += 64) {
@@ -286,18 +286,18 @@ static int WINAPI WSAPoll(POLLFD_ *p, u32 n, int ms)
             u32 idx[64], k = 0;
             for (u32 i = at; i < n && i < at + 64; i++) {
                 p[i].revents = 0;
-                if (p[i].fd == BAD || (s64)p[i].fd < 0) continue;
-                if (ws_obj((u64)SO_IS, p[i].fd) != 1) { p[i].revents = 4; hit++; continue; }      /* POLLNVAL */
+                if (p[i].fd == BAD || (sptr)p[i].fd < 0) continue;
+                if (KCALL(ws_obj, KA(SO_IS), p[i].fd) != 1) { p[i].revents = 4; hit++; continue; }      /* POLLNVAL */
                 in.h[k].h = p[i].fd; in.h[k].st = 0;
                 in.h[k].ev = 0x1F8u | (p[i].events & 0x300 ? 1 : 0) | (p[i].events & 0x10 ? 4 : 0);
                 idx[k++] = i;
             }
             if (!k) continue;
             in.t = 0; in.n = k; in.x = 0;
-            u64 io[2] = { 0, 0 };
+            uptr io[2] = { 0, 0 };
             u64 e = sys_create_event(1, 0);
-            sock_req q = { .op = SQ_POLL, .name = (u64)&in, .namelen = sizeof in, .bufs = (u64)&out, .outlen = sizeof out };
-            kio_req r = { .h = afd, .event = e, .iosb = (u64)io, .off = ~0ull, .buf = (u64)&q, .len = sizeof q, .op = KIO_SOCK };
+            sock_req q = { .op = SQ_POLL, .name = U(&in), .namelen = sizeof in, .bufs = U(&out), .outlen = sizeof out };
+            kio_req r = { .h = afd, .event = e, .iosb = U(io), .off = ~0ull, .buf = U(&q), .len = sizeof q, .op = KIO_SOCK };
             out.n = 0;
             u32 st = (u32)sys_io(&r);
             if (st == 0x103) { kio_wait(1, &e, 0, 0xFFFFFFFF, 0, 0); st = (u32)io[0]; }
@@ -329,7 +329,7 @@ static u64 as_wake;
 static DWORD WINAPI as_thread(void *a)
 {
     (void)a;
-    typedef BOOL (WINAPI *pm_fn)(void *, u32, u64, s64);
+    typedef BOOL (WINAPI *pm_fn)(void *, u32, uptr, sptr);
     pm_fn post = (pm_fn)find_export(find_dll("user32.dll"), "PostMessageW");
     for (;;) {
         u64 h[64];
@@ -366,12 +366,16 @@ static int WINAPI WSAAsyncSelect(SOCKET s, void *hwnd, u32 msg, int mask)
     if (mask && k < 0) return err(10055);
     int r = WSAEventSelect(s, ev, mask);
     if (r && mask) { u32 e = TEB_LAST_ERROR(teb()); ulock(&as_lock); as[k].hwnd = NULL; uunlock(&as_lock); TEB_LAST_ERROR(teb()) = e; return r; }
-    if (fresh) { u32 tid; sys_close(sys_create_thread((u64)as_thread, 0, 0, 0, &tid)); } else if (as_wake) sys_event_op(as_wake, 0);
+    if (fresh) { u32 tid; sys_close(sys_create_thread(KA(as_thread), 0, 0, 0, &tid)); } else if (as_wake) sys_event_op(as_wake, 0);
     return r;
 }
 
 /* ---- names ---- */
+#ifdef __i386__
+typedef struct { char *name; char **aliases; short port; char *proto; } SERVENT;
+#else
 typedef struct { char *name; char **aliases; char *proto; short port; } SERVENT;           /* Win64: proto before port */
+#endif
 typedef struct { char *name; char **aliases; short proto; } PROTOENT;
 static const struct { const char *n; u16 port; } svc[] = { { "echo", 7 }, { "ftp", 21 }, { "ssh", 22 }, { "telnet", 23 }, { "smtp", 25 }, { "domain", 53 }, { "http", 80 }, { "pop3", 110 }, { "ntp", 123 }, { "imap", 143 }, { "https", 443 }, { "imaps", 993 }, { "pop3s", 995 } };
 static char *no_alias[1];
@@ -401,8 +405,8 @@ static int WINAPI GetNameInfoW(const void *sa, int l, wchar *h, DWORD hn, wchar 
     return 0;
 }
 /* ADDRINFOEXW: ADDRINFOW with a blob, a provider id behind ai_addr, before ai_next */
-typedef struct aiw { int fl, fam, type, proto; u64 len; void *canon; void *addr; struct aiw *next; } aiw;
-typedef struct aix { int fl, fam, type, proto; u64 len; void *canon; void *addr; void *blob; u64 bloblen; void *prov; struct aix *next; } aix;
+typedef struct aiw { int fl, fam, type, proto; size_t len; void *canon; void *addr; struct aiw *next; } aiw;
+typedef struct aix { int fl, fam, type, proto; size_t len; void *canon; void *addr; void *blob; size_t bloblen; void *prov; struct aix *next; } aix;
 static void WINAPI FreeAddrInfoExW(aix *a) { while (a) { aix *n = a->next; proc_free(a->addr); proc_free(a); a = n; } }
 static int WINAPI GetAddrInfoExW(const wchar *node, const wchar *sv, DWORD ns, void *prov, const aix *hint, aix **res, void *to, OVL *o, void *fn, void **cancel)
 {

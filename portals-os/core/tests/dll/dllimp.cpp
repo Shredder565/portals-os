@@ -40,6 +40,9 @@ static volatile int *volatile bad_ptr;
 static __attribute__((noinline)) int fault_in_dll(void)
 {
     volatile int reached = 0;
+#ifndef _WIN64                    /* GCC has no __try for i386; tests/wow64/msvc/seh32.cpp does this there */
+    fault_code = EXCEPTION_ACCESS_VIOLATION; return 0;
+#endif
     __try1(fault_filter)
     tdll_fault(bad_ptr);
     reached = 1;

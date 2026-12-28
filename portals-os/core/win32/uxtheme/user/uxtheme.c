@@ -305,9 +305,9 @@ static HANDLE WINAPI BeginBufferedPaint(HDC to, const RECT *r, int fmt, const BP
     SetTextColor(b->dc, GetTextColor(to)); SetBkColor(b->dc, GetBkColor(to));
     org(b->dc, -r->left, -r->top, NULL);
     *out = b->dc;
-    return b;
+    return (void *)b;
 }
-static bpaint *bp(HANDLE h) { bpaint *b = h; return b && proc_owns(b) && b->magic == 0x54505542 ? b : NULL; }
+static bpaint *bp(HANDLE h) { bpaint *b = (void *)h; return b && proc_owns(b) && b->magic == 0x54505542 ? b : NULL; }
 static int WINAPI EndBufferedPaint(HANDLE h, BOOL update)
 {
     bpaint *b = bp(h);

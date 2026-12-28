@@ -8,6 +8,7 @@
  * Functions are named crt_<name> here and listed under their real name in
  * the export table at the bottom.
  */
+#define CRT_SOURCE
 #include "user.h"
 #include "crtfile.h"                            /* files other than the console: crtfile.c */
 
@@ -118,23 +119,23 @@ static void WINAPI crt__unlock(int n)
 }
 
 /* threads the C runtime way */
-typedef u32 (WINAPI *thread_fn)(void *);
-void WINAPI thread_exit_current(u32 code);
-static u64 WINAPI crt__beginthreadex(void *sec, unsigned stack, thread_fn fn, void *arg, unsigned flags, unsigned *tid)
+typedef u32 (STDCALL *thread_fn)(void *);
+void STDCALL thread_exit_current(u32 code);
+static uptr WINAPI crt__beginthreadex(void *sec, unsigned stack, thread_fn fn, void *arg, unsigned flags, unsigned *tid)
 {
     (void)sec;
     u32 t = 0;
-    u64 h = create_thread((u64)fn, (u64)arg, stack, flags, &t);
+    u64 h = create_thread(KA(fn), KA(arg), stack, flags, &t);
     if (!h) { set_errno(EAGAIN_); return 0; }
     if (tid) *tid = t;
     return h;
 }
 static void WINAPI crt__endthreadex(unsigned code) { thread_exit_current(code); }
 typedef void (WINAPI *thread_fn0)(void *);
-static u64 WINAPI crt__beginthread(thread_fn0 fn, unsigned stack, void *arg)
+static uptr WINAPI crt__beginthread(thread_fn0 fn, unsigned stack, void *arg)
 {
-    u64 h = create_thread((u64)fn, (u64)arg, stack, 0, NULL);
-    if (!h) { set_errno(EAGAIN_); return ~0ull; }
+    u64 h = create_thread(KA(fn), KA(arg), stack, 0, NULL);
+    if (!h) { set_errno(EAGAIN_); return ~(uptr)0; }
     return h;
 }
 static void WINAPI crt__endthread(void) { thread_exit_current(0); }
@@ -215,7 +216,9 @@ static void WINAPI crt__amsg_exit(int n)
 static void WINAPI crt__invalid_parameter_noinfo(void) { crt_abort(); }
 static void *WINAPI crt_signal(int sig, void *h) { (void)sig; (void)h; return NULL; }   /* SIG_DFL */
 static int WINAPI crt_raise(int sig) { if (sig == 22) crt_abort(); return 0; }
-int WINAPI __C_specific_handler(void *rec, u64 frame, void *ctx, void *disp);
+#ifndef __i386__
+int WINAPI __C_specific_handler(void *rec, uptr frame, void *ctx, void *disp);
+#endif
 static unsigned WINAPI crt__controlfp(unsigned n, unsigned m) { (void)n; (void)m; return 0x9001F; }
 static void WINAPI crt__fpreset(void) { }
 
@@ -547,7 +550,10 @@ static double WINAPI crt_fmod(double x, double y)
 #define L(n) { #n, (void *)n }                /* straight from libc.c */
 #define D(n, v) { n, (void *)&(v) }           /* data export */
 const export_t msvcrt_exports[] = {
-    { "__C_specific_handler", (void *)__C_specific_handler }, X(___lc_codepage_func), X(___lc_handle_func), X(___mb_cur_max_func),
+#ifndef __i386__
+    { "__C_specific_handler", (void *)__C_specific_handler },
+#endif
+    X(___lc_codepage_func), X(___lc_handle_func), X(___mb_cur_max_func),
     X(__acrt_iob_func), X(__dllonexit), X(__getmainargs), X(__iob_func), X(__p___argc), X(__p___argv),
     X(__p___wargv), X(__p__acmdln), X(__p__commode), X(__p__environ), X(__p__fmode), X(__p__wcmdln),
     X(__p__wenviron), X(__pctype_func), X(__set_app_type), X(__setusermatherr), X(__stdio_common_vfprintf),
@@ -603,6 +609,9 @@ static const dll_t dlls[] = {
 extern const export_t ldr_kernel32_exports[], k32x_exports[], ldr_ntdll_exports[], ntapi_exports[], ucrt_exports[];
 static const export_t *const k32_tables[] = { ldr_kernel32_exports, k32x_exports, kernel32_exports, NULL };
 static const export_t *const crt_tables[] = { ucrt_exports, msvcrt_exports, crtfile_exports, NULL };
+/* what msvcrt.dll has differently: its wcstok takes two arguments */
+wchar *WINAPI crt_wcstok_ms(wchar *s, const wchar *d);
+static const export_t msvcrt_own[] = { { "wcstok", (void *)crt_wcstok_ms }, { NULL, NULL } };
 static const export_t *const nt_tables[]  = { ldr_ntdll_exports, ntapi_exports, ntdll_exports, NULL };
 
 /* The export tables of a built-in DLL, in search order (NULL-terminated):
@@ -623,7 +632,8 @@ const export_t *const *dll_tables(const dll_t *d)
         const export_t *const *base = d == &dlls[0] ? k32_tables : (d == &dlls[1] || d == &dlls[3]) ? crt_tables :
                                       d == &dlls[2] ? nt_tables : NULL;
         int k = 0;
-        if (base) for (; base[k] && k < 39; k++) cache[i].t[k] = base[k];
+        if (d == &dlls[1]) cache[i].t[k++] = msvcrt_own;
+        if (base) for (int j = 0; base[j] && k < 39; j++) cache[i].t[k++] = base[j];
         else cache[i].t[k++] = d->exports;
         for (const dll_t *const *a = udll_first(); a < udll_last(); a++)
             if (*a && *a != d && k < 39 && !stricmp_((*a)->name, d->name)) cache[i].t[k++] = (*a)->exports;
@@ -673,7 +683,7 @@ const dll_t *find_dll(const char *name)
 
 static void *lookup(const export_t *e, const char *name)
 {
-    for (; e->name; e++) if (strcmp(e->name, name) == 0) return e->addr;
+    for (; e->name; e++) if (strcmp(e->name, name) == 0) return export_addr(e);
     return NULL;
 }
 

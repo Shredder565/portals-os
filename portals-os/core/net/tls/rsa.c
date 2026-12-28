@@ -15,13 +15,13 @@
 static u64 l_add(u64 *r, const u64 *a, const u64 *b, int n)
 {
     u64 c = 0;
-    for (int i = 0; i < n; i++) { u128 s = (u128)a[i] + b[i] + c; r[i] = (u64)s; c = (u64)(s >> 64); }
+    for (int i = 0; i < n; i++) r[i] = adc64(a[i], b[i], &c);
     return c;
 }
 static u64 l_sub(u64 *r, const u64 *a, const u64 *b, int n)
 {
     u64 br = 0;
-    for (int i = 0; i < n; i++) { u128 d = (u128)a[i] - b[i] - br; r[i] = (u64)d; br = (u64)(d >> 64) & 1; }
+    for (int i = 0; i < n; i++) r[i] = sbb64(a[i], b[i], &br);
     return br;
 }
 static void l_sel(u64 *r, const u64 *a, const u64 *b, int n, u64 m) { for (int i = 0; i < n; i++) r[i] = (a[i] & m) | (b[i] & ~m); }
@@ -117,12 +117,15 @@ static void mont_mul(const mont *c, u64 *r, const u64 *a, const u64 *b)
     memset(t, 0, (size_t)(k + 2) * 8);
     for (int i = 0; i < k; i++) {
         u64 cy = 0;
-        for (int j = 0; j < k; j++) { u128 s = (u128)a[j] * b[i] + t[j] + cy; t[j] = (u64)s; cy = (u64)(s >> 64); }
-        u128 s = (u128)t[k] + cy; t[k] = (u64)s; t[k + 1] = (u64)(s >> 64);
+        for (int j = 0; j < k; j++) t[j] = mac64(a[j], b[i], t[j], &cy);
+        u64 top = 0;
+        t[k] = adc64(t[k], cy, &top); t[k + 1] = top;
         u64 m = t[0] * c->m0;
-        s = (u128)m * c->m[0] + t[0]; cy = (u64)(s >> 64);
-        for (int j = 1; j < k; j++) { s = (u128)m * c->m[j] + t[j] + cy; t[j - 1] = (u64)s; cy = (u64)(s >> 64); }
-        s = (u128)t[k] + cy; t[k - 1] = (u64)s; t[k] = t[k + 1] + (u64)(s >> 64);
+        cy = 0;
+        mac64(m, c->m[0], t[0], &cy);
+        for (int j = 1; j < k; j++) t[j - 1] = mac64(m, c->m[j], t[j], &cy);
+        top = 0;
+        t[k - 1] = adc64(t[k], cy, &top); t[k] = t[k + 1] + top;
     }
     u64 d[K];
     u64 br = l_sub(d, t, c->m, k);
@@ -169,7 +172,7 @@ static void l_mul(u64 *r, const u64 *a, int an, const u64 *b, int bn_)
     memset(r, 0, (size_t)(an + bn_) * 8);
     for (int i = 0; i < an; i++) {
         u64 c = 0;
-        for (int j = 0; j < bn_; j++) { u128 s = (u128)a[i] * b[j] + r[i + j] + c; r[i + j] = (u64)s; c = (u64)(s >> 64); }
+        for (int j = 0; j < bn_; j++) r[i + j] = mac64(a[i], b[j], r[i + j], &c);
         r[i + bn_] = c;
     }
 }

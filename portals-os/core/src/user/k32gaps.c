@@ -4,7 +4,7 @@
  */
 #include "user.h"
 typedef int BOOL;
-typedef void *HANDLE;
+typedef khandle HANDLE;
 static void err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
 #define E(n) { #n, (void *)n }
 #define S(n, f) { n, (void *)f }
@@ -14,12 +14,12 @@ static void err(u32 e) { TEB_LAST_ERROR(teb()) = e; }
 static u32 ctx_refs = 1;
 #define CTX ((HANDLE)&ctx_refs)
 static HANDLE WINAPI CreateActCtxW(const void *a) { if (!a) { err(87); return (HANDLE)-1; } __atomic_add_fetch(&ctx_refs, 1, __ATOMIC_RELAXED); return CTX; }
-static BOOL WINAPI ActivateActCtx(HANDLE h, u64 *cookie) { if ((h && h != CTX) || !cookie) { err(87); return 0; } *cookie = 1; return 1; }
-static BOOL WINAPI DeactivateActCtx(u32 fl, u64 cookie) { (void)fl; if (cookie != 1) { err(14084); return 0; } return 1; }
+static BOOL WINAPI ActivateActCtx(HANDLE h, uptr *cookie) { if ((h && h != CTX) || !cookie) { err(87); return 0; } *cookie = 1; return 1; }
+static BOOL WINAPI DeactivateActCtx(u32 fl, uptr cookie) { (void)fl; if (cookie != 1) { err(14084); return 0; } return 1; }
 static void WINAPI ReleaseActCtx(HANDLE h) { (void)h; }
 static BOOL WINAPI GetCurrentActCtx(HANDLE *h) { if (!h) return 0; *h = NULL; return 1; }
 static BOOL WINAPI not_in_ctx(void) { err(14007); return 0; }              /* ERROR_SXS_KEY_NOT_FOUND */
-static BOOL WINAPI QueryActCtxW(u32 fl, HANDLE h, void *sub, u32 cls, void *b, u64 n, u64 *need) { (void)fl; (void)h; (void)sub; (void)cls; (void)b; (void)n; if (need) *need = 0; err(87); return 0; }
+static BOOL WINAPI QueryActCtxW(u32 fl, HANDLE h, void *sub, u32 cls, void *b, uptr n, uptr *need) { (void)fl; (void)h; (void)sub; (void)cls; (void)b; (void)n; if (need) *need = 0; err(87); return 0; }
 
 /* ==== the languages of the user interface: the locale's name, one language ======================================= */
 static BOOL WINAPI ui_langs(u32 fl, u32 *cnt, wchar *b, u32 *n)
@@ -46,20 +46,20 @@ static BOOL WINAPI ui_langs(u32 fl, u32 *cnt, wchar *b, u32 *n)
 static BOOL WINAPI set_langs(u32 fl, const wchar *b, u32 *n) { (void)fl; (void)b; if (n) *n = 0; return 1; }      /* accepted, none taken over */
 static BOOL WINAPI GetProcessGroupAffinity(HANDLE p, u16 *n, u16 *g) { (void)p; if (!n) { err(87); return 0; } if (*n < 1) { *n = 1; err(122); return 0; } *n = 1; g[0] = 0; return 1; }
 static BOOL WINAPI SetThreadInformation(HANDLE t, int cls, void *b, u32 n) { (void)t; (void)n; if (!b || cls < 0) { err(87); return 0; } return 1; }        /* memory priority, power throttling: hints */
-static BOOL WINAPI IsBadReadPtr(const void *p, u64 n)
+static BOOL WINAPI IsBadReadPtr(const void *p, uptr n)
 {
     const u8 *a = p, *e = a + n;
     if (!n) return 0;
     if (!p || e < a) return 1;
     while (a < e) {
         u8 m[48];
-        if (sys_vm_query((u64)a, m) == ~0ull || *(u32 *)(m + 32) != 0x1000 || (*(u32 *)(m + 36) & 0x101) || !*(u32 *)(m + 36)) return 1;
+        if (sys_vm_query(KA(a), m) == ~0ull || *(u32 *)(m + 32) != 0x1000 || (*(u32 *)(m + 36) & 0x101) || !*(u32 *)(m + 36)) return 1;
         a = *(u8 **)m + *(u64 *)(m + 24);
     }
     return 0;
 }
-static BOOL WINAPI IsBadStringPtrA(const char *s, u64 n) { for (u64 i = 0; i < n; i++) { if ((i == 0 || !((u64)(s + i) & 4095)) && IsBadReadPtr(s + i, 1)) return 1; if (!s[i]) return 0; } return 0; }
-static BOOL WINAPI IsBadStringPtrW(const wchar *s, u64 n) { for (u64 i = 0; i < n; i++) { if ((i == 0 || !((u64)(s + i) & 4095)) && IsBadReadPtr(s + i, 2)) return 1; if (!s[i]) return 0; } return 0; }
+static BOOL WINAPI IsBadStringPtrA(const char *s, uptr n) { for (u64 i = 0; i < n; i++) { if ((i == 0 || !((uptr)(s + i) & 4095)) && IsBadReadPtr(s + i, 1)) return 1; if (!s[i]) return 0; } return 0; }
+static BOOL WINAPI IsBadStringPtrW(const wchar *s, uptr n) { for (u64 i = 0; i < n; i++) { if ((i == 0 || !((uptr)(s + i) & 4095)) && IsBadReadPtr(s + i, 2)) return 1; if (!s[i]) return 0; } return 0; }
 static const export_t k32[] = {
     E(CreateActCtxW), S("CreateActCtxA", CreateActCtxW), E(ActivateActCtx), E(DeactivateActCtx), E(ReleaseActCtx), S("AddRefActCtx", ReleaseActCtx), E(GetCurrentActCtx), E(QueryActCtxW), S("FindActCtxSectionStringW", not_in_ctx),
     S("FindActCtxSectionStringA", not_in_ctx), S("FindActCtxSectionGuid", not_in_ctx), S("GetUserPreferredUILanguages", ui_langs), S("GetSystemPreferredUILanguages", ui_langs), S("GetThreadPreferredUILanguages", ui_langs),

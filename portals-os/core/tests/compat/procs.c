@@ -2,6 +2,13 @@
  * starts, jobs, snapshots, the thread contexts debuggers and garbage collectors use. */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#ifdef _WIN64
+#define IP Rip
+#define SP Rsp
+#else
+#define IP Eip
+#define SP Esp
+#endif
 #include <tlhelp32.h>
 #include <psapi.h>
 #include "t.h"
@@ -94,9 +101,9 @@ int main(int argc, char **argv)
     LONG s0 = spins;
     Sleep(30);
     CHECK(spins == s0);
-    CHECK(c->Rip >= (DWORD64)spinner && c->Rip < (DWORD64)spinner + 256);
-    c->Rip = (DWORD64)landed;
-    c->Rsp = (c->Rsp & ~15ull) - 8;
+    CHECK(c->IP >= (DWORD_PTR)spinner && c->IP < (DWORD_PTR)spinner + 256);
+    c->IP = (DWORD_PTR)landed;
+    c->SP = (c->SP & ~(DWORD_PTR)15) - sizeof(void *);
     CHECK(SetThreadContext(t, c) && ResumeThread(t) == 1);
     CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && hijacked && GetExitCodeThread(t, &code) && code == 99);
     DONE("procs");

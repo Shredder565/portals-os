@@ -29,13 +29,17 @@ DEFINE_GUID_(IID_IPersistFile_, 0x0000010B, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 #define LF_UNICODE 0x80
 
 typedef struct {
-    const void *sl_vtbl, *pf_vtbl;
+    const void *sl_vtbl, *pf_vtbl, *a_vtbl, *ps_vtbl;       /* IShellLinkW, IPersistFile, IShellLinkA, IPropertyStore */
     u32 refs;
     int dirty, show, icon_index;
     u16 hotkey;
     wchar path[520], desc[260], workdir[520], args[1024], icon[520], rel[520], file[520];
 } slink;
 #define FROM_PF(p) ((slink *)((char *)(p) - sizeof(void *)))
+#define FROM_A(p) ((slink *)((char *)(p) - 2 * sizeof(void *)))
+#define FROM_PS(p) ((slink *)((char *)(p) - 3 * sizeof(void *)))
+DEFINE_GUID_(IID_IShellLinkA_, 0x000214EE, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+DEFINE_GUID_(IID_IPropertyStoreL_, 0x886D8EEB, 0x8CF2, 0x4446, 0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99);
 
 static int sl_wlen(const wchar *s) { int n = 0; if (s) while (s[n]) n++; return n; }
 static void sl_wcpy(wchar *d, const wchar *s, int n) { int i = 0; for (; s && s[i] && i < n - 1; i++) d[i] = s[i]; d[i] = 0; }
@@ -46,6 +50,8 @@ static HRESULT WINAPI sl_qi(slink *s, const IID *iid, void **out)
     if (!out) return E_POINTER;
     if (guid_eq(iid, &IID_IUnknown_) || guid_eq(iid, &IID_IShellLinkW_)) { *out = s; s->refs++; return S_OK; }
     if (guid_eq(iid, &IID_IPersistFile_) || guid_eq(iid, &IID_IPersist_)) { *out = &s->pf_vtbl; s->refs++; return S_OK; }
+    if (guid_eq(iid, &IID_IShellLinkA_)) { *out = &s->a_vtbl; s->refs++; return S_OK; }
+    if (guid_eq(iid, &IID_IPropertyStoreL_)) { *out = &s->ps_vtbl; s->refs++; return S_OK; }
     *out = NULL;
     return E_NOINTERFACE;
 }
@@ -77,6 +83,42 @@ static HRESULT WINAPI sl_resolve(slink *s, void *hwnd, u32 flags)
 static HRESULT WINAPI sl_setpath(slink *s, const wchar *v) { sl_wcpy(s->path, v, 520); s->dirty = 1; return S_OK; }
 static const void *const sl_vtbl[] = { sl_qi, sl_addref, sl_release, sl_getpath, sl_getidl, sl_setidl, sl_getdesc, sl_setdesc, sl_getwd, sl_setwd,
     sl_getargs, sl_setargs, sl_gethot, sl_sethot, sl_getshow, sl_setshow, sl_geticon, sl_seticon, sl_setrel, sl_resolve, sl_setpath };
+/* IShellLinkA: the same with narrow strings (old setup programs) */
+static HRESULT WINAPI a_qi(void *p, const IID *iid, void **out) { return sl_qi(FROM_A(p), iid, out); }
+static u32 WINAPI a_addref(void *p) { return sl_addref(FROM_A(p)); }
+static u32 WINAPI a_release(void *p) { return sl_release(FROM_A(p)); }
+static HRESULT a_out(const wchar *s, char *o, int n) { if (!o || n <= 0) return E_INVALIDARG; const size_t k = utf16_to_utf8(s, (size_t)sl_wlen(s), o, (size_t)n - 1); o[k < (size_t)n ? k : (size_t)n - 1] = 0; return S_OK; }
+static HRESULT a_in(slink *s, wchar *d, const char *v, int n) { const size_t k = v ? utf8_to_utf16(v, strlen(v), d, (size_t)n - 1) : 0; d[k < (size_t)n ? k : (size_t)n - 1] = 0; s->dirty = 1; return S_OK; }
+static HRESULT WINAPI a_getpath(void *p, char *o, int n, void *fd, u32 f) { slink *s = FROM_A(p); (void)fd; (void)f; const HRESULT r = a_out(s->path, o, n); return r ? r : s->path[0] ? S_OK : S_FALSE; }
+static HRESULT WINAPI a_getidl(void *p, void **i) { return sl_getidl(FROM_A(p), i); }
+static HRESULT WINAPI a_setidl(void *p, const void *i) { return sl_setidl(FROM_A(p), i); }
+static HRESULT WINAPI a_getdesc(void *p, char *o, int n) { return a_out(FROM_A(p)->desc, o, n); }
+static HRESULT WINAPI a_setdesc(void *p, const char *v) { return a_in(FROM_A(p), FROM_A(p)->desc, v, 260); }
+static HRESULT WINAPI a_getwd(void *p, char *o, int n) { return a_out(FROM_A(p)->workdir, o, n); }
+static HRESULT WINAPI a_setwd(void *p, const char *v) { return a_in(FROM_A(p), FROM_A(p)->workdir, v, 520); }
+static HRESULT WINAPI a_getargs(void *p, char *o, int n) { return a_out(FROM_A(p)->args, o, n); }
+static HRESULT WINAPI a_setargs(void *p, const char *v) { return a_in(FROM_A(p), FROM_A(p)->args, v, 1024); }
+static HRESULT WINAPI a_gethot(void *p, u16 *v) { return sl_gethot(FROM_A(p), v); }
+static HRESULT WINAPI a_sethot(void *p, u16 v) { return sl_sethot(FROM_A(p), v); }
+static HRESULT WINAPI a_getshow(void *p, int *v) { return sl_getshow(FROM_A(p), v); }
+static HRESULT WINAPI a_setshow(void *p, int v) { return sl_setshow(FROM_A(p), v); }
+static HRESULT WINAPI a_geticon(void *p, char *o, int n, int *i) { if (i) *i = FROM_A(p)->icon_index; return a_out(FROM_A(p)->icon, o, n); }
+static HRESULT WINAPI a_seticon(void *p, const char *v, int i) { FROM_A(p)->icon_index = i; return a_in(FROM_A(p), FROM_A(p)->icon, v, 520); }
+static HRESULT WINAPI a_setrel(void *p, const char *v, u32 r) { (void)r; return a_in(FROM_A(p), FROM_A(p)->rel, v, 520); }
+static HRESULT WINAPI a_resolve(void *p, void *h, u32 f) { return sl_resolve(FROM_A(p), h, f); }
+static HRESULT WINAPI a_setpath(void *p, const char *v) { return a_in(FROM_A(p), FROM_A(p)->path, v, 520); }
+static const void *const a_vtbl[] = { a_qi, a_addref, a_release, a_getpath, a_getidl, a_setidl, a_getdesc, a_setdesc, a_getwd, a_setwd,
+    a_getargs, a_setargs, a_gethot, a_sethot, a_getshow, a_setshow, a_geticon, a_seticon, a_setrel, a_resolve, a_setpath };
+/* IPropertyStore: setup programs give their shortcuts an AppUserModelID. The taskbar here goes by the program, so nothing keeps it. */
+static HRESULT WINAPI ps_qi(void *p, const IID *iid, void **out) { return sl_qi(FROM_PS(p), iid, out); }
+static u32 WINAPI ps_addref(void *p) { return sl_addref(FROM_PS(p)); }
+static u32 WINAPI ps_release(void *p) { return sl_release(FROM_PS(p)); }
+static HRESULT WINAPI ps_count(void *p, u32 *n) { (void)p; if (!n) return E_POINTER; *n = 0; return S_OK; }
+static HRESULT WINAPI ps_at(void *p, u32 i, void *k) { (void)p; (void)i; (void)k; return E_INVALIDARG; }
+static HRESULT WINAPI ps_get(void *p, const void *k, void *v) { (void)p; (void)k; if (!v) return E_POINTER; memset(v, 0, ON64(24, 16)); return S_OK; }       /* VT_EMPTY */
+static HRESULT WINAPI ps_set(void *p, const void *k, const void *v) { (void)p; (void)k; (void)v; return S_OK; }
+static HRESULT WINAPI ps_commit(void *p) { (void)p; return S_OK; }
+static const void *const ps_vtbl[] = { ps_qi, ps_addref, ps_release, ps_count, ps_at, ps_get, ps_set, ps_commit };
 
 /* ---- the file ------------------------------------------------------------- */
 typedef void *(WINAPI *createfile_fn)(const wchar *, u32, u32, void *, u32, u32, void *);
@@ -273,7 +315,7 @@ static HRESULT WINAPI slf_create(slfactory *f, IUnknown *outer, const IID *iid, 
     slink *s = proc_alloc(sizeof *s);
     if (!s) return E_OUTOFMEMORY;
     memset(s, 0, sizeof *s);
-    s->sl_vtbl = sl_vtbl; s->pf_vtbl = pf_vtbl; s->refs = 1; s->show = 1;
+    s->sl_vtbl = sl_vtbl; s->pf_vtbl = pf_vtbl; s->a_vtbl = a_vtbl; s->ps_vtbl = ps_vtbl; s->refs = 1; s->show = 1;
     HRESULT r = sl_qi(s, iid, out);
     sl_release(s);
     return r;

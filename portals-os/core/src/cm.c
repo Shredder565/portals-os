@@ -104,6 +104,7 @@ typedef struct cm_hive {
     u64 changed_ms, seq;
 } cm_hive;
 
+static cm_key *software;                                   /* HKLM\SOFTWARE */
 static cm_key *reg_root, *machine, *users, *hkcu, *hkcr_user, *hkcr_machine;
 #define NHIVES 5
 #define MAXHIVES 16                          /* + the hives of the other accounts' profiles (cm_user_profile) */
@@ -595,7 +596,7 @@ static const char *const extra_dirs[] = {
     PROFILE_DIR "\\AppData\\Roaming\\Microsoft", PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows",
     PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu", PROFILE_DIR "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs",
     "C:\\Users\\Public", "C:\\Users\\Public\\Documents", "C:\\Users\\Public\\Desktop", "C:\\ProgramData",
-    "C:\\Program Files", "C:\\Program Files\\Common Files", "C:\\TEMP",
+    "C:\\Program Files", "C:\\Program Files\\Common Files", "C:\\Program Files (x86)", "C:\\Program Files (x86)\\Common Files", "C:\\TEMP",
 };
 
 static void cpu_brand(char *out)
@@ -616,18 +617,20 @@ static void defaults(void)
     cm_key *sw = hives[1].root, *sys = hives[0].root, *u = hives[3].root, *d;
     char buf[160];
     /* HKLM\SOFTWARE: Windows NT\CurrentVersion is refreshed at every boot */
-    d = dk(sw, "Microsoft\\Windows NT\\CurrentVersion");
-    dsz(d, "ProductName", "Portals"); dsz(d, "CurrentBuild", "22631"); dsz(d, "CurrentBuildNumber", "22631");
-    dsz(d, "DisplayVersion", "23H2"); dsz(d, "ReleaseId", "2009"); dsz(d, "CurrentVersion", "6.3");
-    ddw(d, "CurrentMajorVersionNumber", 10); ddw(d, "CurrentMinorVersionNumber", 0); ddw(d, "UBR", 0);
-    dsz(d, "EditionID", "Professional"); dsz(d, "CompositionEditionID", "Professional");
-    dsz(d, "InstallationType", "Client"); dsz(d, "CurrentType", "Multiprocessor Free");
-    dsz(d, "BuildLab", "22631.portals." PORTALS_VERSION); dsz(d, "BuildLabEx", "22631.1.amd64fre.portals." PORTALS_VERSION);
-    dsz(d, "SystemRoot", "C:\\PORTALS"); dsz(d, "PathName", "C:\\PORTALS");
-    dsz(d, "SoftwareType", "System"); dsz(d, "PortalsVersion", PORTALS_VERSION);
-    dsz_new(d, "RegisteredOwner", CM_USER_NAME); dsz_new(d, "RegisteredOrganization", "");
-    dsz_new(d, "ProductId", "00330-80000-00000-AA000");
-    if (!val_find(d, (const wchar *)L"InstallDate", 11)) ddw(d, "InstallDate", (u32)((filetime_now() - 116444736000000000ull) / 10000000));
+    for (int wow = 0; wow < 2; wow++) {                    /* for both kinds of programs */
+        d = dk(sw, wow ? "WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion" : "Microsoft\\Windows NT\\CurrentVersion");
+        dsz(d, "ProductName", "Portals"); dsz(d, "CurrentBuild", "22631"); dsz(d, "CurrentBuildNumber", "22631");
+        dsz(d, "DisplayVersion", "23H2"); dsz(d, "ReleaseId", "2009"); dsz(d, "CurrentVersion", "6.3");
+        ddw(d, "CurrentMajorVersionNumber", 10); ddw(d, "CurrentMinorVersionNumber", 0); ddw(d, "UBR", 0);
+        dsz(d, "EditionID", "Professional"); dsz(d, "CompositionEditionID", "Professional");
+        dsz(d, "InstallationType", "Client"); dsz(d, "CurrentType", "Multiprocessor Free");
+        dsz(d, "BuildLab", "22631.portals." PORTALS_VERSION); dsz(d, "BuildLabEx", "22631.1.amd64fre.portals." PORTALS_VERSION);
+        dsz(d, "SystemRoot", "C:\\PORTALS"); dsz(d, "PathName", "C:\\PORTALS");
+        dsz(d, "SoftwareType", "System"); dsz(d, "PortalsVersion", PORTALS_VERSION);
+        dsz_new(d, "RegisteredOwner", CM_USER_NAME); dsz_new(d, "RegisteredOrganization", "");
+        dsz_new(d, "ProductId", "00330-80000-00000-AA000");
+        if (!val_find(d, (const wchar *)L"InstallDate", 11)) ddw(d, "InstallDate", (u32)((filetime_now() - 116444736000000000ull) / 10000000));
+    }
     d = dk(sw, "Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\" CM_USER_SID);
     dex(d, "ProfileImagePath", PROFILE_DIR);
     d = dk(sw, "Microsoft\\Windows NT\\CurrentVersion\\ProfileList");
@@ -650,12 +653,16 @@ static void defaults(void)
     d = dk(sw, "Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes");
     dsz_new(d, "MS Shell Dlg", "Microsoft Sans Serif"); dsz_new(d, "MS Shell Dlg 2", "Tahoma");
     dsz_new(d, "Helv", "MS Sans Serif"); dsz_new(d, "Helvetica", "Arial"); dsz_new(d, "Times", "Times New Roman");
-    d = dk(sw, "Microsoft\\Windows\\CurrentVersion");
-    dsz(d, "ProgramFilesDir", "C:\\Program Files"); dsz(d, "ProgramW6432Dir", "C:\\Program Files");
-    dsz(d, "CommonFilesDir", "C:\\Program Files\\Common Files"); dsz(d, "CommonW6432Dir", "C:\\Program Files\\Common Files");
-    dex(d, "ProgramFilesPath", "%ProgramFiles%"); dsz(d, "DevicePath", "C:\\PORTALS\\INF");
-    dk(sw, "Microsoft\\Windows\\CurrentVersion\\Run"); dk(sw, "Microsoft\\Windows\\CurrentVersion\\RunOnce");
-    dk(sw, "Microsoft\\Windows\\CurrentVersion\\Uninstall"); dk(sw, "Microsoft\\Windows\\CurrentVersion\\App Paths");
+    for (int wow = 0; wow < 2; wow++) {
+        d = dk(sw, wow ? "WOW6432Node\\Microsoft\\Windows\\CurrentVersion" : "Microsoft\\Windows\\CurrentVersion");
+        dsz(d, "ProgramFilesDir", wow ? "C:\\Program Files (x86)" : "C:\\Program Files"); dsz(d, "ProgramW6432Dir", "C:\\Program Files");
+        dsz(d, "CommonFilesDir", wow ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files"); dsz(d, "CommonW6432Dir", "C:\\Program Files\\Common Files");
+        dsz(d, "ProgramFilesDir (x86)", "C:\\Program Files (x86)"); dsz(d, "CommonFilesDir (x86)", "C:\\Program Files (x86)\\Common Files");
+        dex(d, "ProgramFilesPath", "%ProgramFiles%"); dsz(d, "DevicePath", "C:\\PORTALS\\INF");
+        dk(d, "Run"); dk(d, "RunOnce"); dk(d, "Uninstall");
+    }
+    dk(sw, "Classes\\WOW6432Node"); dk(u, "Software\\Classes\\WOW6432Node");
+    dk(sw, "Microsoft\\Windows\\CurrentVersion\\App Paths");
     d = dk(sw, "Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders");
     dsz(d, "Common Documents", "C:\\Users\\Public\\Documents"); dsz(d, "Common Desktop", "C:\\Users\\Public\\Desktop");
     dsz(d, "Common AppData", "C:\\ProgramData");
@@ -868,6 +875,7 @@ static void cm_build(void)
         hives[i].root = k;
     }
     hkcu = hives[3].root;
+    software = hives[1].root;
     cm_files = vfs_open && vfs_drives && (vfs_drives() & 4);          /* C: is there */
     int loaded = 0;
     if (cm_files) {
@@ -953,6 +961,77 @@ static void zones_fill(cm_key *k)
     }
 }
 
+/* ---- what a 32-bit program sees (WOW6432Node) ----
+ * HKLM\SOFTWARE\x is HKLM\SOFTWARE\WOW6432Node\x for it (and for KEY_WOW64_32KEY), except for the keys both kinds share;
+ * in the Classes keys only the ones about in-process objects differ. Looked at while a path is walked, key by key. */
+static int view32;                                         /* for the walk() that is going on (cm_lock held) */
+static const wchar wow_node[] = { 'W', 'O', 'W', '6', '4', '3', '2', 'N', 'o', 'd', 'e', 0 };
+static const char *const shared_keys[] = {                 /* below SOFTWARE: with everything below them */
+    "Classes", "Clients", "Policies", "RegisteredApplications", "Microsoft\\Cryptography\\Services", "Microsoft\\CTF\\SystemShared", "Microsoft\\CTF\\TIP",
+    "Microsoft\\EnterpriseCertificates", "Microsoft\\SystemCertificates", "Microsoft\\Windows\\CurrentVersion\\App Paths",
+    "Microsoft\\Windows\\CurrentVersion\\Control Panel\\Cursors\\Schemes", "Microsoft\\Windows\\CurrentVersion\\Explorer\\AutoplayHandlers",
+    "Microsoft\\Windows\\CurrentVersion\\Explorer\\DriveIcons", "Microsoft\\Windows\\CurrentVersion\\Explorer\\KindMap",
+    "Microsoft\\Windows\\CurrentVersion\\Group Policy", "Microsoft\\Windows\\CurrentVersion\\Policies", "Microsoft\\Windows\\CurrentVersion\\PreviewHandlers",
+    "Microsoft\\Windows\\CurrentVersion\\Setup", "Microsoft\\Windows\\CurrentVersion\\Telephony\\Locations",
+    "Microsoft\\Windows NT\\CurrentVersion\\Console", "Microsoft\\Windows NT\\CurrentVersion\\FontDpi", "Microsoft\\Windows NT\\CurrentVersion\\FontLink",
+    "Microsoft\\Windows NT\\CurrentVersion\\FontMapper", "Microsoft\\Windows NT\\CurrentVersion\\Fonts", "Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes",
+    "Microsoft\\Windows NT\\CurrentVersion\\Gre_Initialize", "Microsoft\\Windows NT\\CurrentVersion\\Language Pack", "Microsoft\\Windows NT\\CurrentVersion\\NetworkCards",
+    "Microsoft\\Windows NT\\CurrentVersion\\Perflib", "Microsoft\\Windows NT\\CurrentVersion\\Ports", "Microsoft\\Windows NT\\CurrentVersion\\Print",
+    "Microsoft\\Windows NT\\CurrentVersion\\ProfileList", "Microsoft\\Windows NT\\CurrentVersion\\Time Zones",
+};
+static int is_classes(const cm_key *k)                     /* HKLM\SOFTWARE\Classes, or \Software\Classes of a user */
+{
+    if (!k || !eqa(k->name, k->nlen, "Classes") || !k->parent) return 0;
+    const cm_key *s = k->parent;
+    return s == software || (eqa(s->name, s->nlen, "Software") && s->parent && s->parent->parent && !s->parent->parent->parent->parent);
+}
+static int in_classes(const wchar *c, u16 cl)              /* below a Classes key: what each kind has its own of */
+{
+    return eqa(c, cl, "CLSID") || eqa(c, cl, "Interface") || eqa(c, cl, "DirectShow") || eqa(c, cl, "Media Type") || eqa(c, cl, "MediaFoundation");
+}
+static void view_step(kref *r, const wchar *c, u16 cl)     /* r's child c comes next: go to the other place first, where there is one */
+{
+    if (!view32) return;
+    if (r->merged) {
+        const int mine = r->k ? is_classes(r->k) : is_classes(r->k2);
+        if (!mine || !in_classes(c, cl)) return;
+        if (r->k) r->k = child(r->k, wow_node, 11);
+        if (r->k2) r->k2 = child(r->k2, wow_node, 11);
+        return;
+    }
+    cm_key *n;
+    if (r->k == software) {
+        for (int i = 0; i < 4; i++) if (eqa(c, cl, shared_keys[i])) return;
+        if (!eqa(c, cl, "WOW6432Node") && (n = child(software, wow_node, 11))) r->k = n;
+        if (r->k == software) return;
+    } else if (is_classes(r->k)) {
+        if (in_classes(c, cl) && ((n = child(r->k, wow_node, 11)) || (n = key_new(r->k, wow_node, 11, 0)))) r->k = n;
+        return;
+    }
+    /* below WOW6432Node: is this one of the shared keys? */
+    const cm_key *up[8];
+    int d = 0;
+    for (const cm_key *k = r->k; k && d < 8; k = k->parent) {
+        if (k->parent == software) {
+            if (!eqa(k->name, k->nlen, "WOW6432Node")) return;
+            char p[160];
+            size_t at = 0;
+            for (int i = d; i-- > 0; ) { if (up[i]->nlen + at + 2 > sizeof p) return; for (u16 j = 0; j < up[i]->nlen; j++) p[at++] = (char)up[i]->name[j]; p[at++] = '\\'; }
+            if (cl + at + 1 > sizeof p) return;
+            for (u16 j = 0; j < cl; j++) p[at + j] = (char)c[j];
+            p[at + cl] = 0;
+            for (size_t i = 0; i < sizeof shared_keys / sizeof shared_keys[0]; i++) if (!stricmp_(p, shared_keys[i])) {
+                cm_key *plain = software;
+                for (int j = d; j-- > 0 && plain; ) plain = child(plain, up[j]->name, up[j]->nlen);
+                if (plain) r->k = plain;
+                return;
+            }
+            return;
+        }
+        up[d++] = k;
+    }
+}
+
 /* Walk path below r (create: make missing keys). Returns a status; *created = 1 if the
  * last key was made now. Caller holds cm_lock. */
 static u32 walk(kref *r, const wchar *path, u32 len, int create, int is_volatile, int *created)
@@ -964,6 +1043,7 @@ static u32 walk(kref *r, const wchar *path, u32 len, int create, int is_volatile
     if (kr_deleted(r)) return CMST_KEY_DELETED;
     while ((st = comp_next(&p, end, &c, &cl)) > 0) {
         *created = 0;
+        view_step(r, c, cl);
         if (!r->merged) {
             cm_key *n = child(r->k, c, cl);
             if (!n) {
@@ -1074,13 +1154,31 @@ static u64 new_handle(const kref *r, u32 access)
 typedef struct { u16 Length, MaximumLength; u32 pad; u64 Buffer; } USTR_;
 typedef struct { u32 Length, pad; u64 RootDirectory; u64 ObjectName; u32 Attributes, pad2; u64 sd, qos; } OA_;
 
+/* The two structures of the native API that come to the kernel as the program made them; those of a 32-bit program have 32-bit pointers. */
+static int read_ustr(u64 at, USTR_ *s)
+{
+    if (!current_process()->wow) return copy_from_user(s, (void *)at, sizeof *s);
+    struct { u16 Length, MaximumLength; u32 Buffer; } n;
+    if (copy_from_user(&n, (void *)at, sizeof n)) return -1;
+    *s = (USTR_){ n.Length, n.MaximumLength, 0, WOW_BASE + n.Buffer };
+    return 0;
+}
+static int read_oa(u64 at, OA_ *a)
+{
+    if (!current_process()->wow) return copy_from_user(a, (void *)at, sizeof *a);
+    u32 n[6];
+    if (copy_from_user(n, (void *)at, sizeof n)) return -1;
+    *a = (OA_){ n[0], 0, n[1], n[2] ? WOW_BASE + n[2] : 0, n[3], 0, n[4] ? WOW_BASE + n[4] : 0, n[5] ? WOW_BASE + n[5] : 0 };
+    return 0;
+}
+
 /* copy a UNICODE_STRING from user memory (*out kmalloc'd, may be NULL when empty) */
 static u32 get_ustr(u64 uptr, wchar **out, u32 *len, u32 maxchars)
 {
     *out = NULL; *len = 0;
     if (!uptr) return CMST_SUCCESS;
     USTR_ s;
-    if (copy_from_user(&s, (void *)uptr, sizeof s)) return CMST_ACCESS_VIOLATION;
+    if (read_ustr(uptr, &s)) return CMST_ACCESS_VIOLATION;
     if ((s.Length & 1) || s.Length / 2 > maxchars) return CMST_INVALID_PARAMETER;
     if (!s.Length) return CMST_SUCCESS;
     wchar *b = kmalloc(s.Length + 2u);
@@ -1107,7 +1205,7 @@ static u64 sys_open(u64 uh, u64 access, u64 uoa, u64 options, u64 udisp, u64 cre
 {
     OA_ oa;
     if (!cm_ready) return CMST_NAME_NOT_FOUND;
-    if (!uh || copy_from_user(&oa, (void *)uoa, sizeof oa)) return CMST_ACCESS_VIOLATION;
+    if (!uh || read_oa(uoa, &oa)) return CMST_ACCESS_VIOLATION;
     wchar *path; u32 len;
     u32 st = get_ustr(oa.ObjectName, &path, &len, MAX_PATH_CHARS);
     if (st) return st;
@@ -1115,11 +1213,13 @@ static u64 sys_open(u64 uh, u64 access, u64 uoa, u64 options, u64 udisp, u64 cre
     kref r = { 0, 0, 0 };
     int created = 0;
     LOCK_OR_FAIL();
+    view32 = (access & 0x300) == 0x200 || (!(access & 0x300) && current_process()->wow);        /* KEY_WOW64_32KEY, KEY_WOW64_64KEY */
     if (oa.RootDirectory) {
         cm_handle *h = get_handle(oa.RootDirectory, &ref);
         if (!h) st = CMST_INVALID_HANDLE;
         else { r = h->r; st = walk(&r, path ? path : (const wchar *)L"", len, create ? 2 : 0, options & 1, &created); }
     } else st = path ? walk_abs(&r, path, len, create ? 2 : 0, options & 1, &created) : CMST_NAME_INVALID;
+    view32 = 0;
     u64 hv = 0;
     u32 granted = 0;
     if (!st && kr_deleted(&r)) st = CMST_KEY_DELETED;

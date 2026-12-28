@@ -21,7 +21,7 @@
 #include "sock_sys.h"
 
 typedef int BOOL;
-typedef void *HKEY;
+typedef khandle HKEY;
 typedef int (WINAPI *reg_open_t)(HKEY, const wchar *, u32, u32, HKEY *);
 typedef int (WINAPI *reg_create_t)(HKEY, const wchar *, u32, wchar *, u32, u32, void *, HKEY *, u32 *);
 typedef int (WINAPI *reg_query_t)(HKEY, const wchar *, u32 *, u32 *, void *, u32 *);
@@ -30,8 +30,11 @@ typedef int (WINAPI *reg_enum_t)(HKEY, u32, wchar *, u32 *, u32 *, u32 *, void *
 typedef int (WINAPI *reg_delv_t)(HKEY, const wchar *);
 typedef int (WINAPI *reg_close_t)(HKEY);
 static void *adv(const char *n) { return find_export(find_dll("advapi32.dll"), n); }
-#define HKLM ((HKEY)(u64)0x80000002)
+#define HKLM ((HKEY)(uptr)0x80000002)
 
+#ifdef __i386__
+static s64 fw_sys(u64 op, u64 a, u64 b) { return (s64)kcall(NET_SYS_BASE + NET_SYS_FW, (const u64[6]){ op, a, b, 0, 0, 0 }); }
+#else
 static s64 fw_sys(u64 op, u64 a, u64 b)
 {
     register u64 r10 __asm__("r10") = op, rdx __asm__("rdx") = a, r8 __asm__("r8") = b, r9 __asm__("r9") = 0;
@@ -40,6 +43,7 @@ static s64 fw_sys(u64 op, u64 a, u64 b)
                      : "a"((u64)(NET_SYS_BASE + NET_SYS_FW)) : "rcx", "r11", "memory");
     return (s64)ret;
 }
+#endif
 
 static const char POLICY[] = "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy";
 static void wcopy(wchar *d, const char *s, int max) { int i = 0; for (; s[i] && i < max - 1; i++) d[i] = (u8)s[i]; d[i] = 0; }
@@ -128,7 +132,7 @@ int fw_user_reload(void)
         }
         close(k);
     }
-    s64 r = fw_sys(NET_FW_SET, (u64)rules, (u64)n | (u64)enabled << 16);
+    s64 r = fw_sys(NET_FW_SET, KA(rules), (u64)n | (u64)enabled << 16);
     proc_free(rules);
     return r < 0 ? (int)r : n;
 }
@@ -137,14 +141,14 @@ void fw_user_ensure_loaded(void)
 {
     fw_state_hdr h;
     u8 buf[sizeof h + FW_MAX_RULES * sizeof(fw_rule) + 16 * 120];
-    if (fw_sys(NET_FW_GET, (u64)buf, sizeof buf) < (s64)sizeof h) return;
+    if (fw_sys(NET_FW_GET, KA(buf), sizeof buf) < (s64)sizeof h) return;
     memcpy(&h, buf, sizeof h);
     if (!h.loaded) fw_user_reload();
 }
 
 /* ---- for firewall.exe ----------------------------------------------------------------------- */
 static int WINAPI PortalsFwReload(void) { return fw_user_reload(); }
-static int WINAPI PortalsFwState(void *buf, int size) { return (int)fw_sys(NET_FW_GET, (u64)buf, (u64)size); }
+static int WINAPI PortalsFwState(void *buf, int size) { return (int)fw_sys(NET_FW_GET, KA(buf), (u64)size); }
 
 static int write_value(const char *sub, const char *name, u32 type, const void *data, u32 size, int del)
 {

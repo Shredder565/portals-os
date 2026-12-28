@@ -20,15 +20,16 @@
 #define KIO_APC_NEXT    0x1F0A   /* (u64 out[4]) -> 1: call out[0](out[1..3]), 0: none left */
 #define KIO_WAIT        0x1F0B   /* (n, u64 *handles, all, timeout ms, alertable, handle to signal first or 0) -> WAIT_* */
 #define KIO_JOB         0x1F0C   /* (op, ...): KJ_* */
-#define KIO_CONTEXT     0x1F0D   /* (thread h, set, CONTEXT *) */
+#define KIO_CONTEXT     0x1F0D   /* (thread h, set, CONTEXT *); set | 2: the i386 CONTEXT of a thread of a 32-bit program */
 #define KIO_PROCESS     0x1F0E   /* (kio_process *) -> 0 or a Win32 error */
 #define KIO_HANDLE      0x1F0F   /* (h, mask, value, u32 *old): SetHandleInformation / GetHandleInformation */
 #define KIO_MEMORY      0x1F10   /* (process h, op, address, buffer/size, size/type, prot): KM_* */
 #define KIO_DUP         0x1F11   /* (src process h, h, dst process h, u64 *out, options, access | inherit << 32) */
-#define KIO_OBJECT      0x1F12   /* (h) -> type << 32 | 1 if it is waitable; 0 = no such handle */
+#define KIO_OBJECT      0x1F12   /* (h) -> type << 32 | 1 if it is waitable; | 2 the null device, | 4 a 32-bit process; 0 = no such handle */
 #define KIO_ALERT       0x1F13   /* (op, tid or address, timeout ms): NtAlertThreadByThreadId (0) / NtWaitForAlertByThreadId (1) */
 #define KIO_TIMES       0x1F14   /* (h, u64 out[4]: creation, exit FILETIME, kernel, user 100 ns): a process or thread */
 
+#define KIO_WOW_RAW     0x1F16   /* (1 | 0, 2 = only ask) -> old: C:\PORTALS\SYSTEM as it is for this thread of a 32-bit program (wow.c) */
 #define KIO_NULL        0x1F15   /* () -> handle of the null device (CreateFile "NUL"), 0 */
 
 #define KIO_READ    0

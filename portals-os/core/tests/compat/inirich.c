@@ -16,6 +16,17 @@ static char *file(const char *f, char *b, size_t n) { FILE *h = fopen(f, "rb"); 
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 static INT_PTR CALLBACK page(HWND h, UINT m, WPARAM w, LPARAM l) { (void)h; (void)m; (void)w; (void)l; return 0; }
 
+#ifdef _WIN64
+#define NEG_ -5000000000ll
+#define NEGS L"-5000000000"
+#define HEX_ 0x123456789ll
+#define HEXS L"123456789"
+#else
+#define NEG_ -500000000
+#define NEGS L"-500000000"
+#define HEX_ 0x12345678
+#define HEXS L"12345678"
+#endif
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "sub")) return 42;
@@ -42,7 +53,7 @@ int main(int argc, char **argv)
     CHECK(GetPrivateProfileStringA("a", "b", "none", b, 600, "C:\\no such.ini") == 4 && !strcmp(b, "none"));
     DeleteFileA(f); DeleteFileA("C:\\INIU.INI");
     /* ---- names, formats ---- */
-    wsprintfW(wb, L"%Id %Ix %I64d %I32u %5d|%-4s|%S", (INT_PTR)-5000000000ll, (INT_PTR)0x123456789ll, 1ll << 40, 7u, 42, L"ab", "narrow"); CHECK(!wcscmp(wb, L"-5000000000 123456789 1099511627776 7    42|ab  |narrow"));
+    wsprintfW(wb, L"%Id %Ix %I64d %I32u %5d|%-4s|%S", (INT_PTR)NEG_, (INT_PTR)HEX_, 1ll << 40, 7u, 42, L"ab", "narrow"); CHECK(!wcscmp(wb, NEGS L" " HEXS L" 1099511627776 7    42|ab  |narrow"));
     GetModuleFileNameA(NULL, w, 300); CHECK(CopyFileA(w, "C:\\INIR.TMP", FALSE));
     STARTUPINFOA si = { .cb = sizeof si }; PROCESS_INFORMATION pi; DWORD code = 0; strcpy(b, "\"C:\\INIR.TMP\" sub");
     CHECK(CreateProcessA(NULL, b, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)); WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CHECK(code == 42); DeleteFileA("C:\\INIR.TMP");

@@ -197,20 +197,22 @@ wchar ucase_w(wchar c) { return nls_upper(c); }
 wchar lcase_w(wchar c) { return nls_lower(c); }
 
 /* ==== system information ===================================================== */
+int ldr_large_address(void);                               /* ldr.c: a 32-bit program that may use 4 GB */
+int kproc_wow(khandle h);                                  /* kio.c: 1 = a 32-bit process, 0, or -1: no process */
 typedef struct {
-    u16 arch, reserved; u32 page_size; void *min_addr, *max_addr; u64 cpu_mask;
+    u16 arch, reserved; u32 page_size; void *min_addr, *max_addr; uptr cpu_mask;
     u32 n_cpus, cpu_type, alloc_gran; u16 level, revision;
 } SYSTEM_INFO;
 static void cpuid(u32 leaf, u32 sub, u32 r[4]) { __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub)); }
-static void WINAPI GetSystemInfo(SYSTEM_INFO *si)
+static void WINAPI GetNativeSystemInfo(SYSTEM_INFO *si)
 {
     memset(si, 0, sizeof *si);
     si->arch = 9;                                          /* PROCESSOR_ARCHITECTURE_AMD64 */
     si->page_size = 4096;
     si->min_addr = (void *)0x10000;
-    si->max_addr = (void *)0x7FFFFFFEFFFFull;
+    si->max_addr = (void *)ON64(0x7FFFFFFEFFFFull, (ldr_large_address() ? 0xFFFEFFFFu : 0x7FFEFFFFu));
     si->n_cpus = (u32)sys_proc_info(0);
-    si->cpu_mask = si->n_cpus >= 64 ? ~0ull : (1ull << si->n_cpus) - 1;
+    si->cpu_mask = si->n_cpus >= 8 * sizeof(uptr) ? ~(uptr)0 : ((uptr)1 << si->n_cpus) - 1;
     si->cpu_type = 8664;
     si->alloc_gran = 65536;
     u32 r[4];
@@ -220,6 +222,14 @@ static void WINAPI GetSystemInfo(SYSTEM_INFO *si)
     if (fam == 6 || fam >= 15) model |= ((r[0] >> 16) & 15) << 4;
     si->level = (u16)fam;
     si->revision = (u16)((model << 8) | (r[0] & 15));
+}
+/* what a 32-bit program is told: a 32-bit processor */
+static void WINAPI GetSystemInfo(SYSTEM_INFO *si)
+{
+    GetNativeSystemInfo(si);
+    if (ON64(1, 0)) return;
+    si->arch = 0;                                          /* PROCESSOR_ARCHITECTURE_INTEL */
+    si->cpu_type = 586;
 }
 
 /* KUSER_SHARED_DATA.ProcessorFeatures: what the CPU has and the kernel supports (src/kuser.c). */
@@ -233,23 +243,25 @@ static BOOL WINAPI GlobalMemoryStatusEx(MEMSTATUSEX *m)
     m->total_phys = tot; m->avail_phys = fr;
     m->load = tot ? (u32)((tot - fr) * 100 / tot) : 0;
     m->total_pf = tot; m->avail_pf = fr;
-    m->total_virt = 0x7FFFFFFE0000ull; m->avail_virt = 0x7FFFFFFE0000ull - (tot - fr);
+    m->total_virt = ON64(0x7FFFFFFE0000ull, (ldr_large_address() ? 0xFFFE0000ull : 0x7FFE0000ull));
+    m->avail_virt = m->total_virt - ON64(tot - fr, (tot - fr < 0x10000000 ? tot - fr : 0x10000000));
     m->avail_ext = 0;
     return TRUE;
 }
-typedef struct { u32 len, load; u64 total_phys, avail_phys, total_pf, avail_pf, total_virt, avail_virt; } MEMSTATUS;
+typedef struct { u32 len, load; uptr total_phys, avail_phys, total_pf, avail_pf, total_virt, avail_virt; } MEMSTATUS;
 static void WINAPI GlobalMemoryStatus(MEMSTATUS *m)
 {
     MEMSTATUSEX x; x.len = sizeof x;
     GlobalMemoryStatusEx(&x);
     m->len = sizeof *m; m->load = x.load;
-    m->total_phys = x.total_phys; m->avail_phys = x.avail_phys; m->total_pf = x.total_pf; m->avail_pf = x.avail_pf;
-    m->total_virt = x.total_virt; m->avail_virt = x.avail_virt;
+#define FIT(v) ((v) > ON64(~0ull, 0x7FFFFFFFull) ? ON64(~0ull, 0x7FFFFFFFu) : (uptr)(v))      /* 32-bit programs: at most 2 GB, as they compute with signed numbers */
+    m->total_phys = FIT(x.total_phys); m->avail_phys = FIT(x.avail_phys); m->total_pf = FIT(x.total_pf); m->avail_pf = FIT(x.avail_pf);
+    m->total_virt = FIT(x.total_virt); m->avail_virt = FIT(x.avail_virt);
 }
 static BOOL WINAPI GetPhysicallyInstalledSystemMemory(u64 *kb) { *kb = sys_proc_info(2) * 4; return TRUE; }
 static u32 WINAPI GetActiveProcessorCount(u16 group) { (void)group; return (u32)sys_proc_info(0); }
 static u16 WINAPI GetActiveProcessorGroupCount(void) { return 1; }
-static BOOL WINAPI GetProcessAffinityMask(void *h, u64 *pm, u64 *sm)
+static BOOL WINAPI GetProcessAffinityMask(void *h, uptr *pm, uptr *sm)
 {
     (void)h;
     u64 n = sys_proc_info(0), m = n >= 64 ? ~0ull : (1ull << n) - 1;
@@ -257,9 +269,22 @@ static BOOL WINAPI GetProcessAffinityMask(void *h, u64 *pm, u64 *sm)
     if (sm) *sm = m;
     return TRUE;
 }
-static BOOL WINAPI SetProcessAffinityMask(void *h, u64 m) { (void)h; (void)m; return TRUE; }
-static BOOL WINAPI IsWow64Process(void *h, BOOL *w) { (void)h; *w = FALSE; return TRUE; }
-static BOOL WINAPI IsWow64Process2(void *h, u16 *pm, u16 *nm) { (void)h; if (pm) *pm = 0; if (nm) *nm = 0x8664; return TRUE; }
+static BOOL WINAPI SetProcessAffinityMask(void *h, uptr m) { (void)h; (void)m; return TRUE; }
+static BOOL WINAPI IsWow64Process(khandle h, BOOL *w)
+{
+    int r = kproc_wow(h);
+    if (r < 0 || !w) { set_err(r < 0 ? 6 : ERROR_INVALID_PARAMETER); return FALSE; }
+    *w = r;
+    return TRUE;
+}
+static BOOL WINAPI IsWow64Process2(khandle h, u16 *pm, u16 *nm)
+{
+    int r = kproc_wow(h);
+    if (r < 0) { set_err(6); return FALSE; }
+    if (pm) *pm = r ? 0x14C : 0;                           /* IMAGE_FILE_MACHINE_I386, UNKNOWN: not under WOW64 */
+    if (nm) *nm = 0x8664;
+    return TRUE;
+}
 static BOOL WINAPI GetProductInfo(u32 a, u32 b, u32 c, u32 d, u32 *t) { (void)a; (void)b; (void)c; (void)d; *t = 0x30; return TRUE; }   /* PRODUCT_PROFESSIONAL */
 static BOOL WINAPI GetComputerNameA(char *b, u32 *n)
 {
@@ -382,7 +407,7 @@ static BOOL set_time(const SYSTEMTIME *st, int local)
     u64 ft = 0;
     if (!st || !SystemTimeToFileTime(st, &ft)) { set_err(87); return FALSE; }
     if (local) ft = tz_local_to_utc(ft);
-    u64 e = k32_se_priv(2 /* SEP_SET_TIME */, ft);
+    u64 e = KCALL(k32_se_priv, 2 /* SEP_SET_TIME */, ft);
     if (e) { set_err((u32)e); return FALSE; }
     return TRUE;
 }
@@ -438,7 +463,7 @@ static BOOL WINAPI FlushInstructionCache(void *h, const void *a, size_t n) { (vo
 static size_t WINAPI GetLargePageMinimum(void) { return 0; }
 static BOOL WINAPI GetNumaHighestNodeNumber(u32 *n) { *n = 0; return TRUE; }
 static BOOL WINAPI SetThreadStackGuarantee(u32 *sz) { if (sz) *sz = 0; return TRUE; }
-static void WINAPI GetCurrentThreadStackLimits(u64 *lo, u64 *hi) { *lo = *(u64 *)(teb() + 0x1478); *hi = *(u64 *)(teb() + 0x08); }
+static void WINAPI GetCurrentThreadStackLimits(uptr *lo, uptr *hi) { *lo = TEB_DEALLOC(teb()); *hi = TEB_STACK_BASE(teb()); }
 
 /* ==== SLists (kernel32 names) ======================================================= */
 void *WINAPI RtlInterlockedPushEntrySList(void *h, void *e);
@@ -450,17 +475,17 @@ u16   WINAPI RtlQueryDepthSList(void *h);
 
 /* ==== fiber-local storage (with callbacks, called when a thread ends) =============== */
 #define FLS_SLOTS 128
-#define TEB_FLS(t) (*(u64 **)((t) + 0x17C8))                /* TEB.FlsData */
+#define TEB_FLS(t) (*(uptr **)((t) + ON64(0x17C8, 0xFB4)))                /* TEB.FlsData */
 typedef void (WINAPI *fls_cb)(void *);
 static fls_cb fls_callbacks[FLS_SLOTS];
 static u8 fls_used[FLS_SLOTS];
 static ulock_t fls_lock;
-static u64 *fls_data(int create)
+static uptr *fls_data(int create)
 {
     u8 *t = teb();
     if (!TEB_FLS(t) && create) {
-        u64 *d = proc_alloc(FLS_SLOTS * 8);
-        if (d) memset(d, 0, FLS_SLOTS * 8);
+        uptr *d = proc_alloc(FLS_SLOTS * sizeof *d);
+        if (d) memset(d, 0, FLS_SLOTS * sizeof *d);
         TEB_FLS(t) = d;
     }
     return TEB_FLS(t);
@@ -472,28 +497,28 @@ static DWORD WINAPI FlsAlloc(fls_cb cb)
     for (int i = 1; i < FLS_SLOTS; i++) if (!fls_used[i]) { fls_used[i] = 1; fls_callbacks[i] = cb; r = (DWORD)i; break; }
     uunlock(&fls_lock);
     if (r == 0xFFFFFFFF) set_err(ERROR_NOT_ENOUGH_MEMORY);
-    else { u64 *d = fls_data(1); if (d) d[r] = 0; }
+    else { uptr *d = fls_data(1); if (d) d[r] = 0; }
     return r;
 }
 static void *WINAPI FlsGetValue(DWORD i)
 {
     if (i >= FLS_SLOTS || !fls_used[i]) { set_err(ERROR_INVALID_PARAMETER); return NULL; }
-    u64 *d = fls_data(0);
+    uptr *d = fls_data(0);
     set_err(0);
     return d ? (void *)d[i] : NULL;
 }
 static BOOL WINAPI FlsSetValue(DWORD i, void *v)
 {
     if (i >= FLS_SLOTS || !fls_used[i]) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    u64 *d = fls_data(1);
+    uptr *d = fls_data(1);
     if (!d) { set_err(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    d[i] = (u64)v;
+    d[i] = (uptr)v;
     return TRUE;
 }
 static BOOL WINAPI FlsFree(DWORD i)
 {
     if (i >= FLS_SLOTS || !fls_used[i]) { set_err(ERROR_INVALID_PARAMETER); return FALSE; }
-    u64 *d = fls_data(0);
+    uptr *d = fls_data(0);
     if (d && d[i] && fls_callbacks[i]) { void *v = (void *)d[i]; d[i] = 0; fls_callbacks[i](v); }
     ulock(&fls_lock);
     fls_used[i] = 0; fls_callbacks[i] = NULL;
@@ -503,14 +528,14 @@ static BOOL WINAPI FlsFree(DWORD i)
 /* the end of a thread (ldr.c) or of the process: run the callbacks of the values set */
 void fls_free_data(void *data)                             /* a fiber is deleted (pool.c) */
 {
-    u64 *d = data;
+    uptr *d = data;
     for (int i = 1; i < FLS_SLOTS; i++)
         if (fls_used[i] && d[i] && fls_callbacks[i]) { void *v = (void *)d[i]; d[i] = 0; fls_callbacks[i](v); }
     proc_free(d);
 }
 void fls_thread_exit(void)
 {
-    u64 *d = fls_data(0);
+    uptr *d = fls_data(0);
     if (!d) return;
     for (int i = 1; i < FLS_SLOTS; i++)
         if (fls_used[i] && d[i] && fls_callbacks[i]) { void *v = (void *)d[i]; d[i] = 0; fls_callbacks[i](v); }
@@ -588,6 +613,11 @@ static const struct { u32 id; const char *msg; } sys_msgs[] = {
     { 10065, "A socket operation was attempted to an unreachable host." },
     { 10093, "Either the application has not called WSAStartup, or WSAStartup failed." },
     { 11001, "No such host is known." }, { 11004, "The requested name is valid, but no data of the requested type was found." },
+    /* HRESULTs of the kinds programs show or log: general, COM, certificates and signatures */
+    { 0x80004001, "Not implemented" }, { 0x80004002, "No such interface supported" }, { 0x80004003, "Invalid pointer" }, { 0x80004004, "Operation aborted" }, { 0x80004005, "Unspecified error" },
+    { 0x8000FFFF, "Catastrophic failure" }, { 0x80040154, "Class not registered" }, { 0x800401F0, "CoInitialize has not been called." }, { 0x800401F3, "Invalid class string" }, { 0x80010106, "Cannot change thread mode after it is set." },
+    { 0x80020005, "Type mismatch." }, { 0x80020006, "Unknown name." }, { 0x80020009, "Exception occurred." }, { 0x80091005, "The message type is not valid." }, { 0x80092004, "The object or property was not found." }, { 0x80092009, "The requested object was not found." },
+    { 0x800B0100, "The file has no signature." }, { 0x800B0101, "A certificate is outside its validity period." }, { 0x800B0109, "The certificate chain ends in a root certificate that is not trusted." }, { 0x800B010F, "The name in the certificate does not match the name asked for." },
 };
 static const char *sys_message(u32 id)
 {
@@ -617,20 +647,20 @@ static void db_put(dbuf *d, const char *s, size_t n)
 #define FM_FROM_HMODULE    0x800
 #define FM_FROM_SYSTEM     0x1000
 #define FM_ARGUMENT_ARRAY  0x2000
-static u64 fm_arg(va_list *ap, const u64 *arr, int idx, int array)
+static uptr fm_arg(va_list *ap, const uptr *arr, int idx, int array)
 {
     if (array) return arr[idx - 1];
     /* va_list: the arguments are taken in order of the inserts' numbers */
     va_list c;
     va_copy(c, *ap);
-    u64 v = 0;
-    for (int i = 0; i < idx; i++) v = va_arg(c, u64);
+    uptr v = 0;
+    for (int i = 0; i < idx; i++) v = va_arg(c, uptr);
     va_end(c);
     return v;
 }
 
 /* Format src (UTF-8) into d; wide: inserts are wide strings by default. */
-static int fm_format(const char *src, u32 flags, va_list *ap, const u64 *arr, int wide, dbuf *d)
+static int fm_format(const char *src, u32 flags, va_list *ap, const uptr *arr, int wide, dbuf *d)
 {
     int width = flags & 0xFF;
     size_t line_start = 0;
@@ -663,6 +693,7 @@ static int fm_format(const char *src, u32 flags, va_list *ap, const u64 *arr, in
                 }
                 fmt_snprintf(f, sizeof f, "%%%s", spec);
                 u64 v = fm_arg(ap, arr, idx, arr != NULL);
+                if (sizeof(uptr) == 4 && (strstr(spec, "I64") || strstr(spec, "ll") || strchr("feg", conv))) v = (u32)v | (u64)fm_arg(ap, arr, idx + 1, arr != NULL) << 32;      /* 32-bit callers: two places */
                 char t[512];
                 int n;
                 if (strchr(spec, 'f') || strchr(spec, 'e') || strchr(spec, 'g')) { double dv; memcpy(&dv, &v, 8); n = fmt_snprintf(t, sizeof t, f, dv); }
@@ -717,7 +748,7 @@ static u32 format_message(u32 flags, const void *src, u32 id, void *out, u32 siz
         }
     }
     dbuf d = { NULL, 0, 0 };
-    const u64 *arr = (flags & FM_ARGUMENT_ARRAY) ? (const u64 *)ap : NULL;
+    const uptr *arr = (flags & FM_ARGUMENT_ARRAY) ? (const uptr *)ap : NULL;
     if (fm_format(text, flags, arr ? NULL : ap, arr, wide, &d) < 0) { proc_free(conv); proc_free(d.b); set_err(ERROR_INVALID_PARAMETER); return 0; }
     if (!(flags & FM_FROM_STRING) && !(flags & 0xFF)) db_put(&d, "\r\n", 2);   /* system messages end with CR LF */
     proc_free(conv);
@@ -878,7 +909,7 @@ static u32 WINAPI GetPriorityClass(void *h) { return h == (void *)~0ull ? prio_c
 static BOOL WINAPI SetPriorityClass(void *h, u32 c)
 {
     if (c != 0x20 && c != 0x40 && c != 0x80 && c != 0x100 && c != 0x4000 && c != 0x8000 && c != 0x100000 && c != 0x200000) { set_err(87); return FALSE; }
-    if (c == 0x100 && k32_se_priv(4 /* SEP_HELD */, 14)) c = 0x80;            /* no SeIncreaseBasePriorityPrivilege: HIGH_PRIORITY_CLASS */
+    if (c == 0x100 && KCALL(k32_se_priv, 4 /* SEP_HELD */, 14)) c = 0x80;            /* no SeIncreaseBasePriorityPrivilege: HIGH_PRIORITY_CLASS */
     if (h == (void *)~0ull && c < 0x100000) prio_class = c;
     return TRUE;
 }
@@ -893,19 +924,19 @@ static u32 WINAPI SetThreadExecutionState(u32 f) { (void)f; return 0x80000000u; 
 static long WINAPI SetThreadDescription(void *h, const wchar *d) { (void)h; (void)d; return 0; }
 static long WINAPI GetThreadDescription(void *h, wchar **d) { (void)h; *d = proc_alloc(2); if (*d) **d = 0; return 0; }
 static BOOL WINAPI GetProcessHandleCount(void *h, u32 *n) { (void)h; *n = 16; return TRUE; }
-static BOOL WINAPI GetProcessWorkingSetSize(void *h, u64 *mn, u64 *mx) { (void)h; *mn = 0x32000; *mx = 0x159000; return TRUE; }
-static BOOL WINAPI SetProcessWorkingSetSize(void *h, u64 mn, u64 mx) { (void)h; (void)mn; (void)mx; return TRUE; }
+static BOOL WINAPI GetProcessWorkingSetSize(void *h, uptr *mn, uptr *mx) { (void)h; *mn = 0x32000; *mx = 0x159000; return TRUE; }
+static BOOL WINAPI SetProcessWorkingSetSize(void *h, uptr mn, uptr mx) { (void)h; (void)mn; (void)mx; return TRUE; }
 static BOOL WINAPI GetProcessPriorityBoost(void *h, BOOL *d) { (void)h; *d = FALSE; return TRUE; }
 static BOOL WINAPI SetProcessPriorityBoost(void *h, BOOL d) { (void)h; (void)d; return TRUE; }
 
-typedef struct { u64 ProcessorMask; u32 Relationship, pad; u8 data[16]; } SLPI;
+typedef struct { uptr ProcessorMask; u32 Relationship; PAD64(pad) union { u8 data[16]; u64 align; }; } SLPI;
 static BOOL WINAPI GetLogicalProcessorInformation(SLPI *buf, u32 *len)
 {
     u32 n = (u32)sys_proc_info(0), need = (n + 1) * (u32)sizeof(SLPI);
     if (!buf || *len < need) { *len = need; set_err(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memset(buf, 0, need);
-    for (u32 i = 0; i < n; i++) { buf[i].ProcessorMask = 1ull << i; buf[i].Relationship = 0; }   /* RelationProcessorCore */
-    buf[n].ProcessorMask = n >= 64 ? ~0ull : (1ull << n) - 1; buf[n].Relationship = 3;          /* RelationProcessorPackage */
+    for (u32 i = 0; i < n; i++) { buf[i].ProcessorMask = (uptr)1 << i; buf[i].Relationship = 0; }   /* RelationProcessorCore */
+    buf[n].ProcessorMask = n >= 8 * sizeof(uptr) ? ~(uptr)0 : ((uptr)1 << n) - 1; buf[n].Relationship = 3;          /* RelationProcessorPackage */
     *len = need;
     return TRUE;
 }
@@ -914,7 +945,7 @@ static BOOL WINAPI GetLogicalProcessorInformation(SLPI *buf, u32 *len)
 #define E(f) { #f, (void *)f }
 const export_t k32x_exports[] = {
     E(MultiByteToWideChar), E(WideCharToMultiByte), E(GetACP), E(GetOEMCP), E(IsValidCodePage), E(GetCPInfo),
-    E(GetCPInfoExA), E(GetCPInfoExW), E(GetSystemInfo), { "GetNativeSystemInfo", (void *)GetSystemInfo },
+    E(GetCPInfoExA), E(GetCPInfoExW), E(GetSystemInfo), E(GetNativeSystemInfo),
     E(IsProcessorFeaturePresent), E(GlobalMemoryStatusEx), E(GlobalMemoryStatus), E(GetPhysicallyInstalledSystemMemory),
     E(GetActiveProcessorCount), { "GetMaximumProcessorCount", (void *)GetActiveProcessorCount }, E(GetActiveProcessorGroupCount),
     { "GetMaximumProcessorGroupCount", (void *)GetActiveProcessorGroupCount }, E(GetProcessAffinityMask),

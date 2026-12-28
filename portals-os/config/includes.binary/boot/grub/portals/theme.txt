@@ -1,0 +1,40 @@
+# The start menu of the Portals ISO (UEFI). Pictures and fonts: tools/mkbootmenu.sh
+desktop-image: "background.png"
+desktop-image-scale-method: "crop"
+desktop-color: "#1A110C"
+title-text: ""
+message-font: "Portals Regular 16"
+message-color: "#F5C9A0"
+terminal-font: "Portals Regular 16"
+terminal-box: "select_*.png"
+
++ boot_menu {
+	left = 50%-280
+	width = 560
+	top = 44%
+	height = 44%
+	item_font = "Portals Regular 22"
+	selected_item_font = "Portals Regular 22"
+	item_color = "#D9C2AC"
+	selected_item_color = "#FFFFFF"
+	icon_width = 28
+	icon_height = 28
+	item_icon_space = 14
+	item_height = 30
+	item_padding = 0
+	item_spacing = 28
+	item_pixmap_style = "item_*.png"
+	selected_item_pixmap_style = "select_*.png"
+	scrollbar = false
+}
+
++ label {
+	left = 0
+	width = 100%
+	top = 100%-52
+	height = 24
+	align = "center"
+	font = "Portals Regular 16"
+	color = "#B59A84"
+	text = "Up and Down: choose     Enter: start"
+}

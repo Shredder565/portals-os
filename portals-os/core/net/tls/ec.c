@@ -40,16 +40,14 @@ static u64 sub_n(u64 *r, const u64 *a, const u64 *b, int n)  /* returns borrow *
 {
     u64 br = 0;
     for (int i = 0; i < n; i++) {
-        u128 d = (u128)a[i] - b[i] - br;
-        r[i] = (u64)d;
-        br = (u64)(d >> 64) & 1;
+        r[i] = sbb64(a[i], b[i], &br);
     }
     return br;
 }
 static u64 add_n(u64 *r, const u64 *a, const u64 *b, int n)
 {
     u64 c = 0;
-    for (int i = 0; i < n; i++) { u128 s = (u128)a[i] + b[i] + c; r[i] = (u64)s; c = (u64)(s >> 64); }
+    for (int i = 0; i < n; i++) r[i] = adc64(a[i], b[i], &c);
     return c;
 }
 static void csel(u64 *r, const u64 *a, const u64 *b, int n, u64 mask)   /* mask ? a : b */
@@ -84,12 +82,15 @@ static void mf_mul(const mfield *f, u64 *r, const u64 *a, const u64 *b)
     u64 t[ECL + 2] = { 0 };
     for (int i = 0; i < n; i++) {
         u64 c = 0;
-        for (int j = 0; j < n; j++) { u128 s = (u128)a[j] * b[i] + t[j] + c; t[j] = (u64)s; c = (u64)(s >> 64); }
-        u128 s = (u128)t[n] + c; t[n] = (u64)s; t[n + 1] = (u64)(s >> 64);
+        for (int j = 0; j < n; j++) t[j] = mac64(a[j], b[i], t[j], &c);
+        u64 top = 0;
+        t[n] = adc64(t[n], c, &top); t[n + 1] = top;
         u64 m = t[0] * f->m0;
-        s = (u128)m * f->p[0] + t[0]; c = (u64)(s >> 64);
-        for (int j = 1; j < n; j++) { s = (u128)m * f->p[j] + t[j] + c; t[j - 1] = (u64)s; c = (u64)(s >> 64); }
-        s = (u128)t[n] + c; t[n - 1] = (u64)s; t[n] = t[n + 1] + (u64)(s >> 64);
+        c = 0;
+        mac64(m, f->p[0], t[0], &c);
+        for (int j = 1; j < n; j++) t[j - 1] = mac64(m, f->p[j], t[j], &c);
+        top = 0;
+        t[n - 1] = adc64(t[n], c, &top); t[n] = t[n + 1] + top;
     }
     mf_reduce_final(f, r, t, t[n]);
 }

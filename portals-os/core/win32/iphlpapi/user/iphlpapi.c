@@ -19,11 +19,11 @@ typedef struct ip_addr_string { struct ip_addr_string *Next; char IpAddress[16];
 typedef struct ip_adapter_info {
     struct ip_adapter_info *Next; DWORD ComboIndex; char AdapterName[260]; char Description[132]; DWORD AddressLength; u8 Address[8];
     DWORD Index, Type, DhcpEnabled; IP_ADDR_STRING_ *CurrentIpAddress; IP_ADDR_STRING_ IpAddressList, GatewayList, DhcpServer;
-    BOOL HaveWins; IP_ADDR_STRING_ PrimaryWinsServer, SecondaryWinsServer; long long LeaseObtained, LeaseExpires;
+    BOOL HaveWins; IP_ADDR_STRING_ PrimaryWinsServer, SecondaryWinsServer; sptr LeaseObtained, LeaseExpires;              /* time_t */
 } IP_ADAPTER_INFO_;
 
 static void ip_str(u32 ip, char *out) { fmt_snprintf(out, 16, "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255); }
-static int list(iphlp_if *ifs) { long long n = (long long)NtIphlp((u64)IPH_LIST, (u64)ifs, 16); return n < 0 ? 0 : n > 16 ? 16 : (int)n; }
+static int list(iphlp_if *ifs) { long long n = (long long)KCALL(NtIphlp, KA(IPH_LIST), KA(ifs), 16); return n < 0 ? 0 : n > 16 ? 16 : (int)n; }
 
 static DWORD WINAPI GetAdaptersInfo(IP_ADAPTER_INFO_ *out, DWORD *size)
 {
@@ -82,11 +82,11 @@ static DWORD WINAPI GetBestInterface(DWORD dest, DWORD *idx)
     return 1231;                                           /* ERROR_NETWORK_UNREACHABLE */
 }
 typedef struct { DWORD Index; wchar Name[128]; } IP_ADAPTER_INDEX_MAP_;
-static DWORD WINAPI IpRenewAddress(const IP_ADAPTER_INDEX_MAP_ *a) { return NtIphlp((u64)IPH_RENEW, (u64)(a ? a->Index : 0), 0) ? 0 : 2; }
+static DWORD WINAPI IpRenewAddress(const IP_ADAPTER_INDEX_MAP_ *a) { return KCALL(NtIphlp, KA(IPH_RENEW), KA((a ? a->Index : 0)), 0) ? 0 : 2; }
 static DWORD WINAPI IpReleaseAddress(const IP_ADAPTER_INDEX_MAP_ *a) { (void)a; return 50; }
 /* private: the interfaces as the kernel lists them, and "is the network up" for the tray */
-static int WINAPI PortalsNetworkList(iphlp_if *out, int max) { long long n = (long long)NtIphlp((u64)IPH_LIST, (u64)out, (u64)(max < 0 ? 0 : max)); return n < 0 ? 0 : (int)n; }
-static int WINAPI PortalsNetworkRenew(DWORD ifindex) { return (int)NtIphlp((u64)IPH_RENEW, (u64)ifindex, 0); }
+static int WINAPI PortalsNetworkList(iphlp_if *out, int max) { long long n = (long long)KCALL(NtIphlp, KA(IPH_LIST), KA(out), KA((max < 0 ? 0 : max))); return n < 0 ? 0 : (int)n; }
+static int WINAPI PortalsNetworkRenew(DWORD ifindex) { return (int)KCALL(NtIphlp, KA(IPH_RENEW), KA(ifindex), 0); }
 static int WINAPI PortalsNetworkUp(void)
 {
     iphlp_if ifs[16];

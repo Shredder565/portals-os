@@ -4,11 +4,15 @@
 #include "core.h"
 
 typedef struct image image_t;
-typedef struct { u64 base, size, entry, stack_reserve; } image_info;
+typedef struct { u64 base, size, entry, stack_reserve; int is32, large; } image_info;    /* large: LARGE_ADDRESS_AWARE */
 
 int  image_open(const char *path, const u8 *mem, u64 size, image_t **out);   /* 0 or a Win32 error; mem NULL: the file */
 void image_close(image_t *im);
-int  image_map(process_t *p, image_t *im, int is_exe, image_info *ii);       /* 0 or a Win32 error */
+#define IMAGE_IS_EXE   1                     /* a program, not a DLL */
+#define IMAGE_FIXED    2                     /* at its preferred address if it is free, whatever it allows */
+#define IMAGE_ANY_KIND 4                     /* also a 32-bit file in a 64-bit process and the other way round: for its resources */
+int  image_map(process_t *p, image_t *im, int flags, image_info *ii);        /* 0 or a Win32 error */
+int  image_is32(image_t *im);
 struct image_view *image_view_take(process_t *p, u64 base);
 void image_view_put(struct image_view *v);
 void image_exit(process_t *p);

@@ -71,7 +71,7 @@
 #define API_WRITE_DATA 4
 #define API_SEND_REQUEST 5
 
-typedef void (WINAPI *status_cb)(void *h, u64 ctx, u32 status, void *info, u32 len);
+typedef void (WINAPI *status_cb)(void *h, uptr ctx, u32 status, void *info, u32 len);
 
 enum { H_SESSION = 1, H_CONNECT, H_REQUEST };
 enum { R_NEW, R_SENT, R_HEADERS, R_ERROR };
@@ -412,7 +412,7 @@ static BOOL start_async(whandle *r, int api, void *buf, u32 len)
     return TRUE;
 }
 
-static BOOL WINAPI WinHttpSendRequest(void *h, const wchar *headers, u32 hlen, void *opt, u32 olen, u32 total, u64 ctx)
+static BOOL WINAPI WinHttpSendRequest(void *h, const wchar *headers, u32 hlen, void *opt, u32 olen, u32 total, uptr ctx)
 {
     whandle *r = get(h, H_REQUEST);
     if (!r) return FALSE;
@@ -771,7 +771,7 @@ static BOOL WINAPI WinHttpSetTimeouts(void *h, int resolve, int connect, int sen
     return TRUE;
 }
 
-static void *WINAPI WinHttpSetStatusCallback(void *h, status_cb cb, u32 flags, u64 reserved)
+static void *WINAPI WinHttpSetStatusCallback(void *h, status_cb cb, u32 flags, uptr reserved)
 {
     (void)reserved;
     whandle *w = get(h, 0);

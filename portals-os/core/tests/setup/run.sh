@@ -23,7 +23,7 @@ for t in qemu-system-x86_64 mformat mcopy mkntfs ntfs-3g parted fsck.fat x86_64-
 [ -f "$O/apps/portals-setup.exe" ] && [ -f "$O/system/portalsboot.efi" ] || { echo "FAIL setup: portals-setup.exe or portalsboot.efi not in $O (run ./build.sh)"; exit 1; }
 x86_64-w64-mingw32-gcc -O2 -s -Wall -Wextra -o "$W/suprobe.exe" "$here/apps/suprobe.c" || exit 1
 # the installation stick: what build.sh puts on portals-core.img, starting the desktop
-mb=$(( $(du -scm "$O/apps" "$O/system" "$O/fonts" "$O/BOOTX64.EFI" 2>/dev/null | tail -1 | cut -f1) * 5 / 4 + 16 ))
+mb=$(( $(du -scm "$O/apps" "$O/system" "$O/fonts" "$O/syswow64" "$O/BOOTX64.EFI" 2>/dev/null | tail -1 | cut -f1) * 5 / 4 + 16 ))
 [ $mb -lt 64 ] && mb=64                              # FAT32 needs 65525 clusters
 rm -f "$W/stick.fat"; truncate -s ${mb}M "$W/stick.fat"
 export MTOOLS_SKIP_CHECK=1
@@ -32,6 +32,7 @@ mcopy -i "$W/stick.fat" "$O/BOOTX64.EFI" ::/EFI/BOOT/ &&
 mcopy -i "$W/stick.fat" $(find "$O/apps" -maxdepth 1 -type f) "$W/suprobe.exe" ::/PORTALS/APPS/ &&
 mcopy -i "$W/stick.fat" $(find "$O/system" -maxdepth 1 -type f) ::/PORTALS/SYSTEM/ || { echo "FAIL setup: making the stick"; exit 1; }
 [ -d "$O/fonts" ] && mcopy -i "$W/stick.fat" "$O"/fonts/* ::/PORTALS/FONTS/
+[ -d "$O/syswow64" ] && mmd -i "$W/stick.fat" ::/PORTALS/SYSWOW64 && mcopy -i "$W/stick.fat" "$O"/syswow64/* ::/PORTALS/SYSWOW64/       # for 32-bit programs
 printf 'desktop\r\n' > "$W/STARTUP.TXT"; mcopy -i "$W/stick.fat" "$W/STARTUP.TXT" ::/PORTALS/
 python3 "$core/tools/mkgpt.py" "$W/stick.img" "$W/stick.fat"; rm -f "$W/stick.fat"
 echo "== installation stick: $(stat -c %s "$W/stick.img") bytes"

@@ -401,7 +401,7 @@ static void do_pass(engine *e)
     const u32 nev = e->nev;
     e->evs = NULL; e->nev = e->capev = 0;
     uunlock(&e->lk);
-    u64 w = XaSndWrite(e->h, (u64)e->a, (u64)n * ch * 4, 100, 0, 0);
+    u64 w = KCALL(XaSndWrite, e->h, KA(e->a), KA(n) * ch * 4, 100, 0, 0);
     if (w != (u64)-1) e->written += w;
     for (u32 i = 0; i < nev; i++) {
         voice *v = ev[i].v;
@@ -422,7 +422,7 @@ static u32 WINAPI engine_thread(void *arg)
     while (!e->quit) {
         snd_pos p;
         memset(&p, 0, sizeof p);
-        XaSndPos(e->h, (u64)&p, 0, 0, 0, 0);
+        KCALL(XaSndPos, e->h, KA(&p), 0, 0, 0, 0);
         if (p.underruns != e->last_under) { e->last_under = p.underruns; e->glitches++; }
         if (e->stopped || e->written >= p.consumed + lead) { m_wait(e->ev, 10); continue; }
         ulock(&e->pass);
@@ -901,7 +901,7 @@ static HRESULT create_master(engine *e, voice **out, u32 ch, u32 rate, u32 flags
     if (e->thread) { if (on_engine_thread(e)) return XAUDIO2_E_INVALID_CALL; engine_stop_stream(e); }      /* the last one was destroyed by a callback */
     snd_info in;
     memset(&in, 0, sizeof in);
-    XaSndInfo((u64)&in, 0, 0, 0, 0, 0);
+    KCALL(XaSndInfo, KA(&in), 0, 0, 0, 0, 0);
     if (!in.present) { m_log("[xaudio2] no sound card\n"); return E_NOTFOUND_; }
     if (!ch) ch = 2;
     if (!rate) rate = in.rate ? in.rate : 48000;
@@ -912,10 +912,10 @@ static HRESULT create_master(engine *e, voice **out, u32 ch, u32 rate, u32 flags
     HRESULT hr = chain ? set_chain(v, chain) : S_OK;
     if (hr == S_OK && v->outch != v->ch) hr = E_INVALIDARG;
     snd_fmt sf = { rate, (u16)ch, 32, 1, (u16)(ch * 4) };
-    if (hr == S_OK && (XaSndOpen(0, (u64)&sf, 10 * LEAD_QUANTA * 4, (u64)&e->h, 0, 0) || !e->h)) { e->h = 0; hr = XAUDIO2_E_DEVICE_INVALIDATED; }
+    if (hr == S_OK && (KCALL(XaSndOpen, 0, KA(&sf), 10 * LEAD_QUANTA * 4, KA(&e->h), 0, 0) || !e->h)) { e->h = 0; hr = XAUDIO2_E_DEVICE_INVALIDATED; }
     if (FAILED(hr)) { free_voice(v); return hr; }
     e->ev = m_event(0);
-    XaSndCtl(e->h, SNDCTL_SETEVENT, (u64)e->ev, 0, 0, 0);
+    KCALL(XaSndCtl, e->h, SNDCTL_SETEVENT, KA(e->ev), 0, 0, 0);
     link_voice(e, v);
     e->master = v; e->quit = 0; e->stopped = 0; e->written = 0; e->last_under = 0;
     e->thread = m_thread(engine_thread, e, 15);
@@ -959,7 +959,7 @@ static HRESULT WINAPI e_devcount(engine *e, u32 *n)
     if (!n) return E_POINTER;
     snd_info in;
     memset(&in, 0, sizeof in);
-    XaSndInfo((u64)&in, 0, 0, 0, 0, 0);
+    KCALL(XaSndInfo, KA(&in), 0, 0, 0, 0, 0);
     *n = in.present != 0;
     return S_OK;
 }
@@ -968,7 +968,7 @@ static HRESULT WINAPI e_devinfo(engine *e, u32 i, XDEVICE *d)
     (void)e;
     snd_info in;
     memset(&in, 0, sizeof in);
-    XaSndInfo((u64)&in, 0, 0, 0, 0, 0);
+    KCALL(XaSndInfo, KA(&in), 0, 0, 0, 0, 0);
     if (!d || i || !in.present) return E_INVALIDARG;
     memset(d, 0, sizeof *d);
     char nm[80];

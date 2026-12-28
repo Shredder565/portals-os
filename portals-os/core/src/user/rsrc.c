@@ -20,10 +20,10 @@
 #include "user.h"
 
 typedef int BOOL;
-typedef long long LONG_PTR;
+typedef sptr LONG_PTR;
 #define TRUE 1
 #define FALSE 0
-#define IS_INTRES(p) (((u64)(p) >> 16) == 0)
+#define IS_INTRES(p) (((uptr)(p) >> 16) == 0)
 #define ERROR_RESOURCE_DATA_NOT_FOUND 1812
 #define ERROR_RESOURCE_TYPE_NOT_FOUND 1813
 #define ERROR_RESOURCE_NAME_NOT_FOUND 1814
@@ -40,7 +40,7 @@ typedef struct { u32 rva, size, codepage, reserved; } RDATA;
 /* the module's base and its resource directory (NULL if it has none) */
 static u8 *res_root(void *module, u8 **base, u32 *size)
 {
-    u8 *b = (u8 *)((u64)(module ? module : GetModuleHandleW(NULL)) & ~3ull);
+    u8 *b = (u8 *)((uptr)(module ? module : GetModuleHandleW(NULL)) & ~3ull);
     *base = b;
     if (!b || b[0] != 'M' || b[1] != 'Z') return NULL;
     u8 *nt = b + *(u32 *)(b + 0x3C);
@@ -81,7 +81,7 @@ static const RENT *dir_find(const u8 *root, const RDIR *d, const wchar *name)
     const RENT *e = (const RENT *)(d + 1);
     name = norm(name);
     if (IS_INTRES(name)) {
-        for (u32 i = d->n_named; i < (u32)d->n_named + d->n_id; i++) if (e[i].name == (u32)(u64)name) return &e[i];
+        for (u32 i = d->n_named; i < (u32)d->n_named + d->n_id; i++) if (e[i].name == (u32)(uptr)name) return &e[i];
     } else {
         for (u32 i = 0; i < d->n_named; i++) if ((e[i].name & 0x80000000u) && name_eq(root, e[i].name & 0x7FFFFFFF, name)) return &e[i];
     }
@@ -126,7 +126,7 @@ const void *rsrc_find(void *module, const wchar *type, const wchar *name, u16 la
     const RDATA *d = find_entry(module, type, name, lang, &err);
     if (!d) return NULL;
     if (size) *size = d->size;
-    return (u8 *)((u64)(module ? module : GetModuleHandleW(NULL)) & ~3ull) + d->rva;
+    return (u8 *)((uptr)(module ? module : GetModuleHandleW(NULL)) & ~3ull) + d->rva;
 }
 
 /* ---- kernel32 ----------------------------------------------------------------- */
@@ -154,7 +154,7 @@ static void *WINAPI FindResourceA(void *module, const char *name, const char *ty
 static void *WINAPI LoadResource(void *module, void *res)
 {
     if (!res) { set_err(ERROR_INVALID_HANDLE); return NULL; }
-    return (u8 *)((u64)(module ? module : GetModuleHandleW(NULL)) & ~3ull) + ((RDATA *)res)->rva;
+    return (u8 *)((uptr)(module ? module : GetModuleHandleW(NULL)) & ~3ull) + ((RDATA *)res)->rva;
 }
 static void *WINAPI LockResource(void *h) { return h; }
 static u32 WINAPI SizeofResource(void *module, void *res) { (void)module; if (!res) { set_err(ERROR_INVALID_HANDLE); return 0; } return ((RDATA *)res)->size; }

@@ -17,6 +17,7 @@
  * Streams other than the console go through msvcrt.c's fwrite/fgetc (looked
  * up by name), so they follow whatever FILE support msvcrt.c has.
  */
+#define CRT_SOURCE
 #include "user.h"
 
 #define EOF (-1)
@@ -123,7 +124,7 @@ static int WINAPI crt__get_pgmptr(char **p) { init_pgm(); *p = pgmptr; return 0;
 static int WINAPI crt__get_wpgmptr(wchar **p) { init_pgm(); *p = wpgmptr; return 0; }
 static int WINAPI crt__set_errno(int e) { set_errno(e); return 0; }
 static int WINAPI crt__get_errno(int *e) { *e = TEB_ERRNO(teb()); return 0; }
-static u32 *WINAPI crt___doserrno(void) { return (u32 *)(teb() + 0x68); }   /* the Win32 last error */
+static u32 *WINAPI crt___doserrno(void) { return (u32 *)(teb() + ON64(0x68, 0x34)); }   /* the Win32 last error */
 static int WINAPI crt__get_doserrno(u32 *e) { *e = TEB_LAST_ERROR(teb()); return 0; }
 static int WINAPI crt__set_doserrno(u32 e) { TEB_LAST_ERROR(teb()) = e; return 0; }
 static u32 WINAPI crt___threadid(void) { return current_tid_u(); }
@@ -136,7 +137,7 @@ static int WINAPI crt__callnewh(size_t n) { if (!new_handler) return 0; return (
 static int new_mode;
 static int WINAPI crt__set_new_mode(int m) { int o = new_mode; new_mode = m; return o; }
 static int WINAPI crt__query_new_mode(void) { return new_mode; }
-static void WINAPI crt__invalid_parameter(const wchar *e, const wchar *f, const wchar *file, u32 line, u64 r)
+static void WINAPI crt__invalid_parameter(const wchar *e, const wchar *f, const wchar *file, u32 line, uptr r)
 {
     (void)e; (void)f; (void)file; (void)line; (void)r;
     proc_flush_stdout();
@@ -144,7 +145,7 @@ static void WINAPI crt__invalid_parameter(const wchar *e, const wchar *f, const 
     cur->exiting = 1;
     sys_exit_process(0xC0000417u);                         /* STATUS_INVALID_CRUNTIME_PARAMETER */
 }
-static void WINAPI crt__invoke_watson(const wchar *e, const wchar *f, const wchar *file, u32 line, u64 r) { crt__invalid_parameter(e, f, file, line, r); }
+static void WINAPI crt__invoke_watson(const wchar *e, const wchar *f, const wchar *file, u32 line, uptr r) { crt__invalid_parameter(e, f, file, line, r); }
 static void WINAPI crt__assert(const char *msg, const char *file, unsigned line)
 {
     proc_flush_stdout();
@@ -552,10 +553,21 @@ static int WINAPI crt___stdio_common_vswprintf_p(u64 opt, wchar *b, size_t n, co
     for (; fmt[len]; len++) if (fmt[len] == '%') { size_t k = len + 1; while (fmt[k] >= '0' && fmt[k] <= '9') k++; if (fmt[k] == '$' && k > len + 1) pos = 1; }
     if (!pos) return crt___stdio_common_vswprintf(opt | 2, b, n, fmt, loc, ap);
     wchar *f = proc_alloc((len + 1) * 2);
-    u64 *slot = proc_alloc(100 * 8);
+    uptr *slot = proc_alloc(200 * sizeof *slot);
     int ns = 0, r = -1;
     size_t o = 0;
-    const u64 *arg = (const u64 *)ap;
+    const uptr *arg = (const uptr *)ap;
+    u8 wide[102] = { 0 };                                  /* 32-bit code: arguments that take two places */
+    u16 at[102];
+    if (sizeof(uptr) == 4) for (size_t i = 0; i + 1 < len; i++) if (fmt[i] == '%') {
+        u32 v = 0;
+        for (i++; fmt[i] >= '0' && fmt[i] <= '9' && v < 1000; i++) v = v * 10 + (u32)(fmt[i] - '0');
+        while (fmt[i] && fmt[i] < 128 && strchr("-+ #0123456789.*'$hlLwIqjzt", (char)fmt[i])) { if (fmt[i] == 'q' || fmt[i] == 'j' || (fmt[i] == 'l' && fmt[i + 1] == 'l') || (fmt[i] == 'I' && fmt[i + 1] == '6')) wide[v <= 100 ? v : 101] = 1; i++; }
+        if (fmt[i] && fmt[i] < 128 && strchr("eEfFgGaA", (char)fmt[i])) wide[v <= 100 ? v : 101] = 1;
+    }
+    at[0] = at[1] = 0;
+    for (int i = 2; i < 102; i++) at[i] = (u16)(at[i - 1] + 1 + wide[i - 1]);
+#define PUT_ARG(n) do { slot[ns++] = arg[at[n]]; if (wide[n]) slot[ns++] = arg[at[n] + 1]; } while (0)
     if (f && slot) {
         for (size_t i = 0; i < len; ) {
             if (fmt[i] != '%') { f[o++] = fmt[i++]; continue; }
@@ -564,13 +576,13 @@ static int WINAPI crt___stdio_common_vswprintf_p(u64 opt, wchar *b, size_t n, co
             u32 v = 0;
             size_t k = i;
             while (fmt[k] >= '0' && fmt[k] <= '9' && v < 1000) v = v * 10 + (u32)(fmt[k++] - '0');
-            if (fmt[k] != '$' || !v || v > 100 || ns >= 98) goto bad;       /* numbered and plain directives do not mix */
+            if (fmt[k] != '$' || !v || v > 100 || ns >= 196) goto bad;       /* numbered and plain directives do not mix */
             i = k + 1;
             while (fmt[i] && strchr("-+ #0123456789.*'", (char)fmt[i]) && fmt[i] < 128) {          /* "*3$": a width that is an argument */
                 f[o++] = fmt[i];
-                if (fmt[i++] == '*') { u32 w = 0; while (fmt[i] >= '0' && fmt[i] <= '9' && w < 1000) w = w * 10 + (u32)(fmt[i++] - '0'); if (fmt[i++] != '$' || !w || w > 100 || ns >= 98) goto bad; slot[ns++] = arg[w - 1]; }
+                if (fmt[i++] == '*') { u32 w = 0; while (fmt[i] >= '0' && fmt[i] <= '9' && w < 1000) w = w * 10 + (u32)(fmt[i++] - '0'); if (fmt[i++] != '$' || !w || w > 100 || ns >= 196) goto bad; PUT_ARG(w); }
             }
-            slot[ns++] = arg[v - 1];
+            PUT_ARG(v);
         }
         f[o] = 0;
         r = crt___stdio_common_vswprintf(opt | 2, b, n, f, loc, (va_list)slot);
@@ -668,6 +680,7 @@ static void store_int(void *p, int size, u64 v)
     default: *(u64 *)p = v; break;
     }
 }
+#define SIZE_PTR ON64(2, 0)
 
 /* wide_args: %s/%c/%[ write wchar_t unless 'h' (wide scanf functions) */
 static int vscan(scan_in *in, const char *f, va_list ap, int wide_args)
@@ -695,8 +708,9 @@ static int vscan(scan_in *in, const char *f, va_list ap, int wide_args)
             if (*f == 'h') { size = size == -1 ? -2 : -1; wide = 0; explicit_w = 1; }
             else if (*f == 'l') { size = size == 1 ? 2 : 1; wide = 1; explicit_w = 1; }
             else if (*f == 'w') { wide = 1; explicit_w = 1; }
-            else if (*f == 'L' || *f == 'q' || *f == 'j' || *f == 'z' || *f == 't') size = 2;
-            else if (*f == 'I') { if (f[1] == '6' && f[2] == '4') { size = 2; f += 2; } else if (f[1] == '3' && f[2] == '2') { size = 0; f += 2; } else size = 2; }
+            else if (*f == 'L' || *f == 'q' || *f == 'j') size = 2;
+            else if (*f == 'z' || *f == 't') size = SIZE_PTR;
+            else if (*f == 'I') { if (f[1] == '6' && f[2] == '4') { size = 2; f += 2; } else if (f[1] == '3' && f[2] == '2') { size = 0; f += 2; } else size = SIZE_PTR; }
             else break;
         }
         char conv = *f;
@@ -764,7 +778,7 @@ static int vscan(scan_in *in, const char *f, va_list ap, int wide_args)
             int neg, ovf;
             u64 v = parse_u64(buf, NULL, base, &neg, &ovf);
             if (neg) v = (u64)-(s64)v;
-            if (!suppress) { store_int(va_arg(ap, void *), conv == 'p' ? 2 : size, v); assigned++; }
+            if (!suppress) { store_int(va_arg(ap, void *), conv == 'p' ? SIZE_PTR : size, v); assigned++; }
             conversions++;
             continue;
         }
@@ -927,7 +941,8 @@ static wchar *WINAPI crt_wcstok(wchar *s, const wchar *d, wchar **save)
     if (*e) { *e = 0; *save = e + 1; } else *save = NULL;
     return s;
 }
-static wchar *WINAPI crt_wcstok_ms(wchar *s, const wchar *d) { static wchar *save; return crt_wcstok(s, d, &save); }
+wchar *WINAPI crt_wcstok_ms(wchar *s, const wchar *d);
+wchar *WINAPI crt_wcstok_ms(wchar *s, const wchar *d) { static wchar *save; return crt_wcstok(s, d, &save); }
 static char *WINAPI crt_strtok_s(char *s, const char *d, char **save)
 {
     if (!s) s = *save;
@@ -1221,7 +1236,7 @@ static int WINAPI crt__wdupenv_s(wchar **out, size_t *len, const wchar *name)
     if (len) *len = wcslen(v) + 1;
     return *out ? 0 : ENOMEM;
 }
-typedef int (WINAPI *setenv_fn)(const char *, const char *);
+typedef int (STDCALL *setenv_fn)(const char *, const char *);
 static int WINAPI crt__putenv_s(const char *n, const char *v)
 {
     setenv_fn f = (setenv_fn)k32("SetEnvironmentVariableA");
@@ -1872,6 +1887,14 @@ static long WINAPI crt_lroundf(float x) { return crt_lround(x); }
 static float WINAPI crt_nanf(const char *s) { (void)s; return __builtin_nanf(""); }
 static float WINAPI crt_fmaf(float a, float b, float c) { return (float)((double)a * b + c); }
 
+#ifdef __i386__
+/* the _CI* functions (sys32.S) take their arguments from the x87 stack */
+#define CI(n) double ci_fn_##n(double x); double ci_fn_##n(double x) { return crt_##n(x); }
+CI(sin) CI(cos) CI(tan) CI(asin) CI(acos) CI(atan) CI(sinh) CI(cosh) CI(tanh) CI(exp) CI(log) CI(log10) CI(sqrt)
+#undef CI
+#define CI(n) double ci_fn_##n(double x, double y); double ci_fn_##n(double x, double y) { return crt_##n(x, y); }
+CI(atan2) CI(fmod) CI(pow)
+#else
 /* ==== setjmp / longjmp (x64 _JUMP_BUFFER) ========================================================= */
 __asm__(
     ".text\n"
@@ -1936,6 +1959,7 @@ __asm__(
     "  jmp *0x50(%rcx)\n");
 int crt__setjmp(void *buf, void *frame);
 void crt_longjmp(void *buf, int v);
+#endif
 
 /* ==== export table ============================================================================== */
 #define X(n) { #n, (void *)crt_##n }
@@ -2000,12 +2024,12 @@ const export_t ucrt_exports[] = {
     /* time */
     X(_tzset), A("tzset", crt__tzset), X(__daylight), X(__timezone), X(__tzname), X(__dstbias), X(_get_timezone),
     X(_get_daylight), X(_get_dstbias), X(_get_tzname), A("_daylight", &tz_daylight), A("_timezone", &tz_timezone),
-    A("_tzname", tz_strs), X(_gmtime64), A("gmtime", crt__gmtime64), X(_gmtime32), X(_gmtime64_s), X(_gmtime32_s),
-    X(_localtime64), A("localtime", crt__localtime64), X(_localtime32),
-    X(_localtime64_s), X(_localtime32_s), X(_mktime64), A("mktime", crt__mktime64),
-    X(_mktime32), X(_mkgmtime64), A("_mkgmtime", crt__mkgmtime64), X(_mkgmtime32),
-    X(_time64), A("time", crt__time64), X(_time32), X(_difftime64), A("difftime", crt__difftime64), X(_difftime32),
-    X(asctime), X(asctime_s), X(_ctime64), A("ctime", crt__ctime64), X(_ctime32), X(_ctime64_s), X(strftime),
+    A("_tzname", tz_strs), X(_gmtime64), A("gmtime", ON64(crt__gmtime64, crt__gmtime32)), X(_gmtime32), X(_gmtime64_s), X(_gmtime32_s),
+    X(_localtime64), A("localtime", ON64(crt__localtime64, crt__localtime32)), X(_localtime32),
+    X(_localtime64_s), X(_localtime32_s), X(_mktime64), A("mktime", ON64(crt__mktime64, crt__mktime32)),
+    X(_mktime32), X(_mkgmtime64), A("_mkgmtime", ON64(crt__mkgmtime64, crt__mkgmtime32)), X(_mkgmtime32),
+    X(_time64), A("time", ON64(crt__time64, crt__time32)), X(_time32), X(_difftime64), A("difftime", ON64(crt__difftime64, crt__difftime32)), X(_difftime32),
+    X(asctime), X(asctime_s), X(_ctime64), A("ctime", ON64(crt__ctime64, crt__ctime32)), X(_ctime32), X(_ctime64_s), X(strftime),
     X(_strftime_l), X(wcsftime), X(clock),
     /* math */
     X(exp), X(exp2), X(log), X(log2), X(log10), X(log1p), X(expm1), X(pow), X(sqrt), X(cbrt), X(sin), X(cos), X(tan),
@@ -2021,7 +2045,10 @@ const export_t ucrt_exports[] = {
     X(fmodf), X(hypotf), X(copysignf), X(fminf), X(fmaxf), X(remainderf), X(fdimf), X(ldexpf), X(frexpf), X(modff),
     X(lroundf), X(nanf), X(fmaf), A("_hypotf", crt_hypotf), A("_copysignf", crt_copysignf),
     /* setjmp */
+#ifndef __i386__                                          /* (i386.c) */
     A("_setjmp", crt__setjmp), A("_setjmpex", crt__setjmp), A("setjmp", crt__setjmp), A("__intrinsic_setjmp", crt__setjmp), A("__intrinsic_setjmpex", crt__setjmp), A("longjmp", crt_longjmp),
+#endif
+    
     { NULL, NULL }
 };
 #include "ucrtmath.h"

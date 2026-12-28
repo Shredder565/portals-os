@@ -5,6 +5,13 @@
 #include <time.h>
 #include <stdlib.h>
 #include "t.h"
+#ifdef NO_IMPLIB                                         /* mingw-w64's i386 import library has not got it */
+static DWORD WINAPI enum_dtz(DWORD i, DYNAMIC_TIME_ZONE_INFORMATION *d)
+{
+    return ((DWORD (WINAPI *)(DWORD, DYNAMIC_TIME_ZONE_INFORMATION *))GetProcAddress(GetModuleHandleA("advapi32.dll"), "EnumDynamicTimeZoneInformation"))(i, d);
+}
+#define EnumDynamicTimeZoneInformation enum_dtz
+#endif
 
 static const struct { const wchar_t *zone; long long utc; int offset, dst; } at[] = {     /* UTC seconds -> minutes east of UTC */
     { L"W. Europe Standard Time", 1774745999, 60, 0 }, { L"W. Europe Standard Time", 1774746000, 120, 1 },       /* 2026-03-29 01:00 UTC */

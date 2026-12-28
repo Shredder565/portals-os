@@ -11,11 +11,11 @@ static int iround(double v) { return (int)(v < 0 ? v - 0.5 : v + 0.5); }
 #define RGN_DIFF_ 4
 static HRGN rects_rgn(const RECT *r, int n) { return (HRGN)SYS(NtRegion, RG_FROMRECTS, r, n); }
 static int WINAPI CombineRgn(HRGN d, HRGN a, HRGN b, int mode) { return (int)SYS(NtRegion, RG_COMBINE, d, a, b, mode); }
-static int WINAPI OffsetRgn(HRGN h, int x, int y) { return (int)SYS(NtRegion, RG_OFFSET, h, (u64)(s64)x, (u64)(s64)y); }
+static int WINAPI OffsetRgn(HRGN h, int x, int y) { return (int)SYS(NtRegion, RG_OFFSET, h, KA((s64)x), KA((s64)y)); }
 static int WINAPI GetRgnBox(HRGN h, RECT *r) { return r ? (int)SYS(NtRegion, RG_BOX, h, r) : 0; }
 static BOOL WINAPI SetRectRgn(HRGN h, int l, int t, int r, int b) { RECT rc = { l < r ? l : r, t < b ? t : b, l < r ? r : l, t < b ? b : t }; return (BOOL)SYS(NtRegion, RG_SETRECT, h, &rc); }
 static BOOL WINAPI EqualRgn(HRGN a, HRGN b) { return (BOOL)SYS(NtRegion, RG_EQUAL, a, b); }
-static BOOL WINAPI PtInRegion(HRGN h, int x, int y) { return (BOOL)SYS(NtRegion, RG_PTIN, h, (u64)(s64)x, (u64)(s64)y); }
+static BOOL WINAPI PtInRegion(HRGN h, int x, int y) { return (BOOL)SYS(NtRegion, RG_PTIN, h, KA((s64)x), KA((s64)y)); }
 static BOOL WINAPI RectInRegion(HRGN h, const RECT *q)
 {
     if (!q) return FALSE;
@@ -142,10 +142,10 @@ static int WINAPI ExtSelectClipRgn(HDC dc, HRGN h, int mode)
     if (!h && mode != 5) return 0;
     return (int)SYS(NtRegion, RG_EXTSELECT, dc, h, mode);
 }
-static int WINAPI OffsetClipRgn(HDC dc, int x, int y) { return (int)SYS(NtRegion, RG_OFFSETCLIP, dc, (u64)(s64)x, (u64)(s64)y); }
+static int WINAPI OffsetClipRgn(HDC dc, int x, int y) { return (int)SYS(NtRegion, RG_OFFSETCLIP, dc, KA((s64)x), KA((s64)y)); }
 static int WINAPI GetClipRgn(HDC dc, HRGN h) { return (int)SYS(NtRegion, RG_GETCLIP, dc, h, 1); }
 static int WINAPI GetRandomRgn(HDC dc, HRGN h, int which) { return which == 1 || which == 4 ? (int)SYS(NtRegion, RG_GETCLIP, dc, h, which) : which == 2 || which == 3 ? GetClipRgn(dc, h) : -1; }
-static BOOL WINAPI PtVisible(HDC dc, int x, int y) { return (BOOL)SYS(NtRegion, RG_PTVISIBLE, dc, (u64)(s64)x, (u64)(s64)y); }
+static BOOL WINAPI PtVisible(HDC dc, int x, int y) { return (BOOL)SYS(NtRegion, RG_PTVISIBLE, dc, KA((s64)x), KA((s64)y)); }
 static BOOL WINAPI RectVisible(HDC dc, const RECT *r) { return r && (BOOL)SYS(NtRegion, RG_RECTVISIBLE, dc, r); }
 
 /* ==== mapping modes and transforms ================================================= */
@@ -154,15 +154,15 @@ static BOOL WINAPI GetWindowOrgEx(HDC dc, POINT *p) { return orgext(dc, 0, p); }
 static BOOL WINAPI GetWindowExtEx(HDC dc, SIZE *p) { return orgext(dc, 1, p); }
 static BOOL WINAPI GetViewportOrgEx(HDC dc, POINT *p) { return orgext(dc, 2, p); }
 static BOOL WINAPI GetViewportExtEx(HDC dc, SIZE *p) { return orgext(dc, 3, p); }
-static BOOL WINAPI SetWindowExtEx(HDC dc, int x, int y, SIZE *o) { return (BOOL)SYS(NtDCAttr, dc, DA_WINDOWEXT, (u64)(s64)x, (u64)(s64)y, o); }
-static BOOL WINAPI SetViewportExtEx(HDC dc, int x, int y, SIZE *o) { return (BOOL)SYS(NtDCAttr, dc, DA_VIEWPORTEXT, (u64)(s64)x, (u64)(s64)y, o); }
-static BOOL WINAPI OffsetWindowOrgEx(HDC dc, int x, int y, POINT *o) { POINT p; if (!GetWindowOrgEx(dc, &p)) return FALSE; if (o) *o = p; return (BOOL)SYS(NtDCAttr, dc, DA_WINDOWORG, (u64)(s64)(p.x + x), (u64)(s64)(p.y + y)); }
+static BOOL WINAPI SetWindowExtEx(HDC dc, int x, int y, SIZE *o) { return (BOOL)SYS(NtDCAttr, dc, DA_WINDOWEXT, KA((s64)x), KA((s64)y), o); }
+static BOOL WINAPI SetViewportExtEx(HDC dc, int x, int y, SIZE *o) { return (BOOL)SYS(NtDCAttr, dc, DA_VIEWPORTEXT, KA((s64)x), KA((s64)y), o); }
+static BOOL WINAPI OffsetWindowOrgEx(HDC dc, int x, int y, POINT *o) { POINT p; if (!GetWindowOrgEx(dc, &p)) return FALSE; if (o) *o = p; return (BOOL)SYS(NtDCAttr, dc, DA_WINDOWORG, KA((s64)(p.x + x)), KA((s64)(p.y + y))); }
 static BOOL scale(HDC dc, int i, int op, int xn, int xd, int yn, int yd, SIZE *o)
 {
     SIZE s;
     if (!xd || !yd || !orgext(dc, i, &s)) return FALSE;
     if (o) *o = s;
-    return (BOOL)SYS(NtDCAttr, dc, op, (u64)((s64)s.cx * xn / xd), (u64)((s64)s.cy * yn / yd));
+    return (BOOL)SYS(NtDCAttr, dc, op, KA(((s64)s.cx * xn / xd)), KA(((s64)s.cy * yn / yd)));
 }
 static BOOL WINAPI ScaleWindowExtEx(HDC dc, int xn, int xd, int yn, int yd, SIZE *o) { return scale(dc, 1, DA_WINDOWEXT, xn, xd, yn, yd, o); }
 static BOOL WINAPI ScaleViewportExtEx(HDC dc, int xn, int xd, int yn, int yd, SIZE *o) { return scale(dc, 3, DA_VIEWPORTEXT, xn, xd, yn, yd, o); }
@@ -206,14 +206,14 @@ static BOOL WINAPI PolyPolygon(HDC dc, const POINT *p, const int *c, int n)
     int *a = proc_alloc((size_t)(sum * 2 + n) * 4);
     if (!a) return FALSE;
     memcpy(a, c, (size_t)n * 4); memcpy(a + n, p, (size_t)sum * 8);
-    BOOL r = (BOOL)SYS(NtDraw, dc, DR_POLYPOLYGON, a, (u64)(sum * 2 + n), n);
+    BOOL r = (BOOL)SYS(NtDraw, dc, DR_POLYPOLYGON, a, KA((sum * 2 + n)), n);
     proc_free(a);
     return r;
 }
 static BOOL WINAPI PolyPolyline(HDC dc, const POINT *p, const DWORD *c, DWORD n)
 {
     if (!p || !c) return FALSE;
-    for (DWORD i = 0; i < n; p += c[i++]) if (c[i] < 2 || !SYS(NtDraw, dc, DR_POLYLINE, p, (u64)c[i] * 2)) return FALSE;
+    for (DWORD i = 0; i < n; p += c[i++]) if (c[i] < 2 || !SYS(NtDraw, dc, DR_POLYLINE, p, KA(c[i]) * 2)) return FALSE;
     return TRUE;
 }
 /* gdimore.c keeps the path: a copy of its points (device coordinates are not needed: they are mapped here) */
