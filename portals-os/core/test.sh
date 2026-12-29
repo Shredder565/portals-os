@@ -309,40 +309,41 @@ PYEOF
     else echo "SKIP registry boots (run ./build.sh)"; fi
 fi
 
+bad() { fail=1; echo "FAIL the suite tests/$1 ended with an error (its own checks: above)"; }
 # ---- drivers and the desktop (each boots its own images; set SKIP_EXTRA=1 to leave out) ----
 if [ "${SKIP_EXTRA:-0}" != 1 ]; then
-    tests/storage/run-host.sh || fail=1
-    tests/storage/run-qemu.sh || fail=1
-    tests/net/run-host-tests.sh || fail=1   # network stack on the host: IPv4 + IPv6 golden bytes, TCP on a lossy link (v4/v6), Winsock
-    tests/gpu/intel/run.sh || fail=1        # Intel display driver: register-level fake (host) + idle in QEMU
-    python3 tests/net/net-test.py --img out/portals-core-test.img --log out --wsget || fail=1   # every NIC: IPv4 + IPv6 (SLAAC, DHCPv6, ping6, AAAA, HTTP, PMTU), wsget.exe v4/v6
-    tests/net/tls/run.sh out || fail=1      # TLS 1.2/1.3 + X.509 + crypto (vectors, OpenSSL interop), Schannel, WinHTTP/WinINet/urlmon, CNG, firewall (QEMU)
-    tests/net/wifi/run.sh out || fail=1     # Wi-Fi: crypto vectors (incl. IEEE SAE), fuzzing, station vs simulated access points (WPA2/WPA3, TCP on a bad radio, A-MPDU), Intel driver on a simulated card, wlanapi + `wifi` in QEMU
-    tests/usb/run.sh out || fail=1          # xHCI: keyboard, mouse, tablet, hub, sticks, hot-plug
-    tests/audio/run.sh out || fail=1        # sound: HD Audio, mixer, winmm (waveOut/In, PlaySound, Beep)
-    tests/media/run.sh out || fail=1        # sound + media 2: WASAPI/MMDevAPI, DirectSound, Media Foundation (MP3, MJPEG AVI), a player
-    tests/com/run.sh out || fail=1          # COM (regsvr32, CoCreateInstance, BSTR/VARIANT/SAFEARRAY), shell32 (known folders, ShellExecute)
-    tests/security/run.sh out || fail=1     # users + tokens + ACLs (two boots), services (SCM, sc, auto-start, failure restart), out-of-process COM, the UAC prompt
-    tests/usb/run.sh out ehci-uhci ehci uhci ohci || fail=1   # the same on EHCI (+ UHCI companions), UHCI, OHCI
-    tests/usb/host/run-host.sh || fail=1    # game controllers and USB sound on the host: descriptors, reports, fuzzing
-    tests/usb/run-pads.sh out xhci ehci-uhci uhci ohci || fail=1    # Xbox 360 / One, DualShock 4, DualSense, generic pads (usbredir): XInput, DirectInput 8, winmm, raw input, vibration, hot-plug
-    tests/usb/run-sound.sh out xhci ehci-uhci uhci ohci || fail=1   # USB sound: QEMU's card, a UAC1 headset, a UAC2 DAC with feedback; default device switching
-    tests/setup/run.sh out || fail=1        # installing Portals to a disk: tables, formatters and power cuts (host), portals-setup.exe on virtio/AHCI/NVMe (QEMU)
-    tests/live/run.sh out || fail=1         # from a CD: C: in memory, the desktop, other disks untouched
-    tests/acpi/run.sh out || fail=1         # ACPI: AML interpreter (host, iasl), events/EC/power (host), q35 + pc with a fake battery SSDT: tray, WM_POWERBROADCAST, lid, power button, S5
-    tests/input/run.sh || fail=1            # touchpads (host): DesignWare I2C model, HID over I2C, Precision Touchpad gestures
-    if [ "${GUI_TESTS:-1}" = 1 ]; then tests/gui/run.sh || fail=1; fi
-    if [ "${DESKTOP_TESTS:-1}" = 1 ]; then tests/desktop/run.sh out || fail=1; fi   # the Portals desktop (apps/): explorer.exe as shell and file manager, Settings, Task Manager, Notepad, the terminal, Run; two boots + the disk read back
-    if [ "${WEB_TESTS:-1}" = 1 ]; then tests/web/run.sh || fail=1; fi     # the web engine and Dimensions: page and script cases with ASan/UBSan, damaged input, the browser in QEMU against a local server
-    if [ "${GPU_TESTS:-1}" = 1 ]; then tests/gpu/run.sh || fail=1; fi   # display drivers: virtio-gpu, std VGA, VMware SVGA, GOP
-    if [ "${GEN9_TESTS:-1}" = 1 ]; then tests/gpu/gen9/run.sh || fail=1; fi   # 3D on Intel Gen9: shader compiler, batches and kernel submission on an interpreter (host; no real GPU)
-    if [ "${REALAPPS_TESTS:-1}" = 1 ]; then tests/realapps/run.sh || fail=1; fi   # programs we did not write (Rust, Go, Haskell, MSVC, mingw; Python, Node.js, Tk), downloaded on demand; SKIP when offline
-    tests/msi/run.sh out || fail=1          # setup programs: Windows Installer packages, cabinets, NSIS, Settings > Apps
-    if [ "${WOW64_TESTS:-1}" = 1 ]; then tests/wow64/run.sh out || fail=1; fi   # 32-bit programs: the test programs, GUI tests and NSIS installers for i386, real ones (7-Zip, Inno Setup, Notepad++) on demand
-    tests/nls/run.sh out || fail=1          # time zones, SNTP, regions, code pages, keyboard layouts
-    if [ "${GL_TESTS:-1}" = 1 ]; then tests/opengl/run.sh || fail=1; fi   # OpenGL: GLSL compiler, JIT vs interpreter, conformance against Mesa (host), the demos in QEMU
-    if [ "${D3D_TESTS:-1}" = 1 ]; then tests/d3d/run.sh || fail=1; fi     # Direct3D 9 / 11 + DXGI: shader translators, 13 scenes against OpenGL (host, our DLLs under Wine's loader), the demos in QEMU
-    if [ "${D2D_TESTS:-1}" = 1 ]; then tests/d2d/run.sh || fail=1; fi     # Direct2D + DirectWrite layout + WIC: geometry, line breaking and picture files (host), the interfaces (our DLLs under Wine's loader; again in QEMU), a picture through HWND, DXGI and DC targets
+    tests/storage/run-host.sh || bad storage/run-host
+    tests/storage/run-qemu.sh || bad storage/run-qemu
+    tests/net/run-host-tests.sh || bad net/run-host-tests   # network stack on the host: IPv4 + IPv6 golden bytes, TCP on a lossy link (v4/v6), Winsock
+    tests/gpu/intel/run.sh || bad gpu/intel/run        # Intel display driver: register-level fake (host) + idle in QEMU
+    python3 tests/net/net-test.py --img out/portals-core-test.img --log out --wsget || bad net/net-test   # every NIC: IPv4 + IPv6 (SLAAC, DHCPv6, ping6, AAAA, HTTP, PMTU), wsget.exe v4/v6
+    tests/net/tls/run.sh out || bad net/tls/run      # TLS 1.2/1.3 + X.509 + crypto (vectors, OpenSSL interop), Schannel, WinHTTP/WinINet/urlmon, CNG, firewall (QEMU)
+    tests/net/wifi/run.sh out || bad net/wifi/run     # Wi-Fi: crypto vectors (incl. IEEE SAE), fuzzing, station vs simulated access points (WPA2/WPA3, TCP on a bad radio, A-MPDU), Intel driver on a simulated card, wlanapi + `wifi` in QEMU
+    tests/usb/run.sh out || bad usb/run          # xHCI: keyboard, mouse, tablet, hub, sticks, hot-plug
+    tests/audio/run.sh out || bad audio/run        # sound: HD Audio, mixer, winmm (waveOut/In, PlaySound, Beep)
+    tests/media/run.sh out || bad media/run        # sound + media 2: WASAPI/MMDevAPI, DirectSound, Media Foundation (MP3, MJPEG AVI), a player
+    tests/com/run.sh out || bad com/run          # COM (regsvr32, CoCreateInstance, BSTR/VARIANT/SAFEARRAY), shell32 (known folders, ShellExecute)
+    tests/security/run.sh out || bad security/run     # users + tokens + ACLs (two boots), services (SCM, sc, auto-start, failure restart), out-of-process COM, the UAC prompt
+    tests/usb/run.sh out ehci-uhci ehci uhci ohci || bad usb/run   # the same on EHCI (+ UHCI companions), UHCI, OHCI
+    tests/usb/host/run-host.sh || bad usb/host/run-host    # game controllers and USB sound on the host: descriptors, reports, fuzzing
+    tests/usb/run-pads.sh out xhci ehci-uhci uhci ohci || bad usb/run-pads    # Xbox 360 / One, DualShock 4, DualSense, generic pads (usbredir): XInput, DirectInput 8, winmm, raw input, vibration, hot-plug
+    tests/usb/run-sound.sh out xhci ehci-uhci uhci ohci || bad usb/run-sound   # USB sound: QEMU's card, a UAC1 headset, a UAC2 DAC with feedback; default device switching
+    tests/setup/run.sh out || bad setup/run        # installing Portals to a disk: tables, formatters and power cuts (host), portals-setup.exe on virtio/AHCI/NVMe (QEMU)
+    tests/live/run.sh out || bad live/run         # from a CD: C: in memory, the desktop, other disks untouched
+    tests/acpi/run.sh out || bad acpi/run         # ACPI: AML interpreter (host, iasl), events/EC/power (host), q35 + pc with a fake battery SSDT: tray, WM_POWERBROADCAST, lid, power button, S5
+    tests/input/run.sh || bad input/run            # touchpads (host): DesignWare I2C model, HID over I2C, Precision Touchpad gestures
+    if [ "${GUI_TESTS:-1}" = 1 ]; then tests/gui/run.sh || bad gui/run; fi
+    if [ "${DESKTOP_TESTS:-1}" = 1 ]; then tests/desktop/run.sh out || bad desktop/run; fi   # the Portals desktop (apps/): explorer.exe as shell and file manager, Settings, Task Manager, Notepad, the terminal, Run; two boots + the disk read back
+    if [ "${WEB_TESTS:-1}" = 1 ]; then tests/web/run.sh || bad web/run; fi     # the web engine and Dimensions: page and script cases with ASan/UBSan, damaged input, the browser in QEMU against a local server
+    if [ "${GPU_TESTS:-1}" = 1 ]; then tests/gpu/run.sh || bad gpu/run; fi   # display drivers: virtio-gpu, std VGA, VMware SVGA, GOP
+    if [ "${GEN9_TESTS:-1}" = 1 ]; then tests/gpu/gen9/run.sh || bad gpu/gen9/run; fi   # 3D on Intel Gen9: shader compiler, batches and kernel submission on an interpreter (host; no real GPU)
+    if [ "${REALAPPS_TESTS:-1}" = 1 ]; then tests/realapps/run.sh || bad realapps/run; fi   # programs we did not write (Rust, Go, Haskell, MSVC, mingw; Python, Node.js, Tk), downloaded on demand; SKIP when offline
+    tests/msi/run.sh out || bad msi/run          # setup programs: Windows Installer packages, cabinets, NSIS, Settings > Apps
+    if [ "${WOW64_TESTS:-1}" = 1 ]; then tests/wow64/run.sh out || bad wow64/run; fi   # 32-bit programs: the test programs, GUI tests and NSIS installers for i386, real ones (7-Zip, Inno Setup, Notepad++) on demand
+    tests/nls/run.sh out || bad nls/run          # time zones, SNTP, regions, code pages, keyboard layouts
+    if [ "${GL_TESTS:-1}" = 1 ]; then tests/opengl/run.sh || bad opengl/run; fi   # OpenGL: GLSL compiler, JIT vs interpreter, conformance against Mesa (host), the demos in QEMU
+    if [ "${D3D_TESTS:-1}" = 1 ]; then tests/d3d/run.sh || bad d3d/run; fi     # Direct3D 9 / 11 + DXGI: shader translators, 13 scenes against OpenGL (host, our DLLs under Wine's loader), the demos in QEMU
+    if [ "${D2D_TESTS:-1}" = 1 ]; then tests/d2d/run.sh || bad d2d/run; fi     # Direct2D + DirectWrite layout + WIC: geometry, line breaking and picture files (host), the interfaces (our DLLs under Wine's loader; again in QEMU), a picture through HWND, DXGI and DC targets
 fi
 
 if [ -n "${GITHUB_ACTIONS:-}" ]; then annotate; fi

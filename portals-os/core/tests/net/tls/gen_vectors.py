@@ -46,7 +46,10 @@ for name, curve, size, hs in (("p256", ec.SECP256R1(), 32, (hashes.SHA256(), has
         emit("ecdh", name, h(d), h(pub), h(ppub), h(k.exchange(ec.ECDH(), p.public_key())))
         hh = hs[i % len(hs)]
         msg = rb(R.randint(0, 100))
-        sig = k.sign(msg, ec.ECDSA(hh, deterministic_signing=True))
+        try:
+            sig = k.sign(msg, ec.ECDSA(hh, deterministic_signing=True))
+        except TypeError:                                  # python3-cryptography before 42 (Ubuntu 24.04): no comparison of signatures
+            continue
         r, s = utils.decode_dss_signature(sig)
         emit("ecdsa", name, hh.name, h(d), h(pub), h(msg), h(r.to_bytes(size, "big")), h(s.to_bytes(size, "big")))
 for bits in (2048, 3072, 4096):

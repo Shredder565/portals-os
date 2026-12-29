@@ -25,6 +25,7 @@
 #include "sock_sys.h"
 
 #ifdef WS2_HOST
+#include <stddef.h>
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
