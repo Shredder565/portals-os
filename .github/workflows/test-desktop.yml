@@ -1,0 +1,106 @@
+name: Test the desktop of an ISO
+
+# Boots a published ISO with real virtualization and looks at the desktop itself: does the shell run, and stay running?
+# (The ISO build's own tests only see a text login.) Results: the annotations of the run.
+on:
+  workflow_dispatch:
+    inputs:
+      iso:
+        description: "Release tag (iso-N)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "normal", cpu: "host", mem: "4096", downs: "0" }
+          - { name: "older processor", cpu: "Haswell-noTSX", mem: "4096", downs: "0" }
+          - { name: "from memory", cpu: "host", mem: "10240", downs: "1" }
+    name: ${{ matrix.name }}
+    steps:
+      - name: Get the ISO
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.iso }}
+        run: |
+          sudo apt-get update -qq; sudo apt-get install -y -qq qemu-system-x86 ovmf python3-pil
+          sudo chmod 666 /dev/kvm
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'portals-amd64.hybrid.iso'
+      - name: Boot it and look at the desktop
+        env:
+          CPU: ${{ matrix.cpu }}
+          MEM: ${{ matrix.mem }}
+          DOWNS: ${{ matrix.downs }}
+          NAME: ${{ matrix.name }}
+        run: |
+          cat > t.py <<'PY'
+          import os, re, shutil, socket, subprocess, sys, time
+          from PIL import Image
+          name = os.environ["NAME"]
+          def say(kind, text): print(f"::{kind} title={name}::{text}", flush=True)
+          shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", "v.fd")
+          q = subprocess.Popen(["qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", os.environ["CPU"], "-m", os.environ["MEM"], "-smp", "4",
+              "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd", "-drive", "if=pflash,format=raw,file=v.fd",
+              "-cdrom", "portals-amd64.hybrid.iso", "-vga", "std", "-device", "qemu-xhci", "-device", "usb-tablet", "-nic", "user,model=e1000e",
+              "-display", "none", "-serial", "unix:ser,server,nowait", "-monitor", "unix:mon,server,nowait"])
+          time.sleep(2)
+          m = socket.socket(socket.AF_UNIX); m.connect("mon")
+          s = socket.socket(socket.AF_UNIX); s.connect("ser"); s.settimeout(1)
+          buf = ""
+          def read(t, needle=None):
+              global buf
+              end = time.time() + t
+              while time.time() < end:
+                  try: buf += s.recv(65536).decode("utf-8", "replace")
+                  except socket.timeout: continue
+                  if needle and needle in buf:
+                      out, buf = buf, ""
+                      return out
+              return None
+          def run(cmd, t=60):
+              global buf
+              buf = ""
+              s.sendall((cmd + "; echo DONE$((40+2))\r").encode())
+              out = read(t, "DONE42") or "(no answer)"
+              return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out).replace("\r", "").split("DONE$((40+2))")[-1].replace("DONE42", "").strip()
+          def picture():
+              m.sendall(b"screendump s.ppm\n"); time.sleep(3)
+              im = Image.open("s.ppm").convert("RGB")
+              small = im.resize((64, 40)); px = list(small.getdata())
+              bar = im.crop((0, im.height - 40, im.width, im.height)); n = len(set(bar.getdata()))
+              return im, sum(map(sum, px)) / len(px) / 3, len(set(px)), n
+          read(20)
+          for _ in range(int(os.environ["DOWNS"])): m.sendall(b"sendkey down\n"); time.sleep(1)
+          m.sendall(b"sendkey ret\n"); t0 = time.time()
+          ok = read(420, "login:") is not None
+          say("notice", f"login prompt after {time.time() - t0:.0f} s" if ok else "no login prompt")
+          s.sendall(b"portals\r"); read(30, "assword:"); s.sendall(b"live\r"); read(60, "$ ")
+          for i in range(9): read(10); m.sendall(b"mouse_move %d 0\n" % (30 if i % 2 else -30))
+          st = run("systemctl --user show plasma-plasmashell.service -p ActiveState -p NRestarts -p Result | tr '\\n' ' '")
+          cr = run("journalctl --user -b --no-pager | grep -c 'KCrash: Application Name'")
+          seg = run("sudo -n dmesg | grep -i segfault | tail -3 | cut -c1-200")
+          vec = run("grep -o -w -m1 -e avx512f /proc/cpuinfo | head -1; grep -o -w -m1 avx2 /proc/cpuinfo | head -1; findmnt -no FSTYPE,SOURCE /run/live/medium")
+          tb = run("journalctl --user -b --no-pager | grep -iE 'unavailable|cyclic' | tail -3 | cut -c1-200")
+          im, light, colours, bar = picture()
+          im.save("screen.png")
+          good = ok and "ActiveState=active" in st and "NRestarts=0" in st and cr.split()[-1:] == ["0"] and colours > 20 and bar > 20
+          say("notice" if good else "error", f"{'PASS' if good else 'FAIL'}: {st} crashes {cr}, picture: light {light:.0f}, colours {colours}, taskbar colours {bar}")
+          say("notice", ("machine: " + " ".join(vec.split())) + (f" | segfaults: {seg}" if seg else "") + (f" | {tb}" if tb else ""))
+          q.kill()
+          sys.exit(0 if good else 1)
+          PY
+          python3 t.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: desktop-${{ matrix.name }}
+          path: screen.png
+          retention-days: 3
