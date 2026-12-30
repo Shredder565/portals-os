@@ -18,7 +18,16 @@ else
 	secure_boot=enable
 fi
 
+# zstd instead of xz: the same size at this level, and unpacked several times faster, which is what makes a live system from
+# a USB stick feel slow or quick. (Older live-build without the options: as before.)
+squash=
+if grep -rqs "chroot-squashfs-compression-level" /usr/lib/live/build/config /usr/share/live/build; then
+	squash="--chroot-squashfs-compression-type zstd --chroot-squashfs-compression-level 19"
+fi
+
+# shellcheck disable=SC2086
 lb config noauto \
+	$squash \
 	--mode debian \
 	--distribution trixie \
 	--architecture amd64 \

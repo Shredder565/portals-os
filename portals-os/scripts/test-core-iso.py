@@ -9,15 +9,14 @@
    it), .disk/info; chroot/usr/lib/portals/core as the portals-core package
    installs it (from --core, default core/out made by core/build.sh).
 2. Runs the hook there (twice: it must not add a second entry) and checks the
-   GRUB entry, /EFI/PortalsCore/BOOTX64.EFI on the ISO tree and \\PORTALS on
-   efi.img.
+   GRUB entry and /EFI/PortalsCore/BOOTX64.EFI: Core with its files inside.
 3. If grub-mkimage (grub-efi-amd64-bin), xorriso, QEMU and OVMF are there:
    builds a small UEFI ISO the way live-build does (El Torito efi.img,
    -isohybrid-gpt-basdat) with a real GRUB, boots it in QEMU + OVMF as a CD
    and as a USB stick (the same image as a disk), picks the Portals Core entry
    with the keyboard (QEMU sendkey) and checks the serial log: the Portals
-   Core banner, its programs read from efi.img, STARTUP.TXT's hello.exe, the
-   shell; then "shutdown".
+   Core banner, the programs it carries, STARTUP.TXT's hello.exe, the
+   desktop.
 
 Prints PASS/FAIL/SKIP lines; exit status 1 on any failure.
 """
@@ -26,6 +25,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -142,6 +142,8 @@ def make_tree(work, core_src, have_grub):
     with open(stubfile, "w") as f:
         f.write(STUB_CFG)
     sh("mcopy", "-i", img, stubfile, "::boot/grub/grub.cfg")
+    os.makedirs(os.path.join(work, "core", "tools"))
+    shutil.copy(os.path.join(ROOT, "core", "tools", "mklive.py"), os.path.join(work, "core", "tools"))
     core = os.path.join(work, "chroot", "usr", "lib", "portals", "core")
     core_package_tree(core_src, core)
     return binary, core
@@ -162,21 +164,41 @@ def check_tree(binary, core):
     ok = ('if [ "${grub_platform}" = "efi" ]; then' in block
           and "chainloader /EFI/PortalsCore/BOOTX64.EFI" in block)
     report(ok, "entry is UEFI only and chainloads /EFI/PortalsCore/BOOTX64.EFI", block.replace("\n", " | ")[:160])
-    with open(os.path.join(binary, "EFI", "PortalsCore", "BOOTX64.EFI"), "rb") as a, \
-            open(os.path.join(core, "BOOTX64.EFI"), "rb") as b:
-        report(a.read() == b.read(), "ISO tree: /EFI/PortalsCore/BOOTX64.EFI is the package's core")
+    with open(os.path.join(binary, "EFI", "PortalsCore", "BOOTX64.EFI"), "rb") as f:
+        inside = live_files(f.read())
+    want = {f"APPS/{n}": os.path.join(core, "apps", n) for n in os.listdir(os.path.join(core, "apps"))}
+    want.update({f"SYSTEM/{n}": os.path.join(core, "system", n) for n in os.listdir(os.path.join(core, "system"))})
+    want["SYSTEM/core.efi"] = os.path.join(core, "BOOTX64.EFI")
+    wrong = []
+    for name, path in want.items():
+        with open(path, "rb") as f:
+            if inside.get(name.lower()) != f.read():
+                wrong.append(name)
+    report(not wrong, f"the core holds its {len(want)} files, byte for byte", f"wrong or missing: {wrong[:5]}" if wrong else "")
+    startup = inside.get("startup.txt", b"")
+    report(startup.endswith(b"desktop\r\n"), "STARTUP.TXT inside starts the desktop")
     img = os.path.join(binary, "boot", "grub", "efi.img")
-    listing = subprocess.run(["mdir", "-/", "-b", "-i", img, "::"], capture_output=True, text=True).stdout
-    want = ["::/efi/boot/bootx64.efi", "::/boot/grub/grub.cfg", "::/PORTALS/STARTUP.TXT"]
-    want += [f"::/PORTALS/APPS/{n}" for n in sorted(os.listdir(os.path.join(core, "apps")))]
-    want += [f"::/PORTALS/SYSTEM/{n}" for n in sorted(os.listdir(os.path.join(core, "system")))]
-    have = {line.strip().lower() for line in listing.splitlines()}
-    missing = [w for w in want if w.lower() not in have]
-    report(not missing, f"efi.img: GRUB kept, \\PORTALS added ({len(want) - 2} files)",
-           f"missing {missing[:5]}" if missing else f"{os.path.getsize(img) // 1024} KiB")
-    hello = subprocess.run(["mtype", "-i", img, "::/PORTALS/APPS/hello.exe"], capture_output=True).stdout
-    with open(os.path.join(core, "apps", "hello.exe"), "rb") as f:
-        report(hello == f.read(), "efi.img: hello.exe intact")
+    listing = subprocess.run(["mdir", "-/", "-b", "-i", img, "::"], capture_output=True, text=True).stdout.lower()
+    report("bootx64.efi" in listing and "portals" not in listing, "efi.img is as live-build made it")
+
+
+def live_files(pe):
+    """The files core/tools/mklive.py put into the section .live: name in lower case without PORTALS/ -> content."""
+    nt = struct.unpack_from("<I", pe, 0x3C)[0]
+    count, optional = struct.unpack_from("<H", pe, nt + 6)[0], struct.unpack_from("<H", pe, nt + 20)[0]
+    for k in range(count):
+        at = nt + 24 + optional + 40 * k
+        if pe[at:at + 8].rstrip(b"\0") == b".live":
+            raw = struct.unpack_from("<I", pe, at + 20)[0]
+            break
+    else:
+        return {}
+    out = {}
+    for k in range(struct.unpack_from("<Q", pe, raw + 8)[0]):
+        name, size, at = struct.unpack_from("<64sQQ", pe, raw + 16 + 80 * k)
+        name = name.rstrip(b"\0").decode().lower().replace("\\", "/")
+        out[name.removeprefix("/portals/")] = pe[raw + at:raw + at + size]
+    return out
 
 
 # ------------------------------------------------------------------ QEMU ---
@@ -277,14 +299,9 @@ def boot_iso(work, iso, as_cd):
         m = re.search(r"\[portals\] RAM disk: (\d+) files", vm.text)
         assert m and int(m.group(1)) > 3, "no programs: Core did not find \\PORTALS\\APPS"
         vm.wait_for("RESULT hello OK", 120)        # \PORTALS\STARTUP.TXT ran hello.exe
-        vm.wait_for("portals> ", 60)               # its shell
-        time.sleep(1)
-        vm.send(b"shutdown\r")
-        rc = vm.proc.wait(timeout=60)
-        other = "from efi.img (fallback)" if "programs from another volume" in vm.text else "from the boot volume"
+        vm.wait_for("[explorer] shell ready", 180)
         report(True, f"QEMU {name}: GRUB menu -> {TITLE}",
-               f"banner, RAM disk {m.group(1)} files {other}, hello.exe ran, shell, shutdown "
-               f"(exit {rc}, {time.time() - start:.0f}s)")
+               f"banner, RAM disk {m.group(1)} files, hello.exe ran, desktop ({time.time() - start:.0f}s)")
     except Exception as e:  # noqa: BLE001
         report(False, f"QEMU {name}: GRUB menu -> {TITLE}", str(e))
         print("---- serial (last 1500 chars) ----\n" + vm.text[-1500:] + "\n----")

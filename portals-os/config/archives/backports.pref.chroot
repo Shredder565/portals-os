@@ -5,3 +5,9 @@
 Package: linux-image-* linux-headers-* linux-kbuild-* linux-base linux-signed-* firmware-*
 Pin: release n=trixie-backports
 Pin-Priority: 990
+
+# Mesa (3D) too: Debian 13's 25.0 does not know the GeForce RTX 50 series, whose desktop would be drawn by the processor;
+# 25.2 and newer do. All of Mesa's packages must have the same version, on both architectures.
+Package: src:mesa:any
+Pin: release n=trixie-backports
+Pin-Priority: 990

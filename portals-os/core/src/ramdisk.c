@@ -12,6 +12,7 @@
  * for machines whose disk we cannot drive).
  * Started from a CD or a live ISO (boot.live), \PORTALS\SYSTEM, FONTS and
  * SYSWOW64 are read too: drivers/setup/live.c makes a C: drive in memory from all of it.
+ * The live ISO's Core brings its files in its own image and needs no volume at all (from_image).
  * After boot the files are read-only memory: fs_find() returns them.
  */
 #include "core.h"
@@ -154,6 +155,36 @@ static EFI_FILE_PROTOCOL *find_volume(EFI_HANDLE boot_dev)
     return found;
 }
 
+/* The live ISO's Core has its files in itself: a section ".live" that tools/mklive.py adds. Whether the firmware can read the stick
+ * or the CD (many cannot: ISO 9660, or the ISO's files copied to a FAT stick by a tool) then does not matter; GRUB could.
+ * "PORTLIVE", count, then { name[64], size, offset from the section's start } (all numbers 64 bits), then the files. */
+static int from_image(const u8 *img, u64 img_size)
+{
+    u32 pe = *(const u32 *)(img + 0x3C);
+    if (pe + 0x18 > 4096) return 0;
+    u32 n = *(const u16 *)(img + pe + 6), opt = *(const u16 *)(img + pe + 20);
+    for (u32 i = 0; i < n && pe + 24 + opt + 40 * (i + 1) <= 4096; i++) {
+        const u8 *s = img + pe + 24 + opt + 40 * i;
+        if (memcmp(s, ".live\0\0\0", 8)) continue;
+        u64 size = *(const u32 *)(s + 8), at = *(const u32 *)(s + 12);
+        if (size < 16 || at + size > img_size || memcmp(img + at, "PORTLIVE", 8)) return 0;
+        u64 count = *(const u64 *)(img + at + 8);
+        if (count > MAX_FILES || 16 + count * 80 > size) return 0;
+        for (u64 k = 0; k < count; k++) {
+            const u8 *e = img + at + 16 + 80 * k;
+            u64 len = *(const u64 *)(e + 64), off = *(const u64 *)(e + 72);
+            if (e[63] || off > size || len >= size - off) return 0;           /* (one more byte: text files end with a 0) */
+            rd_file *r = &files[n_files++];
+            memcpy(r->name, e, 64);
+            r->size = len;
+            r->data = (u8 *)img + at + off;
+            n_bytes += len;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void load_file(const CHAR16 *wpath, const char *path)
 {
     EFI_FILE_PROTOCOL *f = open_path(wpath);
@@ -171,6 +202,7 @@ int ramdisk_load(EFI_HANDLE image, EFI_BOOT_SERVICES *boot_services)
     EFI_LOADED_IMAGE_PROTOCOL *li;
     bs = boot_services;
     if (EFI_ERROR(bs->HandleProtocol(image, &li_guid, (void **)&li))) return -1;
+    if (from_image(li->ImageBase, li->ImageSize)) { boot.live = 1; return 0; }
     root = open_volume(li->DeviceHandle);
     int cd = boot.live = on_cd(li->DeviceHandle);
     if (!root || !has_apps(root)) {

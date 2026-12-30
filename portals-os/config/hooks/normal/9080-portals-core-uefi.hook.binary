@@ -5,12 +5,8 @@
 # Portals Core (core/, package portals-core) is our own OS: a UEFI program,
 # so the entry exists on UEFI only (GRUB hides it elsewhere; BIOS starts the
 # ISO with isolinux, which does not get it). GRUB chainloads
-# /EFI/PortalsCore/BOOTX64.EFI from the ISO 9660 file system. Core reads its
-# programs (\PORTALS\APPS, \PORTALS\SYSTEM, \PORTALS\STARTUP.TXT) through the
-# firmware, which reads FAT only, so those go into the ISO's FAT EFI boot
-# image boot/grub/efi.img (El Torito on a CD/DVD, a partition on a USB stick)
-# too; Core looks for them there when the volume it was started from cannot
-# be read (core/src/ramdisk.c).
+# /EFI/PortalsCore/BOOTX64.EFI, which has all of Core's files in itself: it
+# needs nothing from the stick or CD afterwards (core/src/ramdisk.c).
 #
 # Where the files come from (the first that has BOOTX64.EFI):
 #   chroot/usr/lib/portals/core   the portals-core package (build-iso.yml puts
@@ -50,56 +46,42 @@ if [ -z "$core" ]; then
 	echo "portals-core hook: Portals Core not found (no portals-core package); skipped"
 	exit 0
 fi
-efiimg=$bin/boot/grub/efi.img
+efiimg=$bin/boot/grub/efi.img            # (only looked for: is there UEFI boot at all?)
 cfg=$bin/boot/grub/grub.cfg
 if [ ! -f "$efiimg" ]; then
 	echo "portals-core hook: no $efiimg (no UEFI boot); skipped"
 	exit 0
 fi
 
-if ! command -v mcopy >/dev/null || ! command -v mkfs.msdos >/dev/null; then
-	apt-get install -y --no-install-recommends mtools dosfstools >/dev/null
+# 1. Core's files as they are on its disk.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/disk/PORTALS"
+for sub in apps:APPS system:SYSTEM fonts:FONTS syswow64:SYSWOW64; do
+	src=$core/${sub%%:*}
+	[ -d "$src" ] || continue
+	mkdir -p "$work/disk/PORTALS/${sub#*:}"
+	find "$src" -maxdepth 1 -type f -exec cp {} "$work/disk/PORTALS/${sub#*:}/" \;
+done
+if [ -f "$core/STARTUP.TXT" ]; then
+	cp "$core/STARTUP.TXT" "$work/disk/PORTALS/STARTUP.TXT"
 fi
+# "Install Portals" copies the core from here; and the desktop comes up by itself.
+cp "$core/BOOTX64.EFI" "$work/disk/PORTALS/SYSTEM/core.efi"
+printf 'desktop\r\n' >> "$work/disk/PORTALS/STARTUP.TXT"
 
-# 1. The core on the ISO 9660 file system, for GRUB's chainloader (in the
-#    EFI folder live-build made, whatever its case: GRUB's names are exact).
+# 2. The core with those files inside (core/tools/mklive.py), on the ISO 9660 file system for GRUB's chainloader (in the
+#    EFI folder live-build made, whatever its case: GRUB's names are exact). Files next to it, or in efi.img, are out of
+#    reach on many PCs: their firmware reads neither ISO 9660 nor the second partition of a stick.
 efidir=EFI
 if [ ! -d "$bin/EFI" ] && [ -d "$bin/efi" ]; then
 	efidir=efi
 fi
 mkdir -p "$bin/$efidir/PortalsCore"
-cp "$core/BOOTX64.EFI" "$bin/$efidir/PortalsCore/BOOTX64.EFI"
-
-# 2. efi.img again, larger, with Core's programs added (\PORTALS; the core
-#    itself is read by GRUB from the ISO 9660 file system).
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-mkdir "$work/fat"
-mcopy -s -n -m -i "$efiimg" '::*' "$work/fat/"
-rm -rf "$work/fat/PORTALS" "$work/fat/portals"
-mkdir -p "$work/fat/PORTALS/APPS" "$work/fat/PORTALS/SYSTEM" "$work/fat/PORTALS/FONTS"
-for sub in apps:APPS system:SYSTEM fonts:FONTS syswow64:SYSWOW64; do
-	src=$core/${sub%%:*}
-	[ -d "$src" ] || continue
-	mkdir -p "$work/fat/PORTALS/${sub#*:}"
-	find "$src" -maxdepth 1 -type f -exec cp {} "$work/fat/PORTALS/${sub#*:}/" \;
-done
-if [ -f "$core/STARTUP.TXT" ]; then
-	cp "$core/STARTUP.TXT" "$work/fat/PORTALS/STARTUP.TXT"
-fi
-# "Install Portals" copies the core from here; and the desktop comes up by itself.
-cp "$core/BOOTX64.EFI" "$work/fat/PORTALS/SYSTEM/core.efi"
-printf 'desktop\r\n' >> "$work/fat/PORTALS/STARTUP.TXT"
-# size: the files + 10% + 1 MiB for the FAT and directories, in KiB
-kib=$(du -sk "$work/fat" | cut -f1)
-kib=$((kib + kib / 10 + 1024))
-mkfs.msdos -C "$work/efi.img" "$kib" >/dev/null
-for f in "$work"/fat/*; do
-	mcopy -s -m -i "$work/efi.img" "$f" ::/
-done
-before=$(stat -c %s "$efiimg")
-cp "$work/efi.img" "$efiimg"
-echo "portals-core hook: $efiimg $((before / 1024)) KiB -> $(($(stat -c %s "$efiimg") / 1024)) KiB (Portals Core added)"
+mklive=$top/core/tools/mklive.py
+[ -f "$mklive" ] || mklive=$core/mklive.py
+command -v python3 >/dev/null || apt-get install -y --no-install-recommends python3 >/dev/null
+python3 "$mklive" "$core/BOOTX64.EFI" "$work/disk" "$bin/$efidir/PortalsCore/BOOTX64.EFI"
 
 # 3. The menu entry (UEFI only), after the live system's entries: before the
 #    first submenu that is not switched off (Utilities), else at the end.

@@ -22,6 +22,7 @@ typedef __builtin_va_list  va_list;
 typedef struct {
     u8    *mmap;                       /* UEFI memory map (copy kept in loader memory) */
     size_t mmap_size, desc_size;
+    void  *fb_virt;                    /* where the kernel reaches it once it has its own page tables (mm_init); NULL before */
     u64    fb_base;                    /* GOP framebuffer; 0 if there is none */
     u64    fb_size;
     u32    fb_width, fb_height, fb_stride;     /* stride in pixels */
@@ -267,6 +268,7 @@ const rd_file *fs_find(const char *path);
 typedef void (*fs_dir_fn)(const char *name, u64 size, void *ctx);
 int   fs_list_dir(const char *path, fs_dir_fn fn, void *ctx);
 size_t ramdisk_count(void), ramdisk_bytes(void);
+void con_fb_moved(void);                             /* console.c: boot.fb_virt is set */
 const rd_file *ramdisk_get(size_t i);                /* NULL after the last */
 
 /* ---- arch.S ---- */

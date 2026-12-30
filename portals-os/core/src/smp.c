@@ -101,8 +101,14 @@ static void tsc_match(int id)
     }
 }
 
+/* The slot (cpus[id], its stack) belongs to the CPU that takes it here, before anything else. One that comes after we gave
+ * it up finds the slot closed and stops: two CPUs in one slot would be the end of everything. */
+static volatile u32 ap_slot;                       /* 0 closed, 1 open, 2 taken */
+static int slot_from(u32 from, u32 to) { return __atomic_compare_exchange_n(&ap_slot, &from, to, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
+
 static void WINAPI ap_main(u64 id)
 {
+    if (!slot_from(1, 2)) for (;;) __asm__ volatile("cli; hlt");
     cpu_match_boot();                              /* memory types (PAT, MTRR after S3) */
     tsc_match((int)id);
     cpu_init_ap((int)id);
@@ -140,11 +146,19 @@ static int start_cpu(u32 apic, int id)
     data[2] = (u64)ap_main;
     data[3] = (u64)id;
     ap_ready = 0;
+    ap_slot = 1;
     lapic_send_ipi(apic, 0x4500);              /* INIT */
     udelay(10000);
     for (int k = 0; k < 2 && !ap_ready; k++) {
         lapic_send_ipi(apic, 0x4600 | (u32)(TRAMPOLINE >> 12));   /* STARTUP at 0x8000 */
         for (u64 end = rdtsc_() + g_tsc_hz / 5; !ap_ready && rdtsc_() < end; ) bsp_tsc = rdtsc_();      /* 200 ms; tsc_match reads it */
+        if (ap_slot == 2) break;                   /* it is on its way: no second STARTUP */
+    }
+    if (!ap_ready && !slot_from(1, 0))             /* it has begun: it will get there (a busy host under a virtual machine) */
+        for (u64 end = rdtsc_() + 10 * g_tsc_hz; !ap_ready && rdtsc_() < end; ) bsp_tsc = rdtsc_();
+    if (!ap_ready) {
+        lapic_send_ipi(apic, 0x4500);              /* back to waiting for a STARTUP, wherever it is */
+        udelay(10000);
     }
     bsp_tsc = 0;
     if (ap_ready && tsc_moved[id]) kprintf("[portals] SMP: CPU %d's time-stamp counter moved by %lld to match\n", id, tsc_moved[id]);

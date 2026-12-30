@@ -36,6 +36,16 @@ CFG
 		-e "s/submenu 'Utilities...'/submenu 'Tools' --class tools/" \
 		-e 's/menuentry "UEFI Firmware Settings"/menuentry "Firmware settings (UEFI)" --class tools/' \
 		-e 's/menuentry "Verify integrity of the boot medium"/menuentry "Check this disc or stick for errors" --class safe/' "$g/grub.cfg"
+	# the same once more with "toram": everything is read from the stick once, then runs from memory
+	if ! grep -q "toram" "$g/grub.cfg"; then
+		awk '
+			/^menuentry "Try or install Portals"/ { on = 1; copy = "" }
+			{ print }
+			on { l = $0; sub(/"Try or install Portals"/, "\"Try Portals from memory (faster, needs 8 GB)\"", l); sub(/--hotkey=l/, "--hotkey=m", l)
+			     sub(/boot=live components/, "boot=live components toram", l); copy = copy l "\n" }
+			on && /^}/ { printf "%s", copy; on = 0 }' "$g/grub.cfg" > "$g/grub.new"
+		cat "$g/grub.new" > "$g/grub.cfg"; rm -f "$g/grub.new"
+	fi
 	grep -q '"Try or install Portals"' "$g/grub.cfg" || echo "portals-bootmenu hook: WARNING: the live entry was not found; live-build's names stay"
 	echo "portals-bootmenu hook: GRUB menu done"
 fi

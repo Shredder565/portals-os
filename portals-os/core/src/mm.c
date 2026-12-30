@@ -381,7 +381,6 @@ void mm_init(void)
         if ((t == EfiLoaderCode || t == EfiLoaderData || t == EfiACPIReclaimMemory || t == EfiACPIMemoryNVS ||
              t == EfiRuntimeServicesCode || t == EfiRuntimeServicesData) && end > top) top = end;
     }
-    if (boot.fb_base + boot.fb_size > top && boot.fb_base < (64ull << 30)) top = boot.fb_base + boot.fb_size;
     top = (top + (1ull << 30) - 1) & ~((1ull << 30) - 1);
     if (top > (256ull << 30)) top = 256ull << 30;
     if (ram_top > (256ull << 30)) ram_top = 256ull << 30;
@@ -415,8 +414,19 @@ void mm_init(void)
     build_page_tables();
     __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_pml4) : "memory");
     paging_ready = 1;
+    /* The screen has a window of its own, wherever it is: PCs with "Above 4G decoding" / Resizable BAR put the graphics
+     * card at hundreds of GB, far outside the identity map. First of all, so that everything after this can be seen. */
+    if (boot.fb_base) {
+        u64 seen = (u64)boot.fb_stride * boot.fb_height * 4;
+        boot.fb_virt = map_dev(boot.fb_base, seen, has_pat ? PTE_PAT : PTE_PCD | PTE_PWT);
+        if (!boot.fb_virt) panic("out of memory for the screen's page tables");
+        con_fb_moved();
+    }
     vm_protect(0, PAGE_SIZE, 0);                          /* NULL pointers fault */
     enable_write_combining();
+#ifdef TEST_HIGH_FB                                       /* TEST_HIGH_FB=1 ./build.sh: as if the screen were out of the identity map's reach */
+    if (boot.fb_base && boot.fb_base + boot.fb_size <= ident_top) vm_protect(boot.fb_base, (u64)boot.fb_stride * boot.fb_height * 4, 0);
+#endif
     kuser_map_init();
     map_entry();
     __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");

@@ -83,7 +83,7 @@ static const u32 theme[16] = {
 void fb_init(void)
 {
     if (!boot.fb_base || boot.fb_width < 8 * 20 || boot.fb_height < 16 * 5) return;
-    fb = (volatile u32 *)boot.fb_base;
+    fb = boot.fb_virt ? boot.fb_virt : (volatile u32 *)boot.fb_base;
     cols = boot.fb_width / 8;
     rows = boot.fb_height / 16;
     if (cols > MAX_COLS) cols = MAX_COLS;
@@ -95,6 +95,9 @@ void fb_init(void)
     fb_ok = 1;
     con_clear();
 }
+
+/* The kernel's page tables are on: the firmware's address of the framebuffer need not exist in them. */
+void con_fb_moved(void) { if (fb_ok && boot.fb_virt) fb = boot.fb_virt; }
 
 /* Paint the whole framebuffer (also the margin outside the text grid). */
 static void fill_screen(u32 color)

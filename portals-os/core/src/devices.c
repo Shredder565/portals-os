@@ -309,8 +309,7 @@ const fb_info_t *fb_get(void)
     if (!boot.fb_base) return NULL;
     if (!fbi.base) {
         fbi.phys = boot.fb_base;
-        fbi.base = phys_to_virt(boot.fb_base);
-        if (boot.fb_base + boot.fb_size > user_min) fbi.base = map_mmio_wc(boot.fb_base, boot.fb_size);
+        fbi.base = boot.fb_virt ? boot.fb_virt : phys_to_virt(boot.fb_base);      /* (the second: a display of ours in RAM, below) */
         fbi.width = boot.fb_width; fbi.height = boot.fb_height; fbi.stride = boot.fb_stride;
         fbi.rshift = boot.fb_rshift; fbi.gshift = boot.fb_gshift; fbi.bshift = boot.fb_bshift;
     }

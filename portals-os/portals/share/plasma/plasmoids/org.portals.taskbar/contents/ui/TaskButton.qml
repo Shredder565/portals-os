@@ -15,7 +15,8 @@ PlasmaCore.ToolTipArea {
     required property var model
     required property int index
 
-    property TaskBar taskBar
+    // the TaskBar (not its type: TaskBar needs TaskButton, and Qt cannot load types that need each other)
+    property var taskBar
     property var tasksModel
 
     readonly property bool isLauncher: model.IsLauncher === true

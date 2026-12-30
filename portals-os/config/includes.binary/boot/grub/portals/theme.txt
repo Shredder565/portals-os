@@ -12,7 +12,7 @@ terminal-box: "select_*.png"
 	left = 50%-280
 	width = 560
 	top = 44%
-	height = 44%
+	height = 50%
 	item_font = "Portals Regular 22"
 	selected_item_font = "Portals Regular 22"
 	item_color = "#D9C2AC"

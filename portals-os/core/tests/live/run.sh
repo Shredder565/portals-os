@@ -36,6 +36,18 @@ if [ -f "$O/syswow64/portals32.dll" ]; then has "regsvr32.exe exited with code";
 has "shell ready"; ck $? "CD: the desktop starts (explorer.exe)"
 has "D: is fat/exfat/ntfs on vblk0"; ck $? "CD: somebody's disk with a \\PORTALS\\APPS folder is D:, not C:"
 [ "$(sha256sum < "$W/other.img")" = "$before" ]; ck $? "CD: and not a byte of it has changed"
+# what is on the live ISO: the core with its files inside, on a stick that has nothing else; more memory and processors than
+# most virtual machines have. The firmware offers no file but the core itself.
+if command -v python3 >/dev/null; then
+    mkdir -p "$W/d/PORTALS"
+    for s in apps:APPS system:SYSTEM fonts:FONTS syswow64:SYSWOW64; do [ -d "$O/${s%%:*}" ] && mkdir "$W/d/PORTALS/${s#*:}" && find "$O/${s%%:*}" -maxdepth 1 -type f -exec cp -t "$W/d/PORTALS/${s#*:}" {} +; done
+    printf 'ver\r\n' > "$W/d/PORTALS/STARTUP.TXT"
+    python3 "$core/tools/mklive.py" "$O/BOOTX64.EFI" "$W/d" "$W/live.efi" >/dev/null; ck $? "live ISO: the core with its files inside is made"
+    truncate -s 64M "$W/stick.img"; mformat -i "$W/stick.img" -F ::; mmd -i "$W/stick.img" ::/EFI ::/EFI/BOOT; mcopy -i "$W/stick.img" "$W/live.efi" ::/EFI/BOOT/BOOTX64.EFI
+    boot "shell ready" -m 4096 -smp 8 -device qemu-xhci -drive if=none,id=s,format=raw,file="$W/stick.img" -device usb-storage,drive=s
+    has "shell ready" && ! has "SOME COULD NOT"; ck $? "live ISO: the desktop starts from the core's file alone, from a USB stick, with 8 CPUs"
+    rm -rf "$W/d" "$W/stick.img" "$W/live.efi"
+fi
 boot "desktop ready" -m 192 -cdrom "$O/portals-core.iso"
 has "desktop ready" || has "shell ready"; ck $? "CD with 192 MB of memory: starts"
 [ $rc = 0 ] && echo "== live: all passed" || echo "== live: FAILED (last log: $W/log)"

@@ -84,6 +84,7 @@ CFLAGS=(-std=gnu11 -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib
         -fno-stack-protector -fno-stack-check -mno-stack-arg-probe -mno-red-zone
         -fno-asynchronous-unwind-tables -fno-tree-loop-distribute-patterns
         -fno-strict-aliasing -fno-math-errno -Isrc)
+[ -z "${TEST_HIGH_FB:-}" ] || CFLAGS+=(-DTEST_HIGH_FB)  # for tests: see mm_init in src/mm.c
 [ -z "${KHEAP_JUNK:-}" ] || CFLAGS+=(-DKHEAP_JUNK)      # for tests: see kmalloc in src/mm.c
 LDFLAGS=(-nostdlib -Wl,--subsystem,10 -e efi_main -Wl,--dynamicbase -s -Wl,-Map,$OUT/core.map)
 
