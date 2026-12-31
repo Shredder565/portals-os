@@ -93,8 +93,14 @@ jobs:
           good = ok and "ActiveState=active" in st and "NRestarts=0" in st and cr.split()[-1:] == ["0"] and colours > 20 and bar > 20
           say("notice" if good else "error", f"{'PASS' if good else 'FAIL'}: {st} crashes {cr}, picture: light {light:.0f}, colours {colours}, taskbar colours {bar}")
           say("notice", ("machine: " + " ".join(vec.split())) + (f" | segfaults: {seg}" if seg else "") + (f" | {tb}" if tb else ""))
+          # a Windows program, installed as a double click would do it (7-Zip's own .msi)
+          run("export WAYLAND_DISPLAY=wayland-0 DISPLAY=:0 PORTALS_NOTIFY=0")
+          got = run("python3 -c \"import urllib.request as u; u.urlretrieve('https://github.com/ip7z/7zip/releases/download/25.01/7z2501-x64.msi', '/tmp/7z.msi')\"; ls -l /tmp/7z.msi", 120)
+          ins = run("portals install /tmp/7z.msi --silent 2>&1 | tail -3; ls ~/.local/share/applications", 400)
+          win = "added to the Start menu: 7-Zip" in ins
+          say("notice" if win else "error", f"{'PASS' if win else 'FAIL'}: Windows program: " + " ".join(ins.split())[-300:] + ("" if win else " | " + " ".join(got.split())[-150:]))
           q.kill()
-          sys.exit(0 if good else 1)
+          sys.exit(0 if good and win else 1)
           PY
           python3 t.py
       - uses: actions/upload-artifact@v4
@@ -103,4 +109,30 @@ jobs:
         with:
           name: desktop-${{ matrix.name }}
           path: screen.png
+          retention-days: 3
+
+  dualboot:
+    name: next to Windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the ISO and the tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.iso }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 ovmf python3-pil mtools dosfstools ntfs-3g fdisk gcc-mingw-w64-x86-64
+          sudo mkdir -p /mnt/dual; sudo chown "$USER" /mnt/dual
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'portals-amd64.hybrid.iso' --dir /mnt/dual
+          chmod +x portals-os/bootmgr/build.sh; portals-os/bootmgr/build.sh
+      - name: Install next to a pretend Windows and start both
+        run: sudo --preserve-env=GITHUB_ACTIONS python3 portals-os/scripts/test-dualboot.py /mnt/dual/portals-amd64.hybrid.iso /mnt/dual/work
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: next-to-windows
+          path: /mnt/dual/work/*.png
           retention-days: 3
