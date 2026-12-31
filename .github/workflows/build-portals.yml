@@ -56,6 +56,13 @@ jobs:
           python3 -m pytest -q portals/tests/test_updates.py portals/tests/test_boot.py portals/tests/test_registry.py portals/tests/test_prewarm.py
           python3 portals/tests/taskmgr/test_taskmgr.py
 
+      - name: Installing for real on pretend disks - a whole one, and next to a Windows (loop devices, needs root)
+        run: |
+          sudo apt-get install -y ntfs-3g btrfs-progs rsync dosfstools parted fdisk
+          sudo pip install --quiet --break-system-packages pytest
+          sudo python3 -m pytest -q -p no:cacheprovider portals/tests/osinstall/test_loop.py portals/tests/osinstall/test_alongside.py
+          python3 -m pytest -q portals/tests/test_icons.py portals/tests/test_qml_cycles.py
+
       - name: Network service in network namespaces (veth + DHCP server, needs root)
         run: sudo python3 portals/tests/net/test_integration.py
 
