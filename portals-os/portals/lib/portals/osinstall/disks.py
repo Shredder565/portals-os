@@ -1,10 +1,11 @@
 """Finding the disks Portals can be installed on."""
 import dataclasses
 import json
+import re
 import subprocess
 from typing import List, Optional
 
-from .plan import MIN_DISK_BYTES
+from .plan import MIN_DISK_BYTES, MIN_FREE_BYTES
 
 LSBLK_CMD = ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,MODEL,TYPE,RM,TRAN,MOUNTPOINT,ROTA,FSTYPE"]
 LIVE_MOUNTS = ("/run/live",)
@@ -29,6 +30,17 @@ class Disk:
     parts: int = 0      # partitions on it now
     used: int = 0       # bytes taken by those partitions
     systems: List[str] = dataclasses.field(default_factory=list)  # e.g. ["Windows"]
+
+    pttype: str = ""    # gpt, dos, "" (unknown or none)
+    free_start: int = 0     # the largest unused stretch, in bytes, aligned to 1 MiB
+    free_size: int = 0
+    next_part: int = 0      # the number a new partition gets
+    mode: str = "erase"     # offers(): "erase" the disk or install "alongside" what is on it
+
+    @property
+    def key(self):
+        """What the user picks: a disk to erase, or the unused space of one."""
+        return self.path + ("#free" if self.mode == "alongside" else "")
 
     @property
     def label(self):
@@ -111,6 +123,54 @@ def parse_lsblk(text, live_devices=(), min_size=MIN_DISK_BYTES):
     return disks
 
 
+MIB = 1024 ** 2
+
+
+def free_space(table):
+    """(start, size, next partition number) of the largest unused stretch of a GPT disk, in bytes and whole MiB.
+    table: `sfdisk --json` (text or parsed). (0, 0, 0) when there is none or the table is not GPT."""
+    t = (json.loads(table) if isinstance(table, str) else table).get("partitiontable") or {}
+    if t.get("label") != "gpt" or t.get("unit") != "sectors":
+        return 0, 0, 0
+    sector = _int(t.get("sectorsize")) or 512
+    first, last = _int(t.get("firstlba")), _int(t.get("lastlba"))
+    parts = t.get("partitions") or []
+    used = sorted((_int(p.get("start")), _int(p.get("start")) + _int(p.get("size"))) for p in parts)
+    best, at = (0, 0), first
+    for start, end in used + [(last + 1, last + 1)]:
+        lo = (at * sector + MIB - 1) // MIB * MIB
+        hi = start * sector // MIB * MIB
+        if hi - lo > best[1]:
+            best = (lo, hi - lo)
+        at = max(at, end)
+    number = max([part_number(p.get("node", "")) for p in parts] or [0]) + 1
+    if not best[1] or number + 1 > 128:
+        return 0, 0, 0
+    return best[0], best[1], number
+
+
+def part_number(node):
+    """/dev/sda3 -> 3, /dev/nvme0n1p3 -> 3"""
+    m = re.search(r"(\d+)$", node or "")
+    return int(m.group(1)) if m else 0
+
+
+def read_table(disk):
+    """`sfdisk --json DISK`, parsed; {} if there is no partition table (needs root)."""
+    r = subprocess.run(["sfdisk", "--json", disk], capture_output=True, text=True, timeout=30)
+    return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
+
+
+def offers(disks, firmware="uefi", min_free=MIN_FREE_BYTES):
+    """What the user can pick: for a disk with another system and enough unused space first "alongside", then erasing it."""
+    out = []
+    for d in disks:
+        if d.usable and firmware == "uefi" and d.pttype == "gpt" and d.parts and d.free_size >= min_free:
+            out.append(dataclasses.replace(d, mode="alongside"))
+        out.append(d)
+    return out
+
+
 def live_medium_devices():
     """Devices the live system runs from (e.g. /dev/sdb1, /dev/sr0)."""
     out = []
@@ -131,4 +191,14 @@ def list_disks():
     r = subprocess.run(LSBLK_CMD, capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
         raise RuntimeError(f"lsblk failed: {r.stderr.strip()}")
-    return parse_lsblk(r.stdout, live_medium_devices())
+    disks = parse_lsblk(r.stdout, live_medium_devices())
+    for d in disks:
+        if not d.usable or not d.parts:
+            continue
+        try:
+            table = read_table(d.path)
+            d.pttype = (table.get("partitiontable") or {}).get("label") or ""
+            d.free_start, d.free_size, d.next_part = free_space(table)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return disks

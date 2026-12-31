@@ -61,6 +61,9 @@ clean install, done by hand until automated install testing (openQA) is set up:
 
 1. Create a VM with UEFI firmware, 4 GB RAM and a 64 GB disk; boot the ISO.
 2. Run "Install Portals" from the desktop and accept the default (erase disk).
+   Next to Windows (UEFI): in Windows, Disk Management > right-click C: > Shrink Volume, leave the space unallocated;
+   Install Portals then offers "Next to Windows". Every start asks which system to use (settings: windows,
+   choice_timeout, default in `/etc/portals/bootmgr.conf`, then `sudo portals boot sync-bootmgr`).
 3. Reboot into the installed system and log in.
 4. Check: `findmnt -t btrfs` shows the four subvolumes; `cat /etc/os-release`
    says Portals; `uname -r` is 6.14 or newer; `ls /dev/ntsync` exists;

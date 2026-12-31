@@ -78,7 +78,7 @@ class DiskCards(unittest.TestCase):
         card = C.describe_disk(win)
         self.assertEqual(card, {"path": "/dev/sda", "name": "Samsung SSD 870 EVO",
                                 "kind": "SATA SSD", "size": "512 GB", "icon": "ssd",
-                                "note": "Has Windows · 3 partitions", "used": 0.5,
+                                "note": "Erases Windows · 3 partitions", "used": 0.5,
                                 "usable": True})
         empty = Disk("vda", "/dev/vda", 64 * 10 ** 9, "", "virtio")
         card = C.describe_disk(empty)

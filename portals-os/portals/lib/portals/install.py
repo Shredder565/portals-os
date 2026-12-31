@@ -53,9 +53,30 @@ def say(msg):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def alert(msg):
+    """A window for whoever double-clicked an installer: a notification is gone too soon for bad news."""
+    if (sys.stderr.isatty() or os.environ.get("PORTALS_NOTIFY", "1") != "1"
+            or os.environ.get("QT_QPA_PLATFORM") in ("offscreen", "minimal")
+            or not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))):
+        return
+    try:
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        app = QApplication.instance() or QApplication(["portals-install"])
+        app.setDesktopFileName("portals-install")
+        QMessageBox.warning(None, "Install with Portals", msg)
+    except Exception as e:  # noqa: BLE001
+        print(f"portals-install: no window: {e}", file=sys.stderr)
+
+
 def die(msg):
     say(f"error: {msg}")
+    alert(f"The program could not be installed.\n\n{msg}")
     sys.exit(1)
+
+
+def have_runtime():
+    root = os.environ.get("PORTALS_RUNTIMES", "/usr/lib/portals/runtimes")
+    return bool(glob.glob(os.path.join(root, "*", "bin", "wine")))
 
 
 def run_portals(*args, capture=False):
@@ -296,6 +317,9 @@ def install(args):
     setup = os.path.abspath(args.installer)
     if not os.path.isfile(setup):
         die(f"{setup} not found")
+    if not have_runtime():
+        die("The Windows app runtime is missing. Portals downloads it by itself once it is installed on a PC "
+            "(Portals Settings > Updates); then try again.")
     sha = fingerprint(setup)
     kind = installer_type(setup)
     prof = load_profile(sha)
@@ -348,6 +372,9 @@ def install(args):
     if not entries:
         say(f"the installer finished (exit {r.returncode}) but added no program shortcut; "
             f"capsule {name} is kept for inspection")
+        if r.returncode:
+            alert(f"“{os.path.basename(setup)}” did not install: its setup program stopped with code {r.returncode}.\n\n"
+                  "Not every Windows program works on Portals yet.")
         return 2
     say("added to the Start menu: " + ", ".join(e["title"] for e in entries))
     return 0

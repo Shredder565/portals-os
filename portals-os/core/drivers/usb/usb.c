@@ -215,6 +215,49 @@ static void read_string(usb_dev *d, u8 index, char *out, int size)
     out[n] = 0;
 }
 
+/* ---- what Settings > About lists: HKLM\HARDWARE\DEVICEMAP\PORTALS USB, "Count" and "0", "1", ... = "where|name|what" ---- */
+int cm_kset(const char *path, const char *value, u32 type, const void *data, u32 size) __attribute__((weak));
+#define USB_KEY "MACHINE\\HARDWARE\\DEVICEMAP\\PORTALS USB"
+#define NFAILED 6
+static char failed[NFAILED][120];
+static u32 n_failed;
+
+static void publish_line(u32 i, const char *s)
+{
+    char nm[12];
+    u16 w[260];
+    u32 n = 0;
+    while (s[n] && n < 259) { w[n] = (u8)s[n]; n++; }
+    w[n] = 0;
+    fmt_snprintf(nm, sizeof nm, "%u", i);
+    cm_kset(USB_KEY, nm, 1, w, (n + 1) * 2);
+}
+
+void usb_publish(void *unused)
+{
+    (void)unused;
+    if (!cm_kset) return;
+    u32 n = 0;
+    char b[260];
+    for (usb_dev *d = devices; d && n < 30; d = d->next) {     /* this is the only thread that changes the list */
+        int at = fmt_snprintf(b, sizeof b, "%s: %s|%04x:%04x %s|", d->hc->name, d->path, le16(d->desc + 8), le16(d->desc + 10), d->product);
+        if (d->hub) at += fmt_snprintf(b + at, sizeof b - (u64)at, "hub, %d ports", d->hub->nports);
+        int any = d->hub != NULL;
+        for (int i = 0; i < d->n_ifs && at < (int)sizeof b - 8; i++) {
+            char what[96] = "";
+            if (!d->ifs[i].drv) continue;
+            if (d->ifs[i].drv->describe) d->ifs[i].drv->describe(d, &d->ifs[i], what, sizeof what);
+            at += fmt_snprintf(b + at, sizeof b - (u64)at, "%s%s", any ? "; " : "", what[0] ? what : d->ifs[i].drv->name);
+            any = 1;
+        }
+        if (!any) fmt_snprintf(b + at, sizeof b - (u64)at, "no driver (class %02x/%02x/%02x)", d->n_ifs ? d->ifs[0].cls : 0, d->n_ifs ? d->ifs[0].sub : 0, d->n_ifs ? d->ifs[0].proto : 0);
+        publish_line(n++, b);
+    }
+    for (u32 k = 0; k < NFAILED && k < n_failed; k++) publish_line(n++, failed[k]);
+    cm_kset(USB_KEY, "Count", 4, &n, 4);
+}
+void usb_registry_ready(void) { if (thread_on) usb_defer(usb_publish, NULL); }
+
 static const usb_class *const classes[] = { &usb_hid_class, &usb_msc_class, &usb_xpad_class, &usb_uac_class };
 static int hub_init(usb_dev *d);
 
@@ -273,6 +316,7 @@ static usb_dev *attach(usb_hc *hc, usb_dev *parent, int port, int speed)
          le16(d->desc + 8), le16(d->desc + 10), d->product, d->desc[4] ? d->desc[4] : d->n_ifs ? d->ifs[0].cls : 0, d->n_ifs);
     if (d->desc[4] == 9 || (d->n_ifs && d->ifs[0].cls == 9)) { hub_init(d); return d; }
     int claimed = 0;
+    usb_defer(usb_publish, NULL);
     for (int i = 0; i < d->n_ifs; i++)
         for (unsigned k = 0; k < sizeof classes / sizeof *classes && !d->ifs[i].drv; k++)
             if (classes[k]->probe(d, &d->ifs[i]) == 0) { d->ifs[i].drv = classes[k]; claimed++; }
@@ -281,6 +325,8 @@ static usb_dev *attach(usb_hc *hc, usb_dev *parent, int port, int speed)
     return d;
 fail:
     klog("usb", "device on %s (%s): enumeration failed: %s\n", d->path, speed_name(speed), why);
+    fmt_snprintf(failed[n_failed++ % NFAILED], sizeof failed[0], "%s: %s|%s device|not started: %s", hc->name, d->path, speed_name(speed), why);
+    usb_defer(usb_publish, NULL);
     ops->dev_remove(d);
     kfree(d->cfg);
     kfree(d);
@@ -302,6 +348,7 @@ static void detach(usb_dev *d)
     kmutex_unlock(&list_lock);
     klog("usb", "device %d on %s (\"%s\") disconnected\n", d->id, d->path, d->product);
     d->hc->ops->dev_remove(d);
+    usb_defer(usb_publish, NULL);
     kfree(h);
     kfree(d->cfg);
     kfree(d);

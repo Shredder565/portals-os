@@ -480,7 +480,7 @@ class Installer(QObject):
         out = []
         for d in self.disks:
             item = C.describe_disk(d)
-            item["selected"] = d.path == self.disk_path
+            item["selected"] = d.key == self.disk_path
             out.append(item)
         return out
 
@@ -489,8 +489,17 @@ class Installer(QObject):
         d = self.selected_disk()
         return f"{C.disk_name(d)} ({C.disk_size(d.size)})" if d else ""
 
+    @Property(str, notify=changed)
+    def diskNotice(self):
+        return C.disk_notice(self.selected_disk(), self.disks, self.firmware)
+
+    @Property(str, notify=changed)
+    def holdText(self):
+        d = self.selected_disk()
+        return "Hold to continue" if d and d.mode == "alongside" else "Hold to erase and continue"
+
     def selected_disk(self):
-        return next((d for d in self.disks if d.path == self.disk_path and d.usable), None)
+        return next((d for d in self.disks if d.key == self.disk_path and d.usable), None)
 
     @Slot()
     def refreshDisks(self):
@@ -498,20 +507,22 @@ class Installer(QObject):
             provider = self.disk_provider
             if provider is None:
                 from .disks import list_disks as provider
-            self.disks, self._disk_error = list(provider()), ""
+            from .disks import offers
+            self.disks, self._disk_error = offers(provider(), self.firmware), ""
         except Exception as e:  # noqa: BLE001 - shown to the user
             self.disks, self._disk_error = [], str(e) or e.__class__.__name__
         self._disks_loaded = True
         usable = [d for d in self.disks if d.usable]
-        if not any(d.path == self.disk_path for d in usable):
-            self.disk_path = usable[0].path if len(usable) == 1 else ""
+        if not any(d.key == self.disk_path for d in usable):
+            beside = [d for d in usable if d.mode == "alongside"]
+            self.disk_path = beside[0].key if len(beside) == 1 else usable[0].key if len(usable) == 1 else ""
             self.erase_confirmed = ""
         self.disksChanged.emit()
         self.changed.emit()
 
     @Slot(str)
     def selectDisk(self, path):
-        d = next((x for x in self.disks if x.path == path), None)
+        d = next((x for x in self.disks if x.key == path), None)
         if d is None or not d.usable or path == self.disk_path:
             return
         self.disk_path = path
@@ -670,8 +681,10 @@ class Installer(QObject):
         start = ("UEFI · Portals Boot Manager" if self.firmware == "uefi"
                  else "BIOS (legacy) · GRUB")
         rows = [
-            {"k": "Install on", "v": (f"{C.disk_name(d)} ({C.disk_size(d.size)}) · erased"
-                                      if d else "No drive chosen")},
+            {"k": "Install on", "v": ("No drive chosen" if not d else
+                                      f"{C.disk_size(d.free_size)} free space of {C.disk_name(d)}" if d.mode == "alongside"
+                                      else f"{C.disk_name(d)} ({C.disk_size(d.size)}) · erased")},
+            *([{"k": "Stays", "v": f"{C.keeps(d)}, with all files"}] if d and d.mode == "alongside" else []),
             {"k": "Account", "v": f"{self.full_name.strip() or 'You'} ({self.username})"},
         ]
         if self.no_password or self.autologin:   # only when not the usual
@@ -738,7 +751,12 @@ class Installer(QObject):
 
     # -------------------------------------------------------------- install
     def plan(self):
-        return P.Plan(disk=self.disk_path, firmware=self.firmware, timezone=self.timezone,
+        d = self.selected_disk()
+        beside = d is not None and d.mode == "alongside"
+        where = {"mode": "alongside", "free_start": d.free_start, "free_size": d.free_size, "first_part": d.next_part} if beside else {}
+        # a Windows that stays, on this disk or another one
+        stays = any("Windows" in x.systems and (beside or d is None or x.path != d.path) for x in self.disks)
+        return P.Plan(disk=d.path if d else "", **where, windows=stays, firmware=self.firmware, timezone=self.timezone,
                       locale=self.locale, keyboard=self.keyboard, hostname=self.hostname,
                       full_name=self.full_name.strip(), username=self.username,
                       password="" if self.no_password else self.password,

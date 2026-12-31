@@ -311,6 +311,52 @@ class InstallerGui(unittest.TestCase):
         self.assertNotIn(SECRET, repr(plan))
         self.assertFalse([ln for ln in inst.log_lines if SECRET in ln])
 
+    def test_next_to_windows(self):
+        """A Windows disk with unused space: picked by itself, nothing is erased, and the plan says so."""
+        gate = Gate()
+        win = Disk("nvme0n1", "/dev/nvme0n1", 1000204886016, "WD Blue SN580", "nvme", rotational=False, parts=4,
+                   used=880 * 10 ** 9, systems=["Windows"], pttype="gpt", free_start=500 * 1024 ** 3,
+                   free_size=120 * 10 ** 9 // 1024 ** 2 * 1024 ** 2, next_part=5)
+        inst, _ = self.make(run_fn=gate, disks=[win, DISKS[2]])
+        self.to_disk(inst)
+        self.assertEqual(inst.diskPath, "/dev/nvme0n1#free")
+        self.assertEqual(inst.holdText, "Hold to continue")
+        self.assertIn("stay", self.item("eraseNotice").property("text"))
+        self.shot("03c-disk-next-to-windows")
+        inst.selectDisk("/dev/nvme0n1")
+        self.assertEqual(inst.holdText, "Hold to erase and continue")
+        self.assertIn("Windows</b>, all its programs", self.item("eraseNotice").property("text"))
+        inst.selectDisk("/dev/nvme0n1#free")
+        pump(0.05)
+        self.hold(1.3)
+        self.assertEqual(inst.screen, G.ACCOUNT)
+        self.fill_account(inst)
+        self.assertTrue(inst.goNext())
+        rows = {r["k"]: r["v"] for r in inst.reviewRows}
+        self.assertEqual((rows["Install on"], rows["Stays"]), ("120 GB free space of WD Blue SN580", "Windows, with all files"))
+        self.shot("05b-review-next-to-windows")
+        self.assertTrue(inst.goNext())
+        gate.reached.wait(5)
+        plan = gate.plans[0]
+        self.assertEqual((plan.disk, plan.mode, plan.first_part, plan.free_start, plan.windows),
+                         ("/dev/nvme0n1", "alongside", 5, win.free_start, True))
+        gate.go.set()
+
+    def test_windows_without_room(self):
+        """No unused space: the screen says how to make some; a second, empty disk keeps Windows as well."""
+        full = Disk("sda", "/dev/sda", 512110190592, "Samsung SSD 870 EVO", "sata", rotational=False, parts=4,
+                    used=511 * 10 ** 9, systems=["Windows"], pttype="gpt")
+        empty = Disk("sdb", "/dev/sdb", 256060514304, "Crucial MX500", "sata", rotational=False)
+        inst, _ = self.make(disks=[full, empty])
+        self.to_disk(inst)
+        self.assertEqual(inst.diskPath, "")
+        self.assertIn("Shrink Volume", self.item("eraseNotice").property("text"))
+        self.shot("03d-disk-windows-full")
+        inst.selectDisk("/dev/sdb")
+        self.assertTrue(inst.plan().windows)       # it stays on the other disk
+        inst.selectDisk("/dev/sda")
+        self.assertFalse(inst.plan().windows)
+
     def test_hold_to_erase_gating(self):
         inst, win = self.make()
         self.to_disk(inst)

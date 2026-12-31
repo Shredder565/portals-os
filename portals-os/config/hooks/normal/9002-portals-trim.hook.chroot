@@ -1,0 +1,16 @@
+#!/bin/sh
+# GitHub takes files up to 2 GiB, and the ISO now carries the Windows runtime: what no PC needs goes. Runs before 9005
+# (the initramfs is made without it).
+set -e
+# Firmware for data-centre switches and server network cards, and NVIDIA's GSP firmware for its own driver 535 (nouveau,
+# our driver, uses the files in firmware-nvidia-graphics).
+gone=""
+for p in firmware-netronome firmware-marvell-prestera firmware-cavium firmware-qlogic firmware-nvidia-tesla-535-gsp; do
+	if dpkg-query -W -f '${db:Status-Status}' "$p" 2>/dev/null | grep -qx installed; then gone="$gone $p"; fi
+done
+# shellcheck disable=SC2086
+[ -z "$gone" ] || dpkg --purge $gone
+# KDE's own wallpaper is only what shows if ours is missing: one size is enough.
+for d in /usr/share/wallpapers/Next/contents/images /usr/share/wallpapers/Next/contents/images_dark; do
+	if [ -f "$d/1920x1080.png" ]; then find "$d" -type f ! -name 1920x1080.png -delete; fi
+done

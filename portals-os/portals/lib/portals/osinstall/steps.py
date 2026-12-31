@@ -14,6 +14,7 @@ import subprocess
 import time
 from typing import Callable, List
 
+from . import disks as D
 from . import plan as P
 from .actions import Cmd, Func, WriteFile, chroot
 
@@ -172,8 +173,88 @@ class Step:
         return list(self.build(plan, probe))
 
 
+ESP_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+LINUX_TYPE = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+TABLE_BEFORE = "/run/portals-install/partitions-before.txt"
+
+
+def _parts_of(table):
+    """What must not change of the partitions that were there: number -> (start, size, type, uuid, name, attributes)."""
+    t = table.get("partitiontable") or {}
+    return {D.part_number(p.get("node", "")): tuple(str(p.get(k, "")) for k in ("start", "size", "type", "uuid", "name", "attrs"))
+            for p in t.get("partitions") or []}
+
+
+class Table:
+    """The partition table next to which Portals is installed. The tests replace read, dump and write."""
+
+    def __init__(self):
+        self.before = None
+
+    def read(self, disk):
+        return D.read_table(disk)
+
+    def dump(self, disk):
+        return subprocess.run(["sfdisk", "--dump", disk], capture_output=True, text=True, timeout=30, check=True).stdout
+
+    def write(self, disk, dump):
+        subprocess.run(["sfdisk", "--no-reread", "--force", "--wipe", "never", disk], input=dump, capture_output=True,
+                       text=True, timeout=60, check=True)
+
+    def remember(self, plan):
+        """Nothing has been written yet: is the disk still as it was shown to the user?"""
+        table = self.read(plan.disk)
+        start, size, number = D.free_space(table)
+        if (start, size, number) != (plan.free_start, plan.free_size, plan.first_part):
+            raise StepFailed("The partitions on the disk are not the ones shown before. Nothing was changed. "
+                             "Go back, press Refresh and choose again.")
+        self.before = _parts_of(table)
+        text = self.dump(plan.disk)
+        os.makedirs(os.path.dirname(TABLE_BEFORE), exist_ok=True)
+        with open(TABLE_BEFORE, "w") as f:
+            f.write(text)
+        return f"{len(self.before)} partitions stay as they are; their table is saved in {TABLE_BEFORE}"
+
+    def check(self, plan):
+        """Exactly two new partitions, where planned, and everything else unchanged; else the old table is written back."""
+        table = self.read(plan.disk)
+        now = _parts_of(table)
+        sector = int((table.get("partitiontable") or {}).get("sectorsize") or 512)
+        efi, root = plan.first_part, plan.first_part + 1
+        ok = self.before is not None and {k: v for k, v in now.items() if k not in (efi, root)} == self.before
+        if ok and efi in now and root in now:
+            a, b = (tuple(int(x) * sector for x in now[n][:2]) for n in (efi, root))
+            ok = a == (plan.free_start, P.EFI_SIZE_MIB * D.MIB) and b[0] == a[0] + a[1] \
+                and b[0] + b[1] <= plan.free_start + plan.free_size
+        else:
+            ok = False
+        if not ok:
+            with open(TABLE_BEFORE) as f:
+                self.write(plan.disk, f.read())
+            raise StepFailed("The new partitions did not come out as planned. The partition table was put back as it was; "
+                             "no other partition was touched.")
+        return "the other partitions are unchanged"
+
+
+table_of = Table()
+
+
+def _is_new(plan):
+    """The last look before formatting: the kernel's devices are the new partitions, not older ones."""
+    def fn():
+        want = {plan.efi_part: plan.free_start, plan.root_part: plan.free_start + P.EFI_SIZE_MIB * D.MIB}
+        for dev, start in want.items():
+            with open(f"/sys/class/block/{os.path.basename(os.path.realpath(dev))}/start") as f:
+                if int(f.read()) * 512 != start:       # sysfs counts in 512-byte sectors
+                    raise StepFailed(f"{dev} is not the new partition. Nothing was formatted; restart the computer and try again.")
+    return Func(f"check that {plan.efi_part} and {plan.root_part} are the new partitions", fn)
+
+
 def _prepare(plan, probe):
     acts = [Cmd(["umount", "-R", plan.target], check=False)]
+    if plan.alongside:
+        # Nothing is unmounted, wiped or written here: other systems live on this disk.
+        return acts + [Func("remember the partition table; is it still the one that was shown?", lambda: table_of.remember(plan))]
     for mp in probe.mounted(plan.disk):
         if mp == "[SWAP]":
             continue
@@ -204,7 +285,25 @@ def _wait_for(paths, timeout=20):
     return Func("wait for " + ", ".join(paths), fn)
 
 
+def _partition_alongside(plan):
+    kib = 1024
+    root = plan.free_start + P.EFI_SIZE_MIB * D.MIB
+    size = plan.free_size - P.EFI_SIZE_MIB * D.MIB
+    script = (f'start={plan.free_start // kib}KiB, size={P.EFI_SIZE_MIB}MiB, type={ESP_TYPE}, name="Portals EFI"\n'
+              f'start={root // kib}KiB, size={size // kib}KiB, type={LINUX_TYPE}, name="Portals"\n')
+    return [Cmd(["sfdisk", "--append", "--no-reread", "--wipe", "never", "--wipe-partitions", "never", plan.disk], input=script),
+            Func("check that every other partition is unchanged", lambda: table_of.check(plan)),
+            Cmd(["partx", "-u", plan.disk], check=False),
+            Cmd(["udevadm", "settle"], check=False),
+            _wait_for([plan.efi_part, plan.root_part]),
+            _is_new(plan),
+            Cmd(["wipefs", "-a", "-f", plan.efi_part]),
+            Cmd(["wipefs", "-a", "-f", plan.root_part])]
+
+
 def _partition(plan, probe):
+    if plan.alongside:
+        return _partition_alongside(plan)
     efi_end = 1 + P.EFI_SIZE_MIB
     argv = ["parted", "-s", "-a", "optimal", plan.disk, "--", "mklabel", "gpt"]
     if plan.bios:
@@ -361,7 +460,9 @@ def _configure(plan, probe):
             raise StepFailed(f"Unknown time zone '{plan.timezone}' ({zone} is missing).")
 
     want = sorted({locale_gen_line(plan.locale), "en_US.UTF-8 UTF-8"})
-    return [
+    # Windows keeps the computer's clock on local time; with UTC in one of the two, each start would set it wrong.
+    clock = [WriteFile(plan.t("/etc/adjtime"), "0.0 0 0.0\n0\nLOCAL\n")] if plan.windows else []
+    return clock + [
         WriteFile(plan.t("/etc/fstab"), fstab_text(plan, probe.uuid(plan.root_part),
                                                     probe.uuid(plan.efi_part))),
         WriteFile(plan.t("/etc/hostname"), plan.hostname + "\n"),
@@ -513,6 +614,7 @@ def _snapper(plan, probe):
 def _finish(plan, probe):
     return [Cmd(["mkdir", "-p", plan.t("/var/log")]),
             Cmd(["cp", plan.log_path, plan.t("/var/log/portals-install.log")], check=False),
+            *([Cmd(["cp", TABLE_BEFORE, plan.t("/var/log/portals-partitions-before.txt")], check=False)] if plan.alongside else []),
             Cmd(["sync"]),
             Cmd(["umount", "-R", plan.target])]
 

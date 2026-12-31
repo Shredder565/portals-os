@@ -14,6 +14,7 @@ LIVE_SQUASHFS = "/run/live/medium/live/filesystem.squashfs"
 
 EFI_SIZE_MIB = 512
 MIN_DISK_BYTES = 16 * 1024 ** 3
+MIN_FREE_BYTES = 30 * 1000 ** 3      # next to Windows: this much unused space
 
 # Btrfs subvolumes: (name, mount point); same layout as the Calamares config.
 SUBVOLUMES = [("@", "/"), ("@home", "/home"),
@@ -81,6 +82,11 @@ def partition_path(disk, number):
 class Plan:
     disk: str                       # whole disk, e.g. /dev/sda or /dev/nvme0n1
     firmware: str = "uefi"          # "uefi" or "bios"
+    mode: str = "erase"             # "erase": the whole disk; "alongside": only its unused space [free_start, +free_size)
+    free_start: int = 0             # bytes, aligned to 1 MiB
+    free_size: int = 0
+    first_part: int = 1             # alongside: the number of the first new partition
+    windows: bool = False           # there is a Windows on this computer (its clock runs on local time)
     timezone: str = "Etc/UTC"
     locale: str = "en_US.UTF-8"
     keyboard: str = "us"            # XKB layout
@@ -102,15 +108,23 @@ class Plan:
         return self.firmware == "bios"
 
     @property
+    def alongside(self):
+        return self.mode == "alongside"
+
+    @property
     def bios_grub_part(self):
         return partition_path(self.disk, 1) if self.bios else None
 
     @property
     def efi_part(self):
+        if self.alongside:
+            return partition_path(self.disk, self.first_part)
         return partition_path(self.disk, 2 if self.bios else 1)
 
     @property
     def root_part(self):
+        if self.alongside:
+            return partition_path(self.disk, self.first_part + 1)
         return partition_path(self.disk, 3 if self.bios else 2)
 
     def t(self, path):
@@ -125,6 +139,15 @@ class Plan:
             out.append("Choose the disk to install Portals on.")
         if self.firmware not in ("uefi", "bios"):
             out.append(f"Unknown firmware mode '{self.firmware}'.")
+        if self.mode not in ("erase", "alongside"):
+            out.append(f"Unknown way to install '{self.mode}'.")
+        elif self.alongside:
+            if self.firmware != "uefi":
+                out.append("Installing next to another system needs a PC that starts in UEFI mode.")
+            if self.free_size < MIN_FREE_BYTES or self.free_start < 1024 ** 2:
+                out.append(f"There is not enough unused space on the disk (at least {MIN_FREE_BYTES // 1000 ** 3} GB).")
+            if self.first_part < 2:
+                out.append("The partitions on the disk could not be read.")
         if not self.timezone or ".." in self.timezone or self.timezone.startswith("/"):
             out.append("Choose a time zone.")
         if not re.match(r"^[A-Za-z]{2,3}(_[A-Z]{2})?(\.UTF-8)?(@\w+)?$", self.locale or ""):

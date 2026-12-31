@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8a5a3a"/><stop offset="1" stop-color="#4e2f1c"/></linearGradient></defs>
+<rect x="4" y="4" width="56" height="56" rx="13" fill="url(#g)"/>
+<path fill="#fbe9d4" fill-rule="evenodd" stroke="#fbe9d4" stroke-width="1.5" stroke-linejoin="round" d="M28.13 18.03L28.22 12.36L35.78 12.36L35.87 18.03L39.15 19.38L43.22 15.44L48.56 20.78L44.62 24.85L45.97 28.13L51.64 28.22L51.64 35.78L45.97 35.87L44.62 39.15L48.56 43.22L43.22 48.56L39.15 44.62L35.87 45.97L35.78 51.64L28.22 51.64L28.13 45.97L24.85 44.62L20.78 48.56L15.44 43.22L19.38 39.15L18.03 35.87L12.36 35.78L12.36 28.22L18.03 28.13L19.38 24.85L15.44 20.78L20.78 15.44L24.85 19.38Z M32 25.5a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13Z"/>
+</svg>

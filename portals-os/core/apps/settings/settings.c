@@ -1188,6 +1188,26 @@ static void draw_about(int x, int *py, int w)
     wsprintfW(t, L"%s, %d \x00D7 %d", EnumDisplayDevicesW(NULL, 0, &dd, 0) ? dd.DeviceString : L"Display", GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     kv(x + 20, y + 88, w - 40, L"Display", t);
     y += 128 + 24;
+    /* what is plugged in, as the USB driver sees it (drivers/usb/usb.c, usb_publish): "where|name|what" */
+    const WCHAR *uk = L"HARDWARE\\DEVICEMAP\\PORTALS USB";
+    DWORD cnt = 0, cb = sizeof cnt;
+    if (!RegGetValueW(HKEY_LOCAL_MACHINE, uk, L"Count", RRF_RT_REG_DWORD, NULL, &cnt, &cb) && cnt) {
+        if (cnt > 40) cnt = 40;
+        heading(x, &y, L"USB devices");
+        card(x, y, w, (int)cnt * 44 + 16);
+        for (DWORD i = 0; i < cnt; i++) {
+            WCHAR nm[12], line[270] = L"", *name, *what;
+            wsprintfW(nm, L"%u", (unsigned)i);
+            reg_get_sz(HKEY_LOCAL_MACHINE, uk, nm, line, 270);
+            for (name = line; *name && *name != '|'; name++) ;
+            if (*name) *name++ = 0;
+            for (what = name; *what && *what != '|'; what++) ;
+            if (*what) *what++ = 0;
+            kv(x + 20, y + 12 + (int)i * 44, w - 40, line, name);
+            kv(x + 20, y + 30 + (int)i * 44, w - 40, L"", what);
+        }
+        y += (int)cnt * 44 + 16 + 24;
+    }
     *py = y;
 }
 
@@ -1633,8 +1653,14 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l)
         for (int i = nhits - 1; i >= 0; i--) if (pt_in(x, y, &hits[i].r)) { Hit c = hits[i]; on_click(&c); return 0; }
         return 0;
     }
-    case WM_MOUSEWHEEL: {
-        scroll -= (short)HIWORD(w) / 120 * 60;
+    case WM_MOUSEWHEEL:
+    case WM_KEYDOWN: {                                         /* all of it can be read without a mouse */
+        int by;
+        if (m == WM_MOUSEWHEEL) by = -(short)HIWORD(w) / 120 * 60;
+        else if (w == VK_TAB && GetKeyState(VK_CONTROL) < 0) { go_page((page + (GetKeyState(VK_SHIFT) < 0 ? P_COUNT - 1 : 1)) % P_COUNT); refresh_log(); return 0; }
+        else by = w == VK_UP ? -60 : w == VK_DOWN ? 60 : w == VK_PRIOR ? 150 - CH : w == VK_NEXT ? CH - 150 : w == VK_HOME ? -100000 : w == VK_END ? 100000 : 0;
+        if (!by) break;
+        scroll += by;
         if (scroll > content_h - CH) scroll = content_h - CH;
         if (scroll < 0) scroll = 0;
         refresh_log();

@@ -53,7 +53,10 @@ Settings: GRUB's (/etc/default/grub, /etc/default/grub.d/*.cfg: kernel
 options, GRUB_RECORDFAIL_TIMEOUT, GRUB_PORTALS_SNAPSHOTS, GRUB_DISABLE_RECOVERY)
 and /etc/portals/bootmgr.conf (key = value): tries, keywait (ms), color
 (brown|blue), menu_timeout, fail_timeout, previous (kernels kept), snapshots,
-options (extra kernel options).
+options (extra kernel options). With Windows on the same computer: windows
+(auto|off: ask "Choose an operating system" at every start), choice_timeout
+(seconds, 0: do not ask), default (portals|windows), windows_start
+(auto|direct|firmware; auto: firmware when a partition uses BitLocker).
 """
 import argparse
 import dataclasses
@@ -197,6 +200,10 @@ class Settings:
     previous: int = 2
     snapshots: int = 8
     safe_mode: bool = True
+    windows: str = "auto"
+    choice_timeout: int = 10
+    default: str = "portals"
+    windows_start: str = "auto"
 
 
 def _shell_vars(path):
@@ -263,6 +270,14 @@ def read_settings(system):
             s.snapshots = _int(v, s.snapshots, 0, 30)
         elif k == "options":
             s.extra_options = v
+        elif k == "windows" and v in ("auto", "off"):
+            s.windows = v
+        elif k == "choice_timeout":
+            s.choice_timeout = _int(v, s.choice_timeout, 0, 300)
+        elif k == "default" and v in ("portals", "windows"):
+            s.default = v
+        elif k == "windows_start" and v in ("auto", "direct", "firmware"):
+            s.windows_start = v
         elif k == "safe_mode":
             s.safe_mode = v.lower() in ("1", "yes", "true")
     return s
@@ -583,18 +598,31 @@ def plan_sync(system, settings=None, free=None, core=True):
     return plan
 
 
+def bitlocker(system):
+    """Is there a BitLocker partition? Its key is bound to an undisturbed start of Windows."""
+    try:
+        r = system.run(["lsblk", "-rno", "FSTYPE"])
+        return "bitlocker" in (r.stdout or "").lower()
+    except (OSError, AttributeError, TypeError):
+        return False
+
+
 def entries_conf(plan, system):
     s = plan.settings
+    start = s.windows_start if s.windows_start != "auto" else "firmware" if bitlocker(system) else "direct"
     head = (f"# \\EFI\\Portals\\entries.conf - written by `portals boot sync-bootmgr` on "
             f"{system.stamp()} UTC.\n"
             "# Do not edit: it is rewritten when kernels or snapshots change.\n"
             "# Settings: /etc/portals/bootmgr.conf and /etc/default/grub.d/portals.cfg.\n"
-            f"default {plan.default}\n"
+            f"default {'windows' if s.default == 'windows' and s.windows == 'auto' else plan.default}\n"
             f"menu-timeout {s.menu_timeout}\n"
             f"fail-timeout {s.fail_timeout}\n"
             f"tries {s.tries}\n"
             f"keywait {s.keywait}\n"
-            f"color {s.color}\n")
+            f"color {s.color}\n"
+            f"windows {s.windows}\n"
+            f"choice-timeout {s.choice_timeout}\n"
+            f"windows-start {start}\n")
     return head + "".join("\n" + e.text() for e in plan.entries)
 
 

@@ -1609,7 +1609,8 @@ static cm_key *kpath(const char *path, int create)
     if (!w || !cm_ready) { kfree(w); return NULL; }
     u32 n = (u32)utf8_to_utf16(path, strlen(path), w, MAX_PATH_CHARS);
     int created;
-    u32 st = walk(&r, w, n, create, 0, &created);
+    /* below HARDWARE everything is rebuilt at every start: only volatile keys may be there */
+    u32 st = walk(&r, w, n, create, !strncmp(path, "MACHINE\\HARDWARE", 16), &created);
     kfree(w);
     return st ? NULL : r.k;
 }
@@ -2092,6 +2093,7 @@ static void lazy_writer(void *arg)
 }
 
 /* main.c, after the disks are mounted (shell thread, before STARTUP.TXT) */
+void usb_registry_ready(void) __attribute__((weak));
 void cm_boot(void)
 {
     if (cm_ready) return;
@@ -2104,6 +2106,7 @@ void cm_boot(void)
     cm_unlock();
     if (time_settings_loaded) time_settings_loaded();     /* the time zone, the board's clock (win32/nls/kernel/time_sys.c) */
     if (kbd_settings_loaded) kbd_settings_loaded();       /* the sign-in screen's keyboard layouts (win32/nls/kernel/kbd.c) */
+    if (usb_registry_ready) usb_registry_ready();         /* the list of USB devices (drivers/usb/usb.c) */
     save_all();                                           /* defaults of a first start: on disk now */
     kthread_create("registry", lazy_writer, NULL);
 }

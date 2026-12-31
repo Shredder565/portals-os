@@ -186,7 +186,8 @@ def plan_steps(plan, probe=None, steps=None):
 
 def plan_text(plan, probe=None):
     out = [f"# Install Portals plan: {plan.disk} ({plan.firmware.upper()})",
-           "# Everything on the disk will be erased. Nothing below has been run."]
+           ("# Only the unused space of the disk is used; its partitions stay. Nothing below has been run." if plan.alongside
+            else "# Everything on the disk will be erased. Nothing below has been run.")]
     for no, (step, actions) in enumerate(plan_steps(plan, probe), 1):
         out.append(f"\n## {no}. {step.title}")
         out += [a.render() for a in actions] or ["# (nothing to do)"]

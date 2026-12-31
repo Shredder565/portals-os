@@ -25,7 +25,9 @@ class Timeout(AssertionError):
 
 
 class VM:
-    def __init__(self, disk, workdir, name="vm", memory="256M"):
+    def __init__(self, disk, workdir, name="vm", memory="256M", extra=()):
+        self.extra = list(extra)
+        self.vars_from = OVMF_VARS
         self.disk = disk
         self.workdir = workdir
         self.name = name
@@ -39,14 +41,14 @@ class VM:
 
     # ------------------------------------------------------------------
     def start(self):
-        with open(OVMF_VARS, "rb") as src, open(self.vars, "wb") as dst:
+        with open(self.vars_from, "rb") as src, open(self.vars, "wb") as dst:
             dst.write(src.read())
         accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
         argv = ["qemu-system-x86_64", "-machine", "q35", "-m", self.memory, *accel,
                 "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
                 "-drive", f"if=pflash,format=raw,file={self.vars}",
                 "-drive", f"format=raw,file={self.disk}",
-                "-net", "none", "-display", "none", *(["-no-reboot"] if self.no_reboot else []),
+                *self.extra, "-net", "none", "-display", "none", *(["-no-reboot"] if self.no_reboot else []),
                 "-serial", "stdio",
                 "-monitor", f"unix:{self.monitor_path},server,nowait"]
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

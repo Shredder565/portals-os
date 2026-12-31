@@ -1,0 +1,22 @@
+#!/bin/sh
+# /etc/grub.d/43_portals_windows - Windows on the same computer, for when GRUB is what starts (the Portals Boot Manager,
+# which asks "Choose an operating system" by itself, is not used with Secure Boot on). Looked for at every start, so
+# nothing has to be updated when Windows comes or goes.
+set -e
+[ -d /sys/firmware/efi ] || [ -d /boot/efi/EFI ] || exit 0
+cat <<'GRUB'
+insmod part_gpt
+insmod fat
+search --no-floppy --file --set=portals_windows /EFI/Microsoft/Boot/bootmgfw.efi
+if [ -n "${portals_windows}" ]; then
+  if [ "${timeout}" = 0 ]; then
+    set timeout_style=menu
+    set timeout=10
+  fi
+  menuentry "Windows" --class windows {
+    insmod chain
+    search --no-floppy --file --set=root /EFI/Microsoft/Boot/bootmgfw.efi
+    chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+  }
+fi
+GRUB

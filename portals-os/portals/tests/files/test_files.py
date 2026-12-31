@@ -466,6 +466,7 @@ def test_delete_to_trash_and_restore():
     # Shift+Delete asks; "No" keeps the file, "Yes" deletes it for good
     tab.navigate(DOCS)
     wait(lambda: "old draft.txt" in names(tab), what="victim back")
+    pump(300)                                               # the folder may be read once more, which drops a selection
     select(tab, "old draft.txt")
     ANSWERS["yes_no"] = False
     w.actions_["delete_perm"].trigger()

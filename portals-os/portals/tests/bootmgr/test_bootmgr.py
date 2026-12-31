@@ -155,7 +155,8 @@ class TestPlan(Base):
         plan = bootmgr.plan_sync(self.sys, free=GIB)
         g, entries = bootmgr.parse_entries_conf(plan.conf)
         self.assertEqual(g, {"default": "portals-6.12.2-portals", "menu-timeout": "0",
-                             "fail-timeout": "30", "tries": "2", "keywait": "300", "color": "brown"})
+                             "fail-timeout": "30", "tries": "2", "keywait": "300", "color": "brown", "windows": "auto",
+                             "choice-timeout": "10", "windows-start": "direct"})
         self.assertEqual([x["id"] for x in entries], [x.id for x in plan.entries])
         self.assertEqual(entries[0]["options"], BASE_OPTS)
         self.assertTrue(all(len(x["options"]) < 1024 for x in entries if "options" in x))   # C limit

@@ -50,6 +50,7 @@ dosfstools
 mtools
 e2fsprogs
 parted
+fdisk
 rsync
 efibootmgr
 os-prober

@@ -257,7 +257,7 @@ class WindowsAppsPage(Page):
 # --------------------------------------------------------------- Updates ---
 
 KIND_NAMES = {"portals": "Portals", "runtime": "Windows app runtime", "kernel": "Linux kernel",
-              "base": "Tested Debian base"}
+              "core": "Portals Core (preview)", "base": "Tested Debian base"}
 HISTORY_WORDS = {"installed": "Installed", "rolled_back": "Rolled back", "failed": "Failed"}
 
 
@@ -300,7 +300,7 @@ def update_items(state):
         out = []
         for it in pending["items"]:
             detail = {"portals": "Portals itself", "runtime": "Runs your Windows programs",
-                      "kernel": "Hardware support", "base": "Debian, as tested by Portals"
+                      "kernel": "Hardware support", "core": "Our own OS, in the start menu", "base": "Debian, as tested by Portals"
                       }.get(it.get("kind"), "")
             if it.get("kind") == "apt":
                 names = [p["name"] for p in it.get("packages", [])]

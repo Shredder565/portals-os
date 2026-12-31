@@ -30,6 +30,12 @@
  *   tries N              unconfirmed start-ups before the last good entry is used
  *   keywait MS           how long to look for a held key (default 300)
  *   color brown|blue     menu colours
+ *   windows auto|off     look for Windows on the EFI system partitions; if there is one, every
+ *                        start asks "Choose an operating system"
+ *   choice-timeout SEC   ... and takes the default after SEC (0: does not ask)
+ *   windows-start direct|firmware   start Windows' boot manager from here, or restart and let the
+ *                        firmware do it (BootNext): with BitLocker, whose key is bound to an
+ *                        undisturbed start, Windows would ask for the recovery key otherwise
  *   entry ID             starts an entry; the lines after it belong to it:
  *     kind portals|previous|safe|snapshot|efi|app
  *     title TEXT
@@ -95,6 +101,8 @@ static int nentries;
 static char conf_default[ID_LEN];
 static int menu_timeout = 0, fail_timeout = 30, max_tries = 2, keywait = 300;
 static int color_blue = 0;
+static int windows_on = 0, choice_timeout = 10, windows_fw = 0;
+#define WINDOWS_ID "windows"
 static int conf_ok = 0;
 static int ui_used = 0;
 
@@ -371,6 +379,9 @@ static void conf_line(char *k, char *v)
     else if (seq(k, "tries")) max_tries = atoi_(v);
     else if (seq(k, "keywait")) keywait = atoi_(v);
     else if (seq(k, "color")) color_blue = seq(v, "blue");
+    else if (seq(k, "windows")) windows_on = seq(v, "auto");
+    else if (seq(k, "choice-timeout")) choice_timeout = atoi_(v);
+    else if (seq(k, "windows-start")) windows_fw = seq(v, "firmware");
 }
 
 static void load_conf(void)
@@ -413,7 +424,7 @@ static void find_windows(void)
     EFI_HANDLE *hs;
     UINTN n;
     int found = 0;
-    for (int i = 0; i < nentries; i++) if (entries[i].kind != K_APP) return;      /* Linux Portals has its own list */
+    for (int i = 0; i < nentries; i++) if (entries[i].kind != K_APP && !windows_on) return;      /* a list from before Linux Portals did this */
     if (!nentries || EFI_ERROR(BS->LocateHandleBuffer(ByProtocol, &fs_guid, 0, &n, &hs))) return;
     for (UINTN i = 0; i < n && nentries < MAX_ENTRIES && found < 3; i++) {
         EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs;
@@ -425,7 +436,7 @@ static void find_windows(void)
             f->Close(f);
             Entry *e = &entries[nentries++];
             memset(e, 0, sizeof *e);
-            scopy(e->id, "windows", ID_LEN);
+            scopy(e->id, WINDOWS_ID, ID_LEN);
             scopy(e->title, found ? "Windows (another disk)" : "Windows", TITLE_LEN);
             e->kind = K_APP;
             scopy(e->kernel, WINDOWS_EFI, PATH_LEN);
@@ -444,14 +455,14 @@ static int find_entry(const char *id)
     return -1;
 }
 
-/* An app is never started by itself next to a Linux Portals. Where Portals Core was
+/* An app is never started by itself next to a Linux Portals, except Windows if the user made it the default. Where Portals Core was
  * installed on its own (its setup program writes "default portals-core" and there is no
  * Linux entry), it is what this computer starts. */
 static int default_entry(void)
 {
     int i = find_entry(conf_default), linux_ = 0;
     for (int k = 0; k < nentries; k++) if (entries[k].kind != K_APP && entries[k].kind != K_EFI) linux_ = 1;
-    if (i >= 0 && (entries[i].kind != K_APP || !linux_)) return i;
+    if (i >= 0 && (entries[i].kind != K_APP || !linux_ || seq(conf_default, WINDOWS_ID))) return i;
     for (i = 0; i < nentries; i++) if (entries[i].kind == K_PORTALS) return i;
     for (i = 0; i < nentries; i++) if (entries[i].kind != K_APP) return i;   /* not an app */
     return -1;
@@ -643,6 +654,42 @@ static void set_error(const char *a, const char *b, const char *c)
     if (c) scat(errbuf, c, sizeof errbuf);
 }
 
+/* Restart and let the firmware start Windows: its own Boot#### entry as BootNext. Returns if there is none. */
+static void windows_by_firmware(void)
+{
+    EFI_GUID gv = GLOBAL_VARIABLE_GUID;
+    static UINT16 order[128];
+    static UINT8 opt[2048];
+    static const char want[] = "BOOTMGFW.EFI";
+    UINTN sz = sizeof order;
+    UINT32 a;
+    if (EFI_ERROR(RT->GetVariable((CHAR16 *)L"BootOrder", &gv, &a, &sz, order))) return;
+    for (UINTN i = 0; i < sz / 2; i++) {
+        CHAR16 name[9] = { 'B', 'o', 'o', 't', 0, 0, 0, 0, 0 };
+        for (int d = 0; d < 4; d++) name[4 + d] = (CHAR16)"0123456789ABCDEF"[(order[i] >> (12 - 4 * d)) & 15];
+        UINTN n = sizeof opt;
+        if (EFI_ERROR(RT->GetVariable(name, &gv, &a, &n, opt)) || n < 8) continue;
+        /* attributes, length of the device path, description, device path: the program's name is in there as UCS-2 */
+        int hit = 0;
+        for (UINTN o = 6; o + 2 * (sizeof want - 1) <= n && !hit; o++) {
+            UINTN k = 0;
+            for (; k < sizeof want - 1; k++) {
+                UINT8 c = opt[o + 2 * k];
+                if (c >= 'a' && c <= 'z') c = (UINT8)(c - 32);
+                if (c != (UINT8)want[k] || opt[o + 2 * k + 1]) break;
+            }
+            hit = k == sizeof want - 1;
+        }
+        if (!hit) continue;
+        if (EFI_ERROR(RT->SetVariable((CHAR16 *)L"BootNext", &gv, EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+                                      EFI_VARIABLE_RUNTIME_ACCESS, 2, &order[i]))) return;
+        wipe();
+        text_at(1, A_TITLE, "Restarting into Windows...");
+        BS->Stall(300000);
+        RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, 0);
+    }
+}
+
 /* Start entry e. Returns only when it could not start (errbuf says why). */
 static void start_entry(Entry *e)
 {
@@ -650,6 +697,7 @@ static void start_entry(Entry *e)
     static CHAR16 wcmd[sizeof cmd];
     EFI_GUID li_guid = LOADED_IMAGE_GUID, vg = PORTALS_VENDOR_GUID;
 
+    if (windows_fw && e->dev && seq(e->id, WINDOWS_ID)) windows_by_firmware();     /* back: no such entry; start it from here */
     if (!e->dev && !file_exists(e->kernel)) {
         set_error("Portals could not start \"", e->title, "\": ");
         scat(errbuf, "the file ", sizeof errbuf);
@@ -812,7 +860,7 @@ static void main_menu(const char *reason, int target, int timeout)
             items[n++] = (Item){ "Safe mode", "Start with a text console to repair problems", A_SAFE };
         for (int i = 0, apps = 0; i < nentries && apps < MAX_APPS; i++)
             if (entries[i].kind == K_APP && i != target) {
-                items[n++] = (Item){ entries[i].title, "Start a different operating system (UEFI program)", A_APP + i };
+                items[n++] = (Item){ entries[i].title, entries[i].dev ? "Start the Windows on this computer" : "Start a different operating system (UEFI program)", A_APP + i };
                 apps++;
             }
         if (has_kind(K_EFI))
@@ -850,6 +898,31 @@ static void main_menu(const char *reason, int target, int timeout)
         if (errbuf[0]) { scopy(msg, errbuf, sizeof msg); msg_err = 1; errbuf[0] = 0; }
         else { msg[0] = 0; msg_err = 0; }
     }
+}
+
+/* Windows is on this computer too: the first question at every start. */
+static void choose_system(int def)
+{
+    Item items[4 + MAX_APPS];
+    int n = 0, sel = 0, linux_ = -1;
+    for (int i = 0; i < nentries && linux_ < 0; i++) if (entries[i].kind == K_PORTALS) linux_ = i;
+    if (linux_ >= 0) items[n++] = (Item){ entries[linux_].title, "Start Portals", A_APP + linux_ };
+    for (int pass = 0; pass < 2; pass++)                       /* Windows, then Portals Core */
+        for (int i = 0, apps = 0; i < nentries && apps < MAX_APPS && n < 1 + MAX_APPS; i++)
+            if (entries[i].kind == K_APP && (entries[i].dev ? 0 : 1) == pass) {
+                if (i == def) sel = n;
+                items[n++] = (Item){ entries[i].title, entries[i].dev ? "Start Windows" : "Start a different operating system", A_APP + i };
+                apps++;
+            }
+    items[n++] = (Item){ "More options", "Safe mode, snapshots, earlier versions, firmware settings", A_CONTINUE };
+    items[n++] = (Item){ "Turn off your PC", "", A_OFF };
+    int r = run_menu("Choose an operating system", 0, 0, items, n, sel, choice_timeout, "Portals Boot Manager " VERSION);
+    if (r >= 0 && items[r].tag == A_OFF) turn_off();
+    if (r >= 0 && items[r].tag >= A_APP) {
+        start_entry(&entries[items[r].tag - A_APP]);
+        main_menu(errbuf, linux_ >= 0 ? linux_ : def, 0);
+    }
+    main_menu(0, linux_ >= 0 ? linux_ : def, 0);
 }
 
 /* ---- entry point ------------------------------------------------------- */
@@ -906,6 +979,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         main_menu(reason, target, show ? 0 : (fail_timeout > 0 ? fail_timeout : 30));
     }
     if (def >= 0 && entries[def].kind == K_APP && nentries > 1 && menu_timeout > 0) show = 2;   /* two systems: a few seconds to choose */
+    if (show != 1 && windows_on && choice_timeout > 0)
+        for (int i = 0; i < nentries; i++) if (entries[i].kind == K_APP && entries[i].dev) choose_system(def);     /* does not return */
     if (show || def < 0) main_menu(0, def, def < 0 ? 0 : menu_timeout);
 
     start_entry(&entries[def]);

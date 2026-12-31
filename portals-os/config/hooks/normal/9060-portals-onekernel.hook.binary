@@ -1,0 +1,21 @@
+#!/bin/sh
+# live-build puts the kernel and the initramfs on the ISO twice (live/vmlinuz and live/vmlinuz-VERSION): 70 MB for nothing.
+# The plain names stay (isolinux and Install Portals use them); GRUB's menu gets them too. Runs before 9070, which
+# repacks what is left. Run by live-build in binary/ (or in the build folder); PORTALS_BINARY=dir overrides that (tests).
+set -e
+bin=${PORTALS_BINARY:-}
+if [ -z "$bin" ]; then if [ -d live ]; then bin=.; else bin=binary; fi; fi
+if [ ! -f "$bin/live/vmlinuz" ] || [ ! -f "$bin/live/initrd.img" ]; then
+	echo "portals-onekernel hook: no plain names; nothing done"
+	exit 0
+fi
+n=0
+for k in "$bin"/live/vmlinuz-*; do [ -f "$k" ] && n=$((n + 1)); done
+[ "$n" = 1 ] || { echo "portals-onekernel hook: $n kernels; nothing done"; exit 0; }
+cmp "$bin/live/vmlinuz" "$bin"/live/vmlinuz-* || exit 0
+for c in "$bin"/boot/grub/*.cfg "$bin"/isolinux/*.cfg; do
+	[ -f "$c" ] || continue
+	sed -i -e 's,/live/vmlinuz-[^[:space:]]*,/live/vmlinuz,g' -e 's,/live/initrd\.img-[^[:space:]]*,/live/initrd.img,g' "$c"
+done
+rm -f "$bin"/live/vmlinuz-* "$bin"/live/initrd.img-*
+echo "portals-onekernel hook: one kernel, one initramfs"

@@ -23,7 +23,7 @@ Page {
             Title {
                 id: title
                 text: "Where should Portals live?"
-                sub: "Pick a drive. Portals uses all of it."
+                sub: "Pick a drive to use all of it, or the free space next to Windows."
             }
             Link {
                 objectName: "refreshDisks"
@@ -113,10 +113,7 @@ Page {
                 width: parent.width - Theme.px(40)
                 wrapMode: Text.WordWrap
                 textFormat: Text.StyledText
-                text: installer.diskTitle !== ""
-                      ? "Everything on <b><font color=\"#FFFFFF\">" + installer.diskTitle.replace(/&/g, "&amp;").replace(/</g, "&lt;")
-                        + "</font></b> will be erased, including files and any other system on it."
-                      : "Pick a drive above. Everything on it will be erased, including files and any other system on it."
+                text: installer.diskNotice
                 color: "#F3D9C4"
                 font.family: Theme.font
                 font.pixelSize: Theme.px(15)
@@ -138,6 +135,7 @@ Page {
                 objectName: "holdButton"
                 anchors.right: parent.right
                 holdMs: installer.holdMs
+                text: installer.holdText
                 enabled: installer.diskTitle !== ""
                 onCompleted: {
                     if (installer.confirmErase()) advance.start()

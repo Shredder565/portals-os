@@ -189,6 +189,7 @@ struct usb_class {
 usb_hc *usb_hc_register(const usb_hc_ops *ops, void *priv, int nports, const char *kind);
 void    usb_pm_register(usb_hc *hc, pci_dev_t *pci);   /* S3: the controller has ops->stop and start */
 void    usb_port_changed(usb_hc *hc, int port);      /* any context (interrupt handler) */
+void    usb_publish(void *unused);                   /* the list of devices for Settings (usb thread: usb_defer) */
 void    usb_settle(u64 timeout_ms);                  /* wait until enumeration is idle */
 /* dev_add helpers for controllers without an Address Device command: give d a
  * free address 1..127 (SET_ADDRESS sent through ops->control while d->hcaddr

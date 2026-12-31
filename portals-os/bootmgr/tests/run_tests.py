@@ -383,6 +383,101 @@ def t_firmware(s):
     return "restarted into the OVMF setup front page"
 
 
+def windows_disk(s):
+    """A second disk with a Windows on it (its boot manager is a stand-in) and entries.conf as next to it."""
+    top = os.path.join(os.path.dirname(s.disk.path), s.name + "-win")
+    boot = os.path.join(top, "EFI", "Microsoft", "Boot")
+    os.makedirs(boot, exist_ok=True)
+    with open(os.path.join(OUT, "fakekernel.efi"), "rb") as f, open(os.path.join(boot, "bootmgfw.efi"), "wb") as g:
+        g.write(f.read())
+    img = make_fat_disk(os.path.dirname(s.disk.path), top, s.name + "-windows")
+    s.vm.extra = ["-drive", f"format=raw,file={img}"]
+    return img
+
+
+def conf_with(s, **kw):
+    text = s.disk.read("\\EFI\\Portals\\entries.conf")
+    for k, v in kw.items():
+        text = re.sub(rf"(?m)^{k.replace('_', '-')} .*$", f"{k.replace('_', '-')} {v}", text)
+    s.disk.write("\\EFI\\Portals\\entries.conf", text)
+
+
+def t_windows_choose(s):
+    """Windows on the computer: every start asks; the second line starts it."""
+    windows_disk(s)
+    conf_with(s, choice_timeout=60)
+    s.vm.start()
+    s.vm.wait_for("Turn off your PC")
+    t = s.vm.text
+    order = [t.find(x) for x in ("Choose an operating system", "Start Portals", "Start Windows", "Portals Core (preview)", "More options")]
+    assert -1 not in order and order == sorted(order), order
+    assert "Continuing in" in t
+    time.sleep(1)
+    s.keys(DOWN, ENTER)
+    s.vm.wait_for("FAKEKERNEL shutdown", TIMEOUT)
+    assert "FAKEKERNEL entry=windows" in s.vm.text and "FAKEKERNEL cmdline=[]" in s.vm.text
+    s.vm.wait_exit(30)
+    assert s.state() is None, "starting Windows must not be counted as a start of Portals"
+    return "Portals, Windows, Portals Core, More options; Windows started from its own disk"
+
+
+def t_windows_timeout(s):
+    """Nobody chooses: Portals starts."""
+    windows_disk(s)
+    conf_with(s, choice_timeout=3)
+    s.vm.start()
+    s.vm.wait_for("Choose an operating system")
+    s.expect_boot("portals-6.12.2-portals")
+    return "Portals after the countdown"
+
+
+def t_windows_default(s):
+    """default = windows in /etc/portals/bootmgr.conf"""
+    windows_disk(s)
+    conf_with(s, choice_timeout=3, default="windows")
+    s.vm.start()
+    s.vm.wait_for("FAKEKERNEL shutdown", TIMEOUT)
+    assert "Choose an operating system" in s.vm.text and "FAKEKERNEL entry=windows" in s.vm.text
+    return "Windows after the countdown"
+
+
+def t_windows_more(s):
+    """More options: the menu there always was, Windows in it."""
+    windows_disk(s)
+    conf_with(s, choice_timeout=60)
+    s.vm.start()
+    s.vm.wait_for("Turn off your PC")
+    time.sleep(1)
+    s.keys(DOWN, DOWN, DOWN, ENTER)
+    s.vm.wait_for("Choose an option")
+    s.vm.wait_for("Start the Windows on this computer")
+    time.sleep(1)
+    s.keys(ENTER)
+    s.expect_boot("portals-6.12.2-portals")
+    return "Choose an option, Continue"
+
+
+def t_windows_firmware(s):
+    """windows-start firmware (BitLocker): restarts with BootNext, the firmware starts Windows; the next start asks again."""
+    if not shutil.which("virt-fw-vars"):
+        return None
+    windows_disk(s)
+    conf_with(s, choice_timeout=60, windows_start="firmware")
+    vars_ = os.path.join(os.path.dirname(s.disk.path), s.name + ".pre.fd")
+    sh("virt-fw-vars", "-i", qemu.OVMF_VARS, "-o", vars_ + "1", "--append-boot-filepath", "\\EFI\\BOOT\\BOOTX64.EFI")
+    sh("virt-fw-vars", "-i", vars_ + "1", "-o", vars_, "--append-boot-filepath", "\\EFI\\Microsoft\\Boot\\bootmgfw.efi")
+    s.vm.vars_from = vars_
+    s.vm.no_reboot = False
+    s.vm.start()
+    s.vm.wait_for("Turn off your PC")
+    time.sleep(1)
+    s.keys(DOWN, ENTER)
+    s.vm.wait_for("Restarting into Windows")
+    s.vm.wait_for("FAKEKERNEL shutdown", TIMEOUT)
+    assert "FAKEKERNEL entry=windows" not in s.vm.text, "started from the menu, not by the firmware"
+    return "BootNext; the firmware started bootmgfw.efi itself"
+
+
 def t_core(s):
     """Choose an option -> "Portals Core (preview)": an EFI application, no command line."""
     s.disk.write("\\EFI\\Portals\\oneshot", "x\n")
@@ -498,7 +593,8 @@ def t_real_kernel(s):
 
 SCENARIOS = [t_default, t_space_held, t_f8_previous, t_shift_held, t_oneshot_snapshot, t_snapshot_own_kernel,
              t_failed_once, t_failed_twice, t_failed_no_good, t_missing_kernel, t_kernel_returns,
-             t_no_conf, t_firmware, t_core, t_core_alone, t_real_core, t_real_kernel]
+             t_no_conf, t_firmware, t_core, t_core_alone, t_windows_choose, t_windows_timeout, t_windows_default,
+             t_windows_more, t_windows_firmware, t_real_core, t_real_kernel]
 
 
 def main():
@@ -523,7 +619,8 @@ def main():
             detail = fn(s)
             if detail is None:
                 print(f"SKIP {name}: " + ("run core/build.sh (or set REAL_CORE=dir with BOOTX64.EFI, apps/)"
-                                          if name == "real_core" else
+                                          if name == "real_core" else "needs virt-fw-vars (pip install virt-firmware)"
+                                          if name == "windows_firmware" else
                                           "set REAL_KERNEL=/path/to/vmlinuz to run it"))
                 continue
             print(f"PASS {name} ({time.time() - start:.1f}s): {detail}")

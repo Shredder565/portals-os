@@ -117,6 +117,19 @@ unpack "$dxvk_tar" "$share/portals/dxvk" --strip-components=1
 unpack "$dxvk_legacy_tar" "$share/portals/dxvk-legacy" --strip-components=1
 unpack "$vkd3d_tar" "$share/portals/vkd3d-proton" --zstd --strip-components=1
 
+# What programs need to run, no more: without debug data, link libraries, headers and manuals 2.1 GB become 0.9 GB.
+# --strip-debug keeps Wine's "builtin DLL" mark, which lies in the DOS stub.
+root="$pkgroot$prefix"
+find "$root/lib" -name '*.a' -delete
+rm -rf "$root/include" "$root/share/man"
+find "$root/lib/wine/x86_64-windows" -type f -exec x86_64-w64-mingw32-strip --strip-debug {} +
+find "$root/lib/wine/i386-windows" -type f -exec i686-w64-mingw32-strip --strip-debug {} +
+find "$root/lib/wine/x86_64-unix" "$root/bin" -type f | while read -r f; do
+	if [ "$(head -c 4 "$f" | tr -d '\0')" = "$(printf '\177ELF')" ]; then strip --strip-unneeded "$f"; fi
+done
+grep -q "Wine builtin DLL" "$root/lib/wine/x86_64-windows/ntdll.dll" || { echo "strip removed Wine's mark from ntdll.dll" >&2; exit 1; }
+du -sh "$root"
+
 # Manifest: what this bundle is made of.
 patches=$(find "$here/patches" -name '*.patch' -printf '"%f",' 2>/dev/null | sed 's/,$//')
 cat > "$pkgroot$prefix/manifest.json" <<EOF

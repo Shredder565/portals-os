@@ -85,6 +85,9 @@ printf '#!/bin/sh\nexec portals dimensions "$@"\n' > "$root/usr/bin/dimensions"
 chmod 755 "$root/usr/bin/dimensions"
 install -D -m 644 "$share/dimensions/portals-dimensions.svg" \
 	"$root/usr/share/icons/hicolor/scalable/apps/portals-dimensions.svg"
+for icon in "$share"/icons/*.svg; do
+	install -D -m 644 "$icon" "$root/usr/share/icons/hicolor/scalable/apps/${icon##*/}"
+done
 install -d "$root/usr/share/portals/dimensions"
 cp -R "$share/dimensions/extensions" "$root/usr/share/portals/dimensions/"
 

@@ -326,6 +326,7 @@ if [ "${SKIP_EXTRA:-0}" != 1 ]; then
     tests/security/run.sh out || bad security/run     # users + tokens + ACLs (two boots), services (SCM, sc, auto-start, failure restart), out-of-process COM, the UAC prompt
     tests/usb/run.sh out ehci-uhci ehci uhci ohci || bad usb/run   # the same on EHCI (+ UHCI companions), UHCI, OHCI
     tests/usb/host/run-host.sh || bad usb/host/run-host    # game controllers and USB sound on the host: descriptors, reports, fuzzing
+    tests/usb/run-mice.sh out || bad usb/run-mice    # wireless mouse receivers (usbredir): two pointers, buttons apart, left in the boot protocol
     tests/usb/run-pads.sh out xhci ehci-uhci uhci ohci || bad usb/run-pads    # Xbox 360 / One, DualShock 4, DualSense, generic pads (usbredir): XInput, DirectInput 8, winmm, raw input, vibration, hot-plug
     tests/usb/run-sound.sh out xhci ehci-uhci uhci ohci || bad usb/run-sound   # USB sound: QEMU's card, a UAC1 headset, a UAC2 DAC with feedback; default device switching
     tests/setup/run.sh out || bad setup/run        # installing Portals to a disk: tables, formatters and power cuts (host), portals-setup.exe on virtio/AHCI/NVMe (QEMU)

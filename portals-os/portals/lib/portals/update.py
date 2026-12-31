@@ -4,6 +4,7 @@ Portals' own parts are GitHub releases of Shredder565/portals-os:
   portals-N   Portals itself      (asset portals_<version>_all.deb)
   runtime-N   the Windows runtime (assets portals-runtime-*.deb)
   kernel-N    a Linux kernel      (assets linux-*.deb; optional)
+  core-N      Portals Core, our own OS, for the start menu (asset portals-core_*.deb; optional)
   base-N      a tested Debian snapshot.debian.org timestamp (asset base.json)
 
 Debian itself comes from "the Portals base": snapshot.debian.org frozen at a
@@ -47,12 +48,13 @@ STATE = "/var/lib/portals/update-state.json"
 LEGACY_STAMP = "/var/lib/portals/runtime-release"
 
 KINDS = ("portals", "runtime")
-OPTIONAL_KINDS = ("kernel", "term-core")   # only listed once such a release exists
+OPTIONAL_KINDS = ("kernel", "core", "term-core")   # only listed once such a release exists
 TAG_RE = {"portals": re.compile(r"portals-(\d+)"), "runtime": re.compile(r"runtime-(\d+)"),
-          "kernel": re.compile(r"kernel-(\d+)"), "term-core": re.compile(r"term-core-(\d+)")}
+          "kernel": re.compile(r"kernel-(\d+)"), "core": re.compile(r"core-(\d+)"), "term-core": re.compile(r"term-core-(\d+)")}
 ASSET_RE = {"portals": re.compile(r"portals_[^_/]+_all\.deb"),
             "runtime": re.compile(r"portals-runtime-[^/]*\.deb"),
             "kernel": re.compile(r"linux-[^_/]+_[^_/]+_[^_/]+\.deb"),
+            "core": re.compile(r"portals-core_[^_/]+_amd64\.deb"),
             "term-core": re.compile(r"portals-(term-core|launch|splash)_[^_/]+_amd64\.deb")}
 
 quiet = False

@@ -293,11 +293,18 @@ def disk_icon(d):
     return "ssd"
 
 
+def keeps(d):
+    """What stays when Portals goes next to it."""
+    return " and ".join(getattr(d, "systems", None) or []) or "what is there"
+
+
 def disk_note(d):
     """One line about what is on the disk now (or why it cannot be used)."""
     if not d.usable:
         reason = d.reason or "cannot be used"
         return reason[:1].upper() + reason[1:]
+    if getattr(d, "mode", "erase") == "alongside":
+        return f"Keeps {keeps(d)} and its files"
     parts = getattr(d, "parts", 0)
     if not parts:
         return "Empty: nothing on it yet"
@@ -305,7 +312,7 @@ def disk_note(d):
     used = disk_size(getattr(d, "used", 0))
     what = f"{parts} partition" + ("" if parts == 1 else "s")
     if systems:
-        return "Has " + " and ".join(systems) + f" · {what}"
+        return "Erases " + " and ".join(systems) + f" · {what}"
     return f"{what} · {used} in use"
 
 
@@ -323,9 +330,37 @@ def disk_name(d):
 
 def describe_disk(d):
     """Everything the disk card shows, as plain values."""
-    return {"path": d.path, "name": disk_name(d), "kind": disk_kind(d),
-            "size": disk_size(d.size), "icon": disk_icon(d), "note": disk_note(d),
+    beside = getattr(d, "mode", "erase") == "alongside"
+    return {"path": getattr(d, "key", d.path), "name": f"Next to {keeps(d)}" if beside else disk_name(d),
+            "kind": disk_name(d) if beside else disk_kind(d),
+            "size": f"{disk_size(d.free_size)} free" if beside else disk_size(d.size), "icon": disk_icon(d), "note": disk_note(d),
             "used": disk_used_fraction(d), "usable": bool(d.usable)}
+
+
+SHRINK_HELP = ("Want to keep Windows? Make room first, in Windows: right-click Start, open <b>Disk Management</b>, right-click "
+               "drive C:, choose <b>Shrink Volume</b> and enter at least 51200 (50 GB). Leave the new space unallocated, "
+               "shut down, and start this installer again.")
+
+
+def disk_notice(d, disks, firmware="uefi"):
+    """The box under the drives: what will happen to the chosen one. HTML; names are escaped."""
+    esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;")  # noqa: E731
+    name = lambda x: f'<b><font color="#FFFFFF">{esc(disk_name(x))} ({disk_size(x.size)})</font></b>'  # noqa: E731
+    windows = [x for x in disks if "Windows" in x.systems]
+    beside = [x for x in disks if x.mode == "alongside"]
+    if d is not None and d.mode == "alongside":
+        return (f"<b>{esc(keeps(d))}</b> and all files on {name(d)} stay. Portals uses the {disk_size(d.free_size)} that are free. "
+                "Each time the PC starts, you choose which one to use. Have a backup of important files, and your BitLocker "
+                "recovery key if Windows uses BitLocker.")
+    out = "Pick a drive above. Everything on it will be erased, including files and any other system on it."
+    if d is not None:
+        what = " and ".join(d.systems)
+        out = f"Everything on {name(d)} will be erased, including " + (f"<b>{esc(what)}</b>, all its programs and your files."
+                                                                       if what else "files and any other system on it.")
+    if windows and not beside:
+        out += "<br><br>" + (SHRINK_HELP if firmware == "uefi" else
+                             "Installing next to Windows needs a PC that starts in UEFI mode; this one started in BIOS mode.")
+    return out
 
 
 def firmware_name(fw):

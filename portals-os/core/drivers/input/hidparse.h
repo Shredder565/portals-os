@@ -74,7 +74,7 @@ typedef struct hid_field {
     s8  unit_exp;
 } hid_field;
 
-#define HID_MAX_FIELDS 192
+#define HID_MAX_FIELDS 320
 typedef struct hid_desc {
     int n;
     int uses_ids;

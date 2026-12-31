@@ -26,8 +26,9 @@ from ..pkg import updates as ppkg_updates
 
 HISTORY_MAX = 30
 DEFAULT_SETTINGS = {"use_base": True, "paused_until": "", "health_minutes": 10}
-OWN_KINDS = ("portals", "runtime", "kernel")
-TITLES = {"portals": "Portals", "runtime": "Windows app runtime", "kernel": "Linux kernel"}
+OWN_KINDS = ("portals", "runtime", "kernel", "core")
+TITLES = {"portals": "Portals", "runtime": "Windows app runtime", "kernel": "Linux kernel",
+          "core": "Portals Core (preview)"}
 STATE_FILE = "/var/lib/portals/update-state.json"   # inside the root, wherever it is mounted
 BOOT_CHECK = "/var/lib/portals/boot-check.json"
 OFFLINE_DIR = "/var/lib/portals/offline-update"     # what /system-update points to
