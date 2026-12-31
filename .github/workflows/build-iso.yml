@@ -80,6 +80,18 @@ jobs:
           for tag in $(gh release list --limit 200 --json tagName --jq '.[].tagName' | grep -E '^core-[0-9]+$' | sort -t- -k2 -n -r || true); do
             if gh release download "$tag" --dir config/packages.chroot --pattern 'portals-core_*_amd64.deb' 2>/dev/null; then echo "Portals Core from $tag"; break; fi
           done
+          # The Windows runtime, so programs install in the live session too. Bundles before 2027.2 carry debug data and
+          # do not fit (a release file may have 2 GiB).
+          rt=$(gh release list --limit 200 --json tagName --jq '.[].tagName' | grep '^runtime-' | sort -t- -k2 -n -r | head -n 1)
+          if [ -n "$rt" ]; then
+            mkdir -p /tmp/rt
+            gh release download "$rt" --pattern 'portals-runtime-*_amd64.deb' --dir /tmp/rt
+            if [ "$(cat /tmp/rt/*.deb | wc -c)" -lt 400000000 ]; then
+              mv /tmp/rt/*.deb config/packages.chroot/; echo "Windows runtime from $rt"
+            else
+              echo "::warning::$rt is too large for the ISO: Windows programs will not install in the live session"
+            fi
+          fi
           # The Portals kernel, when a build exists: auto/config then uses it
           # instead of Debian's.
           kern=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^kernel-' | sort -t- -k2 -n -r | head -n 1)
@@ -98,6 +110,12 @@ jobs:
 
       - name: Build ISO in a Debian 13 container
         run: sh scripts/build-docker.sh
+
+      - name: Size (a release file may have 2 GiB)
+        run: |
+          size=$(stat -c %s out/portals-amd64.hybrid.iso)
+          echo "::notice title=ISO size::$((size / 1000000)) MB, $(( (2147483648 - size) / 1000000 )) MB below the limit"
+          [ "$size" -lt 2147483648 ]
 
       - name: Enable KVM for the boot test
         run: |
