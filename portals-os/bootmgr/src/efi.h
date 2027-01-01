@@ -196,10 +196,36 @@ typedef struct {
     void *OpenProtocol, *CloseProtocol, *OpenProtocolInformation;
     void *ProtocolsPerHandle;
     EFI_STATUS (EFIAPI *LocateHandleBuffer)(EFI_LOCATE_SEARCH_TYPE, EFI_GUID *, void *, UINTN *, EFI_HANDLE **);
-    void *LocateProtocol;
+    EFI_STATUS (EFIAPI *LocateProtocol)(EFI_GUID *, void *, void **);
     void *InstallMultipleProtocolInterfaces, *UninstallMultipleProtocolInterfaces;
     void *CalculateCrc32, *CopyMem, *SetMem, *CreateEventEx;
 } EFI_BOOT_SERVICES;
+
+/* ---- Graphics Output, Serial I/O ---------------------------------------- */
+#define GOP_GUID       { 0x9042A9DE, 0x23DC, 0x4A38, {0x96,0xFB,0x7A,0xDE,0xD0,0x80,0x51,0x6A} }
+#define SERIAL_IO_GUID { 0xBB25CF6F, 0xF1D4, 0x11D2, {0x9A,0x0C,0x00,0x90,0x27,0x3F,0xC1,0xFD} }
+typedef struct { UINT32 Version, HorizontalResolution, VerticalResolution, PixelFormat, PixelInformation[4], PixelsPerScanLine; } EFI_GRAPHICS_OUTPUT_MODE_INFORMATION;
+typedef struct {
+    UINT32 MaxMode, Mode;
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info;
+    UINTN SizeOfInfo;
+    EFI_PHYSICAL_ADDRESS FrameBufferBase;
+    UINTN FrameBufferSize;
+} EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE;
+typedef enum { EfiBltVideoFill, EfiBltVideoToBltBuffer, EfiBltBufferToVideo, EfiBltVideoToVideo } EFI_GRAPHICS_OUTPUT_BLT_OPERATION;
+typedef struct EFI_GRAPHICS_OUTPUT_PROTOCOL EFI_GRAPHICS_OUTPUT_PROTOCOL;
+struct EFI_GRAPHICS_OUTPUT_PROTOCOL {
+    void *QueryMode, *SetMode;
+    EFI_STATUS (EFIAPI *Blt)(EFI_GRAPHICS_OUTPUT_PROTOCOL *, void *, EFI_GRAPHICS_OUTPUT_BLT_OPERATION, UINTN, UINTN, UINTN, UINTN, UINTN, UINTN, UINTN);
+    EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *Mode;
+};
+typedef struct EFI_SERIAL_IO_PROTOCOL EFI_SERIAL_IO_PROTOCOL;
+struct EFI_SERIAL_IO_PROTOCOL {
+    UINT32 Revision;
+    void *Reset, *SetAttributes, *SetControl, *GetControl;
+    EFI_STATUS (EFIAPI *Write)(EFI_SERIAL_IO_PROTOCOL *, UINTN *, void *);
+    void *Read, *Mode;
+};
 
 /* ---- System Table ------------------------------------------------------ */
 typedef struct {

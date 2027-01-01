@@ -52,7 +52,7 @@ Commands (`portals boot ...`, or `python3 -m portals.boot.bootmgr ...`):
 Settings: GRUB's (/etc/default/grub, /etc/default/grub.d/*.cfg: kernel
 options, GRUB_RECORDFAIL_TIMEOUT, GRUB_PORTALS_SNAPSHOTS, GRUB_DISABLE_RECOVERY)
 and /etc/portals/bootmgr.conf (key = value): tries, keywait (ms), color
-(brown|blue), menu_timeout, fail_timeout, previous (kernels kept), snapshots,
+(brown|blue), look (graphic|text: the drawn menu or the firmware's letters), menu_timeout, fail_timeout, previous (kernels kept), snapshots,
 options (extra kernel options). With Windows on the same computer: windows
 (auto|off: ask "Choose an operating system" at every start), choice_timeout
 (seconds, 0: do not ask), default (portals|windows), windows_start
@@ -197,6 +197,7 @@ class Settings:
     tries: int = 2
     keywait: int = 300
     color: str = "brown"
+    look: str = "graphic"
     previous: int = 2
     snapshots: int = 8
     safe_mode: bool = True
@@ -260,6 +261,8 @@ def read_settings(system):
             s.keywait = _int(v, s.keywait, 0, 5000)
         elif k == "color" and v in ("brown", "blue"):
             s.color = v
+        elif k == "look" and v in ("graphic", "text"):
+            s.look = v
         elif k == "menu_timeout":
             s.menu_timeout = _int(v, s.menu_timeout)
         elif k == "fail_timeout":
@@ -620,6 +623,7 @@ def entries_conf(plan, system):
             f"tries {s.tries}\n"
             f"keywait {s.keywait}\n"
             f"color {s.color}\n"
+            f"look {s.look}\n"
             f"windows {s.windows}\n"
             f"choice-timeout {s.choice_timeout}\n"
             f"windows-start {start}\n")

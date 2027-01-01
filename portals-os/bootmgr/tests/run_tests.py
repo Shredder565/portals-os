@@ -525,6 +525,76 @@ def build_real_core(work):
     return make_fat_disk(work, fs.esp, "realcore", 64), plan
 
 
+def picture(s, name):
+    """The screen as (width, height, RGB bytes)."""
+    path = os.path.join(os.path.dirname(s.disk.path), f"{s.name}-{name}.ppm")
+    s.vm.monitor(f"screendump {path}")
+    size = -1
+    while not os.path.exists(path) or os.path.getsize(path) != size:
+        size = os.path.getsize(path) if os.path.exists(path) else -1
+        time.sleep(0.5)
+    with open(path, "rb") as f:
+        m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", d := f.read())
+    return int(m[1]), int(m[2]), d[m.end():]
+
+
+def orange_rows(pic):
+    """Top and bottom of the selected row: lines with a long run of its border colour."""
+    w, h, d = pic
+    rows = []
+    for y in range(h):
+        line = d[y * w * 3:(y + 1) * w * 3]
+        n = sum(1 for x in range(w // 3, w * 2 // 3) if line[x * 3] > 225 and 130 < line[x * 3 + 1] < 175 and line[x * 3 + 2] < 95)
+        if n > w // 4:
+            rows.append(y)
+    return (rows[0], rows[-1]) if rows else None
+
+
+def t_graphics(s):
+    """The drawn menu: dark at the top, glowing at the bottom, a row in orange that moves; the list with snapshots fits."""
+    windows_disk(s)
+    conf_with(s, choice_timeout=60)
+    s.vm.start()
+    s.vm.wait_for("Continuing in")
+    time.sleep(1)
+    one = picture(s, "1")
+    w, h, d = one
+    assert w >= 640 and len(set(d[i:i + 3] for i in range(0, len(d), 3003))) > 60, "not the drawn menu"
+    top, bottom = d[30:33], d[(h - 2) * w * 3 + w // 2 * 3:][:3]
+    assert max(top) < 45 and bottom[0] > 100 > bottom[2], (tuple(top), tuple(bottom))
+    a = orange_rows(one)
+    s.keys(DOWN)
+    time.sleep(1)
+    b = orange_rows(picture(s, "2"))
+    assert a and b and b[0] > a[1], (a, b)
+    s.keys(DOWN, DOWN, ENTER)
+    s.vm.wait_for("Choose an option")
+    time.sleep(1)
+    s.keys("\x1b[A" if isinstance(DOWN, str) else b"\x1b[A")         # up from the first: the last, "Turn off your PC"
+    time.sleep(1)
+    c = orange_rows(picture(s, "3"))
+    assert c and c[1] < h * 0.9 and c[0] > h * 0.6, c
+    s.keys(ENTER)
+    s.vm.wait_for("Turning off")
+    s.vm.wait_exit(30)
+    return f"{w} x {h}, rows at {a[0]}, {b[0]} and {c[0]}"
+
+
+def t_text_look(s):
+    """look text in entries.conf: the firmware's letters."""
+    windows_disk(s)
+    conf_with(s, choice_timeout=60, look="text")
+    s.vm.start()
+    s.vm.wait_for("Continuing in")
+    time.sleep(1)
+    w, h, d = picture(s, "1")
+    n = len(set(d[i:i + 3] for i in range(0, len(d), 3)))
+    assert n < 10, f"{n} colours"
+    s.keys(DOWN, ENTER)
+    s.vm.wait_for("FAKEKERNEL entry=windows", TIMEOUT)
+    return f"{n} colours"
+
+
 def t_real_core(s):
     """The real Portals Core from the menu: banner, programs read from the ESP, its shell."""
     if not os.path.isfile(os.path.join(CORE_OUT, "BOOTX64.EFI")):
@@ -594,7 +664,7 @@ def t_real_kernel(s):
 SCENARIOS = [t_default, t_space_held, t_f8_previous, t_shift_held, t_oneshot_snapshot, t_snapshot_own_kernel,
              t_failed_once, t_failed_twice, t_failed_no_good, t_missing_kernel, t_kernel_returns,
              t_no_conf, t_firmware, t_core, t_core_alone, t_windows_choose, t_windows_timeout, t_windows_default,
-             t_windows_more, t_windows_firmware, t_real_core, t_real_kernel]
+             t_windows_more, t_windows_firmware, t_graphics, t_text_look, t_real_core, t_real_kernel]
 
 
 def main():

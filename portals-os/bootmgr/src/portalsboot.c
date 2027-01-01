@@ -30,6 +30,7 @@
  *   tries N              unconfirmed start-ups before the last good entry is used
  *   keywait MS           how long to look for a held key (default 300)
  *   color brown|blue     menu colours
+ *   look graphic|text    the drawn menu (gfx.h), or the firmware's letters
  *   windows auto|off     look for Windows on the EFI system partitions; if there is one, every
  *                        start asks "Choose an operating system"
  *   choice-timeout SEC   ... and takes the default after SEC (0: does not ask)
@@ -100,7 +101,7 @@ static Entry entries[MAX_ENTRIES];
 static int nentries;
 static char conf_default[ID_LEN];
 static int menu_timeout = 0, fail_timeout = 30, max_tries = 2, keywait = 300;
-static int color_blue = 0;
+static int color_blue = 0, look_text = 0;
 static int windows_on = 0, choice_timeout = 10, windows_fw = 0;
 #define WINDOWS_ID "windows"
 static int conf_ok = 0;
@@ -158,6 +159,8 @@ static UINTN to16(const char *s, CHAR16 *out, UINTN max)
     return n;
 }
 
+#include "gfx.h"
+
 /* ---- console ----------------------------------------------------------- */
 static UINTN cols = 80, rows = 25;
 static UINTN A_NORMAL, A_TITLE, A_DIM, A_SEL, A_ERR;
@@ -166,6 +169,7 @@ static void put(const char *s)
 {
     static CHAR16 buf[256];
     char piece[208];
+    if (gfx_on) { serial(s); return; }
     while (*s) {
         if (*s == '\n') { Out->OutputString(Out, (CHAR16 *)L"\r\n"); s++; continue; }
         const char *e = s;
@@ -179,8 +183,8 @@ static void put(const char *s)
     }
 }
 
-static void at(UINTN col, UINTN row) { Out->SetCursorPosition(Out, col, row); }
-static void attr(UINTN a) { Out->SetAttribute(Out, a); }
+static void at(UINTN col, UINTN row) { if (gfx_on) { serial("\r\n"); return; } Out->SetCursorPosition(Out, col, row); }
+static void attr(UINTN a) { if (!gfx_on) Out->SetAttribute(Out, a); }
 
 static const char *status_text(EFI_STATUS s)
 {
@@ -219,6 +223,11 @@ static void screen_init(void)
 
 static void wipe(void)
 {
+    static int tried;
+    if (!tried && !look_text) gfx_ok = gfx_init();              /* only when there is something to show: a start without menu stays as fast */
+    tried = 1;
+    if (gfx_ok && !gfx_on) { Out->EnableCursor(Out, 0); gfx_on = 1; }
+    if (gfx_on) return;
     attr(A_NORMAL);
     Out->ClearScreen(Out);
     Out->EnableCursor(Out, 0);
@@ -379,6 +388,7 @@ static void conf_line(char *k, char *v)
     else if (seq(k, "tries")) max_tries = atoi_(v);
     else if (seq(k, "keywait")) keywait = atoi_(v);
     else if (seq(k, "color")) color_blue = seq(v, "blue");
+    else if (seq(k, "look")) look_text = seq(v, "text");
     else if (seq(k, "windows")) windows_on = seq(v, "auto");
     else if (seq(k, "choice-timeout")) choice_timeout = atoi_(v);
     else if (seq(k, "windows-start")) windows_fw = seq(v, "firmware");
@@ -511,7 +521,30 @@ static int fallback_for(int def)
 }
 
 /* ---- UI ---------------------------------------------------------------- */
-typedef struct { const char *label; const char *desc; int tag; } Item;
+enum { A_CONTINUE, A_PREVIOUS, A_SNAPSHOTS, A_SAFE, A_GRUB, A_FIRMWARE, A_OFF, A_MORE, A_LIST, A_APP };  /* A_LIST, A_APP + entry index */
+
+static int item_icon(const Item *it)
+{
+    switch (it->tag) {
+    case A_CONTINUE: return ICON_LOGO;
+    case A_PREVIOUS: case A_SNAPSHOTS: case A_LIST: return ICON_CLOCK;
+    case A_SAFE: return ICON_SHIELD;
+    case A_GRUB: return ICON_LIST;
+    case A_FIRMWARE: case A_MORE: return ICON_SLIDERS;
+    case A_OFF: return ICON_POWER;
+    }
+    const Entry *e = &entries[it->tag - A_APP];
+    return e->kind == K_PORTALS ? ICON_LOGO : e->dev ? ICON_WINDOW : ICON_CHIP;
+}
+
+/* One line, before the computer restarts or turns off. */
+static void text_at(UINTN row, UINTN a, const char *s);
+static void status(const char *s)
+{
+    wipe();
+    text_at(1, A_TITLE, s);
+    if (gfx_on) gfx_status(s);
+}
 
 #define LEFT 4
 
@@ -547,15 +580,18 @@ static UINTN para(UINTN row, UINTN a, const char *s)
 static void draw_countdown(UINTN row, int secs)
 {
     char buf[100], num[24];
-    attr(A_NORMAL); at(0, row);
-    for (UINTN i = 0; i + 1 < cols; i++) put(" ");
-    if (secs <= 0) return;
+    if (!gfx_on) {
+        attr(A_NORMAL); at(0, row);
+        for (UINTN i = 0; i + 1 < cols; i++) put(" ");
+    }
+    if (secs <= 0) { if (gfx_on) gfx_countdown(0); return; }
     buf[0] = 0;
     scat(buf, "Continuing in ", sizeof buf);
     utoa_((UINTN)secs, num); scat(buf, num, sizeof buf);
     scat(buf, secs == 1 ? " second" : " seconds", sizeof buf);
     scat(buf, " (press any key to stop)", sizeof buf);
     text_at(row, A_TITLE, buf);
+    if (gfx_on) gfx_countdown(buf);
 }
 
 /* Show a menu. Returns the chosen index, -1 for Esc. With timeout > 0 the
@@ -567,8 +603,10 @@ static int run_menu(const char *title, const char *msg, int msg_err, const Item 
     if (width > 72) width = 72;
     ui_used = 1;
     if (sel < 0 || sel >= n) sel = 0;
-    for (;;) {
+    for (int first = 1;; first = 0) {
+        UINTN crow = rows - 3;
         wipe();
+        if (gfx_on && !first) { gfx_rows(items, n, sel); goto wait; }
         UINTN row = 1;
         text_at(row++, A_TITLE, title);
         row++;
@@ -589,10 +627,10 @@ static int run_menu(const char *title, const char *msg, int msg_err, const Item 
         }
         row++;
         if (info && *info) row = para(row, A_DIM, info);
-        UINTN crow = rows - 3;
         text_at(rows - 2, A_DIM, "Up/Down: choose    Enter: select    Esc: back");
+        if (gfx_on) gfx_menu(title, msg, msg_err, items, n, sel, info);
         draw_countdown(crow, timeout);
-
+    wait:;
         EFI_INPUT_KEY k;
         while (timeout > 0) {
             if (read_key(&k, 1000)) { timeout = 0; draw_countdown(crow, 0); goto key; }
@@ -683,8 +721,7 @@ static void windows_by_firmware(void)
         if (!hit) continue;
         if (EFI_ERROR(RT->SetVariable((CHAR16 *)L"BootNext", &gv, EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS |
                                       EFI_VARIABLE_RUNTIME_ACCESS, 2, &order[i]))) return;
-        wipe();
-        text_at(1, A_TITLE, "Restarting into Windows...");
+        status("Restarting into Windows...");
         BS->Stall(300000);
         RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, 0);
     }
@@ -754,6 +791,7 @@ static void start_entry(Entry *e)
                     EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
                     (idl + 1) * sizeof(CHAR16), wid);
 
+    gfx_on = 0;
     if (ui_used) {
         attr(EFI_LIGHTGRAY | EFI_BG(EFI_BLACK));
         Out->ClearScreen(Out);
@@ -793,16 +831,14 @@ static void firmware_settings(void)
         set_error("Could not ask the firmware to open its settings: ", status_text(s), ".");
         return;
     }
-    wipe();
-    text_at(1, A_TITLE, "Restarting into the UEFI firmware settings...");
+    status("Restarting into the UEFI firmware settings...");
     BS->Stall(500000);
     RT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, 0);
 }
 
 static void turn_off(void)
 {
-    wipe();
-    text_at(1, A_TITLE, "Turning off...");
+    status("Turning off...");
     BS->Stall(300000);
     RT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, 0);
 }
@@ -822,14 +858,13 @@ static void entry_list(const char *title, int kind, const char *info, const char
         if (entries[i].kind != kind) continue;
         items[n].label = entries[i].title;
         items[n].desc = 0;
+        items[n].tag = A_LIST;
         map[n++] = i;
     }
     int r = run_menu(title, none, 0, items, n, 0, 0, info);
     if (r < 0 || n == 0) return;
     start_entry(&entries[map[r]]);   /* returns only on failure; main menu shows errbuf */
 }
-
-enum { A_CONTINUE, A_PREVIOUS, A_SNAPSHOTS, A_SAFE, A_GRUB, A_FIRMWARE, A_OFF, A_APP };  /* A_APP + entry index */
 
 static int has_kind(int kind)
 {
@@ -914,7 +949,7 @@ static void choose_system(int def)
                 items[n++] = (Item){ entries[i].title, entries[i].dev ? "Start Windows" : "Start a different operating system", A_APP + i };
                 apps++;
             }
-    items[n++] = (Item){ "More options", "Safe mode, snapshots, earlier versions, firmware settings", A_CONTINUE };
+    items[n++] = (Item){ "More options", "Safe mode, snapshots, earlier versions, firmware settings", A_MORE };
     items[n++] = (Item){ "Turn off your PC", "", A_OFF };
     int r = run_menu("Choose an operating system", 0, 0, items, n, sel, choice_timeout, "Portals Boot Manager " VERSION);
     if (r >= 0 && items[r].tag == A_OFF) turn_off();
