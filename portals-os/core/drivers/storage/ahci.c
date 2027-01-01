@@ -261,6 +261,7 @@ static int ahci_probe(pci_dev_t *pd)
     pci_enable(pd, 1);
     pci_write16(pd, 4, pci_read16(pd, 4) | 0x400);           /* legacy INTx off: MSI or polling */
     volatile u8 *hba = map_mmio(abar, 0x1100);
+    if (!hba || !pci_answers(pd, hba)) return -1;
     if (hba_reset(hba)) return -1;
     actrl *ctl = sg_malloc(sizeof *ctl);
     if (!ctl) return -1;

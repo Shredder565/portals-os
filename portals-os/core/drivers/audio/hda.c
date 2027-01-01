@@ -448,7 +448,7 @@ static int hda_probe(pci_dev_t *p)
     h->pci = p;
     h->index = n_ctl;
     pci_enable(p, 1);
-    h->m = pci_map_bar(p, 0);
+    h->m = pci_map_regs(p, 0);
     if (!h->m) { kfree(h); return -1; }
     kevent_init(&h->lock, 0, 1);
     if (p->vendor_id == 0x8086) pci_write8(p, 0x44, pci_read8(p, 0x44) & ~7);   /* TCSEL: traffic class 0 */

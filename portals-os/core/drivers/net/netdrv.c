@@ -14,6 +14,9 @@ static const struct { u16 vendor, device; const char *name; int (*start)(pci_dev
     { 0x10EC, 0x8139, "Realtek RTL8139", rtl8139_start },
     { 0x10EC, 0x8168, "Realtek RTL8168/8111 (untested)", rtl8168_start },
     { 0x10EC, 0x8161, "Realtek RTL8168 (untested)", rtl8168_start },
+    { 0x10EC, 0x8125, "Realtek RTL8125 (2.5 Gbit/s)", rtl8125_start },
+    { 0x10EC, 0x3000, "Realtek RTL8125, Killer E3000 (2.5 Gbit/s)", rtl8125_start },
+    { 0x10EC, 0x8126, "Realtek RTL8126 (5 Gbit/s)", rtl8125_start },
 };
 
 static int if_count;

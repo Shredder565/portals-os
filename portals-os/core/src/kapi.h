@@ -194,9 +194,11 @@ u32  pci_read32(pci_dev_t *d, u16 off);
 void pci_write8(pci_dev_t *d, u16 off, u8 v);
 void pci_write16(pci_dev_t *d, u16 off, u16 v);
 void pci_write32(pci_dev_t *d, u16 off, u32 v);
-void pci_enable(pci_dev_t *d, int bus_master);      /* turn on memory + I/O decoding (+ DMA) */
+void pci_enable(pci_dev_t *d, int bus_master);      /* wake it (and its bridges), turn on memory + I/O decoding (+ DMA) */
 int  pci_find_cap(pci_dev_t *d, u8 cap_id);          /* config offset of a capability, 0 if none */
 void *pci_map_bar(pci_dev_t *d, int bar);            /* map_mmio of a memory BAR; NULL for I/O BARs */
+void *pci_map_regs(pci_dev_t *d, int bar);           /* the same for registers, after pci_enable; NULL if the device does not answer */
+int  pci_answers(pci_dev_t *d, volatile void *regs); /* 0 (and a log line) if its first register reads as all ones */
 
 /* ---- interrupts (stable) ------------------------------------------------- */
 /* Handlers run with interrupts off; the kernel sends the local APIC EOI

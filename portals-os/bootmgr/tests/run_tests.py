@@ -411,7 +411,7 @@ def t_windows_choose(s):
     t = s.vm.text
     order = [t.find(x) for x in ("Choose an operating system", "Start Portals", "Start Windows", "Portals Core (preview)", "More options")]
     assert -1 not in order and order == sorted(order), order
-    assert "Continuing in" in t
+    s.vm.wait_for("Continuing in", 10)            # drawn last
     time.sleep(1)
     s.keys(DOWN, ENTER)
     s.vm.wait_for("FAKEKERNEL shutdown", TIMEOUT)

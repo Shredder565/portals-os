@@ -103,6 +103,18 @@ def _is_loopback(host):
         return False
 
 
+# Addresses that are files to keep, not pages to show
+DOWNLOAD_SUFFIXES = (".exe", ".msi", ".msix", ".zip", ".7z", ".rar", ".cab", ".iso", ".img", ".gz", ".xz", ".bz2", ".zst", ".tgz", ".deb",
+                     ".rpm", ".apk", ".jar", ".dmg", ".appimage", ".bin", ".torrent", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx")
+
+
+def download_name(url):
+    """The file's name if the address looks like a file to download, else ""."""
+    name = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
+    name = "".join(c for c in name if c.isprintable())
+    return name[-80:] if name.lower().endswith(DOWNLOAD_SUFFIXES) else ""
+
+
 def upgrade_target(url, http_allowed=()):
     """The https:// address to try first for a plain http:// one, or None.
     Same test as BrowserForm.cs: http, default port, not loopback, a DNS name with

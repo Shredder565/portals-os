@@ -706,6 +706,7 @@ static int uhci_probe(pci_dev_t *pd)
     u->pci = pd;
     u->io = (u16)pd->bar[bar];
     pci_enable(pd, 1);
+    if (inw((u16)(u->io + PORTSC(1))) == 0xFFFF) { klog("usb", "uhci: PCI %02x:%02x.%x does not answer: left alone\n", pd->bus, pd->dev, pd->fn); kfree(u); return -1; }
     if (u_reset(u)) { kfree(u); return -1; }
     for (u->nports = 0; u->nports < 8; u->nports++) {
         u16 v = inw((u16)(u->io + PORTSC(u->nports + 1)));

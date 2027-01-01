@@ -200,6 +200,7 @@ static int nvme_probe(pci_dev_t *pd)
     nctrl *c = sg_malloc(sizeof *c);
     if (!c) return -1;
     c->regs = map_mmio(bar, size < 0x2000 ? 0x2000 : size);
+    if (!c->regs || !pci_answers(pd, c->regs)) return -1;
     u64 cap = reg_r64(c->regs, R_CAP);
     c->dstrd = (cap >> 32) & 0xF;
     c->timeout = (u32)((cap >> 24) & 0xFF) * 500 + 500;

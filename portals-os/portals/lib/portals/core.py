@@ -93,6 +93,22 @@ def repair(name):
     return r.returncode == 0, "repaired" if r.returncode == 0 else (r.stderr.strip() or "failed")
 
 
+INSTALLER_SUFFIXES = (".exe", ".msi")
+
+
+def open_command(path):
+    """The command that opens a file as a double-click does. Windows programs go straight to Portals' installer: xdg-open hands
+    them to KDE, which refuses ("For security reasons, launching executables is not allowed in this context")."""
+    if path.lower().endswith(INSTALLER_SUFFIXES) and os.path.isfile(path):
+        return ["portals", "install", path]
+    return ["xdg-open", path]
+
+
+def open_path(path):
+    return subprocess.Popen(open_command(path), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+
+
 def open_folder(path):
     return subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

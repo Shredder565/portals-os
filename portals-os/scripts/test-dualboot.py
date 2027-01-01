@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Install Portals next to a (pretend) Windows, from the ISO, and start both. Needs KVM.
+"""Install Portals next to a (pretend) Windows, from the ISO, and start both. Needs KVM
+(or patience: PORTALS_TEST_ACCEL=tcg PORTALS_TEST_SLOW=8 waits eight times longer).
 
     sudo scripts/test-dualboot.py ISO WORKDIR
 
@@ -17,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,6 +26,8 @@ CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 MIB = 1 << 20
 PARTS = ((1, 260), (261, 16), (277, 12000), (64700, 800))       # MiB: start, size
 DISK_MIB = 65536
+ACCEL = os.environ.get("PORTALS_TEST_ACCEL", "kvm")
+SLOW = float(os.environ.get("PORTALS_TEST_SLOW", "1"))
 failed = []
 
 
@@ -79,38 +83,43 @@ def sums(img):
 
 class VM:
     def __init__(self, work, img, iso=None):
-        for f in ("ser", "mon"):
-            if os.path.exists(os.path.join(work, f)):
-                os.remove(os.path.join(work, f))
+        if os.path.exists(f"{work}/mon"):
+            os.remove(f"{work}/mon")
         self.work = work
         self.q = subprocess.Popen(
-            ["qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-m", "6144", "-smp", "4",
+            ["qemu-system-x86_64", "-S", "-machine", "q35,accel=" + ACCEL, "-cpu", "host" if ACCEL == "kvm" else "max", "-m", "6144", "-smp", "4",
              "-drive", f"if=pflash,format=raw,readonly=on,file={CODE}", "-drive", f"if=pflash,format=raw,file={work}/vars.fd",
              "-device", "ich9-ahci,id=ahci", "-drive", f"if=none,id=d,format=raw,file={img}", "-device", "ide-hd,drive=d,bus=ahci.0",
              *(["-cdrom", iso, "-boot", "once=d"] if iso else []), "-vga", "std", "-nic", "user,model=e1000e", "-display", "none",
-             "-serial", f"unix:{work}/ser,server,nowait", "-monitor", f"unix:{work}/mon,server,nowait"])
+             "-serial", "stdio", "-monitor", f"unix:{work}/mon,server,nowait"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.raw = b""
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
         time.sleep(2)
         self.m = socket.socket(socket.AF_UNIX)
         self.m.connect(f"{work}/mon")
-        self.s = socket.socket(socket.AF_UNIX)
-        self.s.connect(f"{work}/ser")
-        self.s.settimeout(1)
-        self.text = ""
+        self.m.sendall(b"cont\n")         # only now: a fast computer shows the menu before anybody listens
+
+    def read(self):
+        """all the time, or the serial port loses text"""
+        while chunk := self.q.stdout.read1(65536):
+            self.raw += chunk
+
+    @property
+    def text(self):
+        return re.sub(r"\x1b\[[0-9;?=]*[A-Za-z]", "", self.raw.decode("utf-8", "replace"))
 
     def wait(self, needle, t):
-        end = time.time() + t
+        end = time.time() + t * SLOW
         while time.time() < end:
+            if self.q.poll() is not None:                       # off: what it said last still counts
+                self.reader.join(5)
+                break
             if re.search(needle, self.text):
                 return True
-            if self.q.poll() is not None:
-                return bool(re.search(needle, self.text))
-            try:
-                self.text += re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", self.s.recv(65536).decode("utf-8", "replace"))
-            except socket.timeout:
-                pass
-            except OSError:
-                time.sleep(0.5)
-        return False
+            time.sleep(0.2)
+        return bool(re.search(needle, self.text))
 
     def key(self, *names):
         for n in names:
@@ -118,7 +127,8 @@ class VM:
             time.sleep(0.5)
 
     def line(self, text):
-        self.s.sendall((text + "\r").encode())
+        self.q.stdin.write((text + "\r").encode())
+        self.q.stdin.flush()
 
     def picture(self, name):
         self.m.sendall(f"screendump {self.work}/{name}.ppm\n".encode())
@@ -130,9 +140,12 @@ class VM:
 
     def off(self, t=120):
         """the power button; a hard stop if nobody listens"""
-        self.m.sendall(b"system_powerdown\n")
         try:
-            self.q.wait(t)
+            self.m.sendall(b"system_powerdown\n")
+        except OSError:                                     # it is off already
+            pass
+        try:
+            self.q.wait(t * SLOW)
             return True
         except subprocess.TimeoutExpired:
             self.q.kill()
@@ -169,7 +182,7 @@ def main():
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", f"{work}/vars.fd")
 
     vm = VM(work, img, iso)
-    time.sleep(20)
+    time.sleep(20 * SLOW)
     vm.key("ret")
     if not say(vm.wait("login:", 300), "the live system starts"):
         return 1
@@ -188,7 +201,7 @@ def main():
     offer = re.search(r"OFFER (\{.*?#free.*?\})", vm.text)
     say(bool(offer), "offered: " + (offer.group(1)[:200] if offer else "nothing next to Windows"))
     ok = say("INSTALLED OK" in vm.text, "installed next to Windows" if "INSTALLED OK" in vm.text else "install: " + vm.text[-700:])
-    vm.line("sudo -n tail -5 /var/log/portals-install.log; sudo -n efibootmgr | cut -c1-90; echo SHO" + "WN")
+    vm.line("sudo -n tail -5 /var/log/portals-install.log; sudo -n efibootmgr | cut -c1-90; echo SHO''WN")
     vm.wait("SHOWN", 30)
     order = [ln.strip() for ln in vm.text.split("\n") if re.match(r"\s*Boot(Order|[0-9A-F]{4}\*)", ln)]
     print("\n".join(order))
@@ -199,8 +212,9 @@ def main():
 
     vm = VM(work, img)
     say(vm.wait("Choose an operating system", 90) and vm.wait("Start Windows", 10), "the start menu asks: Portals or Windows")
+    print(vm.text[-1500:])
     vm.picture("menu")
-    time.sleep(100)
+    time.sleep(100 * SLOW)
     colours = vm.picture("portals")
     say(colours > 20, f"nobody chooses: Portals shows its sign-in screen ({colours} colours)")
     say(vm.off(), "Portals turns off by the power button")
@@ -210,6 +224,7 @@ def main():
     time.sleep(1)
     vm.key("down", "ret")
     say(ok and vm.wait("FAKEKERNEL entry=windows", 60), "Windows starts from the menu")
+    print(vm.text[-800:])
     vm.off(10)
     esp = os.path.join(work, "espnew")
     t = [ln for ln in sh("sfdisk", "--dump", img).split("\n") if 'name="Portals EFI"' in ln][0]

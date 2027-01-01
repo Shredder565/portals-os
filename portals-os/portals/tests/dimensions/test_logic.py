@@ -62,6 +62,21 @@ def test_https_upgrade_decision():
     assert u("http://bad:port/") is None
 
 
+def test_download_names():
+    assert logic.download_name("http://a.test/x/7z2501%20x64.EXE?m=1") == "7z2501 x64.EXE"
+    assert logic.download_name("http://a.test/") == "" and logic.download_name("http://a.test/page.html") == ""
+
+
+def test_open_command(tmp_path=None):
+    import tempfile
+    from portals import core
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "Setup.MSI")
+        open(p, "w").close()
+        assert core.open_command(p) == ["portals", "install", p]
+        assert core.open_command(d) == ["xdg-open", d]
+
+
 def test_shorten_and_hosts():
     assert logic.shorten("") == "New tab" and logic.shorten("  ") == "New tab"
     assert logic.shorten("x" * 28) == "x" * 28

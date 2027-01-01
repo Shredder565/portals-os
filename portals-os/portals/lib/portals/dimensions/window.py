@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineE
 from PySide6.QtWebEngineCore import QWebEngineLoadingInfo, QWebEngineNewWindowRequest, QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
-from .. import ui
+from .. import core, ui
 from . import extensions as ext_mod
 from . import icons, logic
 from .engine import BlockInterceptor
@@ -42,7 +42,20 @@ def theme_for(private=False):
 
 # ------------------------------------------- dialogs (tests replace these) ---
 
-def ask_insecure(parent, host):
+def ask_insecure(parent, host, filename=""):
+    """A page, or with `filename` a file, whose server has no HTTPS."""
+    if filename:
+        box = QMessageBox(parent)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(logic.APP_NAME)
+        box.setText(f"Download {filename} without encryption?")
+        box.setInformativeText(f"{host} offers this file only over an unencrypted connection, so somebody on the way could have "
+                               "changed it. Download it only if you trust this site and your network.")
+        yes = box.addButton("Download anyway", QMessageBox.ButtonRole.AcceptRole)
+        no = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(no)
+        box.exec()
+        return box.clickedButton() is yes
     box = QMessageBox(parent)
     box.setIcon(QMessageBox.Icon.Warning)
     box.setWindowTitle(logic.APP_NAME)
@@ -66,6 +79,19 @@ PERMISSION_TEXT = {
     "ClipboardReadWrite": "read and change your clipboard",
     "LocalFontsAccess": "see the fonts installed on this computer",
 }
+
+
+def ask_install(parent, name):
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(logic.APP_NAME)
+    box.setText(f"Install {name} with Portals?")
+    box.setInformativeText("It is a Windows program. Install only programs from people you trust.")
+    yes = box.addButton("Install", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(yes)
+    box.exec()
+    return box.clickedButton() is yes
 
 
 def ask_permission(parent, host, what):
@@ -694,7 +720,15 @@ class BrowserWindow(QMainWindow):
         if tab not in self.tabs:
             return
         host = logic.host_of(http_url)
-        if not ask_insecure(self, host):
+        filename = logic.download_name(http_url)
+        before = tab.page.history().backItem() if tab.page.url().toString() == logic.upgrade_target(http_url) else None
+        ok = ask_insecure(self, host, filename)
+        if filename and before is not None and before.isValid():
+            tab.page.triggerAction(QWebEnginePage.WebAction.Back)       # the page with the link, not an error page
+        if not ok:
+            return
+        if filename:
+            tab.page.download(QUrl(http_url))
             return
         self.browser.http_allowed.add(host)
         tab.load(http_url)
@@ -855,6 +889,13 @@ class BrowserWindow(QMainWindow):
         self.panel = DownloadsPanel(self)
         self.panel.show_under(self.dl_btn)
         return self.panel
+
+    def open_download(self, path):
+        if path.lower().endswith(core.INSTALLER_SUFFIXES):
+            if ask_install(self, os.path.basename(path)):
+                core.install_file(path)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _download_added(self, _req):
         self.dl_btn.setVisible(True)
@@ -1039,7 +1080,7 @@ class DownloadsPanel(Panel):
         if st == S.DownloadCompleted:
             b = QPushButton("Open", row)
             b.setObjectName("link")
-            b.clicked.connect(lambda _c=False, p=path: QDesktopServices.openUrl(QUrl.fromLocalFile(p)))
+            b.clicked.connect(lambda _c=False, p=path: self.win.open_download(p))
             top.addWidget(b)
             b2 = QPushButton("Show in folder", row)
             b2.setObjectName("link")

@@ -84,6 +84,7 @@ localStorage.setItem('k','v');</script></body></html>""", [("Set-Cookie", "fp=1;
 <iframe id=chat src="/live_chat?v=%s" width=400 height=80></iframe></body></html>""" % VIDEO_ID, []),
     ("www.youtube.com", "/live_chat"): ("""<!doctype html><title>chat</title>
 <yt-live-chat-paid-sticker-renderer id=ps>sticker</yt-live-chat-paid-sticker-renderer><span id=ok>hello chat</span>""", []),
+    ("site-a.test", "/links"): ('<!doctype html><title>Links</title><a id=x href="http://plain.test/setup.exe">Setup</a>', []),
     ("secure.test", "/"): ("<!doctype html><title>Secure</title><h1>Secure site</h1>", []),
     ("plain.test", "/"): ("<!doctype html><title>Plain</title><h1>Plain HTTP only</h1>", []),
     ("plain.test", "/other"): ("<!doctype html><title>Plain other</title>", []),
@@ -109,6 +110,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             data = bytes(range(256)) * 800
             return self.send(200, data, [("Content-Type", "application/octet-stream"),
                                          ("Content-Disposition", 'attachment; filename="report.bin"')])
+        if host == "plain.test" and path == "/setup.exe":
+            return self.send(200, b"MZ" + bytes(5000), [("Content-Type", "application/octet-stream")])
         if host == "site-a.test" and path.startswith("/opened"):
             return self.send(200, b"<title>Opened</title>opened", [])
         page = PAGES.get((host, path))
@@ -198,7 +201,7 @@ from portals.dimensions import engine, filters, logic, window  # noqa: E402
 from PySide6.QtWebEngineCore import QWebEnginePage  # noqa: E402
 
 ASKED = []
-window.ask_insecure = lambda parent, host: (ASKED.append(host), True)[1]
+window.ask_insecure = lambda parent, host, filename="": (ASKED.append((host, filename) if filename else host), True)[1]
 window.ask_permission = lambda parent, host, what: False
 
 
@@ -426,6 +429,28 @@ def run_main():
     check("insecure choice remembered for this run", ok and ASKED == ["plain.test"]
           and "plain.test" in b.http_allowed, ASKED)
     check("address bar warns about http", "Not secure" in win.addr_icon.toolTip())
+
+    # --- a Windows program from a server without HTTPS
+    b.http_allowed.clear()
+    ASKED.clear()
+    up.load("https://site-a.test/links")
+    loaded(up, "Links")
+    js(up.page, "document.getElementById('x').click(); 1")
+    exe = os.path.join(HOME, "Downloads", "setup.exe")
+    ok = wait(lambda: b.downloads.items and b.downloads.items[0].isFinished(), 15)
+    check("a file without HTTPS: asks, then downloads it", ok and ASKED == [("plain.test", "setup.exe")] and os.path.getsize(exe) == 5002, ASKED)
+    check("... and the page with the link is still there", wait(lambda: up.page.title() == "Links" and not up.loading, 5)
+          and not b.http_allowed, (up.page.url().toString(), up.page.title()))
+    started = []
+    window.core.install_file, keep = started.append, window.core.install_file
+    window.ask_install = lambda parent, name: name == "setup.exe"
+    panel = win.show_downloads()
+    QTest.qWait(300)
+    next(w for w in panel.findChildren(window.QPushButton) if w.text() == "Open").click()
+    check("Open on a Windows program starts Portals' installer", started == [exe], started)
+    window.core.install_file = keep
+    panel.close()
+    b.downloads.items.clear()
 
     # --- downloads
     dl_tab = win.new_tab("https://site-a.test/file.bin")

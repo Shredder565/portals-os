@@ -86,8 +86,46 @@ pci_dev_t *pci_find_class(u8 cls, u8 sub, int prog_if, pci_dev_t *after)
     return NULL;
 }
 
+/* D3 (asleep) -> D0. Laptops' firmware leaves devices nobody needed at start like that (Thunderbolt's USB controller): they
+ * answer configuration reads, but every register reads as all ones. Some forget their BARs on the way: put back. */
+static void wake(pci_dev_t *d)
+{
+    int pm = pci_find_cap(d, 0x01);
+    if (!pm) return;
+    u16 st = pci_read16(d, pm + 4);
+    if (st == 0xFFFF || !(st & 3)) return;
+    u32 cfg[16];
+    for (int r = 0; r < 16; r++) cfg[r] = pci_read32(d, (u16)(4 * r));
+    pci_write16(d, pm + 4, (u16)(st & ~(3 | 0x8000)));     /* bit 15 (PME status) is cleared by writing 1: leave it */
+    udelay(10000);                                         /* PCI PM: 10 ms before the first access */
+    for (int r = 3; r < 16; r++)
+        if (r != 7 && r != 11 && r != 13 && r != 14 && pci_read32(d, (u16)(4 * r)) != cfg[r]) pci_write32(d, (u16)(4 * r), cfg[r]);
+    if (d->header_type == 1) pci_write16(d, 0x1C, (u16)cfg[7]);
+    pci_write16(d, 4, (u16)cfg[1]);
+    kprintf("[portals] PCI %02x:%02x.%x was asleep (D%d)%s\n", d->bus, d->dev, d->fn, st & 3,
+            pci_read16(d, pm + 4) & 3 ? " and does not wake up" : ": woken up");
+}
+
+/* The bridges on the way to bus `bus`, the one next to the CPU first: awake, and passing memory accesses on. */
+static void wake_path(u8 bus, int depth)
+{
+    if (!bus || depth > 8) return;
+    for (int i = 0; i < n_devs; i++) {
+        pci_dev_t *b = &devs[i];
+        if (b->header_type != 1 || pci_read8(b, 0x19) != bus) continue;
+        wake_path(b->bus, depth + 1);
+        wake(b);
+        u16 cmd = pci_read16(b, 4), base = pci_read16(b, 0x20) & 0xFFF0, limit = pci_read16(b, 0x22) & 0xFFF0;
+        int low = !base && limit != 0xFFF0;                 /* never set up: it would claim the first MB(s) */
+        if (cmd != 0xFFFF && (cmd & 6) != 6 && !low) pci_write16(b, 4, cmd | 6);
+        return;
+    }
+}
+
 void pci_enable(pci_dev_t *d, int bus_master)
 {
+    wake_path(d->bus, 0);
+    wake(d);
     u16 cmd = pci_read16(d, 4) | 0x3;                      /* I/O + memory space */
     if (bus_master) cmd |= 0x4;
     pci_write16(d, 4, cmd);
@@ -108,6 +146,23 @@ void *pci_map_bar(pci_dev_t *d, int bar)
 {
     if (bar < 0 || bar > 5 || !d->bar[bar] || (d->bar_flags[bar] & PCI_BAR_IO)) return NULL;
     return map_mmio(d->bar[bar], d->bar_size[bar] ? d->bar_size[bar] : 4096);
+}
+
+/* The registers in a memory BAR, for a driver's first contact; NULL if nobody answers there: a read then gives all ones,
+ * and no device's first register looks like that. */
+int pci_answers(pci_dev_t *d, volatile void *regs)
+{
+    if (*(volatile u32 *)regs != 0xFFFFFFFF) return 1;
+    int pm = pci_find_cap(d, 0x01);
+    kprintf("[portals] PCI %02x:%02x.%x %04x:%04x does not answer (command %04x, power D%d): left alone\n", d->bus, d->dev, d->fn,
+            d->vendor_id, d->device_id, pci_read16(d, 4), pm ? pci_read16(d, pm + 4) & 3 : 0);
+    return 0;
+}
+
+void *pci_map_regs(pci_dev_t *d, int bar)
+{
+    void *m = pci_map_bar(d, bar);
+    return m && pci_answers(d, m) ? m : NULL;
 }
 
 int pci_enable_msi(pci_dev_t *d, int vector)

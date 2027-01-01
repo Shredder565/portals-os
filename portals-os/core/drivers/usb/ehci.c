@@ -886,7 +886,7 @@ static int ehci_setup(pci_dev_t *pd)
     if (!e) return -1;
     e->pci = pd;
     pci_enable(pd, 1);
-    e->cap = pci_map_bar(pd, 0);
+    e->cap = pci_map_regs(pd, 0);
     if (!e->cap) { kfree(e); return -1; }
     e->op = e->cap + mmio_read32(e->cap) % 256;
     u32 hcs = mmio_read32(e->cap + 4);

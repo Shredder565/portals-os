@@ -311,6 +311,7 @@ void pci_enable(pci_dev_t *d, int bm) { pci_write16(d, 4, (u16)(pci_read16(d, 4)
 int pci_count(void) { return ndevs; }
 pci_dev_t *pci_get(int i) { return i >= 0 && i < ndevs ? &devs[i] : NULL; }
 void *pci_map_bar(pci_dev_t *d, int bar) { return (d->bar_flags[bar] & PCI_BAR_IO) ? NULL : map_mmio(d->bar[bar], d->bar_size[bar]); }
+void *pci_map_regs(pci_dev_t *d, int bar) { return pci_map_bar(d, bar); }
 
 int pci_find_cap(pci_dev_t *d, u8 id)
 {

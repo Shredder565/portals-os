@@ -772,7 +772,7 @@ static int ohci_probe(pci_dev_t *pd)
     if (!o) return -1;
     o->pci = pd;
     pci_enable(pd, 1);
-    o->r = pci_map_bar(pd, 0);
+    o->r = pci_map_regs(pd, 0);
     if (!o->r) { kfree(o); return -1; }
     kmutex_init(&o->list_lock);
     u32 rev = r32(o, HcRevision) & 0xFF;

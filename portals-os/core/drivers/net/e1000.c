@@ -182,7 +182,7 @@ int e1000_start(pci_dev_t *pci)
     if (!e) return -1;
     e->is_82574 = pci->device_id == 0x10D3;
     pci_enable(pci, 1);
-    e->regs = pci_map_bar(pci, 0);
+    e->regs = pci_map_regs(pci, 0);
     if (!e->regs) return -1;
 
     e1000_reset(e);

@@ -84,7 +84,7 @@ static int iwl_probe(pci_dev_t *d)
     sc->os = d;
     pci_enable(d, 1);
     pci_write8(d, 0x41, 0);                                /* PCI retry timeout: must not interfere with the CPU's sleep states */
-    sc->regs = pci_map_bar(d, 0);
+    sc->regs = pci_map_regs(d, 0);
     if (!sc->regs) { kfree(sc); return -1; }
     ILOG("PCI %02x:%02x.%x: %s (%04x), hardware revision %08x\n", d->bus, d->dev, d->fn, cfg->name, d->device_id, ng_rd32(sc->regs + CSR_HW_REV));
     d->driver_data = sc;

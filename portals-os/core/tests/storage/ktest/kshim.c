@@ -154,6 +154,7 @@ void pci_write16(pci_dev_t *d, u16 off, u16 v)
     pci_write32(d, off, (pci_read32(d, off) & ~(0xFFFFu << sh)) | (u32)v << sh);
 }
 void pci_enable(pci_dev_t *d, int bm) { pci_write16(d, 4, pci_read16(d, 4) | 3 | (bm ? 4 : 0)); }
+int pci_answers(pci_dev_t *d, volatile void *regs) { (void)d; return *(volatile u32 *)regs != 0xFFFFFFFF; }
 
 static void size_bars(pci_dev_t *d)
 {

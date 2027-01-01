@@ -268,7 +268,9 @@ class Shell(QObject):
 
     @Slot(str)
     def openPath(self, path):
-        QProcess.startDetached("xdg-open", [path])
+        from .. import core
+        cmd = core.open_command(path)
+        QProcess.startDetached(cmd[0], cmd[1:])
 
     @Slot(str)
     def trashPath(self, path):
@@ -344,7 +346,9 @@ def build_models(index, config, windows, launch=launch_entry, parent=None):
             QProcess.startDetached("portals", ["settings", row["_page"]])
             return True
         if kind == "file":
-            QProcess.startDetached("xdg-open", [row["_path"]])
+            from .. import core
+            cmd = core.open_command(row["_path"])
+            QProcess.startDetached(cmd[0], cmd[1:])
             return True
         return False
     for m in (fav, allapps, runner.matches, recent):

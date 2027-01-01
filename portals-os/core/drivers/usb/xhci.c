@@ -834,9 +834,10 @@ static int irq_setup(xhc *x)
 static void ext_caps(xhc *x)
 {
     u32 off = (x->hcc1 >> 16) << 2;
-    for (int guard = 0; off && guard < 64; guard++) {
+    for (int guard = 0; off && guard < 64 && (u64)off + 16 <= x->pci->bar_size[0]; guard++) {
         volatile u8 *c = x->cap + off;
         u32 v = r32(c, 0);
+        if (v == 0xFFFFFFFF) return;                /* gone */
         if ((v & 0xFF) == 1) {                      /* USB legacy support */
             if (v & (1u << 16)) {
                 w32(c, 0, v | 1u << 24);            /* OS owned */
@@ -866,6 +867,7 @@ static int x_reset(xhc *x)
         pci_write32(pd, 0xD8, pci_read32(pd, 0xDC));
         pci_write32(pd, 0xD0, pci_read32(pd, 0xD4));
     }
+    if (r32(x->cap, 0) == 0xFFFFFFFF) { klog("usb", "xhci: the controller does not answer\n"); return -1; }
     ext_caps(x);
 
     w32(x->op, USBCMD, r32(x->op, USBCMD) & ~(CMD_RS | CMD_INTE));
@@ -935,7 +937,7 @@ static int xhci_probe(pci_dev_t *pd)
     if (!x) return -1;
     x->pci = pd;
     pci_enable(pd, 1);
-    x->cap = pci_map_bar(pd, 0);
+    x->cap = pci_map_regs(pd, 0);
     if (!x->cap) { kfree(x); return -1; }
     u32 hcs1 = r32(x->cap, 4);
     u16 version = (u16)(r32(x->cap, 0) >> 16);
@@ -945,6 +947,13 @@ static int xhci_probe(pci_dev_t *pd)
     x->db = x->cap + (r32(x->cap, 0x14) & ~3u);
     x->max_slots = hcs1 & 0xFF; x->max_ports = (hcs1 >> 24) & 0xFF;
     x->csz = (x->hcc1 & 4) ? 64 : 32;
+    u64 len = pd->bar_size[0];
+    if (!x->max_slots || !x->max_ports || (u64)(x->op - x->cap) + PORTSC(x->max_ports) + 4 > len || (u64)(x->rt - x->cap) + 0x40 > len ||
+        (u64)(x->db - x->cap) + 4 * (u64)(x->max_slots + 1) > len) {
+        klog("usb", "xhci: PCI %02x:%02x.%x: its registers make no sense (%08x %08x): left alone\n", pd->bus, pd->dev, pd->fn, r32(x->cap, 0), hcs1);
+        kfree(x);
+        return -1;
+    }
     kevent_init(&x->cmd_ev, 0, 0);
     kmutex_init(&x->cmd_lock);
     if (x_reset(x)) { kfree(x); return -1; }

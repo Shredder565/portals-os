@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run-mice.sh [OUT_DIR] - wireless mouse receivers in QEMU (mouse-test.py, mice.py). Work files: $W (default /tmp/usb-test/mice)
+# run-mice.sh [OUT_DIR] - wireless mouse receivers in QEMU (mouse-test.py, mice.py) and sleeping devices (sleepers.py). Work files: $W (default /tmp/usb-test/mice)
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 core=$(cd "$here/../.." && pwd)
@@ -23,3 +23,8 @@ rm -f "$W/esp.img"
 cp "$OVMF_VARS" "$W/vars.fd"
 echo "== wireless mice (xhci)"
 timeout --kill-after=10 600 python3 "$here/mouse-test.py" --img "$W/boot.img" --code "$OVMF_CODE" --vars "$W/vars.fd" --out "$W/out" --timeout "${TIMEOUT:-300}"
+rc=$?
+echo "== sleeping devices"
+cp "$OVMF_VARS" "$W/vars.fd"
+timeout --kill-after=10 900 python3 "$here/sleepers.py" --img "$W/boot.img" --code "$OVMF_CODE" --vars "$W/vars.fd" --out "$W/out" --timeout "${TIMEOUT:-300}" || rc=1
+exit $rc

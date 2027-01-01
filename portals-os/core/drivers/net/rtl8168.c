@@ -106,7 +106,8 @@ int rtl8168_start(pci_dev_t *pci)
     rtl *r = kzalloc(sizeof *r);
     if (!r) return -1;
     pci_enable(pci, 1);
-    r->regs = pci_map_bar(pci, bar);
+    r->regs = pci_map_regs(pci, bar);
+    if (!r->regs) { kfree(r); return -1; }
     r->rx = ng_dma_alloc(NRX * sizeof(desc), &r->rx_phys);
     r->tx = ng_dma_alloc(NTX * sizeof(desc), &r->tx_phys);
     r->rxbuf = ng_dma_alloc((size_t)NRX * BUFSZ, &r->rxbuf_phys);
